@@ -1,0 +1,20 @@
+{
+  "bot_id": "test-glrx-verification",
+  "ticker": "GLRX",
+  "name": "Робот GLRX",
+  "position_open": true,
+  "current_step": 1,
+  "current_quantity": 10,
+  "average_price": 39.563,
+  "current_invested": 395.63,
+  "last_trade_price": 38.96,
+  "take_profit_price": 39.9586,
+  "next_drop_price": 38.5704,
+  "total_realized_profit": 0.0,
+  "cycles_completed": 0,
+  "last_price": 0.0,
+  "last_order_id": "300a48f1-7288-42a2-953d-9e9de46bcc28",
+  "is_live_broker": true,
+  "pid": 77,
+  "updated_at": "2026-08-25T12:16:56.260668"
+}

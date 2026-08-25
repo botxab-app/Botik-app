@@ -267,6 +267,13 @@ class BcsApiClient:
             with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 if isinstance(data, list):
+                    # Строгий приоритет: T365 -> T0 -> любой RUB
+                    for item in data:
+                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB' and item.get('term') == 'T365':
+                            return float(item.get('quantity', 0.0))
+                    for item in data:
+                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB' and item.get('term') == 'T0':
+                            return float(item.get('quantity', 0.0))
                     for item in data:
                         if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB':
                             return float(item.get('quantity', 0.0))
@@ -610,17 +617,36 @@ class LongBot:
         self.save_state()
 
     def execute_averaging_trade(self, price: float):
-        """Шаг усреднения сетки Мартингейла"""
-        prev_cost = self.last_trade_quantity * self.last_trade_price
-        target_cost = prev_cost * (1.0 + self.C)
-        one_lot = self.lot_size * price
-        lots = max(1, round(target_cost / one_lot))
-        buy_qty = lots * self.lot_size
-        buy_cost = buy_qty * price
+        """Шаг усреднения сетки Мартингейла (точная логика martingale_v3.py)"""
+        last_cost = self.last_trade_quantity * self.last_trade_price
+        if last_cost <= 0:
+            last_cost = self.current_invested if self.current_invested > 0 else (self.current_quantity * self.average_price)
 
-        if self.current_invested + buy_cost > self.E:
+        min_required_invest = self.lot_size * price
+        C_min = min_required_invest / last_cost if last_cost > 0 else 1.0
+        effective_C = self.C
+        if self.C < C_min:
+            if C_min <= 1.0:
+                effective_C = C_min
+            else:
+                logger.error(f"❌ [{self.name}] Даже C=1.0 не хватит на 1 лот (требуется C={C_min:.2f})")
+                return
+
+        new_capital = last_cost * effective_C
+        if new_capital < min_required_invest:
+            new_capital = min_required_invest
+
+        max_lots_by_E = int((self.E - self.current_invested) // (self.lot_size * price))
+        if max_lots_by_E <= 0:
             logger.warning(f"⚠️ [{self.name}] Достигнут лимит кошелька E ({self.E:,.0f} ₽). Докупка пропущена.")
             return
+
+        possible_lots = int(new_capital // (self.lot_size * price))
+        if possible_lots <= 0:
+            possible_lots = 1
+        lots = min(possible_lots, max_lots_by_E)
+        buy_qty = lots * self.lot_size
+        buy_cost = buy_qty * price
 
         # Проверка баланса T365 на счете БКС
         if self.bcs_client and not self.paper_mode:
