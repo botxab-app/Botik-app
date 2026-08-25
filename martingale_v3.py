@@ -1,0 +1,826 @@
+# -*- coding: utf-8 -*-
+"""
+Оригинальный скрипт торгового робота: Martingale v3 (BCS Trade API & MOEX TQBR)
+Поддерживает запуск напрямую из консоли, параллельный менеджер процессов и работу внутри Docker/Web-контейнера.
+Автономный fallback на стандартную библиотеку Python при отсутствии requests/websocket-client.
+"""
+import json
+import sys
+import io
+import os
+import argparse
+from datetime import datetime, timedelta, time, timezone
+import time as time_module
+from typing import Dict, Optional, List, Tuple, Literal
+import uuid
+import ssl
+import logging
+from logging.handlers import RotatingFileHandler
+import threading
+import traceback
+import signal
+
+# ====================== ИСПРАВЛЕНИЕ КОДИРОВКИ ======================
+if sys.platform == 'win32':
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+# ====================== HTTP / WEBSOCKET COMPATIBILITY LAYER ======================
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.poolmanager import PoolManager
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+    import urllib.request
+    import urllib.parse
+    import urllib.error
+
+    class MockResponse:
+        def __init__(self, status_code, content):
+            self.status_code = status_code
+            self._content = content
+
+        def json(self):
+            return json.loads(self._content.decode('utf-8'))
+
+        @property
+        def text(self):
+            return self._content.decode('utf-8', errors='replace')
+
+    class UrllibRequestsShim:
+        """Легковесный shim для requests на стандартной библиотеке Python"""
+        def get(self, url, params=None, headers=None, timeout=10):
+            if params:
+                query_string = urllib.parse.urlencode(params)
+                url = f"{url}?{query_string}" if "?" not in url else f"{url}&{query_string}"
+            req = urllib.request.Request(url, headers=headers or {'User-Agent': 'Mozilla/5.0 (Botik-Martingale/3.0)'})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return MockResponse(resp.status, resp.read())
+            except urllib.error.HTTPError as e:
+                return MockResponse(e.code, e.read())
+            except Exception as e:
+                return MockResponse(500, str(e).encode('utf-8'))
+
+        def post(self, url, json_data=None, data=None, headers=None, timeout=10):
+            headers = headers or {'User-Agent': 'Mozilla/5.0 (Botik-Martingale/3.0)'}
+            body = None
+            if json_data is not None:
+                body = json.dumps(json_data).encode('utf-8')
+                headers['Content-Type'] = 'application/json'
+            elif data is not None:
+                if isinstance(data, dict):
+                    body = urllib.parse.urlencode(data).encode('utf-8')
+                    headers['Content-Type'] = 'application/x-www-form-urlencoded'
+                else:
+                    body = data
+            req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return MockResponse(resp.status, resp.read())
+            except urllib.error.HTTPError as e:
+                return MockResponse(e.code, e.read())
+            except Exception as e:
+                return MockResponse(500, str(e).encode('utf-8'))
+
+        def delete(self, url, headers=None, timeout=10):
+            req = urllib.request.Request(url, headers=headers or {}, method='DELETE')
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return MockResponse(resp.status, resp.read())
+            except urllib.error.HTTPError as e:
+                return MockResponse(e.code, e.read())
+            except Exception as e:
+                return MockResponse(500, str(e).encode('utf-8'))
+
+    requests = UrllibRequestsShim()
+
+try:
+    import websocket
+    HAS_WEBSOCKET = True
+except ImportError:
+    HAS_WEBSOCKET = False
+    websocket = None
+
+# ====================== ДЕДУПЛИКАЦИЯ ЛОГОВ ======================
+class DedupFilter(logging.Filter):
+    """Фильтр для удаления дублирующихся логов"""
+    def __init__(self, flush_interval: int = 10, max_cache: int = 200):
+        self.last_messages = {}
+        self.flush_interval = flush_interval
+        self.max_cache = max_cache
+        self.last_flush = time_module.time()
+        self._lock = threading.Lock()
+    
+    def _normalize_message(self, msg: str) -> str:
+        import re
+        normalized = re.sub(r'\d+\.\d+', 'X.XX', msg)
+        normalized = re.sub(r'\d+', 'X', normalized)
+        normalized = re.sub(r'\d{2}:\d{2}:\d{2}', 'XX:XX:XX', normalized)
+        return normalized
+    
+    def _should_dedup(self, msg: str) -> bool:
+        important_patterns = [
+            'ошибка', 'error', 'critical', 'критическая',
+            'заявка', 'order', 'сделка', 'trade',
+            'остановлен', 'stopped', 'запущен', 'started',
+            'токен', 'token', 'баланс', 'balance', 'тейк', 'усреднение'
+        ]
+        msg_lower = msg.lower()
+        for pattern in important_patterns:
+            if pattern in msg_lower:
+                return False
+        return True
+    
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if not self._should_dedup(msg):
+                self._flush_if_needed()
+                return True
+            
+            key = self._normalize_message(msg)
+            with self._lock:
+                now = time_module.time()
+                if key in self.last_messages:
+                    entry = self.last_messages[key]
+                    entry['count'] += 1
+                    entry['last_msg'] = msg
+                    entry['last_time'] = now
+                    if len(self.last_messages) > self.max_cache or now - self.last_flush > self.flush_interval:
+                        self._flush()
+                    return False
+                
+                self.last_messages[key] = {
+                    'count': 1,
+                    'first_msg': msg,
+                    'last_msg': msg,
+                    'first_time': now,
+                    'last_time': now,
+                    'level': record.levelname
+                }
+                if len(self.last_messages) > self.max_cache:
+                    self._flush()
+                return True
+        except Exception:
+            return True
+    
+    def _flush_if_needed(self):
+        with self._lock:
+            if time_module.time() - self.last_flush > self.flush_interval:
+                self._flush()
+    
+    def _flush(self):
+        if not self.last_messages:
+            return
+        root_logger = logging.getLogger("LongBot")
+        sorted_items = sorted(self.last_messages.items(), key=lambda x: x[1]['first_time'])
+        for key, entry in sorted_items:
+            count = entry['count']
+            if count <= 1:
+                continue
+            first_msg = entry['first_msg']
+            last_msg = entry['last_msg']
+            level = entry['level'].lower()
+            summary = f"[DEDUP] {first_msg} (повторено {count-1} раз)"
+            getattr(root_logger, level, root_logger.info)(summary)
+        self.last_messages.clear()
+        self.last_flush = time_module.time()
+
+# ====================== ЛОГИРОВАНИЕ ======================
+logger = logging.getLogger("LongBot")
+logger.setLevel(logging.INFO)
+console_handler = logging.StreamHandler(sys.stdout)
+console_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+console_handler.setFormatter(console_formatter)
+logger.addHandler(console_handler)
+
+os.makedirs('logs', exist_ok=True)
+os.makedirs('state', exist_ok=True)
+file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+logger.addHandler(file_handler)
+
+dedup_filter = DedupFilter(flush_interval=10)
+logger.addFilter(dedup_filter)
+
+# ====================== BCS TRADE API CLIENT ======================
+class BcsApiClient:
+    """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
+    AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+    OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+
+    def __init__(self, refresh_token: str):
+        self.refresh_token = refresh_token.strip()
+        self.access_token: Optional[str] = None
+        self.token_expiry: float = 0
+        self._lock = threading.Lock()
+
+    def refresh_access_token(self) -> bool:
+        with self._lock:
+            now = time_module.time()
+            if self.access_token and now < self.token_expiry - 60:
+                return True
+            try:
+                data = urllib.parse.urlencode({
+                    'grant_type': 'refresh_token',
+                    'refresh_token': self.refresh_token,
+                    'client_id': 'trade-api-write'
+                }).encode('utf-8')
+                req = urllib.request.Request(self.AUTH_URL, data=data, headers={
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': 'Botik-Martingale/3.0'
+                })
+                ctx = ssl.create_default_context()
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    res = json.loads(resp.read().decode('utf-8'))
+                    self.access_token = res.get('access_token')
+                    expires_in = int(res.get('expires_in', 3600))
+                    self.token_expiry = now + expires_in
+                    logger.info(f"🔑 [BCS API] Успешная авторизация в БКС Trade API! Срок действия токена: {expires_in} сек.")
+                    return True
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode('utf-8', errors='ignore')
+                logger.error(f"❌ [BCS API] Ошибка авторизации (HTTP {e.code}): {err_body}")
+                return False
+            except Exception as e:
+                logger.error(f"❌ [BCS API] Сетевая ошибка авторизации БКС: {e}")
+                return False
+
+    def get_account_balance(self) -> Optional[float]:
+        """Получает доступный остаток свободных рублей (T365) из БКС портфеля"""
+        if not self.refresh_access_token() or not self.access_token:
+            return None
+        url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
+        try:
+            ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            })
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                if isinstance(data, list):
+                    for item in data:
+                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB':
+                            return float(item.get('quantity', 0.0))
+                return 0.0
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка получения баланса T365: {e}")
+            return None
+
+    def get_portfolio_position(self, ticker: str) -> Tuple[Optional[float], Optional[float]]:
+        """
+        Получает текущую позицию и среднюю цену из реального портфеля БКС.
+        Приоритет терминов расчётов MOEX: T365 -> T2 -> T1 -> T0,
+        чтобы учитывать незавершённые клиринговые поставки (режим Т+1).
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return None, None
+        url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
+        try:
+            ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            })
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                if isinstance(data, list):
+                    term_priority = ['T365', 'T2', 'T1', 'T0']
+                    best_qty = None
+                    best_avg = None
+                    best_priority = 99
+
+                    for item in data:
+                        if item.get('ticker') == ticker:
+                            item_type = item.get('type')
+                            if item_type in ('depoLimit', 'security'):
+                                term = item.get('term', 'T0')
+                                priority = term_priority.index(term) if term in term_priority else 50
+                                if priority < best_priority:
+                                    best_priority = priority
+                                    best_qty = float(item.get('quantity', 0.0))
+                                    best_avg = float(item.get('balancePrice', 0.0))
+
+                    if best_qty is not None:
+                        return best_qty, best_avg
+
+                return 0.0, 0.0
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка получения портфеля: {e}")
+            return None, None
+
+    def send_order(
+        self,
+        ticker: str,
+        class_code: str,
+        side: str,
+        order_type: str,
+        quantity_lots: int,
+        price: float
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """
+        Отправляет торговый ордер в стакан БКС:
+        side: 'BUY'/'1' -> '1', 'SELL'/'2' -> '2'
+        order_type: 'market' -> '1', 'limit' -> '2'
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return False, None, "Не удалось получить действующий access_token БКС"
+
+        client_order_id = str(uuid.uuid4())
+        side_code = "1" if str(side).upper() in ['BUY', '1', 'B', 'LONG', 'ПОКУПКА'] else "2"
+        # В BCS API: 1 = Market, 2 = Limit
+        order_type_code = "1" if str(order_type).lower() in ['market', '1', 'm', 'рыночная'] else "2"
+
+        payload = {
+            "clientOrderId": client_order_id,
+            "ticker": ticker,
+            "classCode": class_code or "TQBR",
+            "side": side_code,
+            "orderType": order_type_code,
+            "orderQuantity": int(quantity_lots),
+            "price": float(round(price, 4))
+        }
+
+        try:
+            ctx = ssl.create_default_context()
+            body = json.dumps(payload).encode('utf-8')
+            req = urllib.request.Request(self.OPERATIONS_URL, data=body, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Content-Type': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            }, method='POST')
+
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                res_raw = resp.read().decode('utf-8')
+                res = json.loads(res_raw) if res_raw else {}
+                order_id = res.get('orderId') or res.get('clientOrderId') or client_order_id
+                status = res.get('status', 'OK')
+
+            # Проверяем фактический статус регистрации заявки на бирже через БКС API
+            time_module.sleep(0.5)
+            verify_url = f"https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{client_order_id}"
+            try:
+                v_req = urllib.request.Request(verify_url, headers={
+                    'Authorization': f'Bearer {self.access_token}',
+                    'User-Agent': 'Botik-Martingale/3.0'
+                })
+                with urllib.request.urlopen(v_req, timeout=5, context=ctx) as v_resp:
+                    v_data = json.loads(v_resp.read().decode('utf-8')).get('data', {})
+                    order_status = str(v_data.get('orderStatus', ''))
+                    reject_reason = v_data.get('rejectReason', '')
+                    client_code = v_data.get('clientCode', '')
+
+                    # 8 = REJECTED (Отклонена биржей / брокером)
+                    if order_status == '8':
+                        reason_msg = reject_reason or 'Отклонено брокером'
+                        if 'Transaction not available' in reason_msg:
+                            reason_msg = 'Биржа закрыта (вне торговой сессии MOEX TQBR)'
+                        logger.error(f"❌ [BCS TRADE API] Заявка {client_order_id} отклонена БКС (Счет: {client_code})! Причина: {reason_msg}")
+                        return False, client_order_id, reason_msg
+                    
+                    logger.info(f"⚡ [BCS TRADE API] Заявка {'ПОКУПКИ' if side_code == '1' else 'ПРОДАЖИ'} {quantity_lots} лот {ticker} по {price:.2f} ₽ зарегистрирована в БКС! Статус: {order_status or status}, Счет: {client_code}, ID: {order_id}")
+                    return True, order_id, None
+            except Exception as e_ver:
+                logger.warning(f"⚠️ [BCS TRADE API] Заявка отправлена, проверка статуса: {e_ver}")
+                return True, order_id, None
+
+        except urllib.error.HTTPError as e:
+            err_text = e.read().decode('utf-8', errors='ignore')
+            logger.error(f"❌ [BCS TRADE API] Ошибка выставления заявки (HTTP {e.code}): {err_text}")
+            return False, None, f"HTTP {e.code}: {err_text}"
+        except Exception as e:
+            logger.error(f"❌ [BCS TRADE API] Ошибка отправки заявки: {e}")
+            return False, None, str(e)
+
+
+# ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
+class LongBot:
+    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None):
+        self.bot_id = bot_id or config.get('id', str(uuid.uuid4())[:8])
+        self.name = config.get('name', f"Робот {config.get('ticker', 'TQBR')}")
+        self.ticker = config.get('ticker', 'SBER')
+        self.class_code = config.get('classCode', 'TQBR')
+        self.E = float(config.get('E', 50000))
+        self.P = float(config.get('P', 1.0))
+        self.C = float(config.get('C', 0.8))
+        self.Z = float(config.get('Z', 0.8))
+        self.order_type = config.get('orderType', 'market').lower()
+        self.refresh_token = (token or config.get('token', '')).strip()
+
+        self.lot_size = 1
+        self.price_step = 0.01
+        self.current_step = 0
+        self.current_quantity = 0
+        self.average_price = 0.0
+        self.current_invested = 0.0
+        self.last_trade_price = 0.0
+        self.last_trade_quantity = 0
+        self.position_open = False
+        self.total_realized_profit = 0.0
+        self.cycles_completed = 0
+        self.last_order_id = ""
+        self.next_order_retry_time = 0.0
+
+        self.is_running = True
+        self.cached_price = 0.0
+        self.paper_mode = not bool(self.refresh_token and len(self.refresh_token) > 20)
+
+        # Подключение клиента BCS Trade API
+        if not self.paper_mode and self.refresh_token:
+            self.bcs_client = BcsApiClient(self.refresh_token)
+            auth_ok = self.bcs_client.refresh_access_token()
+            if auth_ok:
+                logger.info(f"🟢 [{self.name}] ПРЯМАЯ ОТПРАВКА ОРДЕРОВ В СТАКАН БКС АКТИВИРОВАНА (LIVE REST /v1/orders)")
+                
+                # Получаем и логируем доступный баланс T365 (рубли)
+                self.free_cash = self.bcs_client.get_account_balance()
+                if self.free_cash is not None:
+                    logger.info(f"💰 [{self.name}] Баланс T365 БКС: {self.free_cash:,.2f} ₽")
+                
+                # Проверяем существующую позицию в портфеле БКС
+                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+                if real_qty is not None and real_qty > 0:
+                    self.current_quantity = int(real_qty)
+                    self.average_price = real_avg if real_avg and real_avg > 0 else 0.0
+                    self.current_invested = self.current_quantity * self.average_price
+                    self.last_trade_price = self.average_price
+                    self.last_trade_quantity = self.current_quantity
+                    self.position_open = True
+                    logger.info(f"💼 [{self.name}] Синхронизирована существующая позиция из БКС: {self.current_quantity} шт. по средней {self.average_price:.2f} ₽")
+                else:
+                    logger.info(f"💼 [{self.name}] Позиция по {self.ticker} в БКС отсутствует (0 шт.)")
+            else:
+                self.free_cash = None
+                logger.warning(f"⚠️ [{self.name}] Не удалось авторизоваться в БКС. Робот работает в режиме локальной эмуляции.")
+        else:
+            self.free_cash = None
+            self.bcs_client = None
+
+        self._last_schedule_log_time = 0.0
+
+        # Загрузка характеристик акции с MOEX ISS
+        self._load_instrument_info()
+        logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+
+    def check_schedule(self) -> bool:
+        """Проверка доступности торгов на MOEX TQBR (по московскому времени UTC+3)"""
+        # UTC + 3 hours
+        utc_now = datetime.now(timezone.utc)
+        msk_now = utc_now + timedelta(hours=3)
+        current_time = msk_now.time()
+        weekday = msk_now.weekday()
+
+        # Суббота (5) и Воскресенье (6) - выходные
+        if weekday >= 5:
+            return False
+
+        # Будни: основная сессия 09:50 - 18:50, вечерняя сессия 19:00 - 23:50 МСК
+        main_start = time(9, 50)
+        main_end = time(18, 50)
+        evening_start = time(19, 0)
+        evening_end = time(23, 50)
+
+        if main_start <= current_time <= main_end:
+            return True
+        if evening_start <= current_time <= evening_end:
+            return True
+        return False
+
+    def _load_instrument_info(self):
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json"
+            params = {'iss.meta': 'off', 'iss.only': 'securities'}
+            resp = requests.get(url, params=params, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                securities = data.get('securities', {})
+                cols = securities.get('columns', [])
+                rows = securities.get('data', [])
+                if rows:
+                    if 'LOTSIZE' in cols:
+                        self.lot_size = int(rows[0][cols.index('LOTSIZE')]) or 1
+                    if 'MINSTEP' in cols:
+                        self.price_step = float(rows[0][cols.index('MINSTEP')]) or 0.01
+        except Exception as e:
+            logger.debug(f"[{self.ticker}] Ошибка загрузки параметров: {e}")
+
+    def get_moex_price(self) -> Optional[float]:
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json"
+            params = {'iss.meta': 'off'}
+            resp = requests.get(url, params=params, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get('marketdata', {})
+                m_cols = md.get('columns', [])
+                m_rows = md.get('data', [])
+                if m_rows:
+                    row = m_rows[0]
+                    for candidate in ['LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN']:
+                        if candidate in m_cols:
+                            val = row[m_cols.index(candidate)]
+                            if val is not None and float(val) > 0:
+                                self.cached_price = float(val)
+                                return self.cached_price
+
+                # Fallback to securities PREVPRICE / PREVWAPRICE
+                sec = data.get('securities', {})
+                s_cols = sec.get('columns', [])
+                s_rows = sec.get('data', [])
+                if s_rows:
+                    row = s_rows[0]
+                    for candidate in ['PREVPRICE', 'PREVWAPRICE', 'PREVLEGALCLOSEPRICE']:
+                        if candidate in s_cols:
+                            val = row[s_cols.index(candidate)]
+                            if val is not None and float(val) > 0:
+                                self.cached_price = float(val)
+                                return self.cached_price
+        except Exception as e:
+            logger.debug(f"[{self.ticker}] Ошибка запроса котировки MOEX: {e}")
+        return self.cached_price if self.cached_price > 0 else None
+
+    def calculate_initial_m(self, price: float) -> float:
+        if self.E >= 50000:
+            pct = 0.05
+        elif self.E >= 10000:
+            pct = 0.10
+        else:
+            pct = 0.20
+        target = self.E * pct
+        one_lot_cost = self.lot_size * price
+        lots = max(1, round(target / one_lot_cost))
+        return lots * one_lot_cost
+
+    def execute_start_trade(self, price: float):
+        """Открытие стартовой позиции (Шаг 0)"""
+        now = time_module.time()
+        if now < self.next_order_retry_time:
+            return
+
+        m_cost = self.calculate_initial_m(price)
+        lots = max(1, int(m_cost / (self.lot_size * price)))
+        qty = lots * self.lot_size
+        cost = qty * price
+
+        # Проверка реального баланса T365 на счете БКС
+        if self.bcs_client and not self.paper_mode:
+            free_cash = self.bcs_client.get_account_balance()
+            if free_cash is not None and free_cash < cost:
+                self.next_order_retry_time = now + 60.0
+                logger.warning(f"⚠️ [{self.name}] Недостаточно средств на счете БКС: доступно {free_cash:,.2f} ₽ (T365), требуется {cost:,.2f} ₽ на 1 лот. Ожидание пополнения счета...")
+                self.save_state()
+                return
+
+        order_info = ""
+        if self.bcs_client and not self.paper_mode:
+            ok, order_id, err = self.bcs_client.send_order(
+                ticker=self.ticker,
+                class_code=self.class_code,
+                side="BUY",
+                order_type=self.order_type,
+                quantity_lots=lots,
+                price=price
+            )
+            if not ok:
+                self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
+                logger.warning(f"⏳ [{self.name}] Старт отложен: БКС отклонил заявку ({err}). Повторная попытка через 45 сек...")
+                self.save_state()
+                return
+            self.last_order_id = str(order_id)
+            order_info = f" | [БКС Стакан: Заявка #{order_id}]"
+
+        self.current_step = 0
+        self.current_quantity = qty
+        self.average_price = price
+        self.current_invested = cost
+        self.last_trade_price = price
+        self.last_trade_quantity = qty
+        self.position_open = True
+
+        logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.2f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
+        self.save_state()
+
+    def execute_averaging_trade(self, price: float):
+        """Шаг усреднения сетки Мартингейла"""
+        prev_cost = self.last_trade_quantity * self.last_trade_price
+        target_cost = prev_cost * (1.0 + self.C)
+        one_lot = self.lot_size * price
+        lots = max(1, round(target_cost / one_lot))
+        buy_qty = lots * self.lot_size
+        buy_cost = buy_qty * price
+
+        if self.current_invested + buy_cost > self.E:
+            logger.warning(f"⚠️ [{self.name}] Достигнут лимит кошелька E ({self.E:,.0f} ₽). Докупка пропущена.")
+            return
+
+        # Проверка баланса T365 на счете БКС
+        if self.bcs_client and not self.paper_mode:
+            free_cash = self.bcs_client.get_account_balance()
+            if free_cash is not None and free_cash < buy_cost:
+                logger.warning(f"⚠️ [{self.name}] Недостаточно средств БКС для усреднения: доступно {free_cash:,.2f} ₽ (T365), нужно {buy_cost:,.2f} ₽. Докупка отложена.")
+                return
+
+        order_info = ""
+        if self.bcs_client and not self.paper_mode:
+            ok, order_id, err = self.bcs_client.send_order(
+                ticker=self.ticker,
+                class_code=self.class_code,
+                side="BUY",
+                order_type=self.order_type,
+                quantity_lots=lots,
+                price=price
+            )
+            if not ok:
+                logger.warning(f"⏳ [{self.name}] Усреднение отложено: БКС отклонил заявку ({err}).")
+                return
+            self.last_order_id = str(order_id)
+            order_info = f" | [БКС Стакан: Заявка #{order_id}]"
+
+        new_total_invested = self.current_invested + buy_cost
+        new_total_qty = self.current_quantity + buy_qty
+        new_avg_price = new_total_invested / new_total_qty
+
+        self.current_step += 1
+        self.current_quantity = new_total_qty
+        self.average_price = new_avg_price
+        self.current_invested = new_total_invested
+        self.last_trade_price = price
+        self.last_trade_quantity = buy_qty
+
+        logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.2f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.2f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
+        self.save_state()
+
+    def execute_take_profit(self, price: float):
+        """Фиксация прибыли и закрытие цикла"""
+        sell_sum = self.current_quantity * price
+        profit = sell_sum - self.current_invested
+        profit_pct = (profit / self.current_invested) * 100
+        lots_to_sell = max(1, self.current_quantity // self.lot_size)
+
+        order_info = ""
+        if self.bcs_client and not self.paper_mode:
+            ok, order_id, err = self.bcs_client.send_order(
+                ticker=self.ticker,
+                class_code=self.class_code,
+                side="SELL",
+                order_type=self.order_type,
+                quantity_lots=lots_to_sell,
+                price=price
+            )
+            if not ok:
+                logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: БКС отклонил заявку ({err}).")
+                return
+            self.last_order_id = str(order_id)
+            order_info = f" | [БКС Продажа: Заявка #{order_id}]"
+
+        self.total_realized_profit += profit
+        self.cycles_completed += 1
+
+        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {self.current_quantity} акций ({lots_to_sell} лот) по {price:.2f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
+
+        self.position_open = False
+        self.current_step = 0
+        self.current_quantity = 0
+        self.average_price = 0.0
+        self.current_invested = 0.0
+        self.last_trade_price = 0.0
+        self.last_trade_quantity = 0
+        self.save_state()
+
+    def save_state(self):
+        state_file = f"state/bot_{self.bot_id}_state.json"
+        try:
+            state_data = {
+                "bot_id": self.bot_id,
+                "ticker": self.ticker,
+                "name": self.name,
+                "position_open": self.position_open,
+                "current_step": self.current_step,
+                "current_quantity": self.current_quantity,
+                "average_price": round(self.average_price, 4),
+                "current_invested": round(self.current_invested, 2),
+                "last_trade_price": round(self.last_trade_price, 4),
+                "take_profit_price": round(self.average_price * (1 + self.Z / 100.0), 4) if self.position_open else 0.0,
+                "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), 4) if self.position_open else 0.0,
+                "total_realized_profit": round(self.total_realized_profit, 2),
+                "cycles_completed": self.cycles_completed,
+                "last_price": round(self.cached_price, 4),
+                "last_order_id": self.last_order_id,
+                "is_live_broker": bool(self.bcs_client and not self.paper_mode),
+                "pid": os.getpid(),
+                "updated_at": datetime.now().isoformat()
+            }
+            with open(state_file, 'w', encoding='utf-8') as f:
+                json.dump(state_data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def run_tick(self):
+        price = self.get_moex_price()
+        if not price or price <= 0:
+            return
+
+        # Проверка часов работы биржи
+        is_market_open = self.check_schedule()
+        if not is_market_open:
+            now = time_module.time()
+            if now - self._last_schedule_log_time > 120:
+                self._last_schedule_log_time = now
+                logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты (сессия: 09:50–23:50 МСК). Ожидание открытия биржи...")
+            self.save_state()
+            return
+
+        if not self.position_open:
+            self.execute_start_trade(price)
+            return
+
+        tp_price = self.average_price * (1 + self.Z / 100.0)
+        drop_price = self.last_trade_price * (1 - self.P / 100.0)
+
+        if price >= tp_price:
+            self.execute_take_profit(price)
+        elif price <= drop_price:
+            self.execute_averaging_trade(price)
+        else:
+            self.save_state()
+
+    def run_loop(self, poll_interval: float = 3.0):
+        logger.info(f"[{self.name}] Запущен фоновый процесс (PID: {os.getpid()}). Ожидание рыночных тиков...")
+        try:
+            while self.is_running:
+                self.run_tick()
+                time_module.sleep(poll_interval)
+        except KeyboardInterrupt:
+            logger.info(f"[{self.name}] Получен сигнал остановки (SIGINT)")
+        finally:
+            self.stop()
+
+    def stop(self):
+        self.is_running = False
+        self.save_state()
+        logger.info(f"[{self.name}] Процесс LongBot (PID: {os.getpid()}) корректно завершен.")
+
+# ====================== ТОЧКА ВХОДА ======================
+def handle_signal(signum, frame):
+    logger.info(f"Получен системный сигнал {signum}. Завершение процессов...")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+def main():
+    parser = argparse.ArgumentParser(description="Martingale v3 Trading Robot Engine")
+    parser.add_argument("--bot-id", type=str, default="", help="ID бота в системе")
+    parser.add_argument("--ticker", type=str, default="SBER", help="Тикер акции MOEX (TQBR)")
+    parser.add_argument("--name", type=str, default="", help="Название робота")
+    parser.add_argument("--wallet", type=float, default=50000, help="Кошелек E (₽)")
+    parser.add_argument("--drop", type=float, default=1.0, help="Шаг падения P (%)")
+    parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%)")
+    parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
+    parser.add_argument("--order-type", type=str, default="market", help="market или limit")
+    parser.add_argument("--token", type=str, default="", help="Refresh Token БКС")
+    parser.add_argument("--config-file", type=str, default="long_bot_config.json", help="Путь к файлу конфигурации")
+    args = parser.parse_args()
+
+    # Попытка загрузить из файла конфигурации если параметры не переданы
+    config = {
+        "id": args.bot_id or "default_bot",
+        "name": args.name or f"Робот {args.ticker}",
+        "ticker": args.ticker,
+        "classCode": "TQBR",
+        "E": args.wallet,
+        "P": args.drop,
+        "Z": args.tp,
+        "C": args.multiplier,
+        "orderType": args.order_type
+    }
+    token = args.token
+
+    if os.path.exists(args.config_file):
+        try:
+            with open(args.config_file, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+                if not token and loaded.get('refresh_token'):
+                    token = loaded.get('refresh_token')
+                if args.bot_id and 'bots' in loaded:
+                    for b in loaded['bots']:
+                        if b.get('id') == args.bot_id:
+                            config.update(b)
+                            break
+        except Exception as e:
+            logger.error(f"Ошибка чтения {args.config_file}: {e}")
+
+    bot = LongBot(config=config, token=token, bot_id=args.bot_id)
+    bot.run_loop(poll_interval=2.5)
+
+if __name__ == "__main__":
+    main()

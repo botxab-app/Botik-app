@@ -1,0 +1,178 @@
+import { BotConfig, BotState, PresetConfig } from '../types/bot';
+
+export const DEFAULT_PRESETS: PresetConfig[] = [
+  {
+    id: 'conservative',
+    name: 'Осторожный Слон',
+    badge: 'Для новичков',
+    description: 'Редкие покупки только при глубоких просадках. Максимальная безопасность кошелька.',
+    icon: 'ShieldCheck',
+    explanation: 'Робот докупает акцию только когда цена падает на 2.5% от прошлой покупки. Тратит бюджет очень бережно и выдерживает до 8–10 шагов падения.',
+    recommendedWallet: 50000,
+    C: 0.5,
+    P: 2.5,
+    Z: 1.2,
+    orderType: 'limit',
+    riskLevel: 'low',
+    tags: ['Безопасно', 'Мало сделок', 'Лимитки']
+  },
+  {
+    id: 'balanced',
+    name: 'Сбалансированный',
+    badge: 'Рекомендуемый',
+    description: 'Оптимальный баланс между регулярной прибылью и защитой от затяжных просадок.',
+    icon: 'Scale',
+    explanation: 'Классическая проверенная конфигурация: шаг докупки 1.5%, цель по прибыли +0.8%. Робот быстро выходит в плюс при небольших отскоках цены.',
+    recommendedWallet: 70000,
+    C: 0.8,
+    P: 1.5,
+    Z: 0.8,
+    orderType: 'market',
+    riskLevel: 'medium',
+    tags: ['Золотая середина', 'Частая прибыль', 'Популярный']
+  },
+  {
+    id: 'scalper',
+    name: 'Быстрый Скальпер',
+    badge: 'Высокая частота',
+    description: 'Частые быстрые сделки на небольших колебаниях цены для ликвидных акций.',
+    icon: 'Zap',
+    explanation: 'Минимальный шаг падения 0.8% и быстрая фиксация +0.4%. Требует достаточного кошелька и высокой ликвидности акции (например, SBER или YDEX).',
+    recommendedWallet: 100000,
+    C: 1.0,
+    P: 0.8,
+    Z: 0.4,
+    orderType: 'market',
+    riskLevel: 'high',
+    tags: ['Высокая активность', 'Быстрый оборот', 'Нужен запас E']
+  },
+  {
+    id: 'dip_hunter',
+    name: 'Охотник за Дном',
+    badge: 'Крупная цель',
+    description: 'Большая дистанция усреднения и повышенная прибыль с каждого полного цикла.',
+    icon: 'Target',
+    explanation: 'Ждет значительного движения (-3.0%) и закрывает сделку только с солидным плюсом (+2.0%). Отлично подходит для долгосрочной автоматизации.',
+    recommendedWallet: 80000,
+    C: 0.6,
+    P: 3.0,
+    Z: 2.0,
+    orderType: 'limit',
+    riskLevel: 'low',
+    tags: ['Тейк +2.0%', 'Редкие входы', 'Для волатильных бумаг']
+  }
+];
+
+export const INITIAL_BOT_CONFIGS: BotConfig[] = [
+  {
+    id: 'bot-sber-1',
+    name: 'Сбербанк Лонг-1',
+    ticker: 'SBER',
+    E: 50000,
+    C: 0.8,
+    P: 1.5,
+    Z: 0.8,
+    orderType: 'market',
+    color: '#10b981',
+    notes: 'Основной рабочий экземпляр на акции Сбера',
+    createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
+    updatedAt: new Date().toISOString(),
+    autoRestart: true,
+  },
+  {
+    id: 'bot-gazp-1',
+    name: 'Газпром Осторожный',
+    ticker: 'GAZP',
+    E: 40000,
+    C: 0.5,
+    P: 2.0,
+    Z: 1.0,
+    orderType: 'limit',
+    color: '#3b82f6',
+    notes: 'Консервативный бот для диапазонной торговли Газпрома',
+    createdAt: new Date(Date.now() - 86400000 * 5).toISOString(),
+    updatedAt: new Date().toISOString(),
+    autoRestart: true,
+  }
+];
+
+const STORAGE_KEYS = {
+  CONFIGS: 'botik_configs_v1',
+  GLOBAL_TOKEN: 'botik_global_refresh_token_v1',
+  PRESETS: 'botik_custom_presets_v1',
+};
+
+export function loadSavedConfigs(): BotConfig[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.CONFIGS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load configs from storage', e);
+  }
+  return INITIAL_BOT_CONFIGS;
+}
+
+export function saveConfigs(configs: BotConfig[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CONFIGS, JSON.stringify(configs));
+  } catch (e) {
+    console.error('Failed to save configs to storage', e);
+  }
+}
+
+export function loadGlobalRefreshToken(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.GLOBAL_TOKEN) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveGlobalRefreshToken(token: string): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.GLOBAL_TOKEN, token.trim());
+  } catch (e) {
+    console.error('Failed to save refresh token to storage', e);
+  }
+}
+
+export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {
+  const initialM = Math.min(config.E * 0.05, config.E);
+  const targetTp = initialPrice * (1 + config.Z / 100);
+  const dropThresh = initialPrice * (1 - config.P / 100);
+
+  return {
+    configId: config.id,
+    status: 'stopped',
+    currentQuantity: 0,
+    averagePrice: 0,
+    currentInvested: 0,
+    lastTradeCapital: 0,
+    lastTradePrice: 0,
+    currentPrice: initialPrice,
+    dropThreshold: dropThresh,
+    targetTakeProfitPrice: targetTp,
+    freeCash: config.E,
+    totalEquity: config.E,
+    totalPnlRub: 0,
+    totalPnlPct: 0,
+    dailyPnlPct: 0,
+    tradesCount: 0,
+    cyclesCompleted: 0,
+    currentAction: 'Готов к запуску',
+    wsConnected: false,
+    wsMode: 'full',
+    lastUpdate: new Date().toISOString(),
+    logs: [
+      {
+        id: 'init-1',
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'info',
+        message: `Робот ${config.name} (${config.ticker}) инициализирован с бюджетом ${config.E.toLocaleString('ru-RU')} ₽`
+      }
+    ]
+  };
+}

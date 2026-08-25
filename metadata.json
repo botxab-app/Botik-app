@@ -1,0 +1,6 @@
+{
+  "name": "Botik - Оболочка торгового робота Martingale",
+  "description": "Универсальная дружелюбная панель управления и пошаговый конфигуратор для запуска экземпляров торгового робота Мартингейла (BCS / MOEX).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

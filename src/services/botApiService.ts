@@ -1,0 +1,183 @@
+import { BotConfig } from '../types/bot';
+
+export interface ServerSystemInfo {
+  nodeVersion: string;
+  platform: string;
+  activeProcessesCount: number;
+  serverUptime: number;
+  hasPythonScript: boolean;
+  hasConfigFile: boolean;
+}
+
+export interface BotProcessStatus {
+  botId: string;
+  ticker: string;
+  name: string;
+  pid: number | null;
+  status: 'running' | 'stopped' | 'error';
+  startedAt: string | null;
+  uptimeSeconds: number;
+  lastLog: string;
+  logsCount: number;
+  state?: {
+    position_open: boolean;
+    current_step: number;
+    current_quantity: number;
+    average_price: number;
+    current_invested: number;
+    last_trade_price: number;
+    take_profit_price: number;
+    next_drop_price: number;
+    total_realized_profit: number;
+    cycles_completed: number;
+    last_price: number;
+    updated_at: string;
+  };
+}
+
+export interface ServerLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'trade' | 'action';
+  message: string;
+  botId: string;
+}
+
+export const botApiService = {
+  // 1. Get system info
+  async getSystemInfo(): Promise<ServerSystemInfo | null> {
+    try {
+      const res = await fetch('/api/system');
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json.data;
+    } catch (e) {
+      console.warn('API /api/system not reachable:', e);
+      return null;
+    }
+  },
+
+  // 2. Get statuses of all bots
+  async getAllBotStatuses(): Promise<BotProcessStatus[]> {
+    try {
+      const res = await fetch('/api/bots');
+      if (!res.ok) return [];
+      const json = await res.json();
+      return json.data || [];
+    } catch (e) {
+      console.warn('API /api/bots error:', e);
+      return [];
+    }
+  },
+
+  // 3. Start a bot process in background
+  async startBot(config: BotConfig, token?: string): Promise<{ success: boolean; pid?: number; message: string }> {
+    try {
+      const res = await fetch(`/api/bots/${config.id}/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticker: config.ticker,
+          name: config.name,
+          E: config.E,
+          P: config.P,
+          Z: config.Z,
+          C: config.C,
+          orderType: config.orderType,
+          token
+        })
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Сетевая ошибка' };
+    }
+  },
+
+  // 4. Stop a bot process
+  async stopBot(botId: string): Promise<{ success: boolean; message: string }> {
+    try {
+      const res = await fetch(`/api/bots/${botId}/stop`, {
+        method: 'POST'
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Сетевая ошибка' };
+    }
+  },
+
+  // 5. Start all bots
+  async startAllBots(bots: BotConfig[], token?: string): Promise<{ success: boolean; message?: string }> {
+    try {
+      const res = await fetch('/api/bots/start-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bots, token })
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Сетевая ошибка' };
+    }
+  },
+
+  // 6. Stop all bots
+  async stopAllBots(): Promise<{ success: boolean; message?: string }> {
+    try {
+      const res = await fetch('/api/bots/stop-all', {
+        method: 'POST'
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Сетевая ошибка' };
+    }
+  },
+
+  // 7. Get logs for specific bot
+  async getLogs(botId: string, limit = 150): Promise<ServerLogEntry[]> {
+    try {
+      const res = await fetch(`/api/bots/${botId}/logs?limit=${limit}`);
+      if (!res.ok) return [];
+      const json = await res.json();
+      return json.data || [];
+    } catch (e) {
+      return [];
+    }
+  },
+
+  // 8. Clear logs
+  async clearLogs(botId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/bots/${botId}/clear-logs`, { method: 'POST' });
+      return res.ok;
+    } catch (e) {
+      return false;
+    }
+  },
+
+  // 9. Sync configuration file to disk
+  async syncConfig(configData: any): Promise<boolean> {
+    try {
+      const res = await fetch('/api/config/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(configData)
+      });
+      return res.ok;
+    } catch (e) {
+      return false;
+    }
+  },
+
+  // 10. Verify token
+  async verifyToken(token: string): Promise<{ valid: boolean; message: string }> {
+    try {
+      const res = await fetch('/api/token/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token })
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { valid: false, message: 'Ошибка связи с сервером' };
+    }
+  }
+};
