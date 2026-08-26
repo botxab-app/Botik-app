@@ -33,8 +33,12 @@ import {
   ServerSystemInfo, 
   BotProcessStatus 
 } from './services/botApiService';
+import { User } from './types/auth';
+import { authService } from './services/authService';
+import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 
 export default function App() {
+  const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token'>('dashboard');
   const [configs, setConfigs] = useState<BotConfig[]>(() => loadSavedConfigs());
   const [globalRefreshToken, setGlobalRefreshToken] = useState<string>(() => loadGlobalRefreshToken());
@@ -528,6 +532,15 @@ export default function App() {
     return (s?.status === 'running' || s?.status === 'take_profit' || proc?.status === 'running');
   }).length;
 
+  // Render Colorful Auth Landing Page if not authenticated
+  if (!currentUser) {
+    return (
+      <AuthLandingPage
+        onLoginSuccess={(user) => setCurrentUser(user)}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F3F4F6] text-gray-900 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
       
@@ -538,6 +551,11 @@ export default function App() {
         activeBotsCount={activeBotsCount}
         totalBotsCount={configs.length}
         hasValidToken={Boolean(globalRefreshToken && globalRefreshToken.length > 20)}
+        currentUser={currentUser}
+        onLogout={() => {
+          authService.logout();
+          setCurrentUser(null);
+        }}
         onOpenCreateModal={() => {
           setEditingConfig(null);
           setActiveTab('wizard');

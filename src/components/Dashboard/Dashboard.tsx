@@ -9,7 +9,6 @@ import {
   Activity, 
   Search, 
   Filter, 
-  Download, 
   Sparkles,
   Bot,
   AlertCircle,
@@ -164,12 +163,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </div>
 
       {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
-      <div className="p-4 bg-white border border-gray-200/80 rounded-2xl shadow-xs flex flex-wrap items-center justify-between gap-3">
+      <div className="p-3.5 sm:p-4 bg-white border border-gray-200/80 rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
         
         {/* Search & Filter */}
-        <div className="flex items-center gap-2 flex-1 min-w-[240px]">
-          <div className="relative w-full max-w-xs">
-            <Search className="w-4 h-4 text-gray-400 absolute left-3 top-3" />
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
+          <div className="relative w-full sm:max-w-xs flex-1">
+            <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
             <input
               type="text"
               placeholder="Поиск по тикеру или имени..."
@@ -179,12 +178,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xl border border-gray-200/60">
+          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 p-1 rounded-xl border border-gray-200/60 shrink-0">
             {(['all', 'active', 'stopped'] as const).map((mode) => (
               <button
                 key={mode}
                 onClick={() => setStatusFilter(mode)}
-                className={`px-3 py-1 text-xs font-medium rounded-lg transition-all capitalize ${
+                className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1 text-xs font-medium rounded-lg transition-all capitalize whitespace-nowrap ${
                   statusFilter === mode
                     ? 'bg-white text-indigo-700 font-semibold shadow-2xs'
                     : 'text-gray-500 hover:text-gray-900'
@@ -197,29 +196,35 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* Batch buttons & Add new */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 shrink-0 w-full md:w-auto">
           <button
             onClick={onStartAll}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-colors"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-colors whitespace-nowrap"
+            title="Запустить всех роботов"
           >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>Запустить всех</span>
+            <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+            <span className="hidden sm:inline">Запустить всех</span>
+            <span className="inline sm:hidden">Старт все</span>
           </button>
 
           <button
             onClick={onStopAll}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors whitespace-nowrap"
+            title="Остановить всех роботов"
           >
-            <Square className="w-3.5 h-3.5" />
-            <span>Остановить всех</span>
+            <Square className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Остановить всех</span>
+            <span className="inline sm:hidden">Стоп все</span>
           </button>
 
           <button
             onClick={onOpenCreate}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all cursor-pointer whitespace-nowrap"
+            title="Добавить нового торгового робота"
           >
-            <Plus className="w-4 h-4 stroke-[2.5]" />
-            <span>Добавить робота</span>
+            <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5] shrink-0" />
+            <span className="hidden sm:inline">Добавить робота</span>
+            <span className="inline sm:hidden">+ Робот</span>
           </button>
         </div>
       </div>

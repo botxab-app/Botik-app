@@ -6,7 +6,6 @@ import {
   Terminal, 
   Edit3, 
   Trash2, 
-  Download, 
   TrendingUp, 
   TrendingDown, 
   Target, 
@@ -33,7 +32,7 @@ interface BotCardProps {
   onOpenEdit: (config: BotConfig) => void;
   onOpenLogs: (config: BotConfig) => void;
   onDelete: (id: string) => void;
-  onExport: (config: BotConfig) => void;
+  onExport?: (config: BotConfig) => void;
   onSimulatePriceChange: (configId: string, changePct: number) => void;
 }
 
@@ -343,15 +342,6 @@ export const BotCard: React.FC<BotCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onExport(config)}
-            title="Скачать Python скрипт"
-            className="p-2 rounded-xl text-gray-600 hover:text-gray-900 bg-white hover:bg-gray-100 border border-gray-200 shadow-2xs transition-colors cursor-pointer"
-          >
-            <Download className="w-4 h-4" />
-          </button>
-
           <button
             type="button"
             onClick={() => onOpenEdit(config)}

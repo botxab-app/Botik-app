@@ -8,8 +8,12 @@ import {
   BookOpen, 
   KeyRound,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  LogOut,
+  User as UserIcon,
+  Sparkles
 } from 'lucide-react';
+import { User } from '../types/auth';
 
 interface NavbarProps {
   activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token';
@@ -18,6 +22,8 @@ interface NavbarProps {
   totalBotsCount: number;
   hasValidToken: boolean;
   onOpenCreateModal: () => void;
+  currentUser?: User | null;
+  onLogout?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -27,6 +33,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   totalBotsCount,
   hasValidToken,
   onOpenCreateModal,
+  currentUser,
+  onLogout,
 }) => {
   // Desktop navigation scroll logic
   const desktopNavRef = useRef<HTMLDivElement>(null);
@@ -102,26 +110,26 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-gray-200 text-gray-900 shadow-xs">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-16 gap-4">
+      <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8">
+        <div className="flex items-center justify-between h-16 gap-1.5 sm:gap-4">
           
           {/* ZONE 1: BRAND TITLE */}
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white font-bold text-lg shadow-sm">
-              <Bot className="w-5 h-5 text-white" />
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
+            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white font-bold text-base sm:text-lg shadow-sm shrink-0">
+              <Bot className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-bold text-xl tracking-tight text-gray-900">
-                  Botik <span className="text-indigo-600 font-semibold text-base">v3.0</span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <span className="font-bold text-base sm:text-xl tracking-tight text-gray-900">
+                  Botik <span className="text-indigo-600 font-semibold text-xs sm:text-base">v3.0</span>
                 </span>
                 {activeBotsCount > 0 ? (
-                  <span className="flex items-center gap-1.5 px-2.5 py-0.5 bg-green-50 text-green-700 text-[11px] font-semibold rounded-full border border-green-200">
-                    <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
-                    <span>{activeBotsCount} активен</span>
+                  <span className="hidden xs:inline-flex items-center gap-1 px-2 py-0.5 bg-green-50 text-green-700 text-[10px] sm:text-[11px] font-semibold rounded-full border border-green-200">
+                    <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
+                    <span>{activeBotsCount} акт.</span>
                   </span>
                 ) : (
-                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">
+                  <span className="hidden xs:inline-block text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">
                     Готов
                   </span>
                 )}
@@ -179,6 +187,23 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
 
               <button
+                onClick={() => setActiveTab('token')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
+                  activeTab === 'token'
+                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
+                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                }`}
+              >
+                <KeyRound className="w-4 h-4" />
+                <span>БКС Токен</span>
+                {hasValidToken ? (
+                  <span className="w-2 h-2 rounded-full bg-green-500"></span>
+                ) : (
+                  <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                )}
+              </button>
+
+              <button
                 onClick={() => setActiveTab('calculator')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'calculator'
@@ -213,23 +238,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <BookOpen className="w-4 h-4" />
                 <span>База знаний</span>
               </button>
-
-              <button
-                onClick={() => setActiveTab('token')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
-                  activeTab === 'token'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
-                }`}
-              >
-                <KeyRound className="w-4 h-4" />
-                <span>БКС Токен</span>
-                {hasValidToken ? (
-                  <span className="w-2 h-2 rounded-full bg-green-500"></span>
-                ) : (
-                  <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                )}
-              </button>
             </nav>
 
             {/* Right Scroll Arrow */}
@@ -246,18 +254,52 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </div>
 
-          {/* ZONE 3: PRIMARY ACTIONS */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* ZONE 3: PRIMARY ACTIONS & USER PROFILE */}
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <button
               onClick={() => {
                 setActiveTab('wizard');
                 onOpenCreateModal();
               }}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+              title="Создать нового торгового робота"
             >
-              <PlusCircle className="w-4 h-4 stroke-[2.5]" />
-              <span>Новый робот</span>
+              <PlusCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
+              <span className="hidden xs:inline">Новый робот</span>
+              <span className="inline xs:hidden">Робот</span>
             </button>
+
+            {currentUser && (
+              <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 shrink-0">
+                <div className="hidden lg:flex flex-col text-right">
+                  <span className="text-xs font-bold text-gray-800 leading-tight truncate max-w-[130px]">
+                    {currentUser.name || currentUser.email.split('@')[0]}
+                  </span>
+                  <span className="text-[10px] text-gray-400 truncate max-w-[130px]">
+                    {currentUser.email}
+                  </span>
+                </div>
+
+                <div 
+                  className="w-7 h-7 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-indigo-500 to-emerald-400 text-white font-bold text-xs flex items-center justify-center shadow-xs ring-1 ring-black/5 shrink-0 select-none"
+                  title={`${currentUser.name} (${currentUser.email})`}
+                >
+                  {(currentUser.name || currentUser.email || 'U').charAt(0).toUpperCase()}
+                </div>
+
+                {onLogout && (
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="p-1.5 sm:p-2 rounded-xl text-gray-500 hover:text-rose-600 hover:bg-rose-50 bg-gray-50 sm:bg-transparent border border-gray-200 sm:border-transparent transition-colors cursor-pointer shrink-0"
+                    title="Выйти из аккаунта"
+                    aria-label="Выйти из аккаунта"
+                  >
+                    <LogOut className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
         </div>
@@ -297,6 +339,14 @@ export const Navbar: React.FC<NavbarProps> = ({
               + Настроить
             </button>
             <button
+              onClick={() => setActiveTab('token')}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
+                activeTab === 'token' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+              }`}
+            >
+              Токен
+            </button>
+            <button
               onClick={() => setActiveTab('calculator')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
                 activeTab === 'calculator' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
@@ -319,14 +369,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             >
               Обучение
-            </button>
-            <button
-              onClick={() => setActiveTab('token')}
-              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'token' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
-              }`}
-            >
-              Токен
             </button>
           </div>
 
