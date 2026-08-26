@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  botik-trading:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: botik-trading-server
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-3001}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+    volumes:
+      # Сохраняем логи и состояние запущенных роботов между перезапусками
+      - ./logs:/app/logs
+      - ./state:/app/state

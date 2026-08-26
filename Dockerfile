@@ -1,0 +1,37 @@
+# Используем легковесный образ Node.js с поддержкой Python 3 для исполнения торговых скриптов
+FROM node:20-bullseye-slim
+
+# Установка Python 3 и базовых утилит
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Создаем рабочую директорию
+WORKDIR /app
+
+# Копируем package.json и lock-файлы для кэширования слоев
+COPY package*.json ./
+
+# Устанавливаем зависимости Node.js
+RUN npm ci --include=dev
+
+# Копируем все исходники проекта
+COPY . .
+
+# Создаем директории для логов и состояния роботов
+RUN mkdir -p logs state
+
+# Собираем клиентский бандл (Vite)
+RUN npm run build
+
+# Порт приложения
+EXPOSE 3000
+
+ENV NODE_ENV=production
+ENV PORT=3000
+
+# Запуск сервера
+CMD ["npm", "run", "start"]
