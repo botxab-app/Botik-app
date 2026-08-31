@@ -14,6 +14,9 @@ import time as time_module
 from typing import Dict, Optional, List, Tuple, Literal
 import uuid
 import ssl
+import urllib.request
+import urllib.parse
+import urllib.error
 import logging
 from logging.handlers import RotatingFileHandler
 import threading
@@ -36,9 +39,6 @@ try:
     HAS_REQUESTS = True
 except ImportError:
     HAS_REQUESTS = False
-    import urllib.request
-    import urllib.parse
-    import urllib.error
 
     class MockResponse:
         def __init__(self, status_code, content):
@@ -200,11 +200,14 @@ console_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s',
 console_handler.setFormatter(console_formatter)
 logger.addHandler(console_handler)
 
-os.makedirs('logs', exist_ok=True)
-os.makedirs('state', exist_ok=True)
-file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
-file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
-logger.addHandler(file_handler)
+try:
+    os.makedirs('logs', exist_ok=True)
+    os.makedirs('state', exist_ok=True)
+    file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+    file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    logger.addHandler(file_handler)
+except Exception as log_err:
+    logger.warning(f"⚠️ Не удалось подключить запись в файл logs/long_bot.log ({log_err}). Логирование продолжается в консоль.")
 
 dedup_filter = DedupFilter(flush_interval=10)
 logger.addFilter(dedup_filter)
@@ -809,8 +812,8 @@ def main():
     parser.add_argument("--ticker", type=str, default="SBER", help="Тикер акции MOEX (TQBR)")
     parser.add_argument("--name", type=str, default="", help="Название робота")
     parser.add_argument("--wallet", type=float, default=50000, help="Кошелек E (₽)")
-    parser.add_argument("--drop", type=float, default=1.0, help="Шаг падения P (%)")
-    parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%)")
+    parser.add_argument("--drop", type=float, default=1.0, help="Шаг падения P (%%)")
+    parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%%)")
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
     parser.add_argument("--token", type=str, default="", help="Refresh Token БКС")
