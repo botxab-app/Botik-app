@@ -1,4 +1,5 @@
 import { User, LoginCredentials, RegisterCredentials } from '../types/auth';
+import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
 
 const STORAGE_USERS_KEY = 'botik_registered_users';
 const STORAGE_SESSION_KEY = 'botik_current_session_user';
@@ -96,6 +97,14 @@ export const authService = {
             localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
           }
 
+          // Cache user-specific bots & token returned by server
+          if (json.bots && Array.isArray(json.bots)) {
+            saveConfigs(json.bots, user.id);
+          }
+          if (typeof json.globalRefreshToken === 'string') {
+            saveGlobalRefreshToken(json.globalRefreshToken, user.id);
+          }
+
           // Cache in local users as well
           const localUsers = getStoredUsers();
           if (!localUsers.some(u => u.email.toLowerCase() === user.email.toLowerCase())) {
@@ -183,6 +192,13 @@ export const authService = {
           const user: User = json.user;
           localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
 
+          if (json.bots && Array.isArray(json.bots)) {
+            saveConfigs(json.bots, user.id);
+          }
+          if (typeof json.globalRefreshToken === 'string') {
+            saveGlobalRefreshToken(json.globalRefreshToken, user.id);
+          }
+
           // Also save in local fallback
           const localUsers = getStoredUsers();
           if (!localUsers.some(u => u.email.toLowerCase() === user.email.toLowerCase())) {
@@ -250,6 +266,12 @@ export const authService = {
         const json = await response.json();
         if (json.success && json.user) {
           localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(json.user));
+          if (json.bots && Array.isArray(json.bots)) {
+            saveConfigs(json.bots, json.user.id);
+          }
+          if (typeof json.globalRefreshToken === 'string') {
+            saveGlobalRefreshToken(json.globalRefreshToken, json.user.id);
+          }
           return json.user;
         }
       }

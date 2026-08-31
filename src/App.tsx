@@ -41,12 +41,19 @@ import { BrandLogo } from './components/BrandLogo';
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token'>('dashboard');
-  const [configs, setConfigs] = useState<BotConfig[]>(() => loadSavedConfigs());
-  const [globalRefreshToken, setGlobalRefreshToken] = useState<string>(() => loadGlobalRefreshToken());
+  const [configs, setConfigs] = useState<BotConfig[]>(() => {
+    const user = authService.getCurrentUser();
+    return loadSavedConfigs(user?.id);
+  });
+  const [globalRefreshToken, setGlobalRefreshToken] = useState<string>(() => {
+    const user = authService.getCurrentUser();
+    return loadGlobalRefreshToken(user?.id);
+  });
   
   // Bot execution states & Server background processes
   const [states, setStates] = useState<Record<string, BotState>>(() => {
-    const initialConfigs = loadSavedConfigs();
+    const user = authService.getCurrentUser();
+    const initialConfigs = loadSavedConfigs(user?.id);
     const initStates: Record<string, BotState> = {};
     initialConfigs.forEach((cfg) => {
       const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
@@ -64,6 +71,28 @@ export default function App() {
   const [exportModalConfig, setExportModalConfig] = useState<BotConfig | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
 
+  // 1. Cross-Device Synchronization: Fetch user-specific robots & token from server
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    let isCancelled = false;
+
+    botApiService.getUserData(currentUser.id).then((data) => {
+      if (isCancelled || !data) return;
+      if (data.bots && Array.isArray(data.bots) && data.bots.length > 0) {
+        setConfigs(data.bots);
+        saveConfigs(data.bots, currentUser.id);
+      }
+      if (typeof data.globalRefreshToken === 'string' && data.globalRefreshToken) {
+        setGlobalRefreshToken(data.globalRefreshToken);
+        saveGlobalRefreshToken(data.globalRefreshToken, currentUser.id);
+      }
+    });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [currentUser?.id]);
+
   // Initialize bot states on mount or when configs change
   useEffect(() => {
     setStates((prevStates) => {
@@ -79,11 +108,27 @@ export default function App() {
     });
   }, [configs]);
 
-  // Sync configs to local storage and server long_bot_config.json
+  // Sync configs to local storage and server database (cross-device sync & Python daemons)
   useEffect(() => {
-    saveConfigs(configs);
-    // Sync to long_bot_config.json on server
+    const userId = currentUser?.id;
+    // 1. Save locally for instant offline cache
+    saveConfigs(configs, userId);
+    if (globalRefreshToken) {
+      saveGlobalRefreshToken(globalRefreshToken, userId);
+    }
+
+    // 2. Persist to server user database
+    if (userId) {
+      botApiService.saveUserData(userId, {
+        bots: configs,
+        globalRefreshToken: globalRefreshToken
+      });
+    }
+
+    // 3. Sync to long_bot_config.json on server for Python background runner
     const payload = {
+      userId: userId,
+      userEmail: currentUser?.email,
       refresh_token: globalRefreshToken,
       bots: (configs || []).map(c => ({
         id: c.id,
@@ -99,7 +144,7 @@ export default function App() {
       }))
     };
     botApiService.syncConfig(payload);
-  }, [configs, globalRefreshToken]);
+  }, [configs, globalRefreshToken, currentUser?.id]);
 
   // Background polling for server system info, Python process statuses & live MOEX quotes
   useEffect(() => {
@@ -507,7 +552,13 @@ export default function App() {
   // Save Global BCS Refresh Token
   const handleSaveGlobalToken = (token: string) => {
     setGlobalRefreshToken(token);
-    saveGlobalRefreshToken(token);
+    saveGlobalRefreshToken(token, currentUser?.id);
+    if (currentUser?.id) {
+      botApiService.saveUserData(currentUser.id, {
+        bots: configs,
+        globalRefreshToken: token
+      });
+    }
     botApiService.verifyToken(token);
   };
 
@@ -537,7 +588,25 @@ export default function App() {
   if (!currentUser) {
     return (
       <AuthLandingPage
-        onLoginSuccess={(user) => setCurrentUser(user)}
+        onLoginSuccess={(user) => {
+          setCurrentUser(user);
+          const userConfigs = loadSavedConfigs(user.id);
+          const userToken = loadGlobalRefreshToken(user.id);
+          setConfigs(userConfigs);
+          setGlobalRefreshToken(userToken);
+
+          // Immediately pull fresh cloud copy
+          botApiService.getUserData(user.id).then((data) => {
+            if (data && data.bots && Array.isArray(data.bots) && data.bots.length > 0) {
+              setConfigs(data.bots);
+              saveConfigs(data.bots, user.id);
+            }
+            if (data && typeof data.globalRefreshToken === 'string') {
+              setGlobalRefreshToken(data.globalRefreshToken);
+              saveGlobalRefreshToken(data.globalRefreshToken, user.id);
+            }
+          });
+        }}
       />
     );
   }

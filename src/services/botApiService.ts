@@ -191,5 +191,48 @@ export const botApiService = {
     } catch (e: any) {
       return { valid: false, message: 'Ошибка связи с сервером' };
     }
+  },
+
+  // 11. Get user bots, token & presets from server (Cross-device sync)
+  async getUserData(userIdOrEmail: string): Promise<{ bots?: BotConfig[]; globalRefreshToken?: string; customPresets?: any[]; user?: any } | null> {
+    if (!userIdOrEmail) return null;
+    try {
+      const res = await fetch(`/api/user/data?userId=${encodeURIComponent(userIdOrEmail)}`);
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (json.success) {
+        return {
+          bots: json.bots,
+          globalRefreshToken: json.globalRefreshToken,
+          customPresets: json.customPresets,
+          user: json.user
+        };
+      }
+      return null;
+    } catch (e) {
+      console.warn('[botApiService] Failed to fetch user data from server:', e);
+      return null;
+    }
+  },
+
+  // 12. Save user bots, token & presets to server (Cross-device sync)
+  async saveUserData(userIdOrEmail: string, data: { bots: BotConfig[]; globalRefreshToken?: string; customPresets?: any[] }): Promise<boolean> {
+    if (!userIdOrEmail) return false;
+    try {
+      const res = await fetch('/api/user/data', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: userIdOrEmail,
+          bots: data.bots,
+          globalRefreshToken: data.globalRefreshToken,
+          customPresets: data.customPresets
+        })
+      });
+      return res.ok;
+    } catch (e) {
+      console.warn('[botApiService] Failed to save user data to server:', e);
+      return false;
+    }
   }
 };

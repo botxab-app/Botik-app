@@ -286,7 +286,92 @@ apiRouter.post('/config/sync', (req: Request, res: Response) => {
     const configData = req.body;
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
     fs.writeFileSync(configPath, JSON.stringify(configData, null, 2), 'utf-8');
+    
+    // Also if userId is attached, save to that user
+    if (configData && configData.userId) {
+      userStore.saveUserData(configData.userId, {
+        bots: configData.bots,
+        globalRefreshToken: configData.refresh_token
+      });
+    }
+
     res.json({ success: true, message: 'Файл long_bot_config.json сохранен на диске' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9b. Get user data (bots, token, presets) - Cross-device sync
+apiRouter.get('/user/data', (req: Request, res: Response) => {
+  try {
+    const userId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.query.email as string);
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'Укажите userId или email' });
+    }
+
+    const userData = userStore.getUserData(userId);
+    res.json({
+      success: true,
+      bots: userData.bots,
+      globalRefreshToken: userData.globalRefreshToken,
+      customPresets: userData.customPresets,
+      user: userData.user
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9c. Save user data (bots, token, presets) - Cross-device sync
+apiRouter.post('/user/data', (req: Request, res: Response) => {
+  try {
+    const { userId, email, bots, globalRefreshToken, customPresets } = req.body || {};
+    const identifier = userId || email || (req.headers['x-user-id'] as string);
+
+    if (!identifier) {
+      return res.status(400).json({ success: false, error: 'Укажите идентификатор пользователя (userId или email)' });
+    }
+
+    const updated = userStore.saveUserData(identifier, {
+      bots,
+      globalRefreshToken,
+      customPresets
+    });
+
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+
+    // Sync to long_bot_config.json for active Python runners
+    if (bots && Array.isArray(bots)) {
+      const configPath = path.join(process.cwd(), 'long_bot_config.json');
+      const payload = {
+        refresh_token: globalRefreshToken || updated.globalRefreshToken || '',
+        userId: updated.id,
+        userEmail: updated.email,
+        bots: bots.map((c: any) => ({
+          id: c.id,
+          name: c.name,
+          ticker: c.ticker,
+          classCode: 'TQBR',
+          E: c.E,
+          P: c.P,
+          Z: c.Z,
+          C: c.C,
+          orderType: c.orderType,
+          token: globalRefreshToken || updated.globalRefreshToken || ''
+        }))
+      };
+      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
+    }
+
+    res.json({
+      success: true,
+      message: 'Конфигурация роботов успешно сохранена в вашем профиле',
+      bots: updated.bots,
+      globalRefreshToken: updated.globalRefreshToken,
+      user: userStore.sanitize(updated)
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -355,9 +440,13 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
       password: password.trim(),
     });
 
+    const userData = userStore.getUserData(created.id);
+
     res.json({
       success: true,
       user: userStore.sanitize(created),
+      bots: userData.bots,
+      globalRefreshToken: userData.globalRefreshToken,
       message: 'Регистрация успешно завершена'
     });
   } catch (err: any) {
@@ -392,9 +481,14 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
       });
     }
 
+    const userData = userStore.getUserData(user.id);
+
     res.json({
       success: true,
-      user: userStore.sanitize(user)
+      user: userStore.sanitize(user),
+      bots: userData.bots,
+      globalRefreshToken: userData.globalRefreshToken,
+      customPresets: userData.customPresets
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при авторизации' });
@@ -412,9 +506,15 @@ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
         password: 'demo1234'
       });
     }
+
+    const userData = userStore.getUserData(demoUser.id);
+
     res.json({
       success: true,
-      user: userStore.sanitize(demoUser)
+      user: userStore.sanitize(demoUser),
+      bots: userData.bots,
+      globalRefreshToken: userData.globalRefreshToken,
+      customPresets: userData.customPresets
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

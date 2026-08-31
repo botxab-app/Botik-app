@@ -102,8 +102,24 @@ const STORAGE_KEYS = {
   PRESETS: 'botik_custom_presets_v1',
 };
 
-export function loadSavedConfigs(): BotConfig[] {
+export function getUserStorageKey(baseKey: string, userId?: string): string {
+  if (!userId) return baseKey;
+  return `${baseKey}_user_${userId}`;
+}
+
+export function loadSavedConfigs(userId?: string): BotConfig[] {
   try {
+    // 1. Try per-user key first
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.CONFIGS, userId);
+      const rawUser = localStorage.getItem(userKey);
+      if (rawUser) {
+        const parsed = JSON.parse(rawUser);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    }
+
+    // 2. Fallback to default key
     const raw = localStorage.getItem(STORAGE_KEYS.CONFIGS);
     if (raw) {
       const parsed = JSON.parse(raw);
@@ -115,25 +131,41 @@ export function loadSavedConfigs(): BotConfig[] {
   return INITIAL_BOT_CONFIGS;
 }
 
-export function saveConfigs(configs: BotConfig[]): void {
+export function saveConfigs(configs: BotConfig[], userId?: string): void {
   try {
-    localStorage.setItem(STORAGE_KEYS.CONFIGS, JSON.stringify(configs));
+    const raw = JSON.stringify(configs);
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.CONFIGS, userId);
+      localStorage.setItem(userKey, raw);
+    }
+    // Also keep legacy global key updated for fallback
+    localStorage.setItem(STORAGE_KEYS.CONFIGS, raw);
   } catch (e) {
     console.error('Failed to save configs to storage', e);
   }
 }
 
-export function loadGlobalRefreshToken(): string {
+export function loadGlobalRefreshToken(userId?: string): string {
   try {
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.GLOBAL_TOKEN, userId);
+      const userToken = localStorage.getItem(userKey);
+      if (userToken) return userToken;
+    }
     return localStorage.getItem(STORAGE_KEYS.GLOBAL_TOKEN) || '';
   } catch {
     return '';
   }
 }
 
-export function saveGlobalRefreshToken(token: string): void {
+export function saveGlobalRefreshToken(token: string, userId?: string): void {
   try {
-    localStorage.setItem(STORAGE_KEYS.GLOBAL_TOKEN, token.trim());
+    const clean = token.trim();
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.GLOBAL_TOKEN, userId);
+      localStorage.setItem(userKey, clean);
+    }
+    localStorage.setItem(STORAGE_KEYS.GLOBAL_TOKEN, clean);
   } catch (e) {
     console.error('Failed to save refresh token to storage', e);
   }

@@ -10,7 +10,43 @@ export interface StoredUser {
   role: 'trader' | 'pro' | 'admin';
   demoBalance: number;
   bcsConnected: boolean;
+  bots?: any[];
+  globalRefreshToken?: string;
+  customPresets?: any[];
 }
+
+export const INITIAL_USER_BOTS = [
+  {
+    id: 'bot-sber-1',
+    name: 'Сбербанк Лонг-1',
+    ticker: 'SBER',
+    E: 50000,
+    C: 0.8,
+    P: 1.5,
+    Z: 0.8,
+    orderType: 'market',
+    color: '#10b981',
+    notes: 'Основной рабочий экземпляр на акции Сбера',
+    createdAt: '2026-01-15T10:00:00.000Z',
+    updatedAt: '2026-01-15T10:00:00.000Z',
+    autoRestart: true,
+  },
+  {
+    id: 'bot-gazp-1',
+    name: 'Газпром Осторожный',
+    ticker: 'GAZP',
+    E: 40000,
+    C: 0.5,
+    P: 2.0,
+    Z: 1.0,
+    orderType: 'limit',
+    color: '#3b82f6',
+    notes: 'Консервативный бот для диапазонной торговли Газпрома',
+    createdAt: '2026-01-15T10:00:00.000Z',
+    updatedAt: '2026-01-15T10:00:00.000Z',
+    autoRestart: true,
+  }
+];
 
 const DEFAULT_USERS: StoredUser[] = [
   {
@@ -22,6 +58,8 @@ const DEFAULT_USERS: StoredUser[] = [
     role: 'pro',
     demoBalance: 100000,
     bcsConnected: true,
+    bots: INITIAL_USER_BOTS,
+    globalRefreshToken: '',
   },
   {
     id: 'user-demo-2',
@@ -32,6 +70,8 @@ const DEFAULT_USERS: StoredUser[] = [
     role: 'trader',
     demoBalance: 50000,
     bcsConnected: false,
+    bots: INITIAL_USER_BOTS,
+    globalRefreshToken: '',
   }
 ];
 
@@ -94,6 +134,19 @@ class UserStore {
     return users.find((u) => u.email.toLowerCase() === cleanEmail);
   }
 
+  public findById(id: string): StoredUser | undefined {
+    if (!id) return undefined;
+    const users = this.getUsers();
+    return users.find((u) => u.id === id);
+  }
+
+  public findByEmailOrId(identifier: string): StoredUser | undefined {
+    if (!identifier) return undefined;
+    const clean = identifier.trim().toLowerCase();
+    const users = this.getUsers();
+    return users.find((u) => u.id === identifier || u.email.toLowerCase() === clean);
+  }
+
   public createUser(params: { email: string; name: string; password: string }): StoredUser {
     const cleanEmail = params.email.trim().toLowerCase();
     const cleanPassword = params.password.trim();
@@ -114,11 +167,63 @@ class UserStore {
       role: 'trader',
       demoBalance: 100000,
       bcsConnected: false,
+      bots: INITIAL_USER_BOTS,
+      globalRefreshToken: '',
+      customPresets: [],
     };
 
     users.push(newUser);
     this.saveUsers(users);
     return newUser;
+  }
+
+  public getUserData(identifier: string): { bots: any[]; globalRefreshToken: string; customPresets: any[]; user?: any } {
+    const user = this.findByEmailOrId(identifier);
+    if (!user) {
+      return { bots: INITIAL_USER_BOTS, globalRefreshToken: '', customPresets: [] };
+    }
+
+    // If bots is empty/undefined, initialize with default
+    if (!user.bots || !Array.isArray(user.bots) || user.bots.length === 0) {
+      user.bots = INITIAL_USER_BOTS;
+      const users = this.getUsers();
+      const idx = users.findIndex((u) => u.id === user.id);
+      if (idx !== -1) {
+        users[idx].bots = INITIAL_USER_BOTS;
+        this.saveUsers(users);
+      }
+    }
+
+    return {
+      bots: user.bots,
+      globalRefreshToken: user.globalRefreshToken || '',
+      customPresets: user.customPresets || [],
+      user: this.sanitize(user)
+    };
+  }
+
+  public saveUserData(identifier: string, data: { bots?: any[]; globalRefreshToken?: string; customPresets?: any[] }): StoredUser | null {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) {
+      return null;
+    }
+
+    if (data.bots && Array.isArray(data.bots)) {
+      users[idx].bots = data.bots;
+    }
+    if (typeof data.globalRefreshToken === 'string') {
+      users[idx].globalRefreshToken = data.globalRefreshToken.trim();
+      if (data.globalRefreshToken.trim().length > 10) {
+        users[idx].bcsConnected = true;
+      }
+    }
+    if (data.customPresets && Array.isArray(data.customPresets)) {
+      users[idx].customPresets = data.customPresets;
+    }
+
+    this.saveUsers(users);
+    return users[idx];
   }
 
   public sanitize(user: StoredUser) {
