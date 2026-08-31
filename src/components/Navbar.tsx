@@ -14,6 +14,8 @@ import {
   Sparkles
 } from 'lucide-react';
 import { User } from '../types/auth';
+import { BrandLogo } from './BrandLogo';
+import { ThemeToggle } from './ThemeToggle';
 
 interface NavbarProps {
   activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token';
@@ -109,32 +111,29 @@ export const Navbar: React.FC<NavbarProps> = ({
   }, [activeTab, checkDesktopScroll, checkMobileScroll]);
 
   return (
-    <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-gray-200 text-gray-900 shadow-xs">
+    <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#0E121A]/95 backdrop-blur-md border-b border-gray-200 dark:border-slate-800 text-gray-900 dark:text-slate-100 shadow-xs transition-colors duration-200">
       <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16 gap-1.5 sm:gap-4">
           
           {/* ZONE 1: BRAND TITLE */}
           <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
-            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white font-bold text-base sm:text-lg shadow-sm shrink-0">
-              <Bot className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 sm:gap-2">
-                <span className="font-bold text-base sm:text-xl tracking-tight text-gray-900">
-                  Botik <span className="text-indigo-600 font-semibold text-xs sm:text-base">v3.0</span>
-                </span>
-                {activeBotsCount > 0 ? (
-                  <span className="hidden xs:inline-flex items-center gap-1 px-2 py-0.5 bg-green-50 text-green-700 text-[10px] sm:text-[11px] font-semibold rounded-full border border-green-200">
+            <BrandLogo
+              size="md"
+              variant="auto"
+              onClick={() => setActiveTab('dashboard')}
+              badge={
+                activeBotsCount > 0 ? (
+                  <span className="hidden xs:inline-flex items-center gap-1 px-2 py-0.5 bg-green-50 dark:bg-emerald-950/60 text-green-700 dark:text-emerald-400 text-[10px] sm:text-[11px] font-semibold rounded-full border border-green-200 dark:border-emerald-800/60">
                     <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
                     <span>{activeBotsCount} акт.</span>
                   </span>
                 ) : (
-                  <span className="hidden xs:inline-block text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">
+                  <span className="hidden xs:inline-block text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200 dark:border-slate-700">
                     Готов
                   </span>
-                )}
-              </div>
-            </div>
+                )
+              }
+            />
           </div>
 
           {/* ZONE 2: NAVIGATION LINKS WITH ARROWS AND NO SCROLLBAR */}
@@ -144,7 +143,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 type="button"
                 onClick={() => scrollNav(desktopNavRef, 'left')}
-                className="absolute left-0 z-10 w-7 h-7 flex items-center justify-center rounded-lg bg-white/90 shadow-md border border-gray-200 text-gray-700 hover:text-indigo-600 hover:bg-gray-50 transition-all cursor-pointer -ml-2"
+                className="absolute left-0 z-10 w-7 h-7 flex items-center justify-center rounded-lg bg-white/90 dark:bg-slate-800/90 shadow-md border border-gray-200 dark:border-slate-700 text-gray-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-700 transition-all cursor-pointer -ml-2"
                 title="Прокрутить влево"
                 aria-label="Прокрутить меню влево"
               >
@@ -161,14 +160,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('dashboard')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'dashboard'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <Layers className="w-4 h-4" />
                 <span>Панель роботов</span>
                 {activeBotsCount > 0 && (
-                  <span className="ml-1 px-1.5 py-0.2 text-xs font-bold rounded-full bg-indigo-100 text-indigo-700">
+                  <span className="ml-1 px-1.5 py-0.2 text-xs font-bold rounded-full bg-indigo-100 dark:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300">
                     {activeBotsCount}
                   </span>
                 )}
@@ -178,8 +177,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('wizard')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'wizard'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <PlusCircle className="w-4 h-4" />
@@ -190,8 +189,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('token')}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'token'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <KeyRound className="w-4 h-4" />
@@ -207,8 +206,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('calculator')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'calculator'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <Calculator className="w-4 h-4" />
@@ -219,8 +218,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('presets')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'presets'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <Sliders className="w-4 h-4" />
@@ -231,8 +230,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setActiveTab('knowledge')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'knowledge'
-                    ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-2xs border border-indigo-100'
-                    : 'text-gray-600 hover:text-indigo-600 hover:bg-gray-50'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <BookOpen className="w-4 h-4" />
@@ -245,7 +244,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 type="button"
                 onClick={() => scrollNav(desktopNavRef, 'right')}
-                className="absolute right-0 z-10 w-7 h-7 flex items-center justify-center rounded-lg bg-white/90 shadow-md border border-gray-200 text-gray-700 hover:text-indigo-600 hover:bg-gray-50 transition-all cursor-pointer -mr-2"
+                className="absolute right-0 z-10 w-7 h-7 flex items-center justify-center rounded-lg bg-white/90 dark:bg-slate-800/90 shadow-md border border-gray-200 dark:border-slate-700 text-gray-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-700 transition-all cursor-pointer -ml-2"
                 title="Прокрутить вправо"
                 aria-label="Прокрутить меню вправо"
               >
@@ -254,14 +253,17 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </div>
 
-          {/* ZONE 3: PRIMARY ACTIONS & USER PROFILE */}
-          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+          {/* ZONE 3: PRIMARY ACTIONS, THEME TOGGLE & USER PROFILE */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Theme Toggle Component */}
+            <ThemeToggle variant="dropdown" />
+
             <button
               onClick={() => {
                 setActiveTab('wizard');
                 onOpenCreateModal();
               }}
-              className="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white shadow-xs active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
               title="Создать нового торгового робота"
             >
               <PlusCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
@@ -270,12 +272,12 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
 
             {currentUser && (
-              <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 dark:border-slate-800 shrink-0">
                 <div className="hidden lg:flex flex-col text-right">
-                  <span className="text-xs font-bold text-gray-800 leading-tight truncate max-w-[130px]">
+                  <span className="text-xs font-bold text-gray-800 dark:text-slate-200 leading-tight truncate max-w-[130px]">
                     {currentUser.name || currentUser.email.split('@')[0]}
                   </span>
-                  <span className="text-[10px] text-gray-400 truncate max-w-[130px]">
+                  <span className="text-[10px] text-gray-400 dark:text-slate-400 truncate max-w-[130px]">
                     {currentUser.email}
                   </span>
                 </div>
@@ -291,7 +293,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="p-1.5 sm:p-2 rounded-xl text-gray-500 hover:text-rose-600 hover:bg-rose-50 bg-gray-50 sm:bg-transparent border border-gray-200 sm:border-transparent transition-colors cursor-pointer shrink-0"
+                    className="p-1.5 sm:p-2 rounded-xl text-gray-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 bg-gray-50 dark:bg-slate-800/60 sm:bg-transparent border border-gray-200 dark:border-slate-700 sm:border-transparent transition-colors cursor-pointer shrink-0"
                     title="Выйти из аккаунта"
                     aria-label="Выйти из аккаунта"
                   >
@@ -305,13 +307,13 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Mobile Navigation bar with arrows and no scrollbar */}
-        <div className="flex md:hidden items-center relative py-2 border-t border-gray-100 text-xs">
+        <div className="flex md:hidden items-center relative py-2 border-t border-gray-100 dark:border-slate-800/80 text-xs">
           {/* Mobile Left Arrow */}
           {canScrollMobileLeft && (
             <button
               type="button"
               onClick={() => scrollNav(mobileNavRef, 'left')}
-              className="shrink-0 p-1 mr-1 rounded-md bg-white border border-gray-200 text-gray-600 shadow-xs"
+              className="shrink-0 p-1 mr-1 rounded-md bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-600 dark:text-slate-300 shadow-xs"
               aria-label="Прокрутить влево"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
@@ -325,7 +327,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('dashboard')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'dashboard' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'dashboard' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               Роботы ({totalBotsCount})
@@ -333,7 +337,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('wizard')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'wizard' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'wizard' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               + Настроить
@@ -341,7 +347,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('token')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'token' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'token' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               Токен
@@ -349,7 +357,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('calculator')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'calculator' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'calculator' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               Калькулятор
@@ -357,7 +367,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('presets')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'presets' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'presets' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               Шаблоны
@@ -365,7 +377,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => setActiveTab('knowledge')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'knowledge' ? 'bg-indigo-50 text-indigo-700 font-semibold' : 'text-gray-500'
+                activeTab === 'knowledge' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
               }`}
             >
               Обучение
@@ -377,7 +391,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={() => scrollNav(mobileNavRef, 'right')}
-              className="shrink-0 p-1 ml-1 rounded-md bg-white border border-gray-200 text-gray-600 shadow-xs"
+              className="shrink-0 p-1 ml-1 rounded-md bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-600 dark:text-slate-300 shadow-xs"
               aria-label="Прокрутить вправо"
             >
               <ChevronRight className="w-3.5 h-3.5" />

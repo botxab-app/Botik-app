@@ -58,20 +58,20 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
       
       {/* HEADER */}
       <div>
-        <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2.5">
-          <KeyRound className="w-6 h-6 text-indigo-600" />
+        <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+          <KeyRound className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
           <span>Управление Refresh-токеном БКС</span>
         </h1>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
           Токен используется роботом для автоматического обновления торговой сессии без необходимости ручного ввода паролей
         </p>
       </div>
 
       {/* TOKEN CARD */}
-      <div className="p-6 bg-white border border-gray-200/90 rounded-3xl space-y-5 shadow-xs">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl space-y-5 shadow-xs transition-colors">
         
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+          <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
             Ваш БКС Refresh Token:
           </label>
           <div className="relative">
@@ -80,12 +80,12 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
               placeholder="Вставьте скопированный Refresh Token из БКС..."
               value={inputToken}
               onChange={(e) => setInputToken(e.target.value)}
-              className="w-full pl-4 pr-12 py-3 bg-gray-50 border border-gray-200 rounded-xl text-gray-900 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+              className="w-full pl-4 pr-12 py-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-slate-100 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800/90 placeholder-gray-400 dark:placeholder-slate-400"
             />
             <button
               type="button"
               onClick={() => setShowToken(!showToken)}
-              className="absolute right-3 top-3 text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+              className="absolute right-3 top-3 text-gray-400 dark:text-slate-400 hover:text-gray-600 dark:hover:text-slate-200 p-1 cursor-pointer"
             >
               {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -97,18 +97,18 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
           <div
             className={`p-4 rounded-2xl border text-xs flex items-start gap-3 ${
               testResult.valid
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300'
+                : 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-800 dark:text-rose-300'
             }`}
           >
             {testResult.valid ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
             ) : (
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
             )}
             <div>
               <div className="font-bold">{testResult.valid ? 'Токен активен' : 'Ошибка формата'}</div>
-              <div className="text-gray-600 mt-0.5">{testResult.message}</div>
+              <div className="text-gray-600 dark:text-slate-400 mt-0.5">{testResult.message}</div>
             </div>
           </div>
         )}
@@ -118,7 +118,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
           <button
             type="button"
             onClick={handleSave}
-            className="flex-1 py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer"
+            className="flex-1 py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer"
           >
             <Save className="w-4 h-4" />
             <span>{isSaved ? '✅ Сохранено в long_bot_config.json' : 'Сохранить токен'}</span>
@@ -128,7 +128,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
             type="button"
             onClick={handleTestToken}
             disabled={isChecking || !inputToken.trim()}
-            className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 disabled:opacity-50 text-gray-700 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 shadow-2xs transition-all cursor-pointer"
+            className="py-3 px-6 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 text-gray-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${isChecking ? 'animate-spin' : ''}`} />
             <span>Проверить токен</span>
@@ -137,13 +137,13 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
       </div>
 
       {/* QUICK INSTRUCTIONS */}
-      <div className="p-6 bg-white border border-gray-200/90 rounded-3xl shadow-xs space-y-4">
-        <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-          <Clock className="w-4 h-4 text-indigo-600" />
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl shadow-xs space-y-4 transition-colors">
+        <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+          <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
           <span>Срок действия и автообновление:</span>
         </h3>
-        <p className="text-xs text-gray-600 leading-relaxed">
-          Refresh Token в БКС действует <strong>90 дней</strong>. Робот <code>martingale v 3.py</code> автоматически обновляет сессионные access-токены каждые 24 часа. Если токен истекает через 7 дней или меньше, в логах появится предупреждение, и вы сможете обновить его прямо в этом интерфейсе без перезапуска роботов.
+        <p className="text-xs text-gray-600 dark:text-slate-400 leading-relaxed">
+          Refresh Token в БКС действует <strong>90 дней</strong>. Робот <code className="bg-gray-100 dark:bg-slate-800 px-1.5 py-0.5 rounded text-indigo-600 dark:text-indigo-400 font-mono">martingale v 3.py</code> автоматически обновляет сессионные access-токены каждые 24 часа. Если токен истекает через 7 дней или меньше, в логах появится предупреждение, и вы сможете обновить его прямо в этом интерфейсе без перезапуска роботов.
         </p>
       </div>
 

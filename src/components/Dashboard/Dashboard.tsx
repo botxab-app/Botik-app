@@ -110,83 +110,83 @@ export const Dashboard: React.FC<DashboardProps> = ({
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
         
         {/* TOTAL BUDGET E */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white border border-gray-200/80 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600 shrink-0">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+          <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
             <Wallet className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-gray-500 font-medium block">Выделенный бюджет (E):</span>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 font-mono">
+            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Выделенный бюджет (E):</span>
+            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
               {totalAllocatedE.toLocaleString('ru-RU')} ₽
             </span>
           </div>
         </div>
 
         {/* CURRENT INVESTED */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white border border-gray-200/80 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600 shrink-0">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/80 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
             <Layers className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-gray-500 font-medium block">В позициях сейчас:</span>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 font-mono">
+            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">В позициях сейчас:</span>
+            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
               {totalInvested.toLocaleString('ru-RU')} ₽
             </span>
           </div>
         </div>
 
         {/* TOTAL P&L */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white border border-gray-200/80 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 shrink-0">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+          <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
             <TrendingUp className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-gray-500 font-medium block">Общий профит (P&L):</span>
-            <span className={`text-lg sm:text-xl font-bold font-mono ${totalPnlRub >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Общий профит (P&L):</span>
+            <span className={`text-lg sm:text-xl font-bold font-mono ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
               {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
             </span>
           </div>
         </div>
 
         {/* ACTIVE INSTANCES & CYCLES */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white border border-gray-200/80 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-purple-50 flex items-center justify-center text-purple-600 shrink-0">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+          <div className="w-11 h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
             <Activity className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-gray-500 font-medium block">Работает роботов:</span>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 font-mono">
-              {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400">({totalCycles} тейков)</span>
+            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
+            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
+              {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400 dark:text-slate-400">({totalCycles} тейков)</span>
             </span>
           </div>
         </div>
       </div>
 
       {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
-      <div className="p-3.5 sm:p-4 bg-white border border-gray-200/80 rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+      <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">
         
         {/* Search & Filter */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
           <div className="relative w-full sm:max-w-xs flex-1">
-            <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+            <Search className="w-4 h-4 text-gray-400 dark:text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
               placeholder="Поиск по тикеру или имени..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white transition-all"
+              className="w-full pl-9 pr-3 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 transition-all"
             />
           </div>
 
-          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 p-1 rounded-xl border border-gray-200/60 shrink-0">
+          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl border border-gray-200/60 dark:border-slate-700 shrink-0">
             {(['all', 'active', 'stopped'] as const).map((mode) => (
               <button
                 key={mode}
                 onClick={() => setStatusFilter(mode)}
                 className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1 text-xs font-medium rounded-lg transition-all capitalize whitespace-nowrap ${
                   statusFilter === mode
-                    ? 'bg-white text-indigo-700 font-semibold shadow-2xs'
-                    : 'text-gray-500 hover:text-gray-900'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
                 {mode === 'all' ? 'Все' : mode === 'active' ? 'Активные' : 'Остановлены'}
@@ -199,7 +199,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 shrink-0 w-full md:w-auto">
           <button
             onClick={onStartAll}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-colors whitespace-nowrap"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/80 transition-colors whitespace-nowrap cursor-pointer"
             title="Запустить всех роботов"
           >
             <Play className="w-3.5 h-3.5 fill-current shrink-0" />
@@ -209,7 +209,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <button
             onClick={onStopAll}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors whitespace-nowrap"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/80 transition-colors whitespace-nowrap cursor-pointer"
             title="Остановить всех роботов"
           >
             <Square className="w-3.5 h-3.5 shrink-0" />
@@ -219,7 +219,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <button
             onClick={onOpenCreate}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all cursor-pointer whitespace-nowrap"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 shadow-sm transition-all cursor-pointer whitespace-nowrap"
             title="Добавить нового торгового робота"
           >
             <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5] shrink-0" />
@@ -231,13 +231,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* BOTS GRID */}
       {filteredConfigs.length === 0 ? (
-        <div className="p-12 text-center bg-white border border-gray-200/80 rounded-2xl shadow-xs space-y-4">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 flex items-center justify-center text-indigo-600">
+        <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs space-y-4 transition-colors">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
             <Bot className="w-7 h-7" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-gray-900">Роботы не найдены</h3>
-            <p className="text-sm text-gray-500 mt-1 max-w-md mx-auto">
+            <h3 className="text-base font-bold text-gray-900 dark:text-white">Роботы не найдены</h3>
+            <p className="text-sm text-gray-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
               {searchQuery ? 'Попробуйте изменить запрос поиска или сбросить фильтры.' : 'Вы еще не создали ни одного экземпляра робота. Нажмите кнопку ниже, чтобы настроить первого робота за 2 минуты!'}
             </p>
           </div>

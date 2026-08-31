@@ -65,11 +65,11 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       {/* HEADER */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2.5">
-            <Calculator className="w-6 h-6 text-indigo-600" />
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+            <Calculator className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
             <span>Калькулятор лесенки Мартингейла v3</span>
           </h1>
-          <p className="text-sm text-gray-500 mt-1">
+          <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
             Наглядный расчет всех шагов усреднения, средней цены и фиксации прибыли на ваш бюджет E
           </p>
         </div>
@@ -85,7 +85,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
               name: `Робот ${selectedTicker} (${E.toLocaleString()} ₽)`
             })
           }
-          className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm shadow-sm active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+          className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-sm shadow-sm active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
         >
           <Sparkles className="w-4 h-4" />
           <span>Создать робота с этими параметрами</span>
@@ -93,17 +93,17 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       </div>
 
       {/* CONTROLS BAR */}
-      <div className="p-6 bg-white border border-gray-200/90 rounded-3xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shadow-xs">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shadow-xs transition-colors">
         
         {/* Ticker & Price */}
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+          <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
             Акция:
           </label>
           <select
             value={selectedTicker}
             onChange={(e) => setSelectedTicker(e.target.value)}
-            className="w-full px-3 py-2.5 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 font-bold text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white"
+            className="w-full px-3 py-2.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-slate-100 font-bold text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800"
           >
             {POPULAR_MOEX_STOCKS.map((s) => (
               <option key={s.ticker} value={s.ticker}>
@@ -111,7 +111,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
               </option>
             ))}
           </select>
-          <div className="text-[11px] text-gray-500 mt-1">
+          <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-1">
             1 лот = {lotSize} шт. ({(lotSize * currentPrice).toFixed(1)} ₽)
           </div>
         </div>
@@ -119,10 +119,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         {/* Wallet E */}
         <div>
           <div className="flex justify-between items-center mb-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
               Кошелек E (₽):
             </label>
-            <span className="text-xs font-bold text-indigo-600 font-mono">
+            <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 font-mono">
               {E.toLocaleString('ru-RU')} ₽
             </span>
           </div>
@@ -133,9 +133,9 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
             step={5000}
             value={E}
             onChange={(e) => setE(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+            className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
           />
-          <div className="flex justify-between text-[10px] text-gray-400 mt-1">
+          <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
             <span>10 тыс ₽</span>
             <span>300 тыс ₽</span>
           </div>
@@ -144,10 +144,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         {/* Drop P% */}
         <div>
           <div className="flex justify-between items-center mb-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
               Шаг падения (P%):
             </label>
-            <span className="text-xs font-bold text-rose-600 font-mono">
+            <span className="text-xs font-bold text-rose-600 dark:text-rose-400 font-mono">
               -{P.toFixed(1)}%
             </span>
           </div>
@@ -158,9 +158,9 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
             step={0.1}
             value={P}
             onChange={(e) => setP(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-rose-600"
+            className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-rose-600"
           />
-          <div className="flex justify-between text-[10px] text-gray-400 mt-1">
+          <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
             <span>0.5%</span>
             <span>5.0%</span>
           </div>
@@ -169,10 +169,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         {/* Multiplier C */}
         <div>
           <div className="flex justify-between items-center mb-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
               Множитель (C):
             </label>
-            <span className="text-xs font-bold text-amber-600 font-mono">
+            <span className="text-xs font-bold text-amber-600 dark:text-amber-400 font-mono">
               {C.toFixed(2)}x
             </span>
           </div>
@@ -183,9 +183,9 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
             step={0.05}
             value={C}
             onChange={(e) => setC(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-amber-600"
+            className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-amber-600"
           />
-          <div className="flex justify-between text-[10px] text-gray-400 mt-1">
+          <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
             <span>0.1x</span>
             <span>1.0x</span>
           </div>
@@ -194,10 +194,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         {/* Take Profit Z% */}
         <div>
           <div className="flex justify-between items-center mb-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
               Тейк-профит (Z%):
             </label>
-            <span className="text-xs font-bold text-emerald-600 font-mono">
+            <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 font-mono">
               +{Z.toFixed(1)}%
             </span>
           </div>
@@ -208,9 +208,9 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
             step={0.1}
             value={Z}
             onChange={(e) => setZ(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-emerald-600"
+            className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-600"
           />
-          <div className="flex justify-between text-[10px] text-gray-400 mt-1">
+          <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
             <span>0.2%</span>
             <span>5.0%</span>
           </div>
@@ -221,59 +221,59 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       {/* SUMMARY DIAGNOSTICS */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         
-        <div className="p-5 rounded-2xl bg-white border border-gray-200/90 shadow-xs space-y-2">
-          <span className="text-xs text-gray-500 font-semibold uppercase tracking-wider">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+          <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Запас прочности стратегии:
           </span>
-          <div className="text-2xl font-bold text-emerald-600 font-mono">
+          <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">
             {simulation.maxSteps} усреднений
           </div>
-          <p className="text-xs text-gray-600">
+          <p className="text-xs text-gray-600 dark:text-slate-400">
             Робот выдержит непрерывное падение цены на{' '}
-            <strong className="text-gray-900">-{simulation.maxDropAllowedPct.toFixed(1)}%</strong> без превышения кошелька E.
+            <strong className="text-gray-900 dark:text-white">-{simulation.maxDropAllowedPct.toFixed(1)}%</strong> без превышения кошелька E.
           </p>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white border border-gray-200/90 shadow-xs space-y-2">
-          <span className="text-xs text-gray-500 font-semibold uppercase tracking-wider">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+          <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Стартовый вход (M):
           </span>
-          <div className="text-2xl font-bold text-gray-900 font-mono">
+          <div className="text-2xl font-bold text-gray-900 dark:text-white font-mono">
             {simulation.initialM.toFixed(0)} ₽
           </div>
-          <p className="text-xs text-gray-600">
-            Покупка <strong className="text-gray-900">{simulation.firstQuantity} акций</strong> ({Math.floor(simulation.firstQuantity / lotSize)} лот) на сумму {simulation.firstCost.toFixed(2)} ₽.
+          <p className="text-xs text-gray-600 dark:text-slate-400">
+            Покупка <strong className="text-gray-900 dark:text-white">{simulation.firstQuantity} акций</strong> ({Math.floor(simulation.firstQuantity / lotSize)} лот) на сумму {simulation.firstCost.toFixed(2)} ₽.
           </p>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white border border-gray-200/90 shadow-xs space-y-2">
-          <span className="text-xs text-gray-500 font-semibold uppercase tracking-wider">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+          <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Потенциал прибыли за 1 цикл:
           </span>
-          <div className="text-2xl font-bold text-indigo-600 font-mono">
+          <div className="text-2xl font-bold text-indigo-600 dark:text-indigo-400 font-mono">
             +{simulation.steps[0]?.profitIfHit.toFixed(2)} ₽ .. +{(simulation.steps[simulation.steps.length - 1]?.profitIfHit || 0).toFixed(2)} ₽
           </div>
-          <p className="text-xs text-gray-600">
+          <p className="text-xs text-gray-600 dark:text-slate-400">
             Каждый закрытый тейк-профит приносит чистую прибыль и мгновенно перезапускает новый цикл.
           </p>
         </div>
       </div>
 
       {/* LADDER TABLE */}
-      <div className="p-6 bg-white border border-gray-200/90 rounded-3xl shadow-xs space-y-4">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl shadow-xs space-y-4 transition-colors">
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-gray-900 flex items-center gap-2">
-            <Layers className="w-5 h-5 text-indigo-600" />
+          <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+            <Layers className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
             <span>Таблица шагов усреднения и снижения средней цены</span>
           </h2>
-          <span className="text-xs text-gray-500">
+          <span className="text-xs text-gray-500 dark:text-slate-400">
             Алгоритм строго соответствует Python LongBot
           </span>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-gray-50 text-gray-500 uppercase tracking-wider border-b border-gray-200">
+            <thead className="bg-gray-50 dark:bg-slate-800/80 text-gray-500 dark:text-slate-400 uppercase tracking-wider border-b border-gray-200 dark:border-slate-700">
               <tr>
                 <th className="py-3 px-4">Шаг</th>
                 <th className="py-3 px-4">Цена акции</th>
@@ -281,44 +281,44 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
                 <th className="py-3 px-4">Докупка</th>
                 <th className="py-3 px-4">Всего акций</th>
                 <th className="py-3 px-4">Средняя цена</th>
-                <th className="py-3 px-4 text-emerald-700">Тейк-профит (+{Z}%)</th>
+                <th className="py-3 px-4 text-emerald-700 dark:text-emerald-400">Тейк-профит (+{Z}%)</th>
                 <th className="py-3 px-4 text-right">Профит цикла</th>
                 <th className="py-3 px-4 text-right">Занято в E</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-100 font-mono">
+            <tbody className="divide-y divide-gray-100 dark:divide-slate-800 font-mono">
               {simulation.steps.map((st) => (
                 <tr
                   key={st.step}
-                  className={`hover:bg-gray-50 transition-colors ${
-                    st.step === 0 ? 'bg-indigo-50/40' : ''
+                  className={`hover:bg-gray-50 dark:hover:bg-slate-800/60 transition-colors ${
+                    st.step === 0 ? 'bg-indigo-50/40 dark:bg-indigo-950/40' : ''
                   }`}
                 >
-                  <td className="py-3 px-4 font-bold text-gray-700">
+                  <td className="py-3 px-4 font-bold text-gray-700 dark:text-slate-300">
                     {st.step === 0 ? 'Старт' : `#${st.step}`}
                   </td>
-                  <td className="py-3 px-4 text-gray-900 font-semibold">
+                  <td className="py-3 px-4 text-gray-900 dark:text-white font-semibold">
                     {st.price.toFixed(2)} ₽
                   </td>
-                  <td className="py-3 px-4 text-rose-600">
+                  <td className="py-3 px-4 text-rose-600 dark:text-rose-400">
                     {st.totalDropPct === 0 ? '0.0%' : `-${st.totalDropPct.toFixed(1)}%`}
                   </td>
-                  <td className="py-3 px-4 text-gray-700">
+                  <td className="py-3 px-4 text-gray-700 dark:text-slate-300">
                     +{st.buyQuantity} шт. ({st.buyCost.toFixed(0)} ₽)
                   </td>
-                  <td className="py-3 px-4 text-gray-600">
+                  <td className="py-3 px-4 text-gray-600 dark:text-slate-400">
                     {st.totalQuantity} шт. ({st.totalInvested.toFixed(0)} ₽)
                   </td>
-                  <td className="py-3 px-4 text-indigo-600 font-bold">
+                  <td className="py-3 px-4 text-indigo-600 dark:text-indigo-400 font-bold">
                     {st.averagePrice.toFixed(2)} ₽
                   </td>
-                  <td className="py-3 px-4 text-emerald-600 font-bold">
+                  <td className="py-3 px-4 text-emerald-600 dark:text-emerald-400 font-bold">
                     {st.takeProfitPrice.toFixed(2)} ₽
                   </td>
-                  <td className="py-3 px-4 text-right text-emerald-600 font-bold">
+                  <td className="py-3 px-4 text-right text-emerald-600 dark:text-emerald-400 font-bold">
                     +{st.profitIfHit.toFixed(2)} ₽
                   </td>
-                  <td className="py-3 px-4 text-right text-gray-500">
+                  <td className="py-3 px-4 text-right text-gray-500 dark:text-slate-400">
                     {st.walletUsedPct.toFixed(1)}%
                   </td>
                 </tr>

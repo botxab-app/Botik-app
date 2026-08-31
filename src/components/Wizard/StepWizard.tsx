@@ -167,24 +167,24 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       <div className="mb-8">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2.5">
-              <Sparkles className="w-6 h-6 text-indigo-600" />
+            <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+              <Sparkles className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
               <span>Пошаговый конфигуратор робота</span>
             </h1>
-            <p className="text-sm text-gray-500 mt-1">
+            <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
               Настройте параметры оригинального робота Martingale v3 без написания кода
             </p>
           </div>
           <button
             onClick={onCancel}
-            className="text-xs font-semibold text-gray-600 hover:text-gray-900 px-3.5 py-1.5 rounded-xl bg-white border border-gray-200 shadow-2xs hover:bg-gray-50 transition-colors cursor-pointer"
+            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-750 transition-colors cursor-pointer"
           >
             Отмена
           </button>
         </div>
 
         {/* STEPPER BAR */}
-        <div className="grid grid-cols-5 gap-2 p-2 bg-white rounded-2xl border border-gray-200 shadow-xs">
+        <div className="grid grid-cols-5 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs transition-colors">
           {stepTitles.map((step) => {
             const isActive = currentStep === step.num;
             const isDone = currentStep > step.num;
@@ -194,10 +194,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 onClick={() => setCurrentStep(step.num)}
                 className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                   isActive
-                    ? 'bg-indigo-50 border border-indigo-200 text-indigo-900'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800/80 text-indigo-900 dark:text-indigo-200'
                     : isDone
-                    ? 'bg-gray-50 text-gray-700 hover:bg-gray-100'
-                    : 'text-gray-400 hover:text-gray-600'
+                    ? 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
+                    : 'text-gray-400 dark:text-slate-400 hover:text-gray-600 dark:hover:text-slate-400'
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -206,8 +206,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       isActive
                         ? 'bg-indigo-600 text-white shadow-xs'
                         : isDone
-                        ? 'bg-indigo-100 text-indigo-700 border border-indigo-300'
-                        : 'bg-gray-100 text-gray-500'
+                        ? 'bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700'
+                        : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
                     }`}
                   >
                     {isDone ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : step.num}
@@ -216,7 +216,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {step.title}
                   </span>
                 </div>
-                <span className="hidden sm:inline text-[11px] text-gray-500 mt-0.5 truncate pl-8">
+                <span className="hidden sm:inline text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 truncate pl-8">
                   {step.desc}
                 </span>
               </button>
@@ -226,7 +226,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       </div>
 
       {/* STEP CONTAINER */}
-      <div className="bg-white border border-gray-200/90 rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
         
         {/* STEP 1: SELECT TICKER */}
         {currentStep === 1 && (

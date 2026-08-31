@@ -65,7 +65,7 @@ export const authService = {
     return null;
   },
 
-  login(credentials: LoginCredentials): { success: boolean; user?: User; error?: string } {
+  async login(credentials: LoginCredentials): Promise<{ success: boolean; user?: User; error?: string }> {
     const email = credentials.email.trim().toLowerCase();
     const password = credentials.password.trim();
 
@@ -76,6 +76,46 @@ export const authService = {
       return { success: false, error: 'Пожалуйста, введите пароль' };
     }
 
+    // 1. Try server-side authentication first
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, rememberMe: credentials.rememberMe })
+      });
+
+      if (response.ok) {
+        const json = await response.json();
+        if (json.success && json.user) {
+          const user: User = json.user;
+          // Store session
+          if (credentials.rememberMe) {
+            localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          } else {
+            sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+            localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          }
+
+          // Cache in local users as well
+          const localUsers = getStoredUsers();
+          if (!localUsers.some(u => u.email.toLowerCase() === user.email.toLowerCase())) {
+            localUsers.push({ ...user, passwordHash: password });
+            saveUsers(localUsers);
+          }
+
+          return { success: true, user };
+        }
+      } else {
+        const errJson = await response.json().catch(() => null);
+        if (errJson && errJson.error) {
+          return { success: false, error: errJson.error };
+        }
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server auth unreachable, checking local cache...', networkError);
+    }
+
+    // 2. Fallback to local storage if server is unavailable or offline
     const users = getStoredUsers();
     const found = users.find(u => u.email.toLowerCase() === email);
 
@@ -107,13 +147,13 @@ export const authService = {
       localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
     } else {
       sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
-      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user)); // ensure persistence for applet
+      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
     }
 
     return { success: true, user };
   },
 
-  register(credentials: RegisterCredentials): { success: boolean; user?: User; error?: string } {
+  async register(credentials: RegisterCredentials): Promise<{ success: boolean; user?: User; error?: string }> {
     const email = credentials.email.trim().toLowerCase();
     const password = credentials.password.trim();
     const name = credentials.name.trim() || email.split('@')[0];
@@ -129,6 +169,40 @@ export const authService = {
       return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
     }
 
+    // 1. Try server-side registration first
+    try {
+      const response = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, name })
+      });
+
+      if (response.ok) {
+        const json = await response.json();
+        if (json.success && json.user) {
+          const user: User = json.user;
+          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+
+          // Also save in local fallback
+          const localUsers = getStoredUsers();
+          if (!localUsers.some(u => u.email.toLowerCase() === user.email.toLowerCase())) {
+            localUsers.push({ ...user, passwordHash: password });
+            saveUsers(localUsers);
+          }
+
+          return { success: true, user };
+        }
+      } else {
+        const errJson = await response.json().catch(() => null);
+        if (errJson && errJson.error) {
+          return { success: false, error: errJson.error };
+        }
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server register unreachable, saving locally...', networkError);
+    }
+
+    // 2. Fallback to local registration
     const users = getStoredUsers();
     const existing = users.find(u => u.email.toLowerCase() === email);
     if (existing) {
@@ -167,7 +241,22 @@ export const authService = {
     return { success: true, user };
   },
 
-  quickDemoLogin(): User {
+  async quickDemoLogin(): Promise<User> {
+    try {
+      const response = await fetch('/api/auth/demo', {
+        method: 'POST'
+      });
+      if (response.ok) {
+        const json = await response.json();
+        if (json.success && json.user) {
+          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(json.user));
+          return json.user;
+        }
+      }
+    } catch (e) {
+      console.warn('[authService] Quick demo server fallback:', e);
+    }
+
     const demoUser: User = {
       id: 'user-demo-instant',
       email: 'trader@botik.ru',
@@ -179,6 +268,150 @@ export const authService = {
     };
     localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(demoUser));
     return demoUser;
+  },
+
+  async requestPasswordReset(email: string): Promise<{ success: boolean; message?: string; error?: string; devCode?: string }> {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return { success: false, error: 'Укажите корректный email адрес' };
+    }
+
+    try {
+      const response = await fetch('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success) {
+        return {
+          success: true,
+          message: data.message || `Код подтверждения отправлен на ${cleanEmail}`,
+          devCode: data.devCode,
+        };
+      } else {
+        return { success: false, error: data.error || 'Не удалось отправить код' };
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server forgot-password unreachable, using local fallback:', networkError);
+      
+      const users = getStoredUsers();
+      const user = users.find(u => u.email.toLowerCase() === cleanEmail);
+      if (!user) {
+        return { success: false, error: 'Пользователь с таким email не найден' };
+      }
+
+      // Generate local code
+      const localCode = Math.floor(100000 + Math.random() * 900000).toString();
+      sessionStorage.setItem(`reset_code_${cleanEmail}`, JSON.stringify({
+        code: localCode,
+        expiresAt: Date.now() + 10 * 60 * 1000
+      }));
+
+      return {
+        success: true,
+        message: `Код подтверждения сгенерирован для ${cleanEmail}`,
+        devCode: localCode,
+      };
+    }
+  },
+
+  async verifyResetCode(email: string, code: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+
+    try {
+      const response = await fetch('/api/auth/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode, type: 'reset_password' }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success) {
+        return { success: true, message: data.message };
+      } else {
+        return { success: false, error: data.error || 'Неверный код подтверждения' };
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server verify-code unreachable, checking local fallback:', networkError);
+      const raw = sessionStorage.getItem(`reset_code_${cleanEmail}`);
+      if (!raw) {
+        return { success: false, error: 'Код подтверждения не найден или истек' };
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (Date.now() > parsed.expiresAt) {
+          sessionStorage.removeItem(`reset_code_${cleanEmail}`);
+          return { success: false, error: 'Срок действия кода истек' };
+        }
+        if (parsed.code === cleanCode) {
+          return { success: true, message: 'Код подтвержден' };
+        }
+      } catch (e) {
+        // ignore
+      }
+      return { success: false, error: 'Неверный проверочный код' };
+    }
+  },
+
+  async resetPassword(email: string, code: string, newPassword: string): Promise<{ success: boolean; user?: User; message?: string; error?: string }> {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+    const cleanPassword = newPassword.trim();
+
+    if (cleanPassword.length < 5) {
+      return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
+    }
+
+    try {
+      const response = await fetch('/api/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode, newPassword: cleanPassword }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success) {
+        const user = data.user;
+        if (user) {
+          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+        }
+        // Update local users cache
+        const localUsers = getStoredUsers();
+        const index = localUsers.findIndex(u => u.email.toLowerCase() === cleanEmail);
+        if (index !== -1) {
+          localUsers[index].passwordHash = cleanPassword;
+          saveUsers(localUsers);
+        }
+        return { success: true, user, message: data.message };
+      } else {
+        return { success: false, error: data.error || 'Не удалось обновить пароль' };
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server reset-password unreachable, using local fallback:', networkError);
+      const users = getStoredUsers();
+      const index = users.findIndex(u => u.email.toLowerCase() === cleanEmail);
+      if (index === -1) {
+        return { success: false, error: 'Пользователь не найден' };
+      }
+      users[index].passwordHash = cleanPassword;
+      saveUsers(users);
+      sessionStorage.removeItem(`reset_code_${cleanEmail}`);
+
+      const user: User = {
+        id: users[index].id,
+        email: users[index].email,
+        name: users[index].name,
+        createdAt: users[index].createdAt,
+        role: users[index].role,
+        demoBalance: users[index].demoBalance,
+        bcsConnected: users[index].bcsConnected,
+      };
+      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+      return { success: true, user, message: 'Пароль успешно обновлен' };
+    }
   },
 
   logout(): void {

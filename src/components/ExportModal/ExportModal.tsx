@@ -104,20 +104,20 @@ pause
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-gray-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white border border-gray-200 w-full max-w-3xl rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-50 bg-gray-900/40 dark:bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 w-full max-w-3xl rounded-3xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
         
         {/* HEADER */}
-        <div className="p-5 border-b border-gray-200 bg-gray-50/70 flex items-center justify-between">
+        <div className="p-5 border-b border-gray-200 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-900/90 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
+            <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-100 dark:border-indigo-800/60 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
               <Download className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="font-bold text-gray-900 text-base">
+              <h2 className="font-bold text-gray-900 dark:text-white text-base">
                 Экспорт файлов для запуска Python-робота
               </h2>
-              <p className="text-xs text-gray-500">
+              <p className="text-xs text-gray-500 dark:text-slate-400">
                 Сохранение конфигураций и готовых скриптов запуска
               </p>
             </div>
@@ -125,20 +125,20 @@ pause
 
           <button
             onClick={onClose}
-            className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+            className="p-1.5 text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* TABS */}
-        <div className="flex border-b border-gray-200 bg-gray-50/40 p-2 gap-2 overflow-x-auto text-xs">
+        <div className="flex border-b border-gray-200 dark:border-slate-800 bg-gray-50/40 dark:bg-slate-950/40 p-2 gap-2 overflow-x-auto text-xs">
           <button
             onClick={() => setActiveTab('config')}
             className={`flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === 'config'
-                ? 'bg-white text-indigo-600 border border-gray-200 shadow-2xs'
-                : 'text-gray-500 hover:text-gray-900'
+                ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 border border-gray-200 dark:border-slate-700 shadow-2xs'
+                : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
             <FileJson className="w-4 h-4" />
@@ -149,8 +149,8 @@ pause
             onClick={() => setActiveTab('single_py')}
             className={`flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === 'single_py'
-                ? 'bg-white text-indigo-600 border border-gray-200 shadow-2xs'
-                : 'text-gray-500 hover:text-gray-900'
+                ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 border border-gray-200 dark:border-slate-700 shadow-2xs'
+                : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
             <FileCode className="w-4 h-4" />
@@ -161,8 +161,8 @@ pause
             onClick={() => setActiveTab('multi_py')}
             className={`flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === 'multi_py'
-                ? 'bg-white text-indigo-600 border border-gray-200 shadow-2xs'
-                : 'text-gray-500 hover:text-gray-900'
+                ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 border border-gray-200 dark:border-slate-700 shadow-2xs'
+                : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
             <Layers className="w-4 h-4" />
@@ -173,8 +173,8 @@ pause
             onClick={() => setActiveTab('bat')}
             className={`flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === 'bat'
-                ? 'bg-white text-indigo-600 border border-gray-200 shadow-2xs'
-                : 'text-gray-500 hover:text-gray-900'
+                ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 border border-gray-200 dark:border-slate-700 shadow-2xs'
+                : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
             <Terminal className="w-4 h-4" />
@@ -183,28 +183,28 @@ pause
         </div>
 
         {/* CODE PREVIEW */}
-        <div className="flex-1 p-4 bg-gray-900 overflow-y-auto font-mono text-xs text-gray-100">
+        <div className="flex-1 p-4 bg-gray-900 dark:bg-slate-950 overflow-y-auto font-mono text-xs text-gray-100 border-t border-b border-transparent dark:border-slate-800/80">
           <pre className="whitespace-pre-wrap select-all">{getExportContent()}</pre>
         </div>
 
         {/* FOOTER ACTIONS */}
-        <div className="p-4 border-t border-gray-200 bg-gray-50/70 flex items-center justify-between gap-3">
-          <span className="text-xs text-gray-500 truncate">
-            Файл: <strong className="text-gray-900 font-mono">{getFileName()}</strong>
+        <div className="p-4 border-t border-gray-200 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-900/90 flex items-center justify-between gap-3">
+          <span className="text-xs text-gray-500 dark:text-slate-400 truncate">
+            Файл: <strong className="text-gray-900 dark:text-white font-mono">{getFileName()}</strong>
           </span>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={handleCopy}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 shadow-2xs transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 font-semibold text-xs border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
             >
-              {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+              {copied ? <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-4 h-4" />}
               <span>{copied ? 'Скопировано!' : 'Копировать'}</span>
             </button>
 
             <button
               onClick={handleDownload}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-xs shadow-sm active:scale-[0.98] transition-all cursor-pointer"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-xs shadow-sm active:scale-[0.98] transition-all cursor-pointer"
             >
               <Download className="w-4 h-4 stroke-[2.5]" />
               <span>Скачать файл</span>

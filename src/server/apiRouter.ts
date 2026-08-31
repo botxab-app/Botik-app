@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { botProcessManager } from './botProcessManager';
+import { userStore } from './userStore';
 
 export const apiRouter = express.Router();
 
@@ -328,3 +329,232 @@ apiRouter.post('/token/verify', (req: Request, res: Response) => {
     res.status(500).json({ valid: false, message: err.message });
   }
 });
+
+// ================= AUTHENTICATION & USER MANAGEMENT =================
+
+// 12. Register new user
+apiRouter.post('/auth/register', (req: Request, res: Response) => {
+  try {
+    const { email, password, name } = req.body || {};
+
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Введите корректный адрес электронной почты' });
+    }
+    if (!password || typeof password !== 'string' || password.trim().length < 5) {
+      return res.status(400).json({ success: false, error: 'Пароль должен быть не менее 5 символов' });
+    }
+
+    const existing = userStore.findByEmail(email);
+    if (existing) {
+      return res.status(409).json({ success: false, error: 'Пользователь с таким email уже зарегистрирован. Выполните вход.' });
+    }
+
+    const created = userStore.createUser({
+      email,
+      name: name || email.split('@')[0],
+      password: password.trim(),
+    });
+
+    res.json({
+      success: true,
+      user: userStore.sanitize(created),
+      message: 'Регистрация успешно завершена'
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при регистрации' });
+  }
+});
+
+// 13. Login user
+apiRouter.post('/auth/login', (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body || {};
+
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите email' });
+    }
+    if (!password || typeof password !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите пароль' });
+    }
+
+    const user = userStore.findByEmail(email);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        error: 'Пользователь с таким email не найден. Проверьте адрес или зарегистрируйтесь.'
+      });
+    }
+
+    if (user.passwordHash !== password.trim()) {
+      return res.status(401).json({
+        success: false,
+        error: 'Неверный пароль. Попробуйте еще раз.'
+      });
+    }
+
+    res.json({
+      success: true,
+      user: userStore.sanitize(user)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при авторизации' });
+  }
+});
+
+// 14. Quick Demo User
+apiRouter.post('/auth/demo', (req: Request, res: Response) => {
+  try {
+    let demoUser = userStore.findByEmail('trader@botik.ru');
+    if (!demoUser) {
+      demoUser = userStore.createUser({
+        email: 'trader@botik.ru',
+        name: 'Александр Трейдер',
+        password: 'demo1234'
+      });
+    }
+    res.json({
+      success: true,
+      user: userStore.sanitize(demoUser)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 15. Check all users or sync (internal verification)
+apiRouter.get('/auth/users', (req: Request, res: Response) => {
+  try {
+    const users = userStore.getUsers().map((u) => userStore.sanitize(u));
+    res.json({ success: true, count: users.length, users });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 16. Request Email Confirmation Code for Password Reset
+apiRouter.post('/auth/forgot-password', (req: Request, res: Response) => {
+  try {
+    const { email } = req.body || {};
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Укажите корректный email адрес' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const user = userStore.findByEmail(cleanEmail);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        error: 'Пользователь с таким email не найден в системе. Проверьте адрес или зарегистрируйтесь.'
+      });
+    }
+
+    const { code, expiresAt } = userStore.createVerificationCode(cleanEmail, 'reset_password');
+
+    // Simulate sending email to user
+    console.log(`[EmailService] 📧 Отправка письма с кодом подтверждения на ${cleanEmail}: [${code}]`);
+
+    res.json({
+      success: true,
+      email: cleanEmail,
+      message: `Код подтверждения отправлен на ${cleanEmail}`,
+      expiresMinutes: 10,
+      // Provide dev code for convenience during testing/sandbox
+      devCode: code,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка отправки кода подтверждения' });
+  }
+});
+
+// 17. Verify Email Confirmation Code
+apiRouter.post('/auth/verify-code', (req: Request, res: Response) => {
+  try {
+    const { email, code, type = 'reset_password' } = req.body || {};
+
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите email' });
+    }
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите 6-значный код подтверждения' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const isValid = userStore.verifyCode(cleanEmail, code.trim(), type);
+
+    if (!isValid) {
+      return res.status(400).json({
+        success: false,
+        error: 'Неверный или истекший код подтверждения. Пожалуйста, проверьте код или запросите новый.'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Код подтверждения успешно проверен',
+      email: cleanEmail,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка проверки кода' });
+  }
+});
+
+// 18. Reset Password with Verified Code
+apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
+  try {
+    const { email, code, newPassword } = req.body || {};
+
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите email' });
+    }
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите код подтверждения' });
+    }
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 5) {
+      return res.status(400).json({ success: false, error: 'Новый пароль должен содержать минимум 5 символов' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const isValid = userStore.consumeCode(cleanEmail, code.trim(), 'reset_password');
+
+    if (!isValid) {
+      return res.status(400).json({
+        success: false,
+        error: 'Неверный или истекший код подтверждения. Пожалуйста, запросите код повторно.'
+      });
+    }
+
+    const updatedUser = userStore.updatePassword(cleanEmail, newPassword.trim());
+
+    res.json({
+      success: true,
+      message: 'Пароль успешно изменен! Вы можете войти в терминал с новым паролем.',
+      user: userStore.sanitize(updatedUser),
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сброса пароля' });
+  }
+});
+
+// 19. Send Email Verification Code (Registration / Profile verification)
+apiRouter.post('/auth/send-verification-email', (req: Request, res: Response) => {
+  try {
+    const { email } = req.body || {};
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Укажите корректный email' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const { code } = userStore.createVerificationCode(cleanEmail, 'verify_email');
+
+    console.log(`[EmailService] 📧 Отправка проверочного кода на ${cleanEmail}: [${code}]`);
+
+    res.json({
+      success: true,
+      message: `Код подтверждения отправлен на ${cleanEmail}`,
+      devCode: code,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+

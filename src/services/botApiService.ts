@@ -167,6 +167,18 @@ export const botApiService = {
     }
   },
 
+  // 9b. Read configuration file from disk
+  async readConfig(): Promise<{ refresh_token?: string; bots?: any[] } | null> {
+    try {
+      const res = await fetch('/api/config/read');
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json.success ? json.data : null;
+    } catch (e) {
+      return null;
+    }
+  },
+
   // 10. Verify token
   async verifyToken(token: string): Promise<{ valid: boolean; message: string }> {
     try {

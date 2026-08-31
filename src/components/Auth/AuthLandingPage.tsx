@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Bot, 
   Sparkles, 
@@ -11,6 +11,7 @@ import {
   EyeOff, 
   User as UserIcon, 
   ArrowRight, 
+  ArrowLeft,
   CheckCircle2, 
   Play, 
   Boxes, 
@@ -24,35 +25,58 @@ import {
   Check,
   Globe,
   ExternalLink,
-  ChevronRight
+  ChevronRight,
+  KeyRound,
+  RefreshCw,
+  Send,
+  AlertCircle
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
+import { BrandLogo } from '../BrandLogo';
 
 interface AuthLandingPageProps {
   onLoginSuccess: (user: User) => void;
   onExploreDemo?: () => void;
 }
 
+type AuthTab = 'login' | 'register' | 'forgot' | 'verify' | 'reset' | 'reset_success';
+
 export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   onLoginSuccess,
 }) => {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
+  const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [isDemoVideoOpen, setIsDemoVideoOpen] = useState(false);
   const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'pricing' | 'docs' | null>(null);
 
   // Form states
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [name, setName] = useState('');
+  const [verificationCode, setVerificationCode] = useState('');
+  const [devCode, setDevCode] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [agreeTerms, setAgreeTerms] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [resendTimer, setResendTimer] = useState(0);
+
+  // Resend countdown timer
+  useEffect(() => {
+    let interval: any = null;
+    if (resendTimer > 0) {
+      interval = setInterval(() => {
+        setResendTimer((prev) => (prev > 0 ? prev - 1 : 0));
+      }, 1000);
+    }
+    return () => clearInterval(interval);
+  }, [resendTimer]);
 
   const emailDomains = ['@gmail.com', '@yandex.ru', '@mail.ru', '@bk.ru'];
 
@@ -67,38 +91,138 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
   };
 
-  const getPasswordStrength = () => {
-    if (!password) return { level: 0, text: 'Не указан', color: 'bg-gray-700' };
-    if (password.length < 5) return { level: 1, text: 'Слабый', color: 'bg-rose-500' };
-    if (password.length < 8) return { level: 2, text: 'Хороший', color: 'bg-amber-500' };
+  const getPasswordStrength = (pwd: string = password) => {
+    if (!pwd) return { level: 0, text: 'Не указан', color: 'bg-gray-700' };
+    if (pwd.length < 5) return { level: 1, text: 'Слабый', color: 'bg-rose-500' };
+    if (pwd.length < 8) return { level: 2, text: 'Хороший', color: 'bg-amber-500' };
     return { level: 3, text: 'Надежный', color: 'bg-emerald-500' };
   };
 
-  const strength = getPasswordStrength();
+  const strength = getPasswordStrength(password);
 
-  const openAuth = (tab: 'login' | 'register' = 'login') => {
+  const openAuth = (tab: AuthTab = 'login') => {
     setAuthTab(tab);
     setErrorMessage(null);
     setSuccessMessage(null);
     setIsAuthModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  // 1. Request Password Reset Code
+  const handleSendResetCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Пожалуйста, введите корректный адрес электронной почты');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await authService.requestPasswordReset(cleanEmail);
+      if (res.success) {
+        setDevCode(res.devCode || null);
+        setSuccessMessage(`Код подтверждения отправлен на ${cleanEmail}`);
+        setAuthTab('verify');
+        setResendTimer(60); // 60s cooldown
+        setVerificationCode(res.devCode || '');
+      } else {
+        setErrorMessage(res.error || 'Не удалось отправить код на указанный email');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Ошибка сети при отправке кода');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 2. Verify Code
+  const handleVerifyResetCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanCode = verificationCode.trim();
+    if (!cleanCode || cleanCode.length < 4) {
+      setErrorMessage('Введите 6-значный код подтверждения из письма');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await authService.verifyResetCode(email, cleanCode);
+      if (res.success) {
+        setSuccessMessage('Код подтвержден! Придумайте новый пароль');
+        setPassword('');
+        setConfirmPassword('');
+        setAuthTab('reset');
+      } else {
+        setErrorMessage(res.error || 'Неверный или истекший проверочный код');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Ошибка при проверке кода');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 3. Set New Password
+  const handleSaveNewPassword = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    if (password.length < 5) {
+      setErrorMessage('Пароль должен содержать минимум 5 символов');
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setErrorMessage('Пароли не совпадают. Пожалуйста, проверьте ввод.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await authService.resetPassword(email, verificationCode, password);
+      if (res.success) {
+        setSuccessMessage('Пароль успешно обновлен! Добро пожаловать!');
+        confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
+        setAuthTab('reset_success');
+        if (res.user) {
+          setTimeout(() => {
+            onLoginSuccess(res.user!);
+          }, 1200);
+        }
+      } else {
+        setErrorMessage(res.error || 'Не удалось обновить пароль');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Ошибка сброса пароля');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Standard Login / Register form submit
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
     setIsLoading(true);
 
-    setTimeout(() => {
+    try {
       if (authTab === 'login') {
-        const res = authService.login({
+        const res = await authService.login({
           email,
           password,
           rememberMe
         });
 
         if (res.success && res.user) {
-          setSuccessMessage(`Добро пожаловать в BotXab, ${res.user.name || res.user.email}!`);
+          setSuccessMessage(`Добро пожаловать в BOTIK, ${res.user.name || res.user.email}!`);
           confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } });
           setTimeout(() => {
             onLoginSuccess(res.user!);
@@ -107,14 +231,20 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
           setErrorMessage(res.error || 'Ошибка авторизации. Проверьте данные.');
           setIsLoading(false);
         }
-      } else {
+      } else if (authTab === 'register') {
         if (!agreeTerms) {
           setErrorMessage('Необходимо согласиться с регламентом и биржевыми рисками');
           setIsLoading(false);
           return;
         }
 
-        const res = authService.register({
+        if (confirmPassword && password !== confirmPassword) {
+          setErrorMessage('Введенные пароли не совпадают');
+          setIsLoading(false);
+          return;
+        }
+
+        const res = await authService.register({
           name: name.trim(),
           email: email.trim(),
           password: password.trim(),
@@ -131,17 +261,22 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
           setIsLoading(false);
         }
       }
-    }, 280);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Произошла непредвиденная ошибка');
+      setIsLoading(false);
+    }
   };
 
-  const handleQuickDemo = () => {
+  const handleQuickDemo = async () => {
     setIsLoading(true);
     setErrorMessage(null);
-    setTimeout(() => {
-      const demoUser = authService.quickDemoLogin();
+    try {
+      const demoUser = await authService.quickDemoLogin();
       confetti({ particleCount: 80, spread: 80, origin: { y: 0.5 } });
       onLoginSuccess(demoUser);
-    }, 200);
+    } catch (err) {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -194,19 +329,11 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
         <div className="flex items-center justify-between">
           
           {/* LOGO: BotXab */}
-          <div className="flex items-center gap-3 cursor-pointer group" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#F5BA31] via-[#E5A817] to-[#996500] p-0.5 shadow-lg shadow-yellow-500/20 group-hover:scale-105 transition-transform flex items-center justify-center">
-              <div className="w-full h-full bg-[#0B0E14] rounded-[10px] flex items-center justify-center">
-                {/* 3D Geometric Robot Crest */}
-                <svg className="w-6 h-6 text-[#F5BA31]" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M12 2L4 7v10l8 5 8-5V7L12 2zm0 2.5l5.5 3.5L12 11.5 6.5 8 12 4.5zM6 9.5l5 3.2v6.8l-5-3.1V9.5zm7 10v-6.8l5-3.2v6.9l-5 3.1z" />
-                </svg>
-              </div>
-            </div>
-            <span className="font-extrabold text-2xl tracking-tight text-white flex items-center">
-              Bot<span className="text-[#F5BA31]">Xab</span>
-            </span>
-          </div>
+          <BrandLogo
+            size="md"
+            variant="dark"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          />
 
           {/* CENTER LINKS */}
           <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-300">
@@ -317,7 +444,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   </div>
                   <div className="flex items-center gap-2 pl-3 border-l border-white/10 text-xs text-slate-300 font-bold">
                     <Bot className="w-3.5 h-3.5 text-[#F5BA31]" />
-                    <span>Конструктор BotXab</span>
+                    <span>Конструктор BOTIK</span>
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-yellow-500/20 text-[#F5BA31] border border-yellow-500/30">
                       LIVE MOEX TQBR
                     </span>
@@ -600,247 +727,641 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             </button>
 
             {/* Modal Logo & Header */}
-            <div className="flex items-center gap-2.5 mb-6">
-              <div className="w-8 h-8 rounded-lg bg-[#F5BA31] text-black font-extrabold flex items-center justify-center text-sm shadow-md">
-                BX
-              </div>
+            <div className="flex items-center gap-3 mb-6">
+              <BrandLogo size="sm" variant="dark" />
               <div>
                 <h2 className="text-xl font-black text-white">
-                  {authTab === 'login' ? 'Вход в платформу' : 'Регистрация трейдера'}
+                  {authTab === 'login' && 'Вход в платформу'}
+                  {authTab === 'register' && 'Регистрация трейдера'}
+                  {authTab === 'forgot' && 'Восстановление пароля'}
+                  {authTab === 'verify' && 'Подтверждение Email'}
+                  {authTab === 'reset' && 'Новый пароль'}
+                  {authTab === 'reset_success' && 'Доступ восстановлен'}
                 </h2>
                 <p className="text-xs text-slate-400">
-                  {authTab === 'login' ? 'Авторизация в торговом терминале BotXab' : 'Создайте аккаунт для запуска роботов'}
+                  {authTab === 'login' && 'Авторизация в торговом терминале BOTIK'}
+                  {authTab === 'register' && 'Создайте аккаунт для запуска роботов'}
+                  {authTab === 'forgot' && 'Шаг 1 из 3: Введите ваш зарегистрированный email'}
+                  {authTab === 'verify' && 'Шаг 2 из 3: Введите 6-значный код из письма'}
+                  {authTab === 'reset' && 'Шаг 3 из 3: Установите новый надежный пароль'}
+                  {authTab === 'reset_success' && 'Пароль успешно обновлен'}
                 </p>
               </div>
             </div>
 
-            {/* Tab Switcher */}
-            <div className="grid grid-cols-2 p-1 rounded-xl bg-black/60 border border-white/10 text-xs font-semibold mb-5">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthTab('login');
-                  setErrorMessage(null);
-                  setSuccessMessage(null);
-                }}
-                className={`py-2 rounded-lg transition-all cursor-pointer ${
-                  authTab === 'login'
-                    ? 'bg-[#F5BA31] text-black font-bold shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Авторизация
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthTab('register');
-                  setErrorMessage(null);
-                  setSuccessMessage(null);
-                }}
-                className={`py-2 rounded-lg transition-all cursor-pointer ${
-                  authTab === 'register'
-                    ? 'bg-[#F5BA31] text-black font-bold shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Регистрация
-              </button>
-            </div>
+            {/* Tab Switcher (Visible in login/register) */}
+            {(authTab === 'login' || authTab === 'register') && (
+              <div className="grid grid-cols-2 p-1 rounded-xl bg-black/60 border border-white/10 text-xs font-semibold mb-5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthTab('login');
+                    setErrorMessage(null);
+                    setSuccessMessage(null);
+                  }}
+                  className={`py-2 rounded-lg transition-all cursor-pointer ${
+                    authTab === 'login'
+                      ? 'bg-[#F5BA31] text-black font-bold shadow-md'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Авторизация
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthTab('register');
+                    setErrorMessage(null);
+                    setSuccessMessage(null);
+                  }}
+                  className={`py-2 rounded-lg transition-all cursor-pointer ${
+                    authTab === 'register'
+                      ? 'bg-[#F5BA31] text-black font-bold shadow-md'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Регистрация
+                </button>
+              </div>
+            )}
+
+            {/* Step Breadcrumbs for Forgot Password flow */}
+            {(authTab === 'forgot' || authTab === 'verify' || authTab === 'reset') && (
+              <div className="flex items-center justify-between mb-5 px-1">
+                <div className="flex items-center gap-1.5 text-xs font-bold">
+                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'forgot' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'}`}>
+                    1
+                  </span>
+                  <span className={authTab === 'forgot' ? 'text-white' : 'text-slate-400'}>Email</span>
+                </div>
+                <div className="w-8 h-0.5 bg-white/10" />
+                <div className="flex items-center gap-1.5 text-xs font-bold">
+                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'verify' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : authTab === 'reset' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-white/10 text-slate-500'}`}>
+                    2
+                  </span>
+                  <span className={authTab === 'verify' ? 'text-white' : 'text-slate-400'}>Код</span>
+                </div>
+                <div className="w-8 h-0.5 bg-white/10" />
+                <div className="flex items-center gap-1.5 text-xs font-bold">
+                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'reset' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : 'bg-white/10 text-slate-500'}`}>
+                    3
+                  </span>
+                  <span className={authTab === 'reset' ? 'text-white' : 'text-slate-400'}>Пароль</span>
+                </div>
+              </div>
+            )}
 
             {/* Alerts */}
             {errorMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
-                <span className="font-bold">❌</span>
+              <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2 animate-fadeIn">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
                 <span>{errorMessage}</span>
               </div>
             )}
             {successMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+              <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2 animate-fadeIn">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
                 <span>{successMessage}</span>
               </div>
             )}
 
-            {/* Form */}
-            <form onSubmit={handleSubmit} className="space-y-4">
-              
-              {authTab === 'register' && (
+            {/* ================= MODE 1: LOGIN & REGISTRATION ================= */}
+            {(authTab === 'login' || authTab === 'register') && (
+              <form onSubmit={handleSubmit} className="space-y-4">
+                
+                {authTab === 'register' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Ваше имя или позывной
+                    </label>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                        <UserIcon className="w-4 h-4" />
+                      </div>
+                      <input
+                        type="text"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="Александр"
+                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Email */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Ваше имя или позывной
+                    Электронная почта (Email)
                   </label>
                   <div className="relative">
                     <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <UserIcon className="w-4 h-4" />
+                      <Mail className="w-4 h-4" />
                     </div>
                     <input
-                      type="text"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="Александр"
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="trader@mail.ru"
                       className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
                     />
                   </div>
-                </div>
-              )}
 
-              {/* Email */}
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Электронная почта (Email)
-                </label>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                    <Mail className="w-4 h-4" />
+                  {/* Email quick domains */}
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                    <span className="text-[10px] text-slate-500">Быстро:</span>
+                    {emailDomains.map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => handleDomainClick(d)}
+                        className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-yellow-500/20 border border-white/10 hover:border-yellow-500/30 text-[10px] text-slate-300 transition-colors cursor-pointer"
+                      >
+                        {d}
+                      </button>
+                    ))}
                   </div>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="trader@mail.ru"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                  />
                 </div>
 
-                {/* Email quick domains */}
-                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                  <span className="text-[10px] text-slate-500">Быстро:</span>
-                  {emailDomains.map((d) => (
+                {/* Password */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold text-slate-300">
+                      Пароль
+                    </label>
+                    {authTab === 'login' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmail('trader@botik.ru');
+                          setPassword('demo1234');
+                          setErrorMessage(null);
+                        }}
+                        className="text-[11px] text-[#F5BA31] hover:underline cursor-pointer font-medium"
+                      >
+                        Тестовые данные
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                    />
                     <button
-                      key={d}
                       type="button"
-                      onClick={() => handleDomainClick(d)}
-                      className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-yellow-500/20 border border-white/10 hover:border-yellow-500/30 text-[10px] text-slate-300 transition-colors cursor-pointer"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
                     >
-                      {d}
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
-                  ))}
-                </div>
-              </div>
+                  </div>
 
-              {/* Password */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-semibold text-slate-300">
-                    Пароль
-                  </label>
-                  {authTab === 'login' && (
+                  {authTab === 'register' && password.length > 0 && (
+                    <div className="mt-2 space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Надежность пароля:</span>
+                        <span className="font-semibold text-slate-200">{strength.text}</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 h-1.5">
+                        <div className={`rounded-full ${strength.level >= 1 ? strength.color : 'bg-gray-800'}`} />
+                        <div className={`rounded-full ${strength.level >= 2 ? strength.color : 'bg-gray-800'}`} />
+                        <div className={`rounded-full ${strength.level >= 3 ? strength.color : 'bg-gray-800'}`} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Confirm Password (On Register) */}
+                {authTab === 'register' && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs font-semibold text-slate-300">
+                        Повторите пароль
+                      </label>
+                      {confirmPassword.length > 0 && (
+                        <span className={`text-[11px] font-medium ${password === confirmPassword ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {password === confirmPassword ? '✓ Пароли совпадают' : '✕ Не совпадает'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                        <Lock className="w-4 h-4" />
+                      </div>
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className={`w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border text-white placeholder-slate-500 text-sm focus:outline-hidden transition-all ${
+                          confirmPassword.length > 0
+                            ? password === confirmPassword
+                              ? 'border-emerald-500/50 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
+                              : 'border-rose-500/50 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                            : 'border-white/15 focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                        className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                      >
+                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Options: Remember Me & Forgot Password */}
+                {authTab === 'login' ? (
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer text-slate-300 select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                        className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500 cursor-pointer"
+                      />
+                      <span>Запомнить вход</span>
+                    </label>
+
                     <button
                       type="button"
                       onClick={() => {
-                        setEmail('trader@botik.ru');
-                        setPassword('demo1234');
                         setErrorMessage(null);
+                        setSuccessMessage(null);
+                        setAuthTab('forgot');
                       }}
+                      className="text-xs text-yellow-400 hover:text-yellow-300 hover:underline cursor-pointer transition-colors"
+                    >
+                      Забыли пароль?
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-xs pt-1">
+                    <label className="flex items-start gap-2 cursor-pointer text-slate-300 select-none">
+                      <input
+                        type="checkbox"
+                        checked={agreeTerms}
+                        onChange={(e) => setAgreeTerms(e.target.checked)}
+                        className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500 mt-0.5 cursor-pointer"
+                      />
+                      <span className="text-[11px] text-slate-400">
+                        Принимаю регламент работы алгоритмов на МосБирже через БКС API.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                {/* Submit Button */}
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {isLoading ? (
+                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <span>{authTab === 'login' ? 'Войти в панель' : 'Создать аккаунт'}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </>
+                  )}
+                </button>
+
+              </form>
+            )}
+
+            {/* ================= MODE 2: FORGOT PASSWORD - STEP 1 (REQUEST CODE) ================= */}
+            {authTab === 'forgot' && (
+              <form onSubmit={handleSendResetCode} className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-yellow-500/10 border border-yellow-500/20 text-xs text-yellow-300/90 flex items-start gap-3">
+                  <Mail className="w-5 h-5 shrink-0 text-[#F5BA31] mt-0.5" />
+                  <div>
+                    <span className="font-semibold text-yellow-200 block mb-0.5">Подтверждение через Email</span>
+                    Укажите ваш email. Мы вышлем 6-значный одноразовый проверочный код для безопасного подтверждения смены пароля.
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Email учетной записи
+                  </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                      <Mail className="w-4 h-4" />
+                    </div>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="trader@botik.ru"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                    />
+                  </div>
+
+                  {/* Quick test email button */}
+                  <div className="flex items-center justify-between mt-2">
+                    <button
+                      type="button"
+                      onClick={() => setEmail('trader@botik.ru')}
                       className="text-[11px] text-[#F5BA31] hover:underline cursor-pointer"
                     >
-                      Тестовые данные
+                      Подставить: trader@botik.ru
                     </button>
-                  )}
-                </div>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                    <Lock className="w-4 h-4" />
                   </div>
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading || !email.trim()}
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {isLoading ? (
+                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span>Отправить код на Email</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="pt-2 text-center">
                   <button
                     type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                    onClick={() => {
+                      setErrorMessage(null);
+                      setSuccessMessage(null);
+                      setAuthTab('login');
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white cursor-pointer transition-colors"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Вернуться к авторизации</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* ================= MODE 3: FORGOT PASSWORD - STEP 2 (VERIFY CODE) ================= */}
+            {authTab === 'verify' && (
+              <form onSubmit={handleVerifyResetCode} className="space-y-4">
+                
+                {/* Visual email dispatch box */}
+                <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-300">
+                  <div className="flex items-center gap-2 font-semibold text-emerald-200 mb-1">
+                    <Mail className="w-4 h-4 text-emerald-400" />
+                    <span>Письмо отправлено на {email}</span>
+                  </div>
+                  <p className="text-[11px] text-emerald-400/80">
+                    Введите 6-значный код из сообщения. Срок действия кода — 10 минут.
+                  </p>
+
+                  {/* Dev Sandbox Helper Button */}
+                  {devCode && (
+                    <div className="mt-3 pt-2.5 border-t border-emerald-500/20 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-300 font-mono">
+                        Код: <strong className="text-yellow-400 tracking-wider text-xs">{devCode}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVerificationCode(devCode);
+                          setErrorMessage(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold border border-emerald-500/30 transition-colors cursor-pointer"
+                      >
+                        Вставить код
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 6-digit Code Input */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5 text-center">
+                    6-значный код подтверждения
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      maxLength={6}
+                      required
+                      autoFocus
+                      value={verificationCode}
+                      onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, ''))}
+                      placeholder="••••••"
+                      className="w-full py-3 px-4 rounded-xl bg-[#06080C] border border-white/20 text-white text-center font-mono text-2xl tracking-[0.4em] placeholder-slate-600 focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                    />
+                  </div>
+                </div>
+
+                {/* Resend Code Button & Timer */}
+                <div className="flex items-center justify-between text-xs pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('forgot')}
+                    className="text-slate-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    Изменить email
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={resendTimer > 0 || isLoading}
+                    onClick={() => handleSendResetCode()}
+                    className="text-yellow-400 hover:text-yellow-300 disabled:text-slate-600 font-medium transition-colors cursor-pointer disabled:cursor-not-allowed flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
+                    <span>
+                      {resendTimer > 0 ? `Повторить через ${resendTimer}с` : 'Выслать код повторно'}
+                    </span>
                   </button>
                 </div>
 
-                {authTab === 'register' && password.length > 0 && (
-                  <div className="mt-2 space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-slate-400">
-                      <span>Надежность:</span>
-                      <span className="font-semibold text-slate-200">{strength.text}</span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1 h-1.5">
-                      <div className={`rounded-full ${strength.level >= 1 ? strength.color : 'bg-gray-800'}`} />
-                      <div className={`rounded-full ${strength.level >= 2 ? strength.color : 'bg-gray-800'}`} />
-                      <div className={`rounded-full ${strength.level >= 3 ? strength.color : 'bg-gray-800'}`} />
-                    </div>
+                <button
+                  type="submit"
+                  disabled={isLoading || verificationCode.length < 4}
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {isLoading ? (
+                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <span>Подтвердить код</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </>
+                  )}
+                </button>
+              </form>
+            )}
+
+            {/* ================= MODE 4: FORGOT PASSWORD - STEP 3 (NEW PASSWORD) ================= */}
+            {authTab === 'reset' && (
+              <form onSubmit={handleSaveNewPassword} className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 text-xs text-slate-300 flex items-start gap-3">
+                  <KeyRound className="w-5 h-5 shrink-0 text-[#F5BA31] mt-0.5" />
+                  <div>
+                    <span className="font-semibold text-white block mb-0.5">Установка нового пароля</span>
+                    Email <strong>{email}</strong> подтвержден. Придумайте надежный новый пароль.
                   </div>
-                )}
-              </div>
-
-              {/* Checkboxes */}
-              {authTab === 'login' ? (
-                <div className="flex items-center justify-between text-xs pt-1">
-                  <label className="flex items-center gap-2 cursor-pointer text-slate-300 select-none">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500"
-                    />
-                    <span>Запомнить сессию</span>
-                  </label>
                 </div>
-              ) : (
-                <div className="text-xs pt-1">
-                  <label className="flex items-start gap-2 cursor-pointer text-slate-300 select-none">
-                    <input
-                      type="checkbox"
-                      checked={agreeTerms}
-                      onChange={(e) => setAgreeTerms(e.target.checked)}
-                      className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500 mt-0.5"
-                    />
-                    <span className="text-[11px] text-slate-400">
-                      Принимаю регламент работы алгоритмов на МосБирже через БКС API.
-                    </span>
+
+                {/* New Password */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Новый пароль
                   </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  {password.length > 0 && (
+                    <div className="mt-2 space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Надежность:</span>
+                        <span className="font-semibold text-slate-200">{strength.text}</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 h-1.5">
+                        <div className={`rounded-full ${strength.level >= 1 ? strength.color : 'bg-gray-800'}`} />
+                        <div className={`rounded-full ${strength.level >= 2 ? strength.color : 'bg-gray-800'}`} />
+                        <div className={`rounded-full ${strength.level >= 3 ? strength.color : 'bg-gray-800'}`} />
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
 
-              {/* Submit */}
-              <button
-                type="submit"
-                disabled={isLoading}
-                className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {isLoading ? (
-                  <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                ) : (
-                  <>
-                    <span>{authTab === 'login' ? 'Войти в панель' : 'Создать аккаунт'}</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                )}
-              </button>
+                {/* Repeat New Password */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold text-slate-300">
+                      Повторите новый пароль
+                    </label>
+                    {confirmPassword.length > 0 && (
+                      <span className={`text-[11px] font-medium ${password === confirmPassword ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {password === confirmPassword ? '✓ Пароли совпадают' : '✕ Не совпадает'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <input
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className={`w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border text-white placeholder-slate-500 text-sm focus:outline-hidden transition-all ${
+                        confirmPassword.length > 0
+                          ? password === confirmPassword
+                            ? 'border-emerald-500/50 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
+                            : 'border-rose-500/50 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                          : 'border-white/15 focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                    >
+                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
 
-            </form>
+                <button
+                  type="submit"
+                  disabled={isLoading || password.length < 5 || password !== confirmPassword}
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {isLoading ? (
+                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>Сохранить пароль и войти</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            )}
 
-            <div className="relative my-5">
-              <div className="absolute inset-0 flex items-center">
-                <div className="w-full border-t border-white/10" />
+            {/* ================= MODE 5: RESET SUCCESS ================= */}
+            {authTab === 'reset_success' && (
+              <div className="text-center py-6 space-y-4">
+                <div className="w-16 h-16 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center justify-center mx-auto animate-bounce">
+                  <CheckCircle2 className="w-10 h-10" />
+                </div>
+                <h3 className="text-lg font-bold text-white">Пароль успешно обновлен!</h3>
+                <p className="text-xs text-slate-400 max-w-xs mx-auto">
+                  Ваш новый пароль сохранен. Происходит перенаправление в терминал BOTIK...
+                </p>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('login')}
+                    className="w-full py-2.5 px-4 rounded-xl font-bold text-xs text-black bg-[#F5BA31] hover:bg-[#ffc94d] transition-all cursor-pointer"
+                  >
+                    Перейти ко входу
+                  </button>
+                </div>
               </div>
-              <div className="relative flex justify-center text-xs">
-                <span className="bg-[#0D111A] px-3 text-slate-500">или</span>
-              </div>
-            </div>
+            )}
 
-            {/* Quick Demo Login */}
-            <button
-              type="button"
-              onClick={handleQuickDemo}
-              className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-yellow-500/40 transition-all flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4 text-[#F5BA31]" />
-              <span>Быстрый Демо-вход (без регистрации)</span>
-            </button>
+            {/* Divider & Quick Demo (Only in login/register) */}
+            {(authTab === 'login' || authTab === 'register') && (
+              <>
+                <div className="relative my-5">
+                  <div className="absolute inset-0 flex items-center">
+                    <div className="w-full border-t border-white/10" />
+                  </div>
+                  <div className="relative flex justify-center text-xs">
+                    <span className="bg-[#0D111A] px-3 text-slate-500">или</span>
+                  </div>
+                </div>
+
+                {/* Quick Demo Login */}
+                <button
+                  type="button"
+                  onClick={handleQuickDemo}
+                  className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-yellow-500/40 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 text-[#F5BA31]" />
+                  <span>Быстрый Демо-вход (без регистрации)</span>
+                </button>
+              </>
+            )}
 
           </div>
         </div>
@@ -858,7 +1379,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             </button>
             <div className="flex items-center gap-2 mb-4">
               <div className="w-3 h-3 rounded-full bg-red-500 animate-ping" />
-              <h3 className="text-lg font-bold text-white">Демонстрация работы BotXab на МосБирже</h3>
+              <h3 className="text-lg font-bold text-white">Демонстрация работы BOTIK на МосБирже</h3>
             </div>
             <div className="rounded-2xl bg-[#06080C] border border-white/10 p-5 space-y-4 font-mono text-xs text-slate-300">
               <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
@@ -906,7 +1427,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {activeModalInfo === 'features' && (
               <div>
-                <h3 className="text-xl font-black text-white mb-2">Возможности платформы BotXab</h3>
+                <h3 className="text-xl font-black text-white mb-2">Возможности платформы BOTIK</h3>
                 <p className="text-xs text-slate-400 mb-6">Комплексный инструментарий для алготрейдинга на МосБирже</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                   <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
@@ -931,7 +1452,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {activeModalInfo === 'pricing' && (
               <div>
-                <h3 className="text-xl font-black text-white mb-2">Тарифные планы BotXab</h3>
+                <h3 className="text-xl font-black text-white mb-2">Тарифные планы BOTIK</h3>
                 <p className="text-xs text-slate-400 mb-6">Прозрачные условия для начинающих и профессиональных алготрейдеров</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10">

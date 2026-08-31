@@ -36,6 +36,7 @@ import {
 import { User } from './types/auth';
 import { authService } from './services/authService';
 import { AuthLandingPage } from './components/Auth/AuthLandingPage';
+import { BrandLogo } from './components/BrandLogo';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
@@ -542,7 +543,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F3F4F6] text-gray-900 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
+    <div className="min-h-screen bg-[#F3F4F6] dark:bg-[#0B0E14] text-gray-900 dark:text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white transition-colors duration-200">
       
       {/* 3-ZONE TOP NAVIGATION BAR */}
       <Navbar
@@ -665,13 +666,13 @@ export default function App() {
       )}
 
       {/* FOOTER */}
-      <footer className="border-t border-gray-200 bg-white py-6 px-4 text-center text-xs text-gray-500 mt-8">
+      <footer className="border-t border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0E121A] py-6 px-4 text-center text-xs text-gray-500 dark:text-slate-400 mt-8 transition-colors duration-200">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-gray-800">Botik</span>
-            <span>— Универсальная веб-оболочка для Python-робота Martingale v3</span>
+          <div className="flex items-center gap-3">
+            <BrandLogo size="sm" variant="auto" />
+            <span className="text-gray-500 dark:text-slate-400">— Платформа автоматизации торговли Martingale (BCS / MOEX)</span>
           </div>
-          <div className="text-gray-400">
+          <div className="text-gray-400 dark:text-slate-400">
             <span>Встроенный запуск Python 3.10 • child_process background daemon</span>
           </div>
         </div>
