@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React from 'react';
 
 interface BrandLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl';
@@ -6,134 +6,299 @@ interface BrandLogoProps {
   showSubtitle?: boolean;
   subtitle?: string;
   badge?: React.ReactNode;
+  iconPosition?: 'left' | 'right';
   className?: string;
   onClick?: () => void;
 }
 
-export const BotikRobotIcon: React.FC<{ className?: string; idSuffix?: string }> = ({
-  className = 'w-8 h-8',
-  idSuffix,
-}) => {
-  const generatedId = useId();
-  const gradId = `botik-grad-${idSuffix || generatedId.replace(/:/g, '')}`;
+/**
+ * 3D/Neon Robot Mascot matching the uploaded BOTIK header logo:
+ * - Top vertical antenna with round glowing light bulb
+ * - Rounded rectangle helmet with cyan-to-magenta neon gradient rim
+ * - Left ear in cyan, right ear in magenta
+ * - Dark gloss visor with glowing cyan eyes and smiling mouth
+ * - Curved gradient neck / collar pedestal (cyan to pink/magenta)
+ */
+export const BotikRobotMascot: React.FC<{
+  className?: string;
+  idSuffix?: string;
+}> = ({ className = 'w-9 h-9', idSuffix = '' }) => {
+  const s = idSuffix ? `-${idSuffix}` : '';
 
   return (
     <svg
-      viewBox="0 0 100 100"
-      className={`${className} shrink-0 inline-block align-middle`}
+      viewBox="0 0 100 95"
+      className={`${className} shrink-0 inline-block align-middle select-none transition-transform duration-200`}
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      aria-label="BOTIK Robot Logo Icon"
+      aria-label="BOTIK Robot Mascot"
     >
       <defs>
-        <linearGradient id={gradId} x1="10%" y1="10%" x2="90%" y2="90%">
-          <stop offset="0%" stopColor="#25D6B6" />
-          <stop offset="35%" stopColor="#30BDE0" />
-          <stop offset="68%" stopColor="#6366F1" />
-          <stop offset="100%" stopColor="#A855F7" />
+        {/* Antenna Stem & Bulb Gradient */}
+        <linearGradient id={`mascot-antenna-grad${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#E0F2FE" />
+          <stop offset="50%" stopColor="#38BDF8" />
+          <stop offset="100%" stopColor="#0284C7" />
         </linearGradient>
+
+        {/* Helmet Rim Gradient (Cyan -> Indigo -> Magenta/Pink) */}
+        <linearGradient id={`mascot-rim-grad${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#00F0FF" />
+          <stop offset="35%" stopColor="#38BDF8" />
+          <stop offset="70%" stopColor="#C084FC" />
+          <stop offset="100%" stopColor="#F43F5E" />
+        </linearGradient>
+
+        {/* Outer Glow Stroke */}
+        <linearGradient id={`mascot-stroke-grad${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#38BDF8" />
+          <stop offset="50%" stopColor="#818CF8" />
+          <stop offset="100%" stopColor="#FB7185" />
+        </linearGradient>
+
+        {/* Left Ear (Cyan) */}
+        <linearGradient id={`mascot-ear-left${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#38BDF8" />
+          <stop offset="100%" stopColor="#0284C7" />
+        </linearGradient>
+
+        {/* Right Ear (Magenta/Pink) */}
+        <linearGradient id={`mascot-ear-right${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#FB7185" />
+          <stop offset="100%" stopColor="#E11D48" />
+        </linearGradient>
+
+        {/* Dark Visor Background */}
+        <radialGradient id={`mascot-visor-bg${s}`} cx="50%" cy="40%" r="65%">
+          <stop offset="0%" stopColor="#0C1427" />
+          <stop offset="85%" stopColor="#040814" />
+          <stop offset="100%" stopColor="#02040A" />
+        </radialGradient>
+
+        {/* Torso/Collar Base Gradient */}
+        <linearGradient id={`mascot-collar-grad${s}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#00F0FF" />
+          <stop offset="45%" stopColor="#38BDF8" />
+          <stop offset="80%" stopColor="#C084FC" />
+          <stop offset="100%" stopColor="#F43F5E" />
+        </linearGradient>
+
+        {/* Cyan Neon Glow Filter for Eyes & Mouth */}
+        <filter id={`mascot-cyan-glow${s}`} x="-30%" y="-30%" width="160%" height="160%">
+          <feDropShadow dx="0" dy="0" stdDeviation="1.5" floodColor="#00F0FF" floodOpacity="0.9" />
+        </filter>
       </defs>
 
-      {/* Top Antenna Ball */}
-      <circle cx="50" cy="11" r="6.5" fill={`url(#${gradId})`} />
-      {/* Top Antenna Post */}
-      <rect x="47" y="16" width="6" height="12" rx="3" fill={`url(#${gradId})`} />
-
-      {/* Head Outer Body + Left & Right ear bumpers + Inner Circle Cutout */}
+      {/* 1. BOTTOM COLLAR / SHOULDERS */}
       <path
-        fillRule="evenodd"
-        clipRule="evenodd"
-        d="M 50 26 C 68.22 26 83.25 39.53 85.64 57.1 C 89.96 58.74 93 62.98 93 67.9 C 93 73.12 89.67 77.56 85.03 79.08 C 80.08 89.37 69.32 96.4 50 96.4 C 30.68 96.4 19.92 89.37 14.97 79.08 C 10.33 77.56 7 73.12 7 67.9 C 7 62.98 10.04 58.74 14.36 57.1 C 16.75 39.53 31.78 26 50 26 Z M 50 44 C 37.3 44 27 54.3 27 67 C 27 79.7 37.3 90 50 90 C 62.7 90 73 79.7 73 67 C 73 54.3 62.7 44 50 44 Z"
-        fill={`url(#${gradId})`}
+        d="M 24 88 C 24 74 38 68 50 68 C 62 68 76 74 76 88 C 76 90 74 91 71 91 L 29 91 C 26 91 24 90 24 88 Z"
+        fill={`url(#mascot-collar-grad${s})`}
       />
+
+      {/* 2. TOP ANTENNA */}
+      {/* Stem */}
+      <rect
+        x="48"
+        y="8"
+        width="4"
+        height="12"
+        rx="2"
+        fill={`url(#mascot-antenna-grad${s})`}
+      />
+      {/* Glowing Bulb */}
+      <circle
+        cx="50"
+        cy="7"
+        r="5.5"
+        fill="#E0F2FE"
+        stroke="#38BDF8"
+        strokeWidth="1.5"
+      />
+
+      {/* 3. SIDE EARS */}
+      {/* Left Ear */}
+      <rect
+        x="4"
+        y="33"
+        width="8"
+        height="18"
+        rx="4"
+        fill={`url(#mascot-ear-left${s})`}
+      />
+      {/* Right Ear */}
+      <rect
+        x="88"
+        y="33"
+        width="8"
+        height="18"
+        rx="4"
+        fill={`url(#mascot-ear-right${s})`}
+      />
+
+      {/* 4. HELMET OUTER RIM */}
+      <rect
+        x="10"
+        y="16"
+        width="80"
+        height="52"
+        rx="24"
+        fill={`url(#mascot-rim-grad${s})`}
+        stroke={`url(#mascot-stroke-grad${s})`}
+        strokeWidth="1.5"
+      />
+
+      {/* 5. VISOR (Dark Inner Screen) */}
+      <rect
+        x="17"
+        y="23"
+        width="66"
+        height="38"
+        rx="18"
+        fill={`url(#mascot-visor-bg${s})`}
+        stroke="#0F172A"
+        strokeWidth="1.2"
+      />
+
+      {/* 6. GLOWING CYAN FACE (Eyes & Smile) */}
+      <g filter={`url(#mascot-cyan-glow${s})`}>
+        {/* Left Eye */}
+        <circle
+          cx="34"
+          cy="40"
+          r="4.5"
+          fill="#00F0FF"
+        />
+
+        {/* Right Eye */}
+        <circle
+          cx="66"
+          cy="40"
+          r="4.5"
+          fill="#00F0FF"
+        />
+
+        {/* Curved Smile Mouth */}
+        <path
+          d="M 44 44 Q 50 51 56 44"
+          stroke="#00F0FF"
+          strokeWidth="3"
+          strokeLinecap="round"
+          fill="none"
+        />
+      </g>
     </svg>
   );
 };
 
+// Aliases for backwards compatibility
+export const BotikRobotIcon = BotikRobotMascot;
+export const BotikBrandIcon = BotikRobotMascot;
+export const BotikSpeechBubbleIcon = BotikRobotMascot;
+export const BotikChatBubbleIcon = BotikRobotMascot;
+
+/**
+ * BrandLogo Component
+ * Matches the uploaded header logo image:
+ * [Word "BOTIK" on the LEFT with white-to-cyan gradient] + [Illuminated Robot Mascot on the RIGHT]
+ */
 export const BrandLogo: React.FC<BrandLogoProps> = ({
   size = 'md',
   variant = 'auto',
   showSubtitle = false,
   subtitle,
   badge,
+  iconPosition = 'right',
   className = '',
   onClick,
 }) => {
-  // Dimensions and typographic scales
+  // Scaling configuration
   const config = {
     sm: {
-      text: 'text-xl leading-none',
-      icon: 'w-6 h-6',
-      gap: 'gap-0.5',
+      text: 'text-xl sm:text-[22px]',
+      icon: 'w-6 h-6 sm:w-7 sm:h-7',
+      gap: 'gap-1.5 sm:gap-2',
       subtext: 'text-[9px]',
     },
     md: {
-      text: 'text-2xl sm:text-[28px] leading-none',
-      icon: 'w-7 h-7 sm:w-8 sm:h-8',
-      gap: 'gap-0.5 sm:gap-1',
+      text: 'text-2xl sm:text-[28px]',
+      icon: 'w-8 h-8 sm:w-9 sm:h-9',
+      gap: 'gap-2 sm:gap-2.5',
       subtext: 'text-[10px] sm:text-xs',
     },
     lg: {
-      text: 'text-3xl sm:text-4xl leading-none',
-      icon: 'w-9 h-9 sm:w-11 sm:h-11',
-      gap: 'gap-1 sm:gap-1.5',
+      text: 'text-3xl sm:text-4xl',
+      icon: 'w-10 h-10 sm:w-12 sm:h-12',
+      gap: 'gap-2.5 sm:gap-3',
       subtext: 'text-xs sm:text-sm',
     },
     xl: {
-      text: 'text-4xl sm:text-6xl leading-none',
-      icon: 'w-12 h-12 sm:w-16 sm:h-16',
-      gap: 'gap-1.5 sm:gap-2',
+      text: 'text-4xl sm:text-5xl',
+      icon: 'w-12 h-12 sm:w-15 sm:h-15',
+      gap: 'gap-3 sm:gap-4',
       subtext: 'text-sm sm:text-base',
     },
   }[size];
 
-  const getTextColor = () => {
-    if (variant === 'light') return 'text-[#06214D]';
-    if (variant === 'dark') return 'text-white';
-    return 'text-[#06214D] dark:text-white';
+  const getTextClasses = () => {
+    if (variant === 'light') {
+      return `text-transparent bg-clip-text bg-gradient-to-r from-slate-950 via-slate-900 to-sky-600 drop-shadow-none`;
+    }
+    if (variant === 'dark') {
+      return `text-transparent bg-clip-text bg-gradient-to-r from-white via-[#F1F5F9] to-[#38BDF8] drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
+    }
+    // auto mode: responsive to light and dark theme
+    return `text-transparent bg-clip-text bg-gradient-to-r from-slate-950 via-slate-900 to-sky-600 drop-shadow-none dark:from-white dark:via-[#F1F5F9] dark:to-[#38BDF8] dark:drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
   };
 
-  const getSubtitleColor = () => {
-    if (variant === 'light') return 'text-gray-500';
+  const getSubtitleClasses = () => {
+    if (variant === 'light') return 'text-slate-500';
     if (variant === 'dark') return 'text-slate-400';
-    return 'text-gray-500 dark:text-slate-400';
+    return 'text-slate-500 dark:text-slate-400';
   };
+
+  const mascotElement = (
+    <div
+      key="mascot"
+      className="shrink-0 flex items-center justify-center group-hover:scale-105 transition-transform duration-200 drop-shadow-[0_2px_8px_rgba(14,165,233,0.25)] dark:drop-shadow-[0_0_12px_rgba(0,240,255,0.4)]"
+    >
+      <BotikRobotMascot className={config.icon} />
+    </div>
+  );
+
+  const textElement = (
+    <div key="text" className="flex flex-col justify-center">
+      <div className="flex items-center gap-1.5">
+        <span
+          className={`font-black uppercase tracking-[0.04em] ${config.text} ${getTextClasses()} leading-none transition-all duration-200`}
+          style={{
+            fontFamily:
+              "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+          }}
+        >
+          BOTIK
+        </span>
+
+        {badge && <div className="shrink-0 ml-1.5">{badge}</div>}
+      </div>
+
+      {showSubtitle && subtitle && (
+        <span
+          className={`font-medium tracking-wide ${config.subtext} ${getSubtitleClasses()} mt-0.5`}
+        >
+          {subtitle}
+        </span>
+      )}
+    </div>
+  );
 
   return (
     <div
       onClick={onClick}
-      className={`inline-flex items-center gap-2 sm:gap-3 group select-none ${
+      className={`inline-flex items-center ${config.gap} group select-none ${
         onClick ? 'cursor-pointer' : ''
       } ${className}`}
     >
-      {/* BOTIK Wordmark with Integrated Robot Mascot as Letter 'O' */}
-      <div className="flex flex-col justify-center">
-        <div className="flex items-center">
-          <div
-            className={`flex items-center ${config.gap} font-black tracking-tight font-sans ${getTextColor()} transition-colors duration-200`}
-            style={{ fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" }}
-          >
-            {/* Letter 'B' */}
-            <span className={`${config.text} font-black tracking-tighter`}>B</span>
-
-            {/* Mascot Robot as Letter 'O' */}
-            <BotikRobotIcon className={`${config.icon} group-hover:scale-105 transition-transform duration-200`} />
-
-            {/* Letters 'TIK' */}
-            <span className={`${config.text} font-black tracking-tight`}>TIK</span>
-          </div>
-
-          {badge && <div className="shrink-0 ml-2">{badge}</div>}
-        </div>
-
-        {showSubtitle && subtitle && (
-          <span
-            className={`font-medium tracking-wide ${config.subtext} ${getSubtitleColor()} mt-0.5`}
-          >
-            {subtitle}
-          </span>
-        )}
-      </div>
+      {iconPosition === 'left' ? [mascotElement, textElement] : [textElement, mascotElement]}
     </div>
   );
 };

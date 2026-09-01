@@ -29,12 +29,28 @@ import {
   KeyRound,
   RefreshCw,
   Send,
-  AlertCircle
+  AlertCircle,
+  Bell,
+  CheckSquare,
+  MessageSquare,
+  PieChart,
+  BarChart3,
+  Calendar,
+  Share2,
+  Settings,
+  Workflow,
+  Laptop,
+  Smartphone,
+  Flame,
+  ArrowUpRight,
+  Database,
+  Terminal,
+  ChevronDown
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
-import { BrandLogo } from '../BrandLogo';
+import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
 
 interface AuthLandingPageProps {
   onLoginSuccess: (user: User) => void;
@@ -49,7 +65,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [isDemoVideoOpen, setIsDemoVideoOpen] = useState(false);
-  const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'pricing' | 'docs' | null>(null);
+  const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'how_it_works' | 'pricing' | 'download' | 'docs' | null>(null);
 
   // Form states
   const [email, setEmail] = useState('');
@@ -67,6 +83,9 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [resendTimer, setResendTimer] = useState(0);
 
+  // Testimonials carousel index
+  const [activeTestimonialIdx, setActiveTestimonialIdx] = useState(0);
+
   // Resend countdown timer
   useEffect(() => {
     let interval: any = null;
@@ -77,6 +96,14 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
     return () => clearInterval(interval);
   }, [resendTimer]);
+
+  // Testimonial auto-rotate
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setActiveTestimonialIdx((prev) => (prev + 1) % 4);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, []);
 
   const emailDomains = ['@gmail.com', '@yandex.ru', '@mail.ru', '@bk.ru'];
 
@@ -120,228 +147,236 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
 
     setIsLoading(true);
-    try {
-      const res = await authService.requestPasswordReset(cleanEmail);
-      if (res.success) {
-        setDevCode(res.devCode || null);
-        setSuccessMessage(`Код подтверждения отправлен на ${cleanEmail}`);
-        setAuthTab('verify');
-        setResendTimer(60); // 60s cooldown
-        setVerificationCode(res.devCode || '');
-      } else {
-        setErrorMessage(res.error || 'Не удалось отправить код на указанный email');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Ошибка сети при отправке кода');
-    } finally {
-      setIsLoading(false);
+    const res = await authService.requestPasswordReset(cleanEmail);
+    setIsLoading(false);
+
+    if (res.success) {
+      setSuccessMessage(res.message);
+      if (res.devCode) setDevCode(res.devCode);
+      setResendTimer(60);
+      setAuthTab('verify');
+    } else {
+      setErrorMessage(res.message);
     }
   };
 
   // 2. Verify Code
-  const handleVerifyResetCode = async (e?: React.FormEvent) => {
+  const handleVerifyCode = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
 
+    const cleanEmail = email.trim().toLowerCase();
     const cleanCode = verificationCode.trim();
+
     if (!cleanCode || cleanCode.length < 4) {
-      setErrorMessage('Введите 6-значный код подтверждения из письма');
+      setErrorMessage('Введите 6-значный код подтверждения');
       return;
     }
 
     setIsLoading(true);
-    try {
-      const res = await authService.verifyResetCode(email, cleanCode);
-      if (res.success) {
-        setSuccessMessage('Код подтвержден! Придумайте новый пароль');
-        setPassword('');
-        setConfirmPassword('');
-        setAuthTab('reset');
-      } else {
-        setErrorMessage(res.error || 'Неверный или истекший проверочный код');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Ошибка при проверке кода');
-    } finally {
-      setIsLoading(false);
+    const res = await authService.verifyResetCode(cleanEmail, cleanCode);
+    setIsLoading(false);
+
+    if (res.success) {
+      setSuccessMessage('Код подтвержден! Придумайте новый пароль.');
+      setAuthTab('reset');
+    } else {
+      setErrorMessage(res.message);
     }
   };
 
-  // 3. Set New Password
-  const handleSaveNewPassword = async (e?: React.FormEvent) => {
+  // 3. Reset Password
+  const handleResetPassword = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
 
-    if (password.length < 5) {
-      setErrorMessage('Пароль должен содержать минимум 5 символов');
+    if (password.length < 4) {
+      setErrorMessage('Пароль должен содержать минимум 4 символа');
       return;
     }
 
     if (password !== confirmPassword) {
-      setErrorMessage('Пароли не совпадают. Пожалуйста, проверьте ввод.');
+      setErrorMessage('Введенные пароли не совпадают');
       return;
     }
 
     setIsLoading(true);
-    try {
-      const res = await authService.resetPassword(email, verificationCode, password);
-      if (res.success) {
-        setSuccessMessage('Пароль успешно обновлен! Добро пожаловать!');
-        confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
-        setAuthTab('reset_success');
-        if (res.user) {
-          setTimeout(() => {
-            onLoginSuccess(res.user!);
-          }, 1200);
-        }
-      } else {
-        setErrorMessage(res.error || 'Не удалось обновить пароль');
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Ошибка сброса пароля');
-    } finally {
-      setIsLoading(false);
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = verificationCode.trim();
+    const res = await authService.resetPassword(cleanEmail, cleanCode, password);
+    setIsLoading(false);
+
+    if (res.success) {
+      confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
+      setAuthTab('reset_success');
+    } else {
+      setErrorMessage(res.error || 'Не удалось обновить пароль');
     }
   };
 
-  // Standard Login / Register form submit
-  const handleSubmit = async (e: React.FormEvent) => {
+  // 4. Handle Login Submit
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
-    setSuccessMessage(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      setErrorMessage('Введите адрес электронной почты');
+      return;
+    }
+    if (!password) {
+      setErrorMessage('Введите пароль');
+      return;
+    }
+
     setIsLoading(true);
+    const res = await authService.login({ email: cleanEmail, password, rememberMe });
+    setIsLoading(false);
 
-    try {
-      if (authTab === 'login') {
-        const res = await authService.login({
-          email,
-          password,
-          rememberMe
-        });
-
-        if (res.success && res.user) {
-          setSuccessMessage(`Добро пожаловать в BOTIK, ${res.user.name || res.user.email}!`);
-          confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } });
-          setTimeout(() => {
-            onLoginSuccess(res.user!);
-          }, 350);
-        } else {
-          setErrorMessage(res.error || 'Ошибка авторизации. Проверьте данные.');
-          setIsLoading(false);
-        }
-      } else if (authTab === 'register') {
-        if (!agreeTerms) {
-          setErrorMessage('Необходимо согласиться с регламентом и биржевыми рисками');
-          setIsLoading(false);
-          return;
-        }
-
-        if (confirmPassword && password !== confirmPassword) {
-          setErrorMessage('Введенные пароли не совпадают');
-          setIsLoading(false);
-          return;
-        }
-
-        const res = await authService.register({
-          name: name.trim(),
-          email: email.trim(),
-          password: password.trim(),
-        });
-
-        if (res.success && res.user) {
-          setSuccessMessage(`Регистрация успешна! Добро пожаловать, ${res.user.name}!`);
-          confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
-          setTimeout(() => {
-            onLoginSuccess(res.user!);
-          }, 450);
-        } else {
-          setErrorMessage(res.error || 'Ошибка при регистрации');
-          setIsLoading(false);
-        }
-      }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Произошла непредвиденная ошибка');
-      setIsLoading(false);
+    if (res.success && res.user) {
+      confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+      setIsAuthModalOpen(false);
+      onLoginSuccess(res.user);
+    } else {
+      setErrorMessage(res.error || 'Ошибка авторизации');
     }
   };
 
-  const handleQuickDemo = async () => {
-    setIsLoading(true);
+  // 5. Handle Register Submit
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setErrorMessage(null);
-    try {
-      const demoUser = await authService.quickDemoLogin();
-      confetti({ particleCount: 80, spread: 80, origin: { y: 0.5 } });
-      onLoginSuccess(demoUser);
-    } catch (err) {
-      setIsLoading(false);
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanName = name.trim();
+
+    if (!cleanName) {
+      setErrorMessage('Введите ваше имя или псевдоним');
+      return;
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Введите корректный адрес электронной почты');
+      return;
+    }
+    if (password.length < 4) {
+      setErrorMessage('Пароль должен содержать минимум 4 символа');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMessage('Пароли не совпадают');
+      return;
+    }
+    if (!agreeTerms) {
+      setErrorMessage('Необходимо принять условия использования');
+      return;
+    }
+
+    setIsLoading(true);
+    const res = await authService.register({ email: cleanEmail, password, name: cleanName });
+    setIsLoading(false);
+
+    if (res.success && res.user) {
+      confetti({ particleCount: 120, spread: 80, origin: { y: 0.5 } });
+      setIsAuthModalOpen(false);
+      onLoginSuccess(res.user);
+    } else {
+      setErrorMessage(res.error || 'Ошибка при регистрации');
     }
   };
+
+  // Quick Demo Access
+  const handleQuickDemoAccess = async () => {
+    setIsLoading(true);
+    const demoUser = await authService.quickDemoLogin();
+    setIsLoading(false);
+    setIsAuthModalOpen(false);
+    confetti({ particleCount: 80, spread: 60, origin: { y: 0.6 } });
+    onLoginSuccess(demoUser);
+  };
+
+  const testimonials = [
+    {
+      id: 1,
+      quote: "«BOTIK полностью изменил наш подход к автоматизации. Точность исполнения задач и скорость работы на космическом уровне!»",
+      name: "Александр Белов",
+      role: "Трейдер & Инвестор",
+      avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80"
+    },
+    {
+      id: 2,
+      quote: "«Интеллектуальные сценарии и непрерывная автономная работа 24/7. Лучший AI-ассистент для трейдинга и продуктивности.»",
+      name: "Максим Сидоров",
+      role: "Руководитель проектов",
+      avatar: "https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=150&auto=format&fit=crop&q=80"
+    },
+    {
+      id: 3,
+      quote: "«Интеграция с нашими рабочими инструментами заняла считанные минуты. Экономит часы рутинной работы каждый день!»",
+      name: "Анна Денисова",
+      role: "Финтех-аналитик",
+      avatar: "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=150&auto=format&fit=crop&q=80"
+    },
+    {
+      id: 4,
+      quote: "«AI-ассистент превзошел все ожидания. Визуальная аналитика, точность и надежность пресетов на высшем уровне.»",
+      name: "Дмитрий Морозов",
+      role: "Product Owner & Алготрейдер",
+      avatar: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80"
+    }
+  ];
 
   return (
-    <div className="min-h-screen bg-[#07090E] text-white relative font-sans selection:bg-[#F5BA31] selection:text-black overflow-x-hidden">
+    <div className="min-h-screen bg-[#030712] text-white font-sans selection:bg-[#EC4899]/30 selection:text-white relative overflow-x-hidden">
       
-      {/* ================= BACKGROUND CIRCUIT BOARD PATTERNS ================= */}
-      <div className="absolute inset-0 pointer-events-none z-0 overflow-hidden">
-        {/* Glow Halos */}
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[1000px] h-[550px] bg-gradient-to-b from-[#f5ba31]/10 via-[#e59b15]/5 to-transparent rounded-full blur-[140px]" />
-        <div className="absolute top-[650px] left-1/2 -translate-x-1/2 w-[800px] h-[600px] bg-[#f5ba31]/[0.06] rounded-full blur-[160px]" />
+      {/* ================= BACKGROUND NEON AMBIENT GLOWS ================= */}
+      <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden">
+        {/* Top-Right Vivid Magenta / Purple Glow */}
+        <div className="absolute -top-32 -right-32 w-[650px] h-[650px] bg-gradient-to-br from-[#EC4899]/30 via-[#A855F7]/25 to-transparent rounded-full blur-[140px]" />
         
-        {/* Circuit SVG Lines */}
-        <svg className="absolute w-full h-full opacity-[0.22]" xmlns="http://www.w3.org/2000/svg">
+        {/* Top-Left Cyan Glow */}
+        <div className="absolute top-10 -left-32 w-[550px] h-[550px] bg-gradient-to-br from-[#06B6D4]/20 via-[#3B82F6]/15 to-transparent rounded-full blur-[130px]" />
+        
+        {/* Center / Hero Under-Phone Blue Glow */}
+        <div className="absolute top-[35%] right-[10%] w-[500px] h-[500px] bg-[#0284C7]/20 rounded-full blur-[150px]" />
+        
+        {/* Bottom Integration Cyan / Purple Ambient Glow */}
+        <div className="absolute bottom-[20%] right-[-5%] w-[600px] h-[600px] bg-gradient-to-tl from-[#00E5FF]/20 via-[#8B5CF6]/15 to-transparent rounded-full blur-[140px]" />
+
+        {/* Subtle Isometric Grid & Tech Lines */}
+        <svg className="absolute inset-0 w-full h-full opacity-[0.06]" xmlns="http://www.w3.org/2000/svg">
           <defs>
-            <linearGradient id="gold-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#F5BA31" stopOpacity="0.8" />
-              <stop offset="50%" stopColor="#EAB308" stopOpacity="0.4" />
-              <stop offset="100%" stopColor="#713F12" stopOpacity="0.1" />
-            </linearGradient>
-            <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
-              <feGaussianBlur stdDeviation="2" result="blur" />
-              <feComposite in="SourceGraphic" in2="blur" operator="over" />
-            </filter>
+            <pattern id="grid-pattern" width="48" height="48" patternUnits="userSpaceOnUse">
+              <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#FFFFFF" strokeWidth="0.8" />
+            </pattern>
           </defs>
-
-          {/* Left Circuit Tracks */}
-          <path d="M 0 350 H 220 L 320 450 H 500" stroke="url(#gold-grad)" strokeWidth="1.5" fill="none" />
-          <path d="M 0 420 H 180 L 260 500 H 420" stroke="url(#gold-grad)" strokeWidth="1.5" fill="none" />
-          <circle cx="220" cy="350" r="3" fill="#F5BA31" filter="url(#glow)" />
-          <circle cx="320" cy="450" r="3" fill="#F5BA31" filter="url(#glow)" />
-          <circle cx="500" cy="450" r="4" fill="#F5BA31" filter="url(#glow)" />
-
-          {/* Right Circuit Tracks */}
-          <path d="M 1920 380 H 1680 L 1580 480 H 1380" stroke="url(#gold-grad)" strokeWidth="1.5" fill="none" />
-          <path d="M 1920 460 H 1720 L 1640 540 H 1460" stroke="url(#gold-grad)" strokeWidth="1.5" fill="none" />
-          <circle cx="1680" cy="380" r="3" fill="#F5BA31" filter="url(#glow)" />
-          <circle cx="1580" cy="480" r="3" fill="#F5BA31" filter="url(#glow)" />
-          <circle cx="1380" cy="480" r="4" fill="#F5BA31" filter="url(#glow)" />
-
-          {/* Grid micro-dots */}
-          <pattern id="grid-dots" width="40" height="40" patternUnits="userSpaceOnUse">
-            <circle cx="20" cy="20" r="1" fill="#4B5563" fillOpacity="0.25" />
-          </pattern>
-          <rect width="100%" height="100%" fill="url(#grid-dots)" />
+          <rect width="100%" height="100%" fill="url(#grid-pattern)" />
         </svg>
       </div>
 
-      {/* ================= NAVIGATION BAR ================= */}
-      <header className="relative z-20 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-4">
+      {/* ================= 1. HEADER / NAVIGATION BAR ================= */}
+      <header className="relative z-30 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-4">
         <div className="flex items-center justify-between">
           
-          {/* LOGO: BotXab */}
-          <BrandLogo
-            size="md"
-            variant="dark"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-          />
+          {/* Logo on Left: "BOTIK" + Mascot on Right */}
+          <div className="cursor-pointer" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
+            <BrandLogo size="md" variant="dark" />
+          </div>
 
-          {/* CENTER LINKS */}
-          <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-300">
+          {/* Center Nav Links */}
+          <nav className="hidden lg:flex items-center gap-7 text-[13px] font-semibold tracking-wider uppercase text-slate-300">
             <button 
               onClick={() => setActiveModalInfo('features')}
               className="hover:text-white transition-colors cursor-pointer"
             >
               Возможности
+            </button>
+            <button 
+              onClick={() => setActiveModalInfo('how_it_works')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Как это работает
             </button>
             <button 
               onClick={() => setActiveModalInfo('pricing')}
@@ -350,24 +385,30 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               Тарифы
             </button>
             <button 
-              onClick={() => setActiveModalInfo('docs')}
+              onClick={() => setActiveModalInfo('download')}
               className="hover:text-white transition-colors cursor-pointer"
             >
-              Документация
+              Скачать
+            </button>
+            <button 
+              onClick={() => openAuth('login')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Войти
             </button>
           </nav>
 
-          {/* RIGHT AUTH BUTTONS */}
-          <div className="flex items-center gap-3.5">
+          {/* Right CTA Button: Neon Pill */}
+          <div className="flex items-center gap-3">
             <button
               onClick={() => openAuth('login')}
-              className="px-5 py-2 rounded-xl text-sm font-medium text-slate-200 hover:text-white bg-white/[0.04] hover:bg-white/10 border border-white/10 transition-all cursor-pointer"
+              className="hidden sm:inline-flex lg:hidden px-4 py-2 rounded-full text-xs font-semibold text-slate-200 hover:text-white bg-white/5 border border-white/10"
             >
               Войти
             </button>
             <button
               onClick={() => openAuth('register')}
-              className="px-5 py-2 rounded-xl text-sm font-bold text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 hover:shadow-yellow-500/40 active:scale-[0.98] transition-all cursor-pointer"
+              className="px-6 py-2.5 rounded-full text-xs sm:text-sm font-bold tracking-wide uppercase text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] hover:opacity-95 shadow-[0_0_25px_rgba(236,72,153,0.5)] hover:shadow-[0_0_35px_rgba(236,72,153,0.7)] active:scale-95 transition-all cursor-pointer"
             >
               Начать работу
             </button>
@@ -376,507 +417,727 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
         </div>
       </header>
 
-      {/* ================= HERO SECTION ================= */}
-      <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 sm:pt-14 pb-24 text-center">
-        
-        {/* HERO TITLE */}
-        <h1 className="text-4xl sm:text-6xl lg:text-[68px] font-black tracking-tight text-white leading-[1.12] max-w-4xl mx-auto">
-          Создайте своего торгового<br />
-          робота для МосБиржи. <span className="text-white">Шаг за шагом.</span>
-        </h1>
-
-        {/* HERO SUBTITLE */}
-        <p className="mt-5 text-base sm:text-lg text-slate-400 max-w-2xl mx-auto font-normal leading-relaxed">
-          Профессиональная no-code платформа для автоматизации торговли<br className="hidden sm:block" />
-          акциями и фьючерсами на Московской Бирже через БКС API.
-        </p>
-
-        {/* CALL TO ACTION BUTTONS */}
-        <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
-          <button
-            onClick={() => openAuth('register')}
-            className="w-full sm:w-auto px-8 py-3.5 rounded-xl font-bold text-sm sm:text-base text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-xl shadow-yellow-500/30 hover:shadow-yellow-500/50 hover:scale-[1.02] active:scale-[0.98] transition-all cursor-pointer"
-          >
-            Создать робота бесплатно
-          </button>
+      {/* ================= 2. HERO SECTION ================= */}
+      <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 sm:pt-14 pb-16 lg:pb-24">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-8 items-center">
           
-          <button
-            onClick={() => setIsDemoVideoOpen(true)}
-            className="w-full sm:w-auto px-7 py-3.5 rounded-xl font-medium text-sm sm:text-base text-white bg-[#0B0E14]/80 hover:bg-[#121722] border border-white/15 hover:border-[#F5BA31]/50 shadow-lg transition-all flex items-center justify-center gap-2.5 cursor-pointer"
-          >
-            <span className="text-[#F5BA31] text-xs">▶</span>
-            <span>Смотреть демо</span>
-          </button>
-        </div>
-
-        {/* ================= 3D TABLET & ROBOTIC ARM SHOWCASE ================= */}
-        <div className="relative mt-12 sm:mt-16 max-w-5xl mx-auto">
-          
-          {/* High-Tech Circuit Board Floor with Glow */}
-          <div className="relative rounded-3xl bg-gradient-to-b from-[#0e131d] to-[#06080c] border border-yellow-500/20 p-4 sm:p-7 shadow-[0_20px_80px_rgba(0,0,0,0.85)] overflow-hidden">
+          {/* LEFT COLUMN: HERO HEADLINE & ACTIONS (5 cols) */}
+          <div className="lg:col-span-6 text-left">
             
-            {/* Glowing yellow PCB circuit traces overlay */}
-            <div className="absolute inset-0 pointer-events-none opacity-40">
-              <svg className="w-full h-full" xmlns="http://www.w3.org/2000/svg">
-                <path d="M 50 100 H 200 L 250 150 H 450 L 500 200 H 800" stroke="#F5BA31" strokeWidth="1.5" fill="none" />
-                <path d="M 900 120 H 750 L 700 170 H 550" stroke="#F5BA31" strokeWidth="1.5" fill="none" />
-                <path d="M 100 450 H 300 L 350 400 H 650" stroke="#F5BA31" strokeWidth="1.5" fill="none" />
-                <circle cx="200" cy="100" r="3" fill="#F5BA31" />
-                <circle cx="450" cy="150" r="3" fill="#F5BA31" />
-                <circle cx="750" cy="120" r="3" fill="#F5BA31" />
-                <circle cx="350" cy="400" r="3" fill="#F5BA31" />
+            {/* Luminous 3D Metallic Gradient Heading */}
+            <h1 className="text-4xl sm:text-6xl lg:text-[62px] font-black uppercase tracking-tight leading-[1.05] text-transparent bg-clip-text bg-gradient-to-br from-white via-[#F0FDF4] to-[#38BDF8] drop-shadow-[0_0_35px_rgba(56,189,248,0.35)]">
+              Революция<br />
+              В вашей<br />
+              Продуктивности<br />
+              <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#38BDF8] via-[#818CF8] to-[#F472B6]">
+                С BOTIK
+              </span>
+            </h1>
+
+            {/* Subheading */}
+            <p className="mt-6 text-base sm:text-lg text-slate-300 font-normal leading-relaxed max-w-xl">
+              Раскройте мощь интеллектуальной автоматизации. Общайтесь, организуйте задачи и управляйте каждым днем с персональным AI-помощником.
+            </p>
+
+            {/* Action Buttons */}
+            <div className="mt-8 flex flex-wrap items-center gap-4">
+              {/* Primary Glow Magenta Pill */}
+              <button
+                onClick={() => openAuth('register')}
+                className="px-7 py-3.5 rounded-full font-bold text-sm tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_30px_rgba(236,72,153,0.55)] hover:shadow-[0_0_40px_rgba(236,72,153,0.75)] hover:scale-[1.02] active:scale-95 transition-all cursor-pointer"
+              >
+                Скачать приложение
+              </button>
+
+              {/* Secondary Dark Outline Glass Pill */}
+              <button
+                onClick={() => handleQuickDemoAccess()}
+                className="px-7 py-3.5 rounded-full font-semibold text-sm tracking-wide text-white bg-[#0A1128]/80 hover:bg-[#111C3D] border border-[#38BDF8]/40 hover:border-[#38BDF8] shadow-[0_0_20px_rgba(56,189,248,0.2)] hover:shadow-[0_0_25px_rgba(56,189,248,0.35)] transition-all cursor-pointer"
+              >
+                Узнать больше
+              </button>
+            </div>
+
+            {/* Bottom-left Futuristic 3D Wireframe Graphics */}
+            <div className="mt-14 relative hidden sm:block">
+              <div className="flex items-center gap-3 text-xs text-slate-400">
+                <span className="inline-block w-2 h-2 rounded-full bg-[#00F0FF] animate-ping" />
+                <span className="font-mono text-[#00F0FF]">LIVE СИНХРОНИЗАЦИЯ С МОСБИРЖЕЙ И БКС API</span>
+              </div>
+              
+              {/* Isometric 3D Neon Cubes & Matrix Line Artwork */}
+              <div className="mt-3 relative w-72 h-20 opacity-80 pointer-events-none">
+                <svg className="w-full h-full" viewBox="0 0 300 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M 10 50 L 60 20 L 110 50 L 60 80 Z" stroke="#38BDF8" strokeWidth="1.5" fill="rgba(56,189,248,0.08)" />
+                  <path d="M 60 20 L 60 80" stroke="#38BDF8" strokeWidth="1.5" />
+                  <path d="M 80 40 L 130 10 L 180 40 L 130 70 Z" stroke="#EC4899" strokeWidth="1.5" fill="rgba(236,72,153,0.08)" />
+                  <path d="M 130 10 L 130 70" stroke="#EC4899" strokeWidth="1.5" />
+                  <path d="M 110 50 H 260 L 290 20" stroke="#818CF8" strokeWidth="1.2" strokeDasharray="3 3" />
+                  <circle cx="260" cy="50" r="3" fill="#00F0FF" />
+                  <circle cx="290" cy="20" r="3" fill="#EC4899" />
+                </svg>
+              </div>
+            </div>
+
+          </div>
+
+          {/* RIGHT COLUMN: 3D PHONE MOCKUP & HOLOGRAPHIC CARDS (6 cols) */}
+          <div className="lg:col-span-6 relative flex items-center justify-center">
+            
+            {/* Ambient Back Glow for Phone */}
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[420px] h-[550px] bg-gradient-to-tr from-[#00F0FF]/25 via-[#A855F7]/30 to-[#EC4899]/30 rounded-full blur-[100px] pointer-events-none" />
+
+            {/* FLOATING HOLOGRAPHIC CARDS AROUND PHONE */}
+            
+            {/* Card 1: Top-Left Analytics Widget */}
+            <div className="absolute -top-4 -left-4 sm:top-2 sm:-left-8 z-20 p-3 sm:p-3.5 rounded-2xl bg-[#080E21]/80 backdrop-blur-xl border border-[#00F0FF]/30 shadow-[0_10px_30px_rgba(0,0,0,0.6)] hidden sm:block">
+              <div className="flex items-center gap-2 mb-2">
+                <span className="w-2 h-2 rounded-full bg-[#00F0FF]" />
+                <span className="w-2 h-2 rounded-full bg-[#EC4899]" />
+                <span className="text-[10px] font-mono text-slate-300">SYSTEM METRICS</span>
+              </div>
+              <div className="w-28 space-y-1.5">
+                <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-full w-[78%] bg-gradient-to-r from-[#00F0FF] to-[#3B82F6]" />
+                </div>
+                <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-full w-[92%] bg-gradient-to-r from-[#A855F7] to-[#EC4899]" />
+                </div>
+              </div>
+            </div>
+
+            {/* Card 2: Top-Right Ascending Bar Chart */}
+            <div className="absolute top-4 -right-2 sm:top-8 sm:-right-6 z-20 p-3.5 rounded-2xl bg-[#080E21]/85 backdrop-blur-xl border border-[#EC4899]/30 shadow-[0_10px_30px_rgba(0,0,0,0.6)] hidden sm:block">
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <span className="text-[10px] font-bold text-white">Доходность</span>
+                <span className="text-[10px] font-mono text-[#00F0FF] font-bold">+34.8%</span>
+              </div>
+              <div className="flex items-end gap-1.5 h-10 w-24 px-1">
+                <div className="w-3 bg-[#38BDF8]/40 h-3 rounded-t-sm" />
+                <div className="w-3 bg-[#38BDF8]/60 h-5 rounded-t-sm" />
+                <div className="w-3 bg-[#818CF8] h-7 rounded-t-sm" />
+                <div className="w-3 bg-[#C084FC] h-8 rounded-t-sm" />
+                <div className="w-3 bg-gradient-to-t from-[#EC4899] to-[#00F0FF] h-10 rounded-t-sm shadow-[0_0_8px_rgba(236,72,153,0.6)]" />
+              </div>
+            </div>
+
+            {/* Card 3: Bottom-Left Neon Gauges */}
+            <div className="absolute bottom-6 -left-6 sm:bottom-12 sm:-left-12 z-20 p-3 sm:p-4 rounded-2xl bg-[#080E21]/85 backdrop-blur-xl border border-[#38BDF8]/30 shadow-2xl hidden sm:block">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-full border-2 border-[#00F0FF] border-t-transparent flex items-center justify-center text-[10px] font-mono font-bold text-[#00F0FF]">
+                  89%
+                </div>
+                <div className="w-9 h-9 rounded-full border-2 border-[#EC4899] border-b-transparent flex items-center justify-center text-[10px] font-mono font-bold text-[#EC4899]">
+                  100%
+                </div>
+              </div>
+            </div>
+
+            {/* Card 4: Bottom-Right Illustrated Trader / Business Desk */}
+            <div className="absolute -bottom-6 -right-4 sm:-bottom-2 sm:-right-8 z-20 p-3 rounded-2xl bg-[#091126]/90 backdrop-blur-xl border border-white/15 shadow-2xl hidden sm:flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#06B6D4] to-[#8B5CF6] p-0.5 flex items-center justify-center">
+                <div className="w-full h-full bg-[#070D1E] rounded-[10px] flex items-center justify-center">
+                  <Laptop className="w-5 h-5 text-[#00F0FF]" />
+                </div>
+              </div>
+              <div className="text-left">
+                <div className="text-xs font-bold text-white">Sarah AI Workspace</div>
+                <div className="text-[10px] text-slate-400">Авто-трейдинг активен</div>
+              </div>
+            </div>
+
+            {/* 3D SLANTED SMARTPHONE CONTAINER */}
+            <div className="relative z-10 w-[300px] sm:w-[340px] rounded-[44px] p-3.5 bg-gradient-to-b from-[#1E293B] via-[#0F172A] to-[#020617] border-2 border-white/20 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_50px_rgba(6,182,212,0.3)] transform lg:rotate-[-2deg] hover:rotate-0 transition-transform duration-500">
+              
+              {/* Dynamic Island Pill & Speaker */}
+              <div className="absolute top-6 left-1/2 -translate-x-1/2 w-24 h-5 bg-black rounded-full z-30 flex items-center justify-center">
+                <div className="w-2.5 h-2.5 rounded-full bg-[#0F172A] ml-8" />
+              </div>
+
+              {/* PHONE SCREEN CANVAS */}
+              <div className="relative rounded-[34px] bg-[#070D1E] overflow-hidden text-left p-4 pt-7 border border-white/10 shadow-inner">
+                
+                {/* Status Bar */}
+                <div className="flex items-center justify-between text-[11px] text-slate-400 font-medium px-2 mb-3">
+                  <span>9:41</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px]">5G</span>
+                    <div className="w-4 h-2 border border-slate-400 rounded-sm p-0.5">
+                      <div className="w-full h-full bg-slate-300 rounded-[1px]" />
+                    </div>
+                  </div>
+                </div>
+
+                {/* In-App Header: Logo & User Greeting */}
+                <div className="flex items-center justify-between px-1 mb-4">
+                  <div>
+                    <div className="text-[11px] font-mono tracking-widest text-[#00F0FF] uppercase font-bold">BOTIK</div>
+                    <div className="text-base font-black text-white">Привет, Сара!</div>
+                  </div>
+                  <button className="w-8 h-8 rounded-full bg-white/5 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white">
+                    <Bell className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Active Tasks Card */}
+                <div className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 mb-3">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300 mb-2">
+                    <span className="font-bold text-white">Активные задачи</span>
+                    <span className="text-[10px] text-[#00F0FF] flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#00F0FF] animate-pulse" />
+                      Авто-режим
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="flex items-center gap-2 p-1.5 rounded-lg bg-white/5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="text-slate-200 truncate">Сетка SBER: Шаг 0.5% (E: 250k)</span>
+                    </div>
+                    <div className="flex items-center gap-2 p-1.5 rounded-lg bg-white/5">
+                      <div className="w-3.5 h-3.5 rounded-full border border-slate-500 shrink-0" />
+                      <span className="text-slate-400 truncate">Ребалансировка GAZP & LKOH</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Chatbot Card with Avatar & Messages */}
+                <div className="p-3 rounded-2xl bg-gradient-to-br from-[#0F172A] to-[#090E1F] border border-[#A855F7]/30 mb-3">
+                  <div className="flex items-center gap-2 mb-2">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-[#00F0FF] to-[#EC4899] p-0.5">
+                      <div className="w-full h-full bg-[#070D1E] rounded-[6px] flex items-center justify-center">
+                        <Bot className="w-4 h-4 text-[#00F0FF]" />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-bold text-white">AI-Помощник BOTIK</div>
+                      <div className="text-[9px] text-slate-400">Только что</div>
+                    </div>
+                  </div>
+                  
+                  {/* Speech Bubbles */}
+                  <div className="space-y-1.5 text-[10px]">
+                    <div className="p-2 rounded-xl rounded-tl-sm bg-white/10 text-slate-200 leading-tight">
+                      Привет! Я рассчитал оптимальные параметры для сегодняшней сессии на МосБирже.
+                    </div>
+                    <div className="p-2 rounded-xl rounded-tr-sm bg-gradient-to-r from-[#0284C7] to-[#06B6D4] text-white font-medium ml-auto max-w-[85%] leading-tight">
+                      Отлично! Запускай автоматический тейк-профит 1.2% 🚀
+                    </div>
+                  </div>
+                </div>
+
+                {/* Project Progress Gauge & Analytics Bar Chart */}
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  {/* Gauge Card */}
+                  <div className="p-2.5 rounded-2xl bg-white/[0.04] border border-white/10 text-center">
+                    <div className="text-[9px] text-slate-400 mb-1">Прогресс цели</div>
+                    <div className="relative w-14 h-14 mx-auto my-1 flex items-center justify-center">
+                      <svg className="w-full h-full -rotate-90" viewBox="0 0 36 36">
+                        <path
+                          className="text-slate-800"
+                          strokeWidth="3.5"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                        <path
+                          className="text-[#00F0FF]"
+                          strokeDasharray="50, 100"
+                          strokeWidth="3.5"
+                          strokeLinecap="round"
+                          stroke="url(#screen-gauge-grad)"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                        <defs>
+                          <linearGradient id="screen-gauge-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stopColor="#00F0FF" />
+                            <stop offset="100%" stopColor="#EC4899" />
+                          </linearGradient>
+                        </defs>
+                      </svg>
+                      <span className="absolute text-xs font-black text-white">50%</span>
+                    </div>
+                  </div>
+
+                  {/* Analytics Bars */}
+                  <div className="p-2.5 rounded-2xl bg-white/[0.04] border border-white/10 flex flex-col justify-between">
+                    <div className="text-[9px] text-slate-400">Аналитика</div>
+                    <div className="flex items-end justify-between h-10 px-1">
+                      <div className="w-2 bg-slate-700 h-4 rounded-t-sm" />
+                      <div className="w-2 bg-[#38BDF8] h-6 rounded-t-sm" />
+                      <div className="w-2 bg-[#818CF8] h-8 rounded-t-sm" />
+                      <div className="w-2 bg-[#EC4899] h-10 rounded-t-sm" />
+                    </div>
+                  </div>
+                </div>
+
+                {/* In-App Bottom Navigation Dock */}
+                <div className="pt-2 border-t border-white/10 flex items-center justify-around text-slate-400">
+                  <div className="p-1 text-[#00F0FF]"><LayoutDashboard className="w-4 h-4" /></div>
+                  <div className="p-1"><Workflow className="w-4 h-4" /></div>
+                  <div className="p-1"><Bell className="w-4 h-4" /></div>
+                  <div className="p-1"><Settings className="w-4 h-4" /></div>
+                </div>
+
+              </div>
+            </div>
+
+          </div>
+
+        </div>
+      </section>
+
+      {/* ================= 3. THREE KEY FEATURE CARDS SECTION ================= */}
+      <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-8">
+          
+          {/* CARD 1: AI ASSISTANT */}
+          <div className="group relative p-7 sm:p-8 rounded-3xl bg-gradient-to-b from-[#0B132B]/90 via-[#070D1E]/90 to-[#030712] border border-white/10 hover:border-[#00F0FF]/50 shadow-[0_15px_40px_rgba(0,0,0,0.6)] hover:shadow-[0_20px_50px_rgba(0,240,255,0.15)] transition-all duration-300 text-left">
+            {/* Top Icon */}
+            <div className="w-14 h-14 rounded-2xl bg-[#091126] border border-white/15 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform duration-300">
+              <BotikRobotMascot className="w-9 h-9" />
+            </div>
+
+            {/* Title */}
+            <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
+              AI-Ассистент
+            </h3>
+
+            {/* Subtitle */}
+            <div className="text-xs font-semibold text-[#00F0FF] mb-3">
+              Чат-бот и авто-задачи
+            </div>
+
+            {/* Description */}
+            <p className="text-sm text-slate-400 leading-relaxed font-normal">
+              Интеллектуальный помощник для управления задачами, генерации стратегий и выполнения рутинных торговых операций 24/7.
+            </p>
+          </div>
+
+          {/* CARD 2: SMART WORKFLOWS */}
+          <div className="group relative p-7 sm:p-8 rounded-3xl bg-gradient-to-b from-[#0B132B]/90 via-[#070D1E]/90 to-[#030712] border border-white/10 hover:border-[#A855F7]/50 shadow-[0_15px_40px_rgba(0,0,0,0.6)] hover:shadow-[0_20px_50px_rgba(168,85,247,0.15)] transition-all duration-300 text-left">
+            {/* Top Icon: Node Workflow */}
+            <div className="w-14 h-14 rounded-2xl bg-[#091126] border border-white/15 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform duration-300">
+              <svg className="w-8 h-8" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="4" y="6" width="10" height="10" rx="3" fill="#00E5FF" />
+                <rect x="26" y="6" width="10" height="10" rx="3" fill="#EC4899" />
+                <rect x="15" y="24" width="10" height="10" rx="3" fill="#FBBF24" />
+                <path d="M 14 11 H 26" stroke="#38BDF8" strokeWidth="2" />
+                <path d="M 31 16 V 29 H 25" stroke="#EC4899" strokeWidth="2" />
+                <path d="M 9 16 V 29 H 15" stroke="#00E5FF" strokeWidth="2" />
               </svg>
             </div>
 
-            {/* Glowing Golden Ambient Center */}
-            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-3/4 h-3/4 bg-[#F5BA31]/[0.08] blur-[90px] rounded-full pointer-events-none" />
+            {/* Title */}
+            <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
+              Умные Сценарии
+            </h3>
 
-            {/* Floating Tablet Canvas */}
-            <div className="relative rounded-2xl bg-[#090C12] border border-white/15 shadow-2xl overflow-hidden text-left">
+            {/* Subtitle */}
+            <div className="text-xs font-semibold text-[#EC4899] mb-3">
+              Автоматизация и интеграции
+            </div>
+
+            {/* Description */}
+            <p className="text-sm text-slate-400 leading-relaxed font-normal">
+              Гибкая настройка триггеров, цепочек действий и автоматических правил усреднения без написания программного кода.
+            </p>
+          </div>
+
+          {/* CARD 3: PROJECT TRACKING */}
+          <div className="group relative p-7 sm:p-8 rounded-3xl bg-gradient-to-b from-[#0B132B]/90 via-[#070D1E]/90 to-[#030712] border border-white/10 hover:border-[#EC4899]/50 shadow-[0_15px_40px_rgba(0,0,0,0.6)] hover:shadow-[0_20px_50px_rgba(236,72,153,0.15)] transition-all duration-300 text-left">
+            {/* Top Icon: Ascending Trend Bars */}
+            <div className="w-14 h-14 rounded-2xl bg-[#091126] border border-white/15 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform duration-300">
+              <svg className="w-8 h-8" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="6" y="22" width="6" height="14" rx="2" fill="#00E5FF" />
+                <rect x="17" y="14" width="6" height="22" rx="2" fill="#818CF8" />
+                <rect x="28" y="6" width="6" height="30" rx="2" fill="#EC4899" />
+                <path d="M 6 18 L 18 10 L 32 4" stroke="#F43F5E" strokeWidth="2.5" strokeLinecap="round" />
+                <path d="M 26 4 H 32 V 10" stroke="#F43F5E" strokeWidth="2.5" strokeLinecap="round" />
+              </svg>
+            </div>
+
+            {/* Title */}
+            <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
+              Трекинг Проектов
+            </h3>
+
+            {/* Subtitle */}
+            <div className="text-xs font-semibold text-[#FBBF24] mb-3">
+              Этапы и аналитика
+            </div>
+
+            {/* Description */}
+            <p className="text-sm text-slate-400 leading-relaxed font-normal">
+              Мониторинг прогресса в реальном времени, детализированная статистика сделок, учет доходности и моментальные отчеты.
+            </p>
+          </div>
+
+        </div>
+      </section>
+
+      {/* ================= 4. INTEGRATION SECTION ("ИНТЕГРАЦИЯ С ВАШИМИ СЕРВИСАМИ") ================= */}
+      <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-24">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+          
+          {/* LEFT: TITLE & DESCRIPTION */}
+          <div className="lg:col-span-6 text-left">
+            <h2 className="text-3xl sm:text-5xl font-black uppercase tracking-tight text-white leading-tight">
+              Интеграция с<br />
+              Вашими сервисами
+            </h2>
+            <p className="mt-5 text-base text-slate-300 max-w-md font-normal leading-relaxed">
+              Объедините все ваши любимые рабочие инструменты и API брокеров в единую экосистему BOTIK. Высокая скорость, точность и надежность.
+            </p>
+            <div className="mt-8">
+              <button
+                onClick={() => setActiveModalInfo('docs')}
+                className="inline-flex items-center gap-2 px-7 py-3 rounded-full font-bold text-sm tracking-wide text-white bg-gradient-to-r from-[#A855F7] to-[#EC4899] shadow-[0_0_25px_rgba(236,72,153,0.4)] hover:shadow-[0_0_35px_rgba(236,72,153,0.6)] hover:scale-105 active:scale-95 transition-all cursor-pointer"
+              >
+                <span>Узнать больше</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* RIGHT: CONNECTED NETWORK LATTICE GRAPH */}
+          <div className="lg:col-span-6 relative flex items-center justify-center">
+            
+            {/* Ambient graph glow */}
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-80 h-80 bg-gradient-to-tr from-[#00E5FF]/20 via-[#EC4899]/25 to-[#8B5CF6]/20 rounded-full blur-[90px] pointer-events-none" />
+
+            {/* Interactive Geometric Connected Graph */}
+            <div className="relative w-full max-w-[420px] aspect-square flex items-center justify-center">
               
-              {/* Tablet Top Window Bar */}
-              <div className="px-4 py-3 bg-[#0D111A] border-b border-white/10 flex items-center justify-between">
+              {/* SVG Connecting Traces */}
+              <svg className="absolute inset-0 w-full h-full" viewBox="0 0 400 400" fill="none" xmlns="http://www.w3.org/2000/svg">
+                {/* Center Hub to Outer Nodes */}
+                <line x1="200" y1="200" x2="110" y2="100" stroke="#00F0FF" strokeWidth="1.8" strokeDasharray="4 4" />
+                <line x1="200" y1="200" x2="290" y2="100" stroke="#EC4899" strokeWidth="1.8" strokeDasharray="4 4" />
+                <line x1="200" y1="200" x2="330" y2="200" stroke="#FBBF24" strokeWidth="1.8" strokeDasharray="4 4" />
+                <line x1="200" y1="200" x2="290" y2="300" stroke="#FB923C" strokeWidth="1.8" strokeDasharray="4 4" />
+                <line x1="200" y1="200" x2="110" y2="300" stroke="#38BDF8" strokeWidth="1.8" strokeDasharray="4 4" />
+                <line x1="200" y1="200" x2="70" y2="200" stroke="#34D399" strokeWidth="1.8" strokeDasharray="4 4" />
+
+                {/* Outer Ring Ring */}
+                <circle cx="200" cy="200" r="140" stroke="#FFFFFF" strokeOpacity="0.1" strokeWidth="1.2" />
+              </svg>
+
+              {/* CENTER HUB: BOTIK / Trello Main Card */}
+              <div className="relative z-20 w-20 h-20 rounded-3xl bg-gradient-to-br from-[#0284C7] to-[#00F0FF] p-1 shadow-[0_0_35px_rgba(0,240,255,0.6)]">
+                <div className="w-full h-full bg-[#070D1E] rounded-[20px] flex items-center justify-center">
+                  <LayoutDashboard className="w-9 h-9 text-[#00F0FF]" />
+                </div>
+              </div>
+
+              {/* NODE 1: SLACK (Top-Left) */}
+              <div className="absolute top-[10%] left-[15%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#00F0FF]/40 shadow-[0_0_20px_rgba(0,240,255,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <MessageSquare className="w-7 h-7 text-[#00F0FF]" />
+              </div>
+
+              {/* NODE 2: GOOGLE CALENDAR 31 (Top-Right) */}
+              <div className="absolute top-[10%] right-[15%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#EC4899]/40 shadow-[0_0_20px_rgba(236,72,153,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <div className="text-center">
+                  <div className="text-[9px] font-bold text-[#EC4899] leading-none">DAY</div>
+                  <div className="text-base font-black text-white leading-none">31</div>
+                </div>
+              </div>
+
+              {/* NODE 3: ZAPIER / STAR (Right) */}
+              <div className="absolute top-[42%] right-[5%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#FB923C]/40 shadow-[0_0_20px_rgba(251,146,60,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <Zap className="w-7 h-7 text-[#FB923C]" />
+              </div>
+
+              {/* NODE 4: TRELLO / KANBAN (Bottom-Right) */}
+              <div className="absolute bottom-[10%] right-[15%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#FBBF24]/40 shadow-[0_0_20px_rgba(251,191,36,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <Workflow className="w-7 h-7 text-[#FBBF24]" />
+              </div>
+
+              {/* NODE 5: WEBHOOK / CODE (Bottom-Left) */}
+              <div className="absolute bottom-[10%] left-[15%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#38BDF8]/40 shadow-[0_0_20px_rgba(56,189,248,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <Code2 className="w-7 h-7 text-[#38BDF8]" />
+              </div>
+
+              {/* NODE 6: SECURITY / CHECKMARK (Left) */}
+              <div className="absolute top-[42%] left-[5%] z-20 w-14 h-14 rounded-2xl bg-[#091126] border border-[#34D399]/40 shadow-[0_0_20px_rgba(52,211,153,0.3)] flex items-center justify-center hover:scale-110 transition-transform">
+                <ShieldCheck className="w-7 h-7 text-[#34D399]" />
+              </div>
+
+            </div>
+
+          </div>
+
+        </div>
+      </section>
+
+      {/* ================= 5. TESTIMONIALS / SOCIAL PROOF SECTION ("НАМ ДОВЕРЯЮТ") ================= */}
+      <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 text-center">
+        <h2 className="text-2xl sm:text-4xl font-black uppercase tracking-wider text-white mb-10">
+          Нам Доверяют
+        </h2>
+
+        {/* Testimonials Cards Grid / Carousel */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 text-left">
+          {testimonials.map((t, idx) => {
+            const isActive = idx === activeTestimonialIdx;
+            return (
+              <div
+                key={t.id}
+                onClick={() => setActiveTestimonialIdx(idx)}
+                className={`p-6 rounded-3xl backdrop-blur-xl border transition-all duration-300 cursor-pointer ${
+                  isActive
+                    ? 'bg-gradient-to-b from-[#111C3D] to-[#091024] border-[#EC4899]/60 shadow-[0_10px_30px_rgba(236,72,153,0.25)] scale-[1.02]'
+                    : 'bg-white/[0.03] border-white/10 hover:border-white/20 hover:bg-white/[0.05]'
+                }`}
+              >
+                {/* Quote Text */}
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed italic mb-6 min-h-[70px]">
+                  {t.quote}
+                </p>
+
+                {/* Author Info */}
                 <div className="flex items-center gap-3">
-                  <div className="flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80" />
-                    <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80" />
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
+                  <img
+                    src={t.avatar}
+                    alt={t.name}
+                    className="w-10 h-10 rounded-full object-cover border border-white/20"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-white">{t.name}</div>
+                    <div className="text-[10px] text-slate-400">{t.role}</div>
                   </div>
-                  <div className="flex items-center gap-2 pl-3 border-l border-white/10 text-xs text-slate-300 font-bold">
-                    <Bot className="w-3.5 h-3.5 text-[#F5BA31]" />
-                    <span>Конструктор BOTIK</span>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-yellow-500/20 text-[#F5BA31] border border-yellow-500/30">
-                      LIVE MOEX TQBR
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="hidden sm:inline-flex text-[11px] text-slate-400">БКС API: Подключено</span>
-                  <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  <button 
-                    onClick={() => openAuth('register')}
-                    className="px-3 py-1 rounded-lg bg-[#F5BA31] text-black text-xs font-bold hover:bg-[#ffc94d] transition-colors cursor-pointer"
-                  >
-                    Быстрый запуск
-                  </button>
                 </div>
               </div>
-
-              {/* Tablet Content Grid */}
-              <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-12 gap-4">
-                
-                {/* Left Mini Sidebar: Drag & Drop components */}
-                <div className="md:col-span-3 space-y-3">
-                  <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Модули стратегий</div>
-                  
-                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-yellow-500/40 transition-colors flex items-center gap-2.5 cursor-pointer">
-                    <div className="w-7 h-7 rounded-lg bg-yellow-500/10 text-[#F5BA31] flex items-center justify-center">
-                      <Boxes className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-white">Сетка Мартингейла</div>
-                      <div className="text-[10px] text-slate-400">Шаг P=1.0% | Мульт C=1.5</div>
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-yellow-500/40 transition-colors flex items-center gap-2.5 cursor-pointer">
-                    <div className="w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
-                      <Sliders className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-white">Контроль просадки (E)</div>
-                      <div className="text-[10px] text-slate-400">Защита лимита депозита</div>
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-yellow-500/40 transition-colors flex items-center gap-2.5 cursor-pointer">
-                    <div className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
-                      <Zap className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-white">Поток ордеров БКС</div>
-                      <div className="text-[10px] text-slate-400">Маршрутизатор REST v1</div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Center: Live Code Editor */}
-                <div className="md:col-span-5 rounded-xl bg-[#06080C] border border-white/10 p-3 font-mono text-[11px] text-slate-300 leading-relaxed overflow-hidden">
-                  <div className="flex items-center justify-between text-slate-500 pb-2 mb-2 border-b border-white/5 text-[10px]">
-                    <span>martingale_v3.py</span>
-                    <span className="text-emerald-400">● ВЫПОЛНЯЕТСЯ</span>
-                  </div>
-                  <div className="text-yellow-400">class <span className="text-white">MartingaleStrategy</span>:</div>
-                  <div className="pl-3 text-slate-400">def __init__(self, ticker="SBER", lot_size=10):</div>
-                  <div className="pl-6 text-slate-300">self.step_percent = <span className="text-[#F5BA31]">0.010</span></div>
-                  <div className="pl-6 text-slate-300">self.multiplier_c = <span className="text-[#F5BA31]">1.50</span></div>
-                  <div className="pl-6 text-slate-300">self.take_profit  = <span className="text-emerald-400">+0.008</span></div>
-                  <div className="pl-3 text-slate-400 mt-1">def on_tick(self, last_price):</div>
-                  <div className="pl-6 text-indigo-300">if last_price &lt;= self.next_buy_level:</div>
-                  <div className="pl-9 text-emerald-400">bcs.place_limit_buy(ticker, volume)</div>
-                </div>
-
-                {/* Right: Live Charts */}
-                <div className="md:col-span-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">График котировок</span>
-                    <span className="text-[10px] text-emerald-400 font-bold">+1.4% 24ч</span>
-                  </div>
-
-                  {/* Golden Line Chart Preview */}
-                  <div className="h-24 rounded-xl bg-[#06080C] border border-white/10 p-2 relative flex flex-col justify-between">
-                    <svg className="w-full h-16" viewBox="0 0 100 40" preserveAspectRatio="none">
-                      <defs>
-                        <linearGradient id="chart-gold" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#F5BA31" stopOpacity="0.4" />
-                          <stop offset="100%" stopColor="#F5BA31" stopOpacity="0.0" />
-                        </linearGradient>
-                      </defs>
-                      <path
-                        d="M 0 35 Q 15 25 30 30 T 50 15 T 70 20 T 90 5 T 100 8 L 100 40 L 0 40 Z"
-                        fill="url(#chart-gold)"
-                      />
-                      <path
-                        d="M 0 35 Q 15 25 30 30 T 50 15 T 70 20 T 90 5 T 100 8"
-                        fill="none"
-                        stroke="#F5BA31"
-                        strokeWidth="2"
-                      />
-                      <circle cx="90" cy="5" r="2.5" fill="#FFFFFF" stroke="#F5BA31" strokeWidth="1.5" />
-                    </svg>
-                    <div className="flex justify-between text-[9px] text-slate-500">
-                      <span>10:00</span>
-                      <span>12:00</span>
-                      <span>14:00</span>
-                      <span>16:00</span>
-                      <span>18:40</span>
-                    </div>
-                  </div>
-
-                  {/* Volume Bars */}
-                  <div className="h-14 rounded-xl bg-[#06080C] border border-white/10 p-2 flex items-end justify-between gap-1">
-                    {[30, 45, 25, 60, 80, 50, 95, 70, 85, 100, 75, 90].map((v, i) => (
-                      <div
-                        key={i}
-                        className={`w-full rounded-xs transition-all ${
-                          i >= 8 ? 'bg-[#F5BA31]' : 'bg-white/15'
-                        }`}
-                        style={{ height: `${v}%` }}
-                      />
-                    ))}
-                  </div>
-
-                </div>
-
-              </div>
-
-            </div>
-
-            {/* Glowing Golden Microcontroller Component */}
-            <div className="mt-4 flex items-center justify-center gap-4 text-xs text-slate-400">
-              <div className="px-3.5 py-1.5 rounded-xl bg-[#080B10] border border-[#F5BA31]/40 text-[#F5BA31] font-mono font-bold flex items-center gap-2 shadow-[0_0_15px_rgba(245,186,49,0.2)]">
-                <Cpu className="w-4 h-4" />
-                <span>BO-CORE v3.1</span>
-              </div>
-              <div className="hidden sm:flex items-center gap-2 text-slate-400">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                <span>Автономная сетка ордеров с динамическим шагом</span>
-              </div>
-            </div>
-
-          </div>
-
+            );
+          })}
         </div>
 
-        {/* ================= 3 STEP PROCESS CARDS ================= */}
-        <div className="mt-20 max-w-5xl mx-auto">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            
-            {/* STEP 1 */}
-            <div 
-              onClick={() => openAuth('register')}
-              className="group relative rounded-2xl bg-[#0c1017]/90 border border-yellow-500/40 p-6 sm:p-8 backdrop-blur-xl shadow-[0_0_30px_rgba(245,186,49,0.08)] hover:shadow-[0_0_40px_rgba(245,186,49,0.2)] hover:border-yellow-500/80 transition-all cursor-pointer text-center flex flex-col items-center"
-            >
-              {/* Step 1 Number Pill */}
-              <div className="w-8 h-8 rounded-full bg-[#F5BA31] text-black font-bold text-sm flex items-center justify-center -mt-10 sm:-mt-12 mb-5 shadow-lg shadow-yellow-500/30">
-                1
-              </div>
-
-              {/* Glowing Icon */}
-              <div className="w-20 h-20 rounded-2xl bg-yellow-500/[0.06] border border-yellow-500/30 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform">
-                {/* 3D Wireframe Cubes */}
-                <Boxes className="w-10 h-10 text-[#F5BA31]" strokeWidth={1.5} />
-              </div>
-
-              <h3 className="text-xl font-bold text-white mb-2">Выберите стратегию</h3>
-              <p className="text-sm text-slate-400">Готовые пресеты или конструктор</p>
-            </div>
-
-            {/* STEP 2 */}
-            <div 
-              onClick={() => openAuth('register')}
-              className="group relative rounded-2xl bg-[#0c1017]/90 border border-yellow-500/40 p-6 sm:p-8 backdrop-blur-xl shadow-[0_0_30px_rgba(245,186,49,0.08)] hover:shadow-[0_0_40px_rgba(245,186,49,0.2)] hover:border-yellow-500/80 transition-all cursor-pointer text-center flex flex-col items-center"
-            >
-              {/* Step 2 Number Pill */}
-              <div className="w-8 h-8 rounded-full bg-[#F5BA31] text-black font-bold text-sm flex items-center justify-center -mt-10 sm:-mt-12 mb-5 shadow-lg shadow-yellow-500/30">
-                2
-              </div>
-
-              {/* Glowing Icon */}
-              <div className="w-20 h-20 rounded-2xl bg-yellow-500/[0.06] border border-yellow-500/30 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform">
-                <Sliders className="w-10 h-10 text-[#F5BA31]" strokeWidth={1.5} />
-              </div>
-
-              <h3 className="text-xl font-bold text-white mb-2">Настройте параметры</h3>
-              <p className="text-sm text-slate-400">Шаг сетки, риск-лимит и таймфрейм</p>
-            </div>
-
-            {/* STEP 3 */}
-            <div 
-              onClick={() => openAuth('register')}
-              className="group relative rounded-2xl bg-[#0c1017]/90 border border-yellow-500/40 p-6 sm:p-8 backdrop-blur-xl shadow-[0_0_30px_rgba(245,186,49,0.08)] hover:shadow-[0_0_40px_rgba(245,186,49,0.2)] hover:border-yellow-500/80 transition-all cursor-pointer text-center flex flex-col items-center"
-            >
-              {/* Step 3 Number Pill */}
-              <div className="w-8 h-8 rounded-full bg-[#F5BA31] text-black font-bold text-sm flex items-center justify-center -mt-10 sm:-mt-12 mb-5 shadow-lg shadow-yellow-500/30">
-                3
-              </div>
-
-              {/* Glowing Icon */}
-              <div className="w-20 h-20 rounded-2xl bg-yellow-500/[0.06] border border-yellow-500/30 flex items-center justify-center mb-6 group-hover:scale-110 transition-transform">
-                <LayoutDashboard className="w-10 h-10 text-[#F5BA31]" strokeWidth={1.5} />
-              </div>
-
-              <h3 className="text-xl font-bold text-white mb-2">Запустите торговлю</h3>
-              <p className="text-sm text-slate-400">Мониторинг позиций в реальном времени</p>
-            </div>
-
-          </div>
+        {/* Carousel Pagination Dots */}
+        <div className="mt-8 flex items-center justify-center gap-2">
+          {testimonials.map((_, idx) => (
+            <button
+              key={idx}
+              onClick={() => setActiveTestimonialIdx(idx)}
+              className={`h-2 rounded-full transition-all duration-300 cursor-pointer ${
+                idx === activeTestimonialIdx
+                  ? 'w-7 bg-gradient-to-r from-[#00F0FF] to-[#EC4899]'
+                  : 'w-2 bg-slate-700 hover:bg-slate-500'
+              }`}
+            />
+          ))}
         </div>
+      </section>
 
-        {/* ================= PARTNERSHIP: MOSCOW EXCHANGE ================= */}
-        <div className="mt-24 max-w-4xl mx-auto relative">
+      {/* ================= 6. FOOTER ================= */}
+      <footer className="relative z-10 border-t border-white/10 mt-12 py-10 bg-[#020617]/80 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-6">
           
-          {/* Circuit tracks pointing to partner */}
-          <div className="flex items-center justify-center gap-4 sm:gap-6">
-            <div className="h-px flex-1 bg-gradient-to-r from-transparent via-yellow-500/30 to-yellow-500/60" />
-            
-            <div className="flex flex-col items-center gap-2">
-              <div className="flex items-center gap-3">
-                {/* MOEX Red Icon */}
-                <div className="w-9 h-9 rounded-lg bg-[#E30613] flex items-center justify-center shadow-lg shadow-red-600/30">
-                  <span className="font-black text-white text-lg tracking-tighter">M</span>
-                </div>
-                <div className="text-left font-black tracking-wider text-lg sm:text-xl text-white leading-tight">
-                  МОСКОВСКАЯ<br />БИРЖА
-                </div>
-              </div>
-              <span className="text-xs sm:text-sm text-slate-400 font-medium">
-                Прямое подключение к торгам акциями МосБиржи
-              </span>
-            </div>
-
-            <div className="h-px flex-1 bg-gradient-to-l from-transparent via-yellow-500/30 to-yellow-500/60" />
+          {/* Left: Brand Logo & Tagline */}
+          <div className="flex flex-col items-center md:items-start">
+            <BrandLogo size="md" variant="dark" />
+            <span className="text-xs text-slate-400 mt-2">Платформа умной автоматизации и алготрейдинга</span>
           </div>
 
-        </div>
-
-      </main>
-
-      {/* ================= FOOTER ================= */}
-      <footer className="relative z-10 border-t border-white/10 py-10 text-slate-400 text-sm">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
-          
-          {/* Navigation Links */}
-          <div className="flex flex-wrap items-center justify-center gap-6 sm:gap-8">
-            <button onClick={() => setActiveModalInfo('features')} className="hover:text-white transition-colors cursor-pointer">Возможности</button>
-            <button onClick={() => setActiveModalInfo('pricing')} className="hover:text-white transition-colors cursor-pointer">Тарифы</button>
-            <button onClick={() => setActiveModalInfo('docs')} className="hover:text-white transition-colors cursor-pointer">Документация</button>
-            <button onClick={() => openAuth('login')} className="hover:text-white transition-colors cursor-pointer">Вход</button>
-            <button onClick={() => openAuth('register')} className="hover:text-white transition-colors cursor-pointer">Контакты</button>
+          {/* Center: Navigation Links */}
+          <div className="flex flex-wrap items-center justify-center gap-6 text-xs font-medium text-slate-400">
+            <button onClick={() => setActiveModalInfo('features')} className="hover:text-white transition-colors cursor-pointer">
+              Возможности
+            </button>
+            <button onClick={() => setActiveModalInfo('how_it_works')} className="hover:text-white transition-colors cursor-pointer">
+              Как это работает
+            </button>
+            <button onClick={() => setActiveModalInfo('pricing')} className="hover:text-white transition-colors cursor-pointer">
+              Тарифы
+            </button>
+            <button onClick={() => setActiveModalInfo('download')} className="hover:text-white transition-colors cursor-pointer">
+              Скачать
+            </button>
+            <button onClick={() => openAuth('login')} className="hover:text-white transition-colors cursor-pointer">
+              Войти
+            </button>
           </div>
 
-          {/* Social Icons */}
-          <div className="flex items-center gap-5 text-slate-400">
-            <a href="#telegram" onClick={(e) => { e.preventDefault(); openAuth('register'); }} className="hover:text-[#F5BA31] transition-colors" title="Telegram">
-              <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.74-.55 2.92-1.27 4.86-2.11 5.83-2.52 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .34z"/></svg>
-            </a>
-            <a href="#youtube" onClick={(e) => { e.preventDefault(); setIsDemoVideoOpen(true); }} className="hover:text-[#F5BA31] transition-colors" title="YouTube">
-              <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>
-            </a>
-            <a href="#github" onClick={(e) => { e.preventDefault(); openAuth('login'); }} className="hover:text-[#F5BA31] transition-colors" title="Platform">
-              <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
-            </a>
+          {/* Right: Copyright */}
+          <div className="text-xs text-slate-500">
+            © 2026 BOTIK Inc. Все права защищены.
           </div>
 
         </div>
       </footer>
 
-      {/* ================= AUTHENTICATION MODAL ================= */}
+      {/* ================= 7. AUTHENTICATION MODAL (Login / Register / Reset) ================= */}
       {isAuthModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
-          
-          <div className="relative w-full max-w-md rounded-3xl bg-[#0D111A] border border-yellow-500/40 p-6 sm:p-8 shadow-[0_0_60px_rgba(245,186,49,0.25)] text-left">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="relative w-full max-w-md rounded-3xl bg-gradient-to-b from-[#0D152D] to-[#070B18] border border-white/20 p-6 sm:p-8 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_40px_rgba(56,189,248,0.2)] text-left overflow-hidden">
             
+            {/* Ambient Modal Glow */}
+            <div className="absolute -top-20 -right-20 w-48 h-48 bg-[#EC4899]/30 rounded-full blur-[60px] pointer-events-none" />
+            <div className="absolute -bottom-20 -left-20 w-48 h-48 bg-[#00F0FF]/30 rounded-full blur-[60px] pointer-events-none" />
+
             {/* Close Button */}
             <button
               onClick={() => setIsAuthModalOpen(false)}
-              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 hover:bg-white/10 transition-colors cursor-pointer z-10"
             >
               <X className="w-5 h-5" />
             </button>
 
-            {/* Modal Logo & Header */}
-            <div className="flex items-center gap-3 mb-6">
-              <BrandLogo size="sm" variant="dark" />
-              <div>
-                <h2 className="text-xl font-black text-white">
-                  {authTab === 'login' && 'Вход в платформу'}
-                  {authTab === 'register' && 'Регистрация трейдера'}
-                  {authTab === 'forgot' && 'Восстановление пароля'}
-                  {authTab === 'verify' && 'Подтверждение Email'}
-                  {authTab === 'reset' && 'Новый пароль'}
-                  {authTab === 'reset_success' && 'Доступ восстановлен'}
-                </h2>
-                <p className="text-xs text-slate-400">
-                  {authTab === 'login' && 'Авторизация в торговом терминале BOTIK'}
-                  {authTab === 'register' && 'Создайте аккаунт для запуска роботов'}
-                  {authTab === 'forgot' && 'Шаг 1 из 3: Введите ваш зарегистрированный email'}
-                  {authTab === 'verify' && 'Шаг 2 из 3: Введите 6-значный код из письма'}
-                  {authTab === 'reset' && 'Шаг 3 из 3: Установите новый надежный пароль'}
-                  {authTab === 'reset_success' && 'Пароль успешно обновлен'}
-                </p>
-              </div>
+            {/* Header / Logo inside modal */}
+            <div className="mb-6 text-center">
+              <BrandLogo size="md" variant="dark" className="justify-center mb-3" />
+              <h2 className="text-xl font-bold text-white">
+                {authTab === 'login' && 'Вход в личный кабинет'}
+                {authTab === 'register' && 'Регистрация в BOTIK'}
+                {authTab === 'forgot' && 'Восстановление доступа'}
+                {authTab === 'verify' && 'Код подтверждения'}
+                {authTab === 'reset' && 'Новый пароль'}
+                {authTab === 'reset_success' && 'Успешно обновлено!'}
+              </h2>
+              <p className="text-xs text-slate-400 mt-1">
+                {authTab === 'login' && 'Управляйте своими AI-роботами и стратегиями'}
+                {authTab === 'register' && 'Создайте аккаунт и начните автоматизацию'}
+                {authTab === 'forgot' && 'Мы отправим код для сброса пароля'}
+                {authTab === 'verify' && `Код отправлен на ${email}`}
+                {authTab === 'reset' && 'Задайте новый надежный пароль'}
+                {authTab === 'reset_success' && 'Теперь вы можете войти с новым паролем'}
+              </p>
             </div>
 
-            {/* Tab Switcher (Visible in login/register) */}
-            {(authTab === 'login' || authTab === 'register') && (
-              <div className="grid grid-cols-2 p-1 rounded-xl bg-black/60 border border-white/10 text-xs font-semibold mb-5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthTab('login');
-                    setErrorMessage(null);
-                    setSuccessMessage(null);
-                  }}
-                  className={`py-2 rounded-lg transition-all cursor-pointer ${
-                    authTab === 'login'
-                      ? 'bg-[#F5BA31] text-black font-bold shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Авторизация
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthTab('register');
-                    setErrorMessage(null);
-                    setSuccessMessage(null);
-                  }}
-                  className={`py-2 rounded-lg transition-all cursor-pointer ${
-                    authTab === 'register'
-                      ? 'bg-[#F5BA31] text-black font-bold shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Регистрация
-                </button>
-              </div>
-            )}
-
-            {/* Step Breadcrumbs for Forgot Password flow */}
-            {(authTab === 'forgot' || authTab === 'verify' || authTab === 'reset') && (
-              <div className="flex items-center justify-between mb-5 px-1">
-                <div className="flex items-center gap-1.5 text-xs font-bold">
-                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'forgot' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'}`}>
-                    1
-                  </span>
-                  <span className={authTab === 'forgot' ? 'text-white' : 'text-slate-400'}>Email</span>
-                </div>
-                <div className="w-8 h-0.5 bg-white/10" />
-                <div className="flex items-center gap-1.5 text-xs font-bold">
-                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'verify' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : authTab === 'reset' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-white/10 text-slate-500'}`}>
-                    2
-                  </span>
-                  <span className={authTab === 'verify' ? 'text-white' : 'text-slate-400'}>Код</span>
-                </div>
-                <div className="w-8 h-0.5 bg-white/10" />
-                <div className="flex items-center gap-1.5 text-xs font-bold">
-                  <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${authTab === 'reset' ? 'bg-[#F5BA31] text-black ring-2 ring-[#F5BA31]/30' : 'bg-white/10 text-slate-500'}`}>
-                    3
-                  </span>
-                  <span className={authTab === 'reset' ? 'text-white' : 'text-slate-400'}>Пароль</span>
-                </div>
-              </div>
-            )}
-
-            {/* Alerts */}
+            {/* Messages */}
             {errorMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2 animate-fadeIn">
-                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+              <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{errorMessage}</span>
               </div>
             )}
             {successMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2 animate-fadeIn">
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+              <div className="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>{successMessage}</span>
               </div>
             )}
 
-            {/* ================= MODE 1: LOGIN & REGISTRATION ================= */}
-            {(authTab === 'login' || authTab === 'register') && (
-              <form onSubmit={handleSubmit} className="space-y-4">
-                
-                {authTab === 'register' && (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                      Ваше имя или позывной
-                    </label>
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                        <UserIcon className="w-4 h-4" />
-                      </div>
-                      <input
-                        type="text"
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="Александр"
-                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Email */}
+            {/* 1. LOGIN FORM */}
+            {authTab === 'login' && (
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Электронная почта (Email)
-                  </label>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">Электронная почта</label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Mail className="w-4 h-4" />
-                    </div>
+                    <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type="email"
-                      required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      placeholder="trader@mail.ru"
-                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                      placeholder="trader@example.com"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
                     />
                   </div>
+                </div>
 
-                  {/* Email quick domains */}
-                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                    <span className="text-[10px] text-slate-500">Быстро:</span>
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold text-slate-300">Пароль</label>
+                    <button
+                      type="button"
+                      onClick={() => setAuthTab('forgot')}
+                      className="text-[11px] text-[#00F0FF] hover:underline"
+                    >
+                      Забыли пароль?
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2"
+                >
+                  {isLoading ? 'Авторизация...' : 'Войти в кабинет'}
+                </button>
+
+                <div className="pt-2 text-center text-xs text-slate-400">
+                  Нет аккаунта?{' '}
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('register')}
+                    className="font-bold text-[#00F0FF] hover:underline"
+                  >
+                    Зарегистрироваться
+                  </button>
+                </div>
+
+                {/* Quick Demo Access Button */}
+                <div className="pt-3 border-t border-white/10 text-center">
+                  <button
+                    type="button"
+                    onClick={handleQuickDemoAccess}
+                    className="w-full py-2.5 rounded-xl text-xs font-semibold text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 transition-colors flex items-center justify-center gap-2"
+                  >
+                    <Play className="w-3.5 h-3.5 text-[#00F0FF]" />
+                    <span>Быстрый вход в Демо-режим</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 2. REGISTER FORM */}
+            {authTab === 'register' && (
+              <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Ваше имя / Никнейм</label>
+                  <div className="relative">
+                    <UserIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Алексей"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Электронная почта</label>
+                  <div className="relative">
+                    <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="trader@example.com"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+                  {/* Quick Domain Buttons */}
+                  <div className="flex gap-1.5 mt-1.5">
                     {emailDomains.map((d) => (
                       <button
                         key={d}
                         type="button"
                         onClick={() => handleDomainClick(d)}
-                        className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-yellow-500/20 border border-white/10 hover:border-yellow-500/30 text-[10px] text-slate-300 transition-colors cursor-pointer"
+                        className="px-2 py-0.5 rounded text-[10px] bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white border border-white/5"
                       >
                         {d}
                       </button>
@@ -884,540 +1145,230 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   </div>
                 </div>
 
-                {/* Password */}
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-semibold text-slate-300">
-                      Пароль
-                    </label>
-                    {authTab === 'login' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEmail('trader@botik.ru');
-                          setPassword('demo1234');
-                          setErrorMessage(null);
-                        }}
-                        className="text-[11px] text-[#F5BA31] hover:underline cursor-pointer font-medium"
-                      >
-                        Тестовые данные
-                      </button>
-                    )}
-                  </div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Пароль</label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Lock className="w-4 h-4" />
-                    </div>
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type={showPassword ? 'text' : 'password'}
-                      required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
+                      placeholder="Минимум 4 символа"
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
-
-                  {authTab === 'register' && password.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span>Надежность пароля:</span>
-                        <span className="font-semibold text-slate-200">{strength.text}</span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1 h-1.5">
-                        <div className={`rounded-full ${strength.level >= 1 ? strength.color : 'bg-gray-800'}`} />
-                        <div className={`rounded-full ${strength.level >= 2 ? strength.color : 'bg-gray-800'}`} />
-                        <div className={`rounded-full ${strength.level >= 3 ? strength.color : 'bg-gray-800'}`} />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Confirm Password (On Register) */}
-                {authTab === 'register' && (
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="text-xs font-semibold text-slate-300">
-                        Повторите пароль
-                      </label>
-                      {confirmPassword.length > 0 && (
-                        <span className={`text-[11px] font-medium ${password === confirmPassword ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {password === confirmPassword ? '✓ Пароли совпадают' : '✕ Не совпадает'}
-                        </span>
-                      )}
-                    </div>
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                        <Lock className="w-4 h-4" />
-                      </div>
-                      <input
-                        type={showConfirmPassword ? 'text' : 'password'}
-                        required
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className={`w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border text-white placeholder-slate-500 text-sm focus:outline-hidden transition-all ${
-                          confirmPassword.length > 0
-                            ? password === confirmPassword
-                              ? 'border-emerald-500/50 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
-                              : 'border-rose-500/50 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
-                            : 'border-white/15 focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20'
-                        }`}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                        className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
-                      >
-                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Options: Remember Me & Forgot Password */}
-                {authTab === 'login' ? (
-                  <div className="flex items-center justify-between text-xs pt-1">
-                    <label className="flex items-center gap-2 cursor-pointer text-slate-300 select-none">
-                      <input
-                        type="checkbox"
-                        checked={rememberMe}
-                        onChange={(e) => setRememberMe(e.target.checked)}
-                        className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500 cursor-pointer"
-                      />
-                      <span>Запомнить вход</span>
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setErrorMessage(null);
-                        setSuccessMessage(null);
-                        setAuthTab('forgot');
-                      }}
-                      className="text-xs text-yellow-400 hover:text-yellow-300 hover:underline cursor-pointer transition-colors"
-                    >
-                      Забыли пароль?
-                    </button>
-                  </div>
-                ) : (
-                  <div className="text-xs pt-1">
-                    <label className="flex items-start gap-2 cursor-pointer text-slate-300 select-none">
-                      <input
-                        type="checkbox"
-                        checked={agreeTerms}
-                        onChange={(e) => setAgreeTerms(e.target.checked)}
-                        className="rounded border-gray-700 bg-slate-950 text-yellow-500 focus:ring-yellow-500 mt-0.5 cursor-pointer"
-                      />
-                      <span className="text-[11px] text-slate-400">
-                        Принимаю регламент работы алгоритмов на МосБирже через БКС API.
-                      </span>
-                    </label>
-                  </div>
-                )}
-
-                {/* Submit Button */}
-                <button
-                  type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  {isLoading ? (
-                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                  ) : (
-                    <>
-                      <span>{authTab === 'login' ? 'Войти в панель' : 'Создать аккаунт'}</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </>
-                  )}
-                </button>
-
-              </form>
-            )}
-
-            {/* ================= MODE 2: FORGOT PASSWORD - STEP 1 (REQUEST CODE) ================= */}
-            {authTab === 'forgot' && (
-              <form onSubmit={handleSendResetCode} className="space-y-4">
-                <div className="p-3.5 rounded-2xl bg-yellow-500/10 border border-yellow-500/20 text-xs text-yellow-300/90 flex items-start gap-3">
-                  <Mail className="w-5 h-5 shrink-0 text-[#F5BA31] mt-0.5" />
-                  <div>
-                    <span className="font-semibold text-yellow-200 block mb-0.5">Подтверждение через Email</span>
-                    Укажите ваш email. Мы вышлем 6-значный одноразовый проверочный код для безопасного подтверждения смены пароля.
-                  </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Email учетной записи
-                  </label>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Повторите пароль</label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Mail className="w-4 h-4" />
-                    </div>
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="trader@botik.ru"
-                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                    />
-                  </div>
-
-                  {/* Quick test email button */}
-                  <div className="flex items-center justify-between mt-2">
-                    <button
-                      type="button"
-                      onClick={() => setEmail('trader@botik.ru')}
-                      className="text-[11px] text-[#F5BA31] hover:underline cursor-pointer"
-                    >
-                      Подставить: trader@botik.ru
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={isLoading || !email.trim()}
-                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  {isLoading ? (
-                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      <span>Отправить код на Email</span>
-                    </>
-                  )}
-                </button>
-
-                <div className="pt-2 text-center">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setErrorMessage(null);
-                      setSuccessMessage(null);
-                      setAuthTab('login');
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white cursor-pointer transition-colors"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Вернуться к авторизации</span>
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* ================= MODE 3: FORGOT PASSWORD - STEP 2 (VERIFY CODE) ================= */}
-            {authTab === 'verify' && (
-              <form onSubmit={handleVerifyResetCode} className="space-y-4">
-                
-                {/* Visual email dispatch box */}
-                <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-300">
-                  <div className="flex items-center gap-2 font-semibold text-emerald-200 mb-1">
-                    <Mail className="w-4 h-4 text-emerald-400" />
-                    <span>Письмо отправлено на {email}</span>
-                  </div>
-                  <p className="text-[11px] text-emerald-400/80">
-                    Введите 6-значный код из сообщения. Срок действия кода — 10 минут.
-                  </p>
-
-                  {/* Dev Sandbox Helper Button */}
-                  {devCode && (
-                    <div className="mt-3 pt-2.5 border-t border-emerald-500/20 flex items-center justify-between">
-                      <span className="text-[11px] text-slate-300 font-mono">
-                        Код: <strong className="text-yellow-400 tracking-wider text-xs">{devCode}</strong>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVerificationCode(devCode);
-                          setErrorMessage(null);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold border border-emerald-500/30 transition-colors cursor-pointer"
-                      >
-                        Вставить код
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* 6-digit Code Input */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5 text-center">
-                    6-значный код подтверждения
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      maxLength={6}
-                      required
-                      autoFocus
-                      value={verificationCode}
-                      onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, ''))}
-                      placeholder="••••••"
-                      className="w-full py-3 px-4 rounded-xl bg-[#06080C] border border-white/20 text-white text-center font-mono text-2xl tracking-[0.4em] placeholder-slate-600 focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                    />
-                  </div>
-                </div>
-
-                {/* Resend Code Button & Timer */}
-                <div className="flex items-center justify-between text-xs pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setAuthTab('forgot')}
-                    className="text-slate-400 hover:text-white transition-colors cursor-pointer"
-                  >
-                    Изменить email
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={resendTimer > 0 || isLoading}
-                    onClick={() => handleSendResetCode()}
-                    className="text-yellow-400 hover:text-yellow-300 disabled:text-slate-600 font-medium transition-colors cursor-pointer disabled:cursor-not-allowed flex items-center gap-1"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
-                    <span>
-                      {resendTimer > 0 ? `Повторить через ${resendTimer}с` : 'Выслать код повторно'}
-                    </span>
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={isLoading || verificationCode.length < 4}
-                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  {isLoading ? (
-                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                  ) : (
-                    <>
-                      <span>Подтвердить код</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </>
-                  )}
-                </button>
-              </form>
-            )}
-
-            {/* ================= MODE 4: FORGOT PASSWORD - STEP 3 (NEW PASSWORD) ================= */}
-            {authTab === 'reset' && (
-              <form onSubmit={handleSaveNewPassword} className="space-y-4">
-                <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 text-xs text-slate-300 flex items-start gap-3">
-                  <KeyRound className="w-5 h-5 shrink-0 text-[#F5BA31] mt-0.5" />
-                  <div>
-                    <span className="font-semibold text-white block mb-0.5">Установка нового пароля</span>
-                    Email <strong>{email}</strong> подтвержден. Придумайте надежный новый пароль.
-                  </div>
-                </div>
-
-                {/* New Password */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Новый пароль
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Lock className="w-4 h-4" />
-                    </div>
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border border-white/15 text-white placeholder-slate-500 text-sm focus:outline-hidden focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20 transition-all"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-
-                  {password.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span>Надежность:</span>
-                        <span className="font-semibold text-slate-200">{strength.text}</span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1 h-1.5">
-                        <div className={`rounded-full ${strength.level >= 1 ? strength.color : 'bg-gray-800'}`} />
-                        <div className={`rounded-full ${strength.level >= 2 ? strength.color : 'bg-gray-800'}`} />
-                        <div className={`rounded-full ${strength.level >= 3 ? strength.color : 'bg-gray-800'}`} />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Repeat New Password */}
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-semibold text-slate-300">
-                      Повторите новый пароль
-                    </label>
-                    {confirmPassword.length > 0 && (
-                      <span className={`text-[11px] font-medium ${password === confirmPassword ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {password === confirmPassword ? '✓ Пароли совпадают' : '✕ Не совпадает'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Lock className="w-4 h-4" />
-                    </div>
+                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type={showConfirmPassword ? 'text' : 'password'}
-                      required
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="••••••••"
-                      className={`w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#06080C] border text-white placeholder-slate-500 text-sm focus:outline-hidden transition-all ${
-                        confirmPassword.length > 0
-                          ? password === confirmPassword
-                            ? 'border-emerald-500/50 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
-                            : 'border-rose-500/50 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
-                          : 'border-white/15 focus:border-[#F5BA31] focus:ring-2 focus:ring-[#F5BA31]/20'
-                      }`}
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
                     />
                     <button
                       type="button"
                       onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
                       {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
                 </div>
 
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    id="terms"
+                    checked={agreeTerms}
+                    onChange={(e) => setAgreeTerms(e.target.checked)}
+                    className="rounded border-slate-700 bg-slate-800 text-[#00F0FF]"
+                  />
+                  <label htmlFor="terms" className="text-[11px] text-slate-400">
+                    Согласен с условиями сервиса и политикой конфиденциальности
+                  </label>
+                </div>
+
                 <button
                   type="submit"
-                  disabled={isLoading || password.length < 5 || password !== confirmPassword}
-                  className="w-full py-3 px-4 rounded-xl font-bold text-sm text-black bg-[#F5BA31] hover:bg-[#ffc94d] shadow-lg shadow-yellow-500/25 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  disabled={isLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2"
                 >
-                  {isLoading ? (
-                    <div className="w-5 h-5 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                  ) : (
-                    <>
-                      <Check className="w-4 h-4" />
-                      <span>Сохранить пароль и войти</span>
-                    </>
+                  {isLoading ? 'Создание аккаунта...' : 'Зарегистрироваться'}
+                </button>
+
+                <div className="pt-2 text-center text-xs text-slate-400">
+                  Уже есть аккаунт?{' '}
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('login')}
+                    className="font-bold text-[#00F0FF] hover:underline"
+                  >
+                    Войти
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 3. FORGOT PASSWORD FORM */}
+            {authTab === 'forgot' && (
+              <form onSubmit={handleSendResetCode} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">Электронная почта</label>
+                  <div className="relative">
+                    <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="trader@example.com"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-lg hover:opacity-95 transition-all cursor-pointer"
+                >
+                  {isLoading ? 'Отправка...' : 'Отправить код восстановления'}
+                </button>
+
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('login')}
+                    className="text-xs text-slate-400 hover:text-white flex items-center justify-center gap-1.5 mx-auto"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Вернуться ко входу</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 4. VERIFY CODE FORM */}
+            {authTab === 'verify' && (
+              <form onSubmit={handleVerifyCode} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">6-значный код из письма</label>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={verificationCode}
+                      onChange={(e) => setVerificationCode(e.target.value)}
+                      placeholder="123456"
+                      maxLength={6}
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-center font-mono tracking-widest text-base focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+                  {devCode && (
+                    <div className="mt-2 p-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-yellow-300 text-[11px]">
+                      Код разработчика (симуляция): <span className="font-mono font-bold">{devCode}</span>
+                    </div>
                   )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-lg hover:opacity-95 transition-all cursor-pointer"
+                >
+                  {isLoading ? 'Проверка...' : 'Подтвердить код'}
+                </button>
+
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('forgot')}
+                    className="text-xs text-slate-400 hover:text-white"
+                  >
+                    Изменить email
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 5. RESET PASSWORD FORM */}
+            {authTab === 'reset' && (
+              <form onSubmit={handleResetPassword} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Новый пароль</label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Минимум 4 символа"
+                    className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs focus:outline-none focus:border-[#00F0FF]"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Повторите новый пароль</label>
+                  <input
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs focus:outline-none focus:border-[#00F0FF]"
+                    required
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-lg hover:opacity-95 transition-all cursor-pointer"
+                >
+                  {isLoading ? 'Сохранение...' : 'Сохранить новый пароль'}
                 </button>
               </form>
             )}
 
-            {/* ================= MODE 5: RESET SUCCESS ================= */}
+            {/* 6. RESET SUCCESS */}
             {authTab === 'reset_success' && (
-              <div className="text-center py-6 space-y-4">
-                <div className="w-16 h-16 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center justify-center mx-auto animate-bounce">
-                  <CheckCircle2 className="w-10 h-10" />
+              <div className="text-center py-4 space-y-4">
+                <div className="w-16 h-16 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-8 h-8" />
                 </div>
-                <h3 className="text-lg font-bold text-white">Пароль успешно обновлен!</h3>
-                <p className="text-xs text-slate-400 max-w-xs mx-auto">
-                  Ваш новый пароль сохранен. Происходит перенаправление в терминал BOTIK...
+                <p className="text-sm text-slate-300">
+                  Ваш пароль успешно изменен. Теперь вы можете войти в систему.
                 </p>
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setAuthTab('login')}
-                    className="w-full py-2.5 px-4 rounded-xl font-bold text-xs text-black bg-[#F5BA31] hover:bg-[#ffc94d] transition-all cursor-pointer"
-                  >
-                    Перейти ко входу
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Divider & Quick Demo (Only in login/register) */}
-            {(authTab === 'login' || authTab === 'register') && (
-              <>
-                <div className="relative my-5">
-                  <div className="absolute inset-0 flex items-center">
-                    <div className="w-full border-t border-white/10" />
-                  </div>
-                  <div className="relative flex justify-center text-xs">
-                    <span className="bg-[#0D111A] px-3 text-slate-500">или</span>
-                  </div>
-                </div>
-
-                {/* Quick Demo Login */}
                 <button
                   type="button"
-                  onClick={handleQuickDemo}
-                  className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-yellow-500/40 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  onClick={() => setAuthTab('login')}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-lg hover:opacity-95 transition-all cursor-pointer"
                 >
-                  <Sparkles className="w-4 h-4 text-[#F5BA31]" />
-                  <span>Быстрый Демо-вход (без регистрации)</span>
+                  Войти в кабинет
                 </button>
-              </>
+              </div>
             )}
 
           </div>
         </div>
       )}
 
-      {/* ================= INTERACTIVE DEMO SIMULATION MODAL ================= */}
-      {isDemoVideoOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
-          <div className="relative w-full max-w-3xl rounded-3xl bg-[#0D111A] border border-yellow-500/40 p-6 shadow-2xl text-left">
-            <button
-              onClick={() => setIsDemoVideoOpen(false)}
-              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 mb-4">
-              <div className="w-3 h-3 rounded-full bg-red-500 animate-ping" />
-              <h3 className="text-lg font-bold text-white">Демонстрация работы BOTIK на МосБирже</h3>
-            </div>
-            <div className="rounded-2xl bg-[#06080C] border border-white/10 p-5 space-y-4 font-mono text-xs text-slate-300">
-              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
-                [LIVE] Робот подключен к БКС API • Инструмент: SBER (Сбербанк) • Базовый лот: 10
-              </div>
-              <div className="space-y-1.5">
-                <div className="text-slate-400">1. Первичная покупка 1 лота по цене 282.50 ₽ — исполнено</div>
-                <div className="text-slate-400">2. Выставление лимитного тейк-профита на 284.76 ₽ (+0.80%)</div>
-                <div className="text-amber-400">3. Рынок скорректировался на -1.0% (279.67 ₽) ➔ Сработал триггер усреднения</div>
-                <div className="text-yellow-400">4. Докупка 2 лотов по 279.65 ₽ ➔ Средняя цена позиции снижена до 280.60 ₽</div>
-                <div className="text-emerald-400 font-bold">5. Тейк-профит закрыт по 282.85 ₽ • Профит цикла: +67.50 ₽</div>
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end gap-3">
-              <button
-                onClick={() => setIsDemoVideoOpen(false)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white"
-              >
-                Закрыть
-              </button>
-              <button
-                onClick={() => {
-                  setIsDemoVideoOpen(false);
-                  openAuth('register');
-                }}
-                className="px-5 py-2 rounded-xl text-xs font-bold text-black bg-[#F5BA31] hover:bg-[#ffc94d]"
-              >
-                Запустить своего робота
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ================= INFO MODAL (Features, Pricing, Docs) ================= */}
+      {/* ================= 8. INFO MODALS (Features / How It Works / Pricing / Download / Docs) ================= */}
       {activeModalInfo && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div className="relative w-full max-w-2xl rounded-3xl bg-[#0D111A] border border-yellow-500/40 p-6 sm:p-8 shadow-2xl text-left">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="relative w-full max-w-2xl rounded-3xl bg-[#0B132B] border border-white/20 p-6 sm:p-8 shadow-2xl text-left">
             <button
               onClick={() => setActiveModalInfo(null)}
               className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 cursor-pointer"
@@ -1427,24 +1378,54 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {activeModalInfo === 'features' && (
               <div>
-                <h3 className="text-xl font-black text-white mb-2">Возможности платформы BOTIK</h3>
-                <p className="text-xs text-slate-400 mb-6">Комплексный инструментарий для алготрейдинга на МосБирже</p>
+                <h3 className="text-2xl font-black uppercase text-white mb-2">Возможности платформы BOTIK</h3>
+                <p className="text-xs text-slate-400 mb-6">Полный арсенал инструментов для интеллектуальной автоматизации и торговли</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">Автономный Python-демон</div>
-                    <div className="text-slate-400">Работает 24/7 на сервере независимо от статуса браузера.</div>
+                  <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-[#00F0FF] mb-1">🤖 AI-Ассистент и Чат</div>
+                    <div className="text-slate-300">Диалоговый помощник, подбирающий оптимальные параметры и анализирующий рынок.</div>
                   </div>
-                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">Сетка Мартингейла</div>
-                    <div className="text-slate-400">Усреднение позиций с математически выверенным шагом и мультипликатором.</div>
+                  <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-[#EC4899] mb-1">⚡ Автономный демон 24/7</div>
+                    <div className="text-slate-300">Серверное исполнение без необходимости держать открытым браузер.</div>
                   </div>
-                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">Прямой коннектор к БКС API</div>
-                    <div className="text-slate-400">Торговля акциями TQBR без промежуточных шлюзов и задержек.</div>
+                  <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-[#FBBF24] mb-1">📈 Сетки усреднения Martingale</div>
+                    <div className="text-slate-300">Математически выверенная сетка ордеров с защитой депозита.</div>
                   </div>
-                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">Защита депозита (Кошелек E)</div>
-                    <div className="text-slate-400">Фиксация максимального лимита капитала на один алгоритм.</div>
+                  <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-[#34D399] mb-1">🔒 Прямое БКС API</div>
+                    <div className="text-slate-300">Безопасная работа с акциями и фьючерсами TQBR на Московской Бирже.</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeModalInfo === 'how_it_works' && (
+              <div>
+                <h3 className="text-2xl font-black uppercase text-white mb-2">Как это работает</h3>
+                <p className="text-xs text-slate-400 mb-6">3 простых шага к запуску автономного робота</p>
+                <div className="space-y-3 text-xs">
+                  <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-[#00F0FF] text-black font-black flex items-center justify-center shrink-0">1</span>
+                    <div>
+                      <div className="font-bold text-white">Подключение API</div>
+                      <div className="text-slate-300">Сгенерируйте токен в кабинете БКС Мир Инвестиций и укажите его в настройках.</div>
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-[#A855F7] text-white font-black flex items-center justify-center shrink-0">2</span>
+                    <div>
+                      <div className="font-bold text-white">Выбор готового пресета</div>
+                      <div className="text-slate-300">Выберите стратегию (SBER, GAZP, LKOH) или настройте индивидуальный шаг сетки.</div>
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-[#EC4899] text-white font-black flex items-center justify-center shrink-0">3</span>
+                    <div>
+                      <div className="font-bold text-white">Старт и мониторинг</div>
+                      <div className="text-slate-300">Робот начнет торговлю в автономном режиме с фиксацией прибыли.</div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1452,45 +1433,64 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {activeModalInfo === 'pricing' && (
               <div>
-                <h3 className="text-xl font-black text-white mb-2">Тарифные планы BOTIK</h3>
-                <p className="text-xs text-slate-400 mb-6">Прозрачные условия для начинающих и профессиональных алготрейдеров</p>
+                <h3 className="text-2xl font-black uppercase text-white mb-2">Тарифные планы</h3>
+                <p className="text-xs text-slate-400 mb-6">Прозрачные условия для трейдеров любого уровня</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
-                    <div className="text-xs font-bold text-[#F5BA31]">СТАРТОВЫЙ</div>
+                  <div className="p-5 rounded-3xl bg-white/5 border border-white/10">
+                    <div className="text-xs font-bold text-[#00F0FF] uppercase">Базовый</div>
                     <div className="text-2xl font-black text-white my-1">0 ₽ / мес</div>
-                    <div className="text-xs text-slate-400 mb-3">Для знакомства и симуляций</div>
+                    <div className="text-xs text-slate-400 mb-3">Для знакомства и симуляции</div>
                     <ul className="text-xs space-y-1.5 text-slate-300">
                       <li>✓ До 2 активных роботов</li>
-                      <li>✓ Демо-режим и симулятор</li>
-                      <li>✓ Базовые пресеты SBER, GAZP</li>
+                      <li>✓ Демо-режим и симуляция</li>
+                      <li>✓ Базовые пресеты акций</li>
                     </ul>
                   </div>
-                  <div className="p-4 rounded-2xl bg-yellow-500/10 border border-yellow-500/40">
-                    <div className="text-xs font-bold text-[#F5BA31]">PRO TRADER</div>
+                  <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1E1B4B] to-[#0D152D] border border-[#EC4899]/50">
+                    <div className="text-xs font-bold text-[#EC4899] uppercase">PRO Трейдер</div>
                     <div className="text-2xl font-black text-white my-1">2 490 ₽ / мес</div>
-                    <div className="text-xs text-slate-400 mb-3">Для реальных депозитов</div>
+                    <div className="text-xs text-slate-400 mb-3">Для реальной торговли</div>
                     <ul className="text-xs space-y-1.5 text-slate-300">
-                      <li>✓ Неограниченное число роботов</li>
-                      <li>✓ Прямое подключение к БКС API</li>
-                      <li>✓ Приоритетный Python-демон</li>
+                      <li>✓ Неограниченно роботов</li>
+                      <li>✓ Прямое БКС API & TQBR</li>
+                      <li>✓ Приоритетный серверный демон</li>
                     </ul>
                   </div>
                 </div>
               </div>
             )}
 
+            {activeModalInfo === 'download' && (
+              <div className="text-center py-4">
+                <h3 className="text-2xl font-black uppercase text-white mb-2">Скачать BOTIK</h3>
+                <p className="text-xs text-slate-400 mb-6">Доступно для Web, macOS, Windows и мобильных устройств</p>
+                <div className="grid grid-cols-2 gap-4 text-xs">
+                  <button onClick={handleQuickDemoAccess} className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#00F0FF] flex flex-col items-center gap-2">
+                    <Globe className="w-6 h-6 text-[#00F0FF]" />
+                    <span className="font-bold text-white">Веб-версия (PWA)</span>
+                    <span className="text-[10px] text-slate-400">Открыть в браузере</span>
+                  </button>
+                  <button onClick={handleQuickDemoAccess} className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#EC4899] flex flex-col items-center gap-2">
+                    <Smartphone className="w-6 h-6 text-[#EC4899]" />
+                    <span className="font-bold text-white">iOS & Android</span>
+                    <span className="text-[10px] text-slate-400">Установить на телефон</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {activeModalInfo === 'docs' && (
               <div>
-                <h3 className="text-xl font-black text-white mb-2">Документация и Руководство</h3>
-                <p className="text-xs text-slate-400 mb-4">Инструкции по настройке и запуску торговых роботов</p>
+                <h3 className="text-2xl font-black uppercase text-white mb-2">Документация и API</h3>
+                <p className="text-xs text-slate-400 mb-4">Инструкция по подключению брокерского счета БКС</p>
                 <div className="space-y-3 text-xs text-slate-300">
-                  <div className="p-3 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">1. Получение API токена БКС</div>
-                    <p className="text-slate-400">В личном кабинете БКС Мир Инвестиций перейдите в «Настройки» → «API ключи» и сгенерируйте Refresh Token.</p>
+                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-white mb-1">1. Получение токена БКС</div>
+                    <div className="text-slate-400">В личном кабинете «БКС Мир Инвестиций» перейдите в раздел API и скопируйте Refresh Token.</div>
                   </div>
-                  <div className="p-3 rounded-xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-white mb-1">2. Выбор инструмента и параметров</div>
-                    <p className="text-slate-400">Укажите тикер (например, SBER, LKOH, GAZP), размер стартового лота и шаг сетки усреднения $P$.</p>
+                  <div className="p-3.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="font-bold text-white mb-1">2. Безопасность ключей</div>
+                    <div className="text-slate-400">Токен сохраняется локально и передается только по зашифрованному протоколу SSL.</div>
                   </div>
                 </div>
               </div>
@@ -1502,7 +1502,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   setActiveModalInfo(null);
                   openAuth('register');
                 }}
-                className="px-5 py-2.5 rounded-xl text-xs font-bold text-black bg-[#F5BA31] hover:bg-[#ffc94d]"
+                className="px-6 py-2.5 rounded-full text-xs font-bold uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4]"
               >
                 Попробовать сейчас
               </button>
@@ -1515,4 +1515,3 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     </div>
   );
 };
-
