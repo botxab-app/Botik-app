@@ -10,6 +10,7 @@ export interface StoredUser {
   role: 'trader' | 'pro' | 'admin';
   demoBalance: number;
   bcsConnected: boolean;
+  emailVerified?: boolean;
   bots?: any[];
   globalRefreshToken?: string;
   customPresets?: any[];
@@ -167,6 +168,7 @@ class UserStore {
       role: 'trader',
       demoBalance: 100000,
       bcsConnected: false,
+      emailVerified: true,
       bots: INITIAL_USER_BOTS,
       globalRefreshToken: '',
       customPresets: [],
@@ -252,6 +254,105 @@ class UserStore {
 
   // --- Verification Code Store (Email Confirmation) ---
   private verificationCodes: Map<string, { code: string; type: string; expiresAt: number; attempts: number }> = new Map();
+  private pendingRegistrations: Map<string, { email: string; name: string; password: string; code: string; expiresAt: number; attempts: number }> = new Map();
+
+  /**
+   * Stage pending registration and create a 6-digit email confirmation code (expires in 15 minutes)
+   */
+  public createPendingRegistration(params: { email: string; name: string; password: string }): { code: string; expiresAt: number } {
+    const cleanEmail = params.email.trim().toLowerCase();
+    const cleanName = params.name.trim() || cleanEmail.split('@')[0];
+    const cleanPassword = params.password.trim();
+
+    const existing = this.findByEmail(cleanEmail);
+    if (existing) {
+      throw new Error('Пользователь с таким email уже зарегистрирован.');
+    }
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
+
+    this.pendingRegistrations.set(cleanEmail, {
+      email: cleanEmail,
+      name: cleanName,
+      password: cleanPassword,
+      code,
+      expiresAt,
+      attempts: 0,
+    });
+
+    console.log(`[UserStore] Pending registration staged for ${cleanEmail}, code: ${code}`);
+    return { code, expiresAt };
+  }
+
+  /**
+   * Retrieve pending registration
+   */
+  public getPendingRegistration(email: string) {
+    const cleanEmail = email.trim().toLowerCase();
+    return this.pendingRegistrations.get(cleanEmail);
+  }
+
+  /**
+   * Resend verification code for pending registration
+   */
+  public resendRegistrationCode(email: string): { code: string; expiresAt: number; name: string } | null {
+    const cleanEmail = email.trim().toLowerCase();
+    const record = this.pendingRegistrations.get(cleanEmail);
+    if (!record) {
+      return null;
+    }
+
+    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = Date.now() + 15 * 60 * 1000;
+
+    record.code = newCode;
+    record.expiresAt = expiresAt;
+    record.attempts = 0;
+    this.pendingRegistrations.set(cleanEmail, record);
+
+    return { code: newCode, expiresAt, name: record.name };
+  }
+
+  /**
+   * Verify registration code and create active user with emailVerified: true
+   */
+  public verifyPendingRegistration(email: string, inputCode: string): StoredUser {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = inputCode.trim();
+    const record = this.pendingRegistrations.get(cleanEmail);
+
+    if (!record) {
+      throw new Error('Заявка на регистрацию не найдена или срок ее действия истек. Заполните форму заново.');
+    }
+
+    if (Date.now() > record.expiresAt) {
+      this.pendingRegistrations.delete(cleanEmail);
+      throw new Error('Срок действия кода подтверждения истек (15 минут). Запросите новый код.');
+    }
+
+    record.attempts += 1;
+    if (record.attempts > 6) {
+      this.pendingRegistrations.delete(cleanEmail);
+      throw new Error('Превышено количество попыток ввода. Заполните форму регистрации повторно.');
+    }
+
+    if (record.code !== cleanCode) {
+      throw new Error('Неверный код подтверждения. Проверьте письмо в почтовом ящике.');
+    }
+
+    // Success: create actual user in database
+    const newUser = this.createUser({
+      email: record.email,
+      name: record.name,
+      password: record.password,
+    });
+
+    // Clean up pending registration
+    this.pendingRegistrations.delete(cleanEmail);
+
+    return newUser;
+  }
 
   public createVerificationCode(email: string, type: 'reset_password' | 'verify_email' = 'reset_password'): { code: string; expiresAt: number } {
     const cleanEmail = email.trim().toLowerCase();

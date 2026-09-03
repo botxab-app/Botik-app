@@ -250,11 +250,176 @@ export const authService = {
       role: newUser.role,
       demoBalance: newUser.demoBalance,
       bcsConnected: newUser.bcsConnected,
+      emailVerified: true,
     };
 
     localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
 
     return { success: true, user };
+  },
+
+  /**
+   * Stage registration and send 6-digit confirmation code via Exim SMTP server
+   */
+  async requestRegistration(credentials: RegisterCredentials): Promise<{ success: boolean; message?: string; error?: string; devCode?: string }> {
+    const email = credentials.email.trim().toLowerCase();
+    const password = credentials.password.trim();
+    const name = credentials.name.trim() || email.split('@')[0];
+
+    if (!email) {
+      return { success: false, error: 'Введите корректный адрес электронной почты' };
+    }
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(email)) {
+      return { success: false, error: 'Некорректный формат email' };
+    }
+    if (!password || password.length < 5) {
+      return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
+    }
+
+    try {
+      const response = await fetch('/api/auth/register-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, name }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success) {
+        return {
+          success: true,
+          message: data.message || `Код подтверждения отправлен на ${email}`,
+          devCode: data.devCode,
+        };
+      } else {
+        return {
+          success: false,
+          error: data.error || 'Ошибка при отправке кода подтверждения',
+        };
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server register-request unreachable, using local fallback:', networkError);
+      // Local fallback for offline mode
+      const localCode = Math.floor(100000 + Math.random() * 900000).toString();
+      sessionStorage.setItem(`pending_reg_${email}`, JSON.stringify({
+        email,
+        password,
+        name,
+        code: localCode,
+        expiresAt: Date.now() + 15 * 60 * 1000,
+      }));
+
+      return {
+        success: true,
+        message: `Код подтверждения сгенерирован для ${email}`,
+        devCode: localCode,
+      };
+    }
+  },
+
+  /**
+   * Verify email confirmation code and activate user account
+   */
+  async verifyRegistration(email: string, code: string): Promise<{ success: boolean; user?: User; error?: string }> {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+
+    try {
+      const response = await fetch('/api/auth/register-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success && data.user) {
+        const user: User = { ...data.user, emailVerified: true };
+        localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+
+        if (data.bots && Array.isArray(data.bots)) {
+          saveConfigs(data.bots, user.id);
+        }
+        if (typeof data.globalRefreshToken === 'string') {
+          saveGlobalRefreshToken(data.globalRefreshToken, user.id);
+        }
+
+        // Cache locally as well
+        const localUsers = getStoredUsers();
+        if (!localUsers.some(u => u.email.toLowerCase() === user.email.toLowerCase())) {
+          localUsers.push({ ...user, passwordHash: '' });
+          saveUsers(localUsers);
+        }
+
+        return { success: true, user };
+      } else {
+        return {
+          success: false,
+          error: data.error || 'Неверный код подтверждения',
+        };
+      }
+    } catch (networkError) {
+      console.warn('[authService] Server register-verify unreachable, checking local fallback:', networkError);
+      const rawPending = sessionStorage.getItem(`pending_reg_${cleanEmail}`);
+      if (rawPending) {
+        try {
+          const pending = JSON.parse(rawPending);
+          if (pending.code === cleanCode) {
+            sessionStorage.removeItem(`pending_reg_${cleanEmail}`);
+            return this.register({
+              name: pending.name,
+              email: pending.email,
+              password: pending.password,
+            });
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      return { success: false, error: 'Неверный код подтверждения' };
+    }
+  },
+
+  /**
+   * Resend verification code for pending registration
+   */
+  async resendRegistrationCode(email: string): Promise<{ success: boolean; message?: string; error?: string; devCode?: string }> {
+    const cleanEmail = email.trim().toLowerCase();
+
+    try {
+      const response = await fetch('/api/auth/resend-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success) {
+        return {
+          success: true,
+          message: data.message || `Новый код отправлен на ${cleanEmail}`,
+          devCode: data.devCode,
+        };
+      } else {
+        return {
+          success: false,
+          error: data.error || 'Не удалось отправить код повторно',
+        };
+      }
+    } catch (networkError) {
+      const rawPending = sessionStorage.getItem(`pending_reg_${cleanEmail}`);
+      if (rawPending) {
+        const pending = JSON.parse(rawPending);
+        const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+        pending.code = newCode;
+        sessionStorage.setItem(`pending_reg_${cleanEmail}`, JSON.stringify(pending));
+        return {
+          success: true,
+          message: `Новый проверочный код сгенерирован для ${cleanEmail}`,
+          devCode: newCode,
+        };
+      }
+      return { success: false, error: 'Ошибка повторной отправки' };
+    }
   },
 
   async quickDemoLogin(): Promise<User> {

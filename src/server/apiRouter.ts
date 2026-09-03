@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { botProcessManager } from './botProcessManager';
 import { userStore } from './userStore';
+import { emailService } from './emailService';
 
 export const apiRouter = express.Router();
 
@@ -417,7 +418,117 @@ apiRouter.post('/token/verify', (req: Request, res: Response) => {
 
 // ================= AUTHENTICATION & USER MANAGEMENT =================
 
-// 12. Register new user
+// 12. Register new user - Stage 1: Request Registration & Send Confirmation Email via Exim SMTP
+apiRouter.post('/auth/register-request', async (req: Request, res: Response) => {
+  try {
+    const { email, password, name } = req.body || {};
+
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Введите корректный адрес электронной почты' });
+    }
+    if (!password || typeof password !== 'string' || password.trim().length < 5) {
+      return res.status(400).json({ success: false, error: 'Пароль должен быть не менее 5 символов' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const existing = userStore.findByEmail(cleanEmail);
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        error: 'Пользователь с таким email уже зарегистрирован. Выполните вход.'
+      });
+    }
+
+    const cleanName = (name && typeof name === 'string') ? name.trim() : cleanEmail.split('@')[0];
+
+    // Stage pending registration in store & generate 6-digit code
+    const { code, expiresAt } = userStore.createPendingRegistration({
+      email: cleanEmail,
+      name: cleanName,
+      password: password.trim(),
+    });
+
+    // Send email via Exim SMTP server
+    const emailResult = await emailService.sendVerificationCode(cleanEmail, code, cleanName);
+
+    res.json({
+      success: true,
+      email: cleanEmail,
+      message: `Код подтверждения отправлен на почту ${cleanEmail}`,
+      expiresMinutes: 15,
+      simulated: emailResult.simulated,
+      // Provide devCode for easy testing in sandboxed/offline environments
+      devCode: code,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка при оформлении заявки на регистрацию' });
+  }
+});
+
+// 12b. Register new user - Stage 2: Verify Code and Activate Account
+apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
+  try {
+    const { email, code } = req.body || {};
+
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите email адрес' });
+    }
+    if (!code || typeof code !== 'string' || code.trim().length < 4) {
+      return res.status(400).json({ success: false, error: 'Введите 6-значный код подтверждения из письма' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+
+    const createdUser = userStore.verifyPendingRegistration(cleanEmail, cleanCode);
+    const userData = userStore.getUserData(createdUser.id);
+
+    res.json({
+      success: true,
+      user: userStore.sanitize(createdUser),
+      bots: userData.bots,
+      globalRefreshToken: userData.globalRefreshToken,
+      message: 'Email успешно подтвержден! Ваш аккаунт в BOTIK активирован.'
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message || 'Не удалось подтвердить регистрацию' });
+  }
+});
+
+// 12c. Resend Registration Confirmation Code
+apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
+  try {
+    const { email } = req.body || {};
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите email адрес' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const resent = userStore.resendRegistrationCode(cleanEmail);
+
+    if (!resent) {
+      return res.status(404).json({
+        success: false,
+        error: 'Активная заявка на регистрацию для данного email не найдена. Пожалуйста, заполните форму заново.'
+      });
+    }
+
+    const emailResult = await emailService.sendVerificationCode(cleanEmail, resent.code, resent.name);
+
+    res.json({
+      success: true,
+      email: cleanEmail,
+      message: `Новый код подтверждения отправлен на ${cleanEmail}`,
+      expiresMinutes: 15,
+      simulated: emailResult.simulated,
+      devCode: resent.code,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка при повторной отправке кода' });
+  }
+});
+
+// 12d. Direct Register fallback (for backward compatibility / quick registration)
 apiRouter.post('/auth/register', (req: Request, res: Response) => {
   try {
     const { email, password, name } = req.body || {};
@@ -532,7 +643,7 @@ apiRouter.get('/auth/users', (req: Request, res: Response) => {
 });
 
 // 16. Request Email Confirmation Code for Password Reset
-apiRouter.post('/auth/forgot-password', (req: Request, res: Response) => {
+apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
   try {
     const { email } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
@@ -550,14 +661,15 @@ apiRouter.post('/auth/forgot-password', (req: Request, res: Response) => {
 
     const { code, expiresAt } = userStore.createVerificationCode(cleanEmail, 'reset_password');
 
-    // Simulate sending email to user
-    console.log(`[EmailService] 📧 Отправка письма с кодом подтверждения на ${cleanEmail}: [${code}]`);
+    // Send email via Exim SMTP
+    const emailResult = await emailService.sendPasswordResetCode(cleanEmail, code);
 
     res.json({
       success: true,
       email: cleanEmail,
       message: `Код подтверждения отправлен на ${cleanEmail}`,
       expiresMinutes: 10,
+      simulated: emailResult.simulated,
       // Provide dev code for convenience during testing/sandbox
       devCode: code,
     });
@@ -636,9 +748,9 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
 });
 
 // 19. Send Email Verification Code (Registration / Profile verification)
-apiRouter.post('/auth/send-verification-email', (req: Request, res: Response) => {
+apiRouter.post('/auth/send-verification-email', async (req: Request, res: Response) => {
   try {
-    const { email } = req.body || {};
+    const { email, name } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return res.status(400).json({ success: false, error: 'Укажите корректный email' });
     }
@@ -646,15 +758,25 @@ apiRouter.post('/auth/send-verification-email', (req: Request, res: Response) =>
     const cleanEmail = email.trim().toLowerCase();
     const { code } = userStore.createVerificationCode(cleanEmail, 'verify_email');
 
-    console.log(`[EmailService] 📧 Отправка проверочного кода на ${cleanEmail}: [${code}]`);
+    const emailResult = await emailService.sendVerificationCode(cleanEmail, code, name);
 
     res.json({
       success: true,
       message: `Код подтверждения отправлен на ${cleanEmail}`,
+      simulated: emailResult.simulated,
       devCode: code,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// 20. Email/Exim SMTP Service Status
+apiRouter.get('/email/config', (req: Request, res: Response) => {
+  res.json({
+    success: true,
+    engine: 'Exim / SMTP',
+    config: emailService.getConfig(),
+  });
 });
 

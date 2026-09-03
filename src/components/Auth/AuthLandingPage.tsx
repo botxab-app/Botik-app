@@ -57,7 +57,7 @@ interface AuthLandingPageProps {
   onExploreDemo?: () => void;
 }
 
-type AuthTab = 'login' | 'register' | 'forgot' | 'verify' | 'reset' | 'reset_success';
+type AuthTab = 'login' | 'register' | 'register_verify' | 'forgot' | 'verify' | 'reset' | 'reset_success';
 
 export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   onLoginSuccess,
@@ -244,10 +244,11 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
   };
 
-  // 5. Handle Register Submit
+  // 5. Handle Register Submit (Stage 1: Request Confirmation Code via Exim SMTP)
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    setSuccessMessage(null);
 
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = name.trim();
@@ -260,8 +261,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       setErrorMessage('Введите корректный адрес электронной почты');
       return;
     }
-    if (password.length < 4) {
-      setErrorMessage('Пароль должен содержать минимум 4 символа');
+    if (password.length < 5) {
+      setErrorMessage('Пароль должен содержать минимум 5 символов');
       return;
     }
     if (password !== confirmPassword) {
@@ -274,7 +275,36 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
 
     setIsLoading(true);
-    const res = await authService.register({ email: cleanEmail, password, name: cleanName });
+    const res = await authService.requestRegistration({ email: cleanEmail, password, name: cleanName });
+    setIsLoading(false);
+
+    if (res.success) {
+      setSuccessMessage(res.message || `Код подтверждения отправлен на ${cleanEmail}`);
+      if (res.devCode) setDevCode(res.devCode);
+      setResendTimer(60);
+      setVerificationCode('');
+      setAuthTab('register_verify');
+    } else {
+      setErrorMessage(res.error || 'Ошибка при регистрации');
+    }
+  };
+
+  // 5b. Handle Registration Code Verification (Stage 2: Activate Account)
+  const handleVerifyRegistration = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = verificationCode.trim();
+
+    if (!cleanCode || cleanCode.length < 4) {
+      setErrorMessage('Введите 6-значный проверочный код из письма');
+      return;
+    }
+
+    setIsLoading(true);
+    const res = await authService.verifyRegistration(cleanEmail, cleanCode);
     setIsLoading(false);
 
     if (res.success && res.user) {
@@ -282,7 +312,27 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       setIsAuthModalOpen(false);
       onLoginSuccess(res.user);
     } else {
-      setErrorMessage(res.error || 'Ошибка при регистрации');
+      setErrorMessage(res.error || 'Неверный код подтверждения');
+    }
+  };
+
+  // 5c. Resend Registration Confirmation Code via Exim
+  const handleResendRegistrationCode = async () => {
+    if (resendTimer > 0 || isLoading) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    setIsLoading(true);
+    const res = await authService.resendRegistrationCode(cleanEmail);
+    setIsLoading(false);
+
+    if (res.success) {
+      setSuccessMessage(res.message || 'Новый проверочный код успешно отправлен');
+      if (res.devCode) setDevCode(res.devCode);
+      setResendTimer(60);
+    } else {
+      setErrorMessage(res.error || 'Не удалось отправить код повторно');
     }
   };
 
@@ -988,6 +1038,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               <h2 className="text-xl font-bold text-white">
                 {authTab === 'login' && 'Вход в личный кабинет'}
                 {authTab === 'register' && 'Регистрация в BOTIK'}
+                {authTab === 'register_verify' && 'Подтверждение Email'}
                 {authTab === 'forgot' && 'Восстановление доступа'}
                 {authTab === 'verify' && 'Код подтверждения'}
                 {authTab === 'reset' && 'Новый пароль'}
@@ -996,6 +1047,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               <p className="text-xs text-slate-400 mt-1">
                 {authTab === 'login' && 'Управляйте своими AI-роботами и стратегиями'}
                 {authTab === 'register' && 'Создайте аккаунт и начните автоматизацию'}
+                {authTab === 'register_verify' && `Код подтверждения отправлен через Exim на ${email}`}
                 {authTab === 'forgot' && 'Мы отправим код для сброса пароля'}
                 {authTab === 'verify' && `Код отправлен на ${email}`}
                 {authTab === 'reset' && 'Задайте новый надежный пароль'}
@@ -1205,9 +1257,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                 <button
                   type="submit"
                   disabled={isLoading}
-                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2"
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2 flex items-center justify-center gap-2"
                 >
-                  {isLoading ? 'Создание аккаунта...' : 'Зарегистрироваться'}
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isLoading ? 'Отправка письма через Exim...' : 'Зарегистрироваться и получить код'}</span>
                 </button>
 
                 <div className="pt-2 text-center text-xs text-slate-400">
@@ -1218,6 +1271,97 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     className="font-bold text-[#00F0FF] hover:underline"
                   >
                     Войти
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 2b. REGISTER EMAIL VERIFICATION FORM (EXIM SMTP) */}
+            {authTab === 'register_verify' && (
+              <form onSubmit={handleVerifyRegistration} className="space-y-4">
+                <div className="flex flex-col items-center justify-center p-3 rounded-xl bg-[#00F0FF]/5 border border-[#00F0FF]/20 text-center">
+                  <div className="w-10 h-10 rounded-xl bg-[#00F0FF]/10 flex items-center justify-center text-[#00F0FF] mb-2 border border-[#00F0FF]/30">
+                    <Mail className="w-5 h-5" />
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    На ваш email отправлено письмо с 6-значным кодом подтверждения:
+                  </p>
+                  <span className="font-mono text-xs text-[#00F0FF] font-bold mt-1 bg-white/5 px-2.5 py-0.5 rounded-lg border border-white/10">
+                    {email}
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Код подтверждения из письма
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={verificationCode}
+                      onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="••••••"
+                      maxLength={6}
+                      autoFocus
+                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-center font-mono tracking-[0.35em] text-xl font-bold focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+
+                  {devCode && (
+                    <div className="mt-2.5 p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-[#00F0FF] animate-pulse"></span>
+                        <span>Тестовый код: <strong className="font-mono text-white text-sm">{devCode}</strong></span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setVerificationCode(devCode)}
+                        className="text-[11px] font-semibold text-[#00F0FF] hover:underline cursor-pointer bg-white/10 px-2 py-0.5 rounded"
+                      >
+                        Вставить
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-white/5 border border-white/5 text-[11px] text-slate-400">
+                  <span className="flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Шлюз доставки: Exim SMTP (127.0.0.1:25)</span>
+                  </span>
+                  <span className="text-emerald-400 font-mono font-medium text-[10px]">Готов</span>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading || verificationCode.length < 4}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+                >
+                  {isLoading ? 'Проверка...' : 'Подтвердить и войти в терминал'}
+                </button>
+
+                <div className="flex items-center justify-between pt-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={handleResendRegistrationCode}
+                    disabled={resendTimer > 0 || isLoading}
+                    className="text-slate-400 hover:text-white disabled:text-slate-600 cursor-pointer flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                    <span>
+                      {resendTimer > 0 ? `Отправить снова (${resendTimer}с)` : 'Отправить код повторно'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAuthTab('register')}
+                    className="text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Изменить email</span>
                   </button>
                 </div>
               </form>

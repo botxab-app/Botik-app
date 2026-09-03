@@ -7,6 +7,7 @@ export interface User {
   role?: 'trader' | 'pro' | 'admin';
   demoBalance?: number;
   bcsConnected?: boolean;
+  emailVerified?: boolean;
 }
 
 export interface AuthState {
