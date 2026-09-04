@@ -197,7 +197,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     ? 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800/80 text-indigo-900 dark:text-indigo-200'
                     : isDone
                     ? 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
-                    : 'text-gray-400 dark:text-slate-400 hover:text-gray-600 dark:hover:text-slate-400'
+                    : 'text-gray-400 dark:text-slate-500 hover:text-gray-600 dark:hover:text-slate-300'
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -232,18 +232,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {currentStep === 1 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 text-xs font-medium mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 1 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900">Выберите акцию для торговли</h2>
-              <p className="text-sm text-gray-500 mt-1">
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Выберите акцию для торговли</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Выберите одну из популярных ликвидных акций Мосбиржи или введите свой тикер (режим торгов TQBR).
               </p>
             </div>
 
             {/* Popular stocks grid */}
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-3">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-3">
                 Популярные акции Мосбиржи (рекомендуемые):
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
@@ -256,24 +256,24 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       onClick={() => handleSelectPopular(sec)}
                       className={`p-3.5 rounded-2xl border text-left transition-all relative overflow-hidden cursor-pointer ${
                         isSelected
-                          ? 'bg-indigo-50/70 border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
-                          : 'bg-gray-50/70 border-gray-200 hover:bg-gray-100/70 hover:border-gray-300'
+                          ? 'bg-indigo-50/70 dark:bg-indigo-950/70 border-indigo-500 dark:border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
+                          : 'bg-gray-50/70 dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:bg-gray-100/70 dark:hover:bg-slate-800 hover:border-gray-300 dark:hover:border-slate-600'
                       }`}
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-base text-gray-900">{sec.ticker}</span>
+                        <span className="font-bold text-base text-gray-900 dark:text-white">{sec.ticker}</span>
                         {isSelected && (
                           <div className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center">
                             <Check className="w-3 h-3 stroke-[3]" />
                           </div>
                         )}
                       </div>
-                      <div className="text-xs text-gray-500 truncate mt-0.5">{sec.shortName}</div>
+                      <div className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">{sec.shortName}</div>
                       <div className="mt-2 flex items-baseline justify-between">
-                        <span className="text-sm font-semibold text-gray-900 font-mono">
+                        <span className="text-sm font-semibold text-gray-900 dark:text-white font-mono">
                           {sec.lastPrice.toFixed(2)} ₽
                         </span>
-                        <span className={`text-[11px] font-medium ${sec.changePct >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                        <span className={`text-[11px] font-medium ${sec.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {sec.changePct >= 0 ? '+' : ''}{sec.changePct.toFixed(2)}%
                         </span>
                       </div>
@@ -285,7 +285,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Custom ticker input */}
             <div className="pt-2">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
                 Или введите другой тикер:
               </label>
               <form onSubmit={handleCustomTickerSubmit} className="flex gap-2">
@@ -294,17 +294,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   placeholder="Например: OZON, TATN, AFLT..."
                   value={customTickerInput}
                   onChange={(e) => setCustomTickerInput(e.target.value.toUpperCase())}
-                  className="flex-1 px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-gray-900 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white uppercase transition-all"
+                  className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-750 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
                 />
                 <button
                   type="submit"
-                  className="px-5 py-2.5 bg-white hover:bg-gray-50 text-gray-700 text-sm font-semibold rounded-xl border border-gray-200 shadow-2xs transition-colors shrink-0 cursor-pointer"
+                  className="px-5 py-2.5 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 text-gray-700 dark:text-slate-200 text-sm font-semibold rounded-xl border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors shrink-0 cursor-pointer"
                 >
                   Проверить
                 </button>
               </form>
               {tickerError && (
-                <div className="mt-2 text-xs text-rose-600 flex items-center gap-1.5">
+                <div className="mt-2 text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
                   <span>{tickerError}</span>
                 </div>
@@ -313,28 +313,28 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Selected Security Card */}
             {selectedSecurity && (
-              <div className="p-4 rounded-2xl bg-gray-50 border border-indigo-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-md bg-indigo-100 text-indigo-700 font-bold text-sm font-mono">
+                    <span className="px-2.5 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-bold text-sm font-mono">
                       {selectedSecurity.ticker}
                     </span>
-                    <span className="text-gray-900 font-semibold text-base">
+                    <span className="text-gray-900 dark:text-white font-semibold text-base">
                       {selectedSecurity.fullName || selectedSecurity.shortName}
                     </span>
                   </div>
-                  <div className="text-xs text-gray-500 mt-1 flex items-center gap-3">
-                    <span>Сектор: <strong className="text-gray-700">{selectedSecurity.sector || 'Акции РФ'}</strong></span>
+                  <div className="text-xs text-gray-500 dark:text-slate-400 mt-1 flex items-center gap-3">
+                    <span>Сектор: <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.sector || 'Акции РФ'}</strong></span>
                     <span>•</span>
-                    <span>1 лот = <strong className="text-gray-700">{selectedSecurity.lotSize} шт.</strong></span>
+                    <span>1 лот = <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.lotSize} шт.</strong></span>
                     <span>•</span>
-                    <span>Стоимость 1 лота: <strong className="text-emerald-700">{(selectedSecurity.lotSize * selectedSecurity.lastPrice).toFixed(2)} ₽</strong></span>
+                    <span>Стоимость 1 лота: <strong className="text-emerald-700 dark:text-emerald-400">{(selectedSecurity.lotSize * selectedSecurity.lastPrice).toFixed(2)} ₽</strong></span>
                   </div>
                 </div>
 
                 <div className="text-right shrink-0">
-                  <div className="text-xs text-gray-500">Текущая котировка:</div>
-                  <div className="text-xl font-bold text-gray-900 font-mono">
+                  <div className="text-xs text-gray-500 dark:text-slate-400">Текущая котировка:</div>
+                  <div className="text-xl font-bold text-gray-900 dark:text-white font-mono">
                     {selectedSecurity.lastPrice.toFixed(2)} ₽
                   </div>
                 </div>
@@ -342,8 +342,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             )}
 
             {/* Hint */}
-            <div className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-100 text-xs text-blue-900 flex items-start gap-2.5">
-              <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900/50 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
+              <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Как робот выбирает акции?</strong> Лучше всего подходят надежные компании с большим объемом торгов (например, Сбербанк или Лукойл). Они не исчезнут, колеблются вверх-вниз и дают роботу регулярно зарабатывать на отскоках.
               </div>
@@ -355,18 +355,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {currentStep === 2 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 text-xs font-medium mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 2 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900">Кошелек робота (Параметр E)</h2>
-              <p className="text-sm text-gray-500 mt-1">
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Кошелек робота (Параметр E)</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Укажите, какую максимальную сумму в рублях вы выделяете этому роботу. Робот никогда не потратит больше этой суммы!
               </p>
             </div>
 
             {/* Wallet Quick Select */}
             <div className="space-y-3">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
                 Быстрый выбор бюджета:
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -378,7 +378,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     className={`py-3 px-4 rounded-xl border text-center font-bold text-sm transition-all cursor-pointer ${
                       E === val
                         ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-200 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-750'
                     }`}
                   >
                     {val.toLocaleString('ru-RU')} ₽
@@ -388,9 +388,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             </div>
 
             {/* Custom E Slider & Input */}
-            <div className="p-5 rounded-2xl bg-gray-50 border border-gray-200 space-y-4">
+            <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-4">
               <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-gray-700">Точная сумма кошелька (E):</span>
+                <span className="text-sm font-semibold text-gray-700 dark:text-slate-200">Точная сумма кошелька (E):</span>
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
@@ -399,9 +399,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     step={1000}
                     value={E}
                     onChange={(e) => setE(Math.max(1000, Number(e.target.value)))}
-                    className="w-36 px-3 py-1.5 rounded-lg bg-white border border-gray-300 text-right text-indigo-700 font-bold text-base focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
+                    className="w-36 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-700 text-right text-indigo-700 dark:text-indigo-400 font-bold text-base focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
                   />
-                  <span className="text-gray-500 font-bold text-sm">₽</span>
+                  <span className="text-gray-500 dark:text-slate-400 font-bold text-sm">₽</span>
                 </div>
               </div>
 
@@ -412,9 +412,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 step={5000}
                 value={E}
                 onChange={(e) => setE(Number(e.target.value))}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
               />
-              <div className="flex justify-between text-[11px] text-gray-400 font-mono">
+              <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500 font-mono">
                 <span>10 000 ₽</span>
                 <span>100 000 ₽</span>
                 <span>200 000 ₽</span>
@@ -425,32 +425,32 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             {/* Dynamic initial calculation preview */}
             {selectedSecurity && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="p-4 rounded-xl bg-gray-50 border border-gray-200">
-                  <div className="text-xs text-gray-500">Стартовая сумма (M):</div>
-                  <div className="text-lg font-bold text-gray-900 font-mono mt-1">
+                <div className="p-4 rounded-xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700">
+                  <div className="text-xs text-gray-500 dark:text-slate-400">Стартовая сумма (M):</div>
+                  <div className="text-lg font-bold text-gray-900 dark:text-white font-mono mt-1">
                     {simulation.initialM ? `${simulation.initialM.toFixed(2)} ₽` : 'Рассчитывается...'}
                   </div>
-                  <div className="text-[11px] text-gray-500 mt-0.5">
+                  <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
                     {E >= 50000 ? '5% от кошелька E' : E >= 5000 ? '5-10% от E' : 'до 20% от E'}
                   </div>
                 </div>
 
-                <div className="p-4 rounded-xl bg-gray-50 border border-gray-200">
-                  <div className="text-xs text-gray-500">Первая покупка:</div>
-                  <div className="text-lg font-bold text-indigo-600 font-mono mt-1">
+                <div className="p-4 rounded-xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700">
+                  <div className="text-xs text-gray-500 dark:text-slate-400">Первая покупка:</div>
+                  <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400 font-mono mt-1">
                     {simulation.firstQuantity} шт. ({Math.floor(simulation.firstQuantity / (selectedSecurity.lotSize || 1))} лот)
                   </div>
-                  <div className="text-[11px] text-gray-500 mt-0.5">
+                  <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
                     на сумму ~{simulation.firstCost.toFixed(2)} ₽
                   </div>
                 </div>
 
-                <div className="p-4 rounded-xl bg-gray-50 border border-gray-200">
-                  <div className="text-xs text-gray-500">Запас на усреднения:</div>
-                  <div className="text-lg font-bold text-cyan-600 font-mono mt-1">
+                <div className="p-4 rounded-xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700">
+                  <div className="text-xs text-gray-500 dark:text-slate-400">Запас на усреднения:</div>
+                  <div className="text-lg font-bold text-cyan-600 dark:text-cyan-400 font-mono mt-1">
                     {(E - simulation.firstCost).toLocaleString('ru-RU')} ₽
                   </div>
-                  <div className="text-[11px] text-gray-500 mt-0.5">
+                  <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
                     {(((E - simulation.firstCost) / E) * 100).toFixed(0)}% бюджета в резерве
                   </div>
                 </div>
@@ -458,8 +458,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             )}
 
             {/* Hint */}
-            <div className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-100 text-xs text-blue-900 flex items-start gap-2.5">
-              <Wallet className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900/50 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
+              <Wallet className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Зачем нужен параметр E?</strong> Это ваш щит. Робот не покупает сразу на все деньги. Он берет только маленькую часть (5%), а остальные 95% оставляет, чтобы докупать акцию, если она пойдет вниз.
               </div>
@@ -471,23 +471,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {currentStep === 3 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 text-xs font-medium mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 3 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900">Шаг падения (P%) и Сила усреднения (C)</h2>
-              <p className="text-sm text-gray-500 mt-1">
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Шаг падения (P%) и Сила усреднения (C)</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Настройте, когда робот должен докупать акции при снижении цены и насколько увеличивать объем каждой докупки.
               </p>
             </div>
 
             {/* Slider P: Drop Percentage */}
-            <div className="p-5 rounded-2xl bg-gray-50 border border-gray-200 space-y-3">
+            <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <span className="text-sm font-semibold text-gray-800">Процент падения для докупки (P%):</span>
-                  <p className="text-xs text-gray-500">На сколько процентов цена должна упасть от прошлой покупки</p>
+                  <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Процент падения для докупки (P%):</span>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">На сколько процентов цена должна упасть от прошлой покупки</p>
                 </div>
-                <div className="text-xl font-bold text-rose-600 font-mono">
+                <div className="text-xl font-bold text-rose-600 dark:text-rose-400 font-mono">
                   -{P.toFixed(1)}%
                 </div>
               </div>
@@ -499,24 +499,24 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 step={0.1}
                 value={P}
                 onChange={(e) => setP(Number(e.target.value))}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-rose-600"
+                className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-rose-600"
               />
 
-              <div className="flex justify-between text-[11px] text-gray-400">
+              <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
                 <span>0.5% (Очень частые докупки)</span>
-                <span className="text-indigo-600 font-semibold">1.5% (Стандарт)</span>
+                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">1.5% (Стандарт)</span>
                 <span>5.0% (Редкие глубокие входы)</span>
               </div>
             </div>
 
             {/* Slider C: Martingale Multiplier */}
-            <div className="p-5 rounded-2xl bg-gray-50 border border-gray-200 space-y-3">
+            <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <span className="text-sm font-semibold text-gray-800">Коэффициент Мартингейла (C):</span>
-                  <p className="text-xs text-gray-500">Множитель капитала для каждого следующего шага</p>
+                  <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Коэффициент Мартингейла (C):</span>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">Множитель капитала для каждого следующего шага</p>
                 </div>
-                <div className="text-xl font-bold text-amber-600 font-mono">
+                <div className="text-xl font-bold text-amber-600 dark:text-amber-400 font-mono">
                   {C.toFixed(2)}x
                 </div>
               </div>
@@ -528,24 +528,24 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 step={0.05}
                 value={C}
                 onChange={(e) => setC(Number(e.target.value))}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-amber-600"
+                className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-amber-600"
               />
 
-              <div className="flex justify-between text-[11px] text-gray-400">
+              <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
                 <span>0.1 (Мягкое усреднение)</span>
-                <span className="text-indigo-600 font-semibold">0.8 (Рекомендуемый)</span>
+                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">0.8 (Рекомендуемый)</span>
                 <span>1.0 (Равные доли)</span>
               </div>
             </div>
 
             {/* Visual Step Forecast */}
-            <div className="p-4 rounded-2xl bg-gray-50 border border-gray-200">
+            <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700">
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold uppercase tracking-wider text-gray-600 flex items-center gap-1.5">
-                  <BarChart3 className="w-4 h-4 text-indigo-600" />
+                <span className="text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-300 flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   <span>Прогноз лесенки усреднений:</span>
                 </span>
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
+                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80">
                   Выдержит {simulation.maxSteps} усреднений (-{simulation.maxDropAllowedPct.toFixed(1)}% просадки)
                 </span>
               </div>
@@ -555,18 +555,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 {simulation.steps.map((st) => (
                   <div
                     key={st.step}
-                    className="flex items-center justify-between p-2.5 rounded-xl bg-white text-xs border border-gray-200/80 shadow-2xs"
+                    className="flex items-center justify-between p-2.5 rounded-xl bg-white dark:bg-slate-800/90 text-xs border border-gray-200/80 dark:border-slate-700 shadow-2xs"
                   >
                     <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-gray-100 text-gray-700 flex items-center justify-center font-mono font-bold text-[10px]">
+                      <span className="w-5 h-5 rounded-full bg-gray-100 dark:bg-slate-700 text-gray-700 dark:text-slate-300 flex items-center justify-center font-mono font-bold text-[10px]">
                         {st.step}
                       </span>
-                      <span className="font-medium text-gray-800">{st.label}</span>
+                      <span className="font-medium text-gray-800 dark:text-slate-200">{st.label}</span>
                     </div>
                     <div className="flex items-center gap-4 text-right font-mono">
-                      <span className="text-gray-500">{st.price.toFixed(2)} ₽</span>
-                      <span className="text-indigo-600 font-semibold">+{st.buyQuantity} шт.</span>
-                      <span className="text-gray-900 font-bold w-20">{st.buyCost.toFixed(0)} ₽</span>
+                      <span className="text-gray-500 dark:text-slate-400">{st.price.toFixed(2)} ₽</span>
+                      <span className="text-indigo-600 dark:text-indigo-400 font-semibold">+{st.buyQuantity} шт.</span>
+                      <span className="text-gray-900 dark:text-white font-bold w-20">{st.buyCost.toFixed(0)} ₽</span>
                     </div>
                   </div>
                 ))}
@@ -574,8 +574,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             </div>
 
             {/* Hint */}
-            <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-100 text-xs text-amber-900 flex items-start gap-2.5">
-              <TrendingDown className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-100 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <TrendingDown className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Магия усреднения:</strong> Если вы купили по 100 ₽, а цена упала до 90 ₽ и вы докупили столько же, ваша средняя цена станет 95 ₽! Теперь, чтобы выйти в плюс, цене достаточно вырасти всего до 96 ₽, а не ждать возврата к 100 ₽.
               </div>
@@ -587,23 +587,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {currentStep === 4 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 text-xs font-medium mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 4 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900">Тейк-профит (Параметр Z%)</h2>
-              <p className="text-sm text-gray-500 mt-1">
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Тейк-профит (Параметр Z%)</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Цель прибыли. Как только цена поднимается на Z% выше вашей средней цены покупки, робот фиксирует прибыль.
               </p>
             </div>
 
             {/* Slider Z: Take Profit */}
-            <div className="p-5 rounded-2xl bg-gray-50 border border-gray-200 space-y-3">
+            <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <span className="text-sm font-semibold text-gray-800">Процент прибыли для закрытия (Z%):</span>
-                  <p className="text-xs text-gray-500">Профит от средней цены всех открытых лотов</p>
+                  <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Процент прибыли для закрытия (Z%):</span>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">Профит от средней цены всех открытых лотов</p>
                 </div>
-                <div className="text-2xl font-bold text-emerald-600 font-mono">
+                <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">
                   +{Z.toFixed(1)}%
                 </div>
               </div>
@@ -615,44 +615,44 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 step={0.1}
                 value={Z}
                 onChange={(e) => setZ(Number(e.target.value))}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-emerald-600"
+                className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-600"
               />
 
-              <div className="flex justify-between text-[11px] text-gray-400">
+              <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
                 <span>0.2% (Сверхбыстрый скальпинг)</span>
-                <span className="text-indigo-600 font-semibold">0.8% (Стандарт v3)</span>
+                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">0.8% (Стандарт v3)</span>
                 <span>3.0%+ (Крупный замах)</span>
               </div>
             </div>
 
             {/* Profit Calculator Preview Card */}
             {selectedSecurity && (
-              <div className="p-5 rounded-2xl bg-indigo-50/50 border border-indigo-100 space-y-3">
+              <div className="p-5 rounded-2xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                    <Target className="w-4 h-4 text-indigo-600" />
+                  <span className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                    <Target className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                     <span>Пример прибыли при Z = +{Z}%:</span>
                   </span>
-                  <span className="text-xs text-indigo-700 font-semibold">За каждый полный цикл</span>
+                  <span className="text-xs text-indigo-700 dark:text-indigo-300 font-semibold">За каждый полный цикл</span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div className="p-3.5 rounded-xl bg-white border border-gray-200 shadow-2xs">
-                    <div className="text-xs text-gray-500">Если закрылся сразу на 1-м шаге:</div>
-                    <div className="text-lg font-bold text-emerald-600 font-mono mt-1">
+                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 shadow-2xs">
+                    <div className="text-xs text-gray-500 dark:text-slate-400">Если закрылся сразу на 1-м шаге:</div>
+                    <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 font-mono mt-1">
                       +{(simulation.firstCost * (Z / 100)).toFixed(2)} ₽
                     </div>
-                    <div className="text-[11px] text-gray-400 mt-0.5">
+                    <div className="text-[11px] text-gray-400 dark:text-slate-500 mt-0.5">
                       Продажа {simulation.firstQuantity} шт. по {(selectedSecurity.lastPrice * (1 + Z / 100)).toFixed(2)} ₽
                     </div>
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-white border border-gray-200 shadow-2xs">
-                    <div className="text-xs text-gray-500">Если закрылся после 3-х усреднений:</div>
-                    <div className="text-lg font-bold text-emerald-600 font-mono mt-1">
+                  <div className="p-3.5 rounded-xl bg-white dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 shadow-2xs">
+                    <div className="text-xs text-gray-500 dark:text-slate-400">Если закрылся после 3-х усреднений:</div>
+                    <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 font-mono mt-1">
                       +{((simulation.steps[3]?.totalInvested || simulation.firstCost * 3) * (Z / 100)).toFixed(2)} ₽
                     </div>
-                    <div className="text-[11px] text-gray-400 mt-0.5">
+                    <div className="text-[11px] text-gray-400 dark:text-slate-500 mt-0.5">
                       Прибыль от увеличенного объема позиции
                     </div>
                   </div>
@@ -661,8 +661,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             )}
 
             {/* Hint */}
-            <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-100 text-xs text-emerald-900 flex items-start gap-2.5">
-              <DollarSign className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-900/50 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2.5">
+              <DollarSign className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Почему маленькие +0.8% лучше огромных +20%?</strong> Робот делает сделки автоматически круглые сутки во время торгов. Если брать по +0.8% много раз в неделю, суммарная прибыль накапливается быстрее, а риск застрять в позиции снижается в разы!
               </div>
@@ -674,11 +674,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {currentStep === 5 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100 text-xs font-medium mb-2">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 5 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900">Параметры запуска и тип заявок</h2>
-              <p className="text-sm text-gray-500 mt-1">
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Параметры запуска и тип заявок</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Дайте имя вашему роботу и выберите способ исполнения заявок на бирже.
               </p>
             </div>
@@ -686,19 +686,19 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             {/* Robot Name & Color */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1.5">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-1.5">
                   Название экземпляра:
                 </label>
                 <input
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-gray-900 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white transition-all"
+                  className="w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-750 transition-all"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1.5">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-1.5">
                   Цветовая метка:
                 </label>
                 <div className="flex items-center gap-2 pt-1">
@@ -709,7 +709,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       onClick={() => setColor(c)}
                       style={{ backgroundColor: c }}
                       className={`w-8 h-8 rounded-full transition-transform cursor-pointer ${
-                        color === c ? 'scale-115 ring-2 ring-indigo-600 ring-offset-2' : 'opacity-70 hover:opacity-100'
+                        color === c ? 'scale-115 ring-2 ring-indigo-600 ring-offset-2 dark:ring-offset-slate-900' : 'opacity-70 hover:opacity-100'
                       }`}
                     />
                   ))}
@@ -719,7 +719,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Order Type Selection Cards */}
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
                 Тип биржевых заявок (Order Type):
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -728,13 +728,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   onClick={() => setOrderType('market')}
                   className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
                     orderType === 'market'
-                      ? 'bg-indigo-50/70 border-indigo-500 shadow-2xs'
-                      : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                      ? 'bg-indigo-50/70 dark:bg-indigo-950/70 border-indigo-500 dark:border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-gray-900 text-base flex items-center gap-2">
-                      <Zap className="w-4 h-4 text-indigo-600" />
+                    <span className="font-bold text-gray-900 dark:text-white text-base flex items-center gap-2">
+                      <Zap className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                       <span>Рыночные (Market)</span>
                     </span>
                     {orderType === 'market' && (
@@ -743,7 +743,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-gray-500 mt-2">
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-2">
                     Мгновенное исполнение сделки по текущей рыночной цене. Рекомендуется для быстрых входов и тейк-профитов.
                   </p>
                 </button>
@@ -753,13 +753,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   onClick={() => setOrderType('limit')}
                   className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
                     orderType === 'limit'
-                      ? 'bg-indigo-50/70 border-indigo-500 shadow-2xs'
-                      : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                      ? 'bg-indigo-50/70 dark:bg-indigo-950/70 border-indigo-500 dark:border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-gray-900 text-base flex items-center gap-2">
-                      <Target className="w-4 h-4 text-indigo-600" />
+                    <span className="font-bold text-gray-900 dark:text-white text-base flex items-center gap-2">
+                      <Target className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                       <span>Лимитные (Limit)</span>
                     </span>
                     {orderType === 'limit' && (
@@ -768,7 +768,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-gray-500 mt-2">
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-2">
                     Заявка выставляется по точной цене. Исполняется, когда цена доходит до уровня. Исключает проскальзывание.
                   </p>
                 </button>
@@ -776,24 +776,24 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             </div>
 
             {/* Summary Box */}
-            <div className="p-4 rounded-2xl bg-gray-50 border border-gray-200 space-y-2 text-xs">
-              <div className="font-bold text-sm text-gray-900 mb-2">Итоговая конфигурация для martingale v 3.py:</div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800">
-                <div className="bg-white p-2.5 rounded-xl border border-gray-200/80 shadow-2xs">
-                  <span className="text-gray-400 block text-[10px] uppercase font-sans">Тикер:</span>
-                  <strong className="text-indigo-600 text-sm">{ticker}</strong>
+            <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
+              <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для martingale v 3.py:</div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
+                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
+                  <strong className="text-indigo-600 dark:text-indigo-400 text-sm">{ticker}</strong>
                 </div>
-                <div className="bg-white p-2.5 rounded-xl border border-gray-200/80 shadow-2xs">
-                  <span className="text-gray-400 block text-[10px] uppercase font-sans">Кошелек E:</span>
-                  <strong className="text-gray-900 text-sm">{E.toLocaleString('ru-RU')} ₽</strong>
+                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Кошелек E:</span>
+                  <strong className="text-gray-900 dark:text-white text-sm">{E.toLocaleString('ru-RU')} ₽</strong>
                 </div>
-                <div className="bg-white p-2.5 rounded-xl border border-gray-200/80 shadow-2xs">
-                  <span className="text-gray-400 block text-[10px] uppercase font-sans">Шаг P / Множитель C:</span>
-                  <strong className="text-gray-900 text-sm">-{P}% / {C}x</strong>
+                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг P / Множитель C:</span>
+                  <strong className="text-gray-900 dark:text-white text-sm">-{P}% / {C}x</strong>
                 </div>
-                <div className="bg-white p-2.5 rounded-xl border border-gray-200/80 shadow-2xs">
-                  <span className="text-gray-400 block text-[10px] uppercase font-sans">Тейк-профит Z:</span>
-                  <strong className="text-emerald-600 text-sm">+{Z}%</strong>
+                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит Z:</span>
+                  <strong className="text-emerald-600 dark:text-emerald-400 text-sm">+{Z}%</strong>
                 </div>
               </div>
             </div>
@@ -812,7 +812,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <button
                 type="button"
                 onClick={() => handleFinish(false)}
-                className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 text-gray-700 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 shadow-2xs transition-all cursor-pointer"
+                className="py-3 px-6 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 text-gray-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
               >
                 <Save className="w-4 h-4" />
                 <span>Сохранить в список</span>
@@ -822,12 +822,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         )}
 
         {/* BOTTOM NAVIGATION BUTTONS */}
-        <div className="mt-8 pt-4 border-t border-gray-100 flex items-center justify-between">
+        <div className="mt-8 pt-4 border-t border-gray-100 dark:border-slate-800 flex items-center justify-between">
           {currentStep > 1 ? (
             <button
               type="button"
               onClick={() => setCurrentStep((prev) => Math.max(1, prev - 1))}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 bg-white hover:bg-gray-50 border border-gray-200 shadow-2xs transition-colors cursor-pointer"
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4" />
               <span>Назад</span>
