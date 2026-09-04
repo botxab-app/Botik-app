@@ -11,7 +11,7 @@ import os
 import argparse
 from datetime import datetime, timedelta, time, timezone
 import time as time_module
-from typing import Dict, Optional, List, Tuple, Literal
+from typing import Dict, Optional, List, Tuple, Literal, Any
 import uuid
 import ssl
 import urllib.request
@@ -203,7 +203,10 @@ logger.addHandler(console_handler)
 try:
     os.makedirs('logs', exist_ok=True)
     os.makedirs('state', exist_ok=True)
-    file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+    try:
+        file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+    except (PermissionError, OSError):
+        file_handler = RotatingFileHandler(f'logs/long_bot_{os.getpid()}.log', maxBytes=5*1024*1024, backupCount=2, encoding='utf-8')
     file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
     logger.addHandler(file_handler)
 except Exception as log_err:
@@ -217,6 +220,7 @@ class BcsApiClient:
     """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+    INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
 
     def __init__(self, refresh_token: str):
         self.refresh_token = refresh_token.strip()
@@ -254,6 +258,41 @@ class BcsApiClient:
             except Exception as e:
                 logger.error(f"❌ [BCS API] Сетевая ошибка авторизации БКС: {e}")
                 return False
+
+    def get_instrument_info(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает официальную спецификацию инструмента из BCS Information Service:
+        POST https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers
+        Возвращает параметры lotSize, minimumStep, scale и др.
+        primaryBoard игнорируется — всегда используется режим TQBR!
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return None
+        try:
+            ctx = ssl.create_default_context()
+            payload = {"tickers": [ticker]}
+            body = json.dumps(payload).encode('utf-8')
+            req = urllib.request.Request(self.INSTRUMENTS_URL, data=body, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            }, method='POST')
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                instruments = []
+                if isinstance(data, list):
+                    instruments = data
+                elif isinstance(data, dict):
+                    instruments = data.get('instruments', [])
+                for inst in instruments:
+                    if inst.get('ticker') == ticker:
+                        return inst
+                if instruments:
+                    return instruments[0]
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка получения спецификации инструмента {ticker}: {e}")
+        return None
 
     def get_account_balance(self) -> Optional[float]:
         """Получает доступный остаток свободных рублей (T365) из БКС портфеля"""
@@ -334,13 +373,15 @@ class BcsApiClient:
         class_code: str,
         side: str,
         order_type: str,
-        quantity_lots: int,
+        quantity_shares: int,
         price: float
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """
         Отправляет торговый ордер в стакан БКС:
         side: 'BUY'/'1' -> '1', 'SELL'/'2' -> '2'
         order_type: 'market' -> '1', 'limit' -> '2'
+        quantity_shares: количество акций (штук). В БКС orderQuantity - это количество ШТУК базового актива, кратное лоту!
+        class_code: режим торгов — ВСЕГДА TQBR (primaryBoard игнорируется).
         """
         if not self.refresh_access_token() or not self.access_token:
             return False, None, "Не удалось получить действующий access_token БКС"
@@ -350,13 +391,16 @@ class BcsApiClient:
         # В BCS API: 1 = Market, 2 = Limit
         order_type_code = "1" if str(order_type).lower() in ['market', '1', 'm', 'рыночная'] else "2"
 
+        # ВСЕГДА используем TQBR (primaryBoard игнорируется согласно требованиям):
+        target_board = "TQBR"
+
         payload = {
             "clientOrderId": client_order_id,
             "ticker": ticker,
-            "classCode": class_code or "TQBR",
+            "classCode": target_board,
             "side": side_code,
             "orderType": order_type_code,
-            "orderQuantity": int(quantity_lots),
+            "orderQuantity": int(quantity_shares),
             "price": float(round(price, 4))
         }
 
@@ -397,7 +441,7 @@ class BcsApiClient:
                         logger.error(f"❌ [BCS TRADE API] Заявка {client_order_id} отклонена БКС (Счет: {client_code})! Причина: {reason_msg}")
                         return False, client_order_id, reason_msg
                     
-                    logger.info(f"⚡ [BCS TRADE API] Заявка {'ПОКУПКИ' if side_code == '1' else 'ПРОДАЖИ'} {quantity_lots} лот {ticker} по {price:.2f} ₽ зарегистрирована в БКС! Статус: {order_status or status}, Счет: {client_code}, ID: {order_id}")
+                    logger.info(f"⚡ [BCS TRADE API] Заявка {'ПОКУПКИ' if side_code == '1' else 'ПРОДАЖИ'} {quantity_shares} шт. ({ticker}, {target_board}) по {price:.2f} ₽ зарегистрирована в БКС! Статус: {order_status or status}, Счет: {client_code}, ID: {order_id}")
                     return True, order_id, None
             except Exception as e_ver:
                 logger.warning(f"⚠️ [BCS TRADE API] Заявка отправлена, проверка статуса: {e_ver}")
@@ -418,7 +462,8 @@ class LongBot:
         self.bot_id = bot_id or config.get('id', str(uuid.uuid4())[:8])
         self.name = config.get('name', f"Робот {config.get('ticker', 'TQBR')}")
         self.ticker = config.get('ticker', 'SBER')
-        self.class_code = config.get('classCode', 'TQBR')
+        # ВСЕГДА используем TQBR (primaryBoard игнорируется согласно требованиям):
+        self.class_code = 'TQBR'
         self.E = float(config.get('E', 50000))
         self.P = float(config.get('P', 1.0))
         self.C = float(config.get('C', 0.8))
@@ -428,6 +473,7 @@ class LongBot:
 
         self.lot_size = 1
         self.price_step = 0.01
+        self.scale = 2
         self.current_step = 0
         self.current_quantity = 0
         self.average_price = 0.0
@@ -477,7 +523,7 @@ class LongBot:
 
         self._last_schedule_log_time = 0.0
 
-        # Загрузка характеристик акции с MOEX ISS
+        # Загрузка характеристик акции (приоритет: BCS Information Service)
         self._load_instrument_info()
         logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
 
@@ -506,6 +552,32 @@ class LongBot:
         return False
 
     def _load_instrument_info(self):
+        """
+        Загрузка параметров инструмента (размер лота, шаг цены, точность).
+        Приоритет 1: Официальный BCS Information Service (гарантирует точный lotSize для брокера БКС).
+        Приоритет 2 (резерв): MOEX ISS TQBR.
+        Параметр primaryBoard из ответа БКС строго игнорируется — всегда используется TQBR.
+        """
+        # 1. Запрос официальной спецификации из BCS Information Service
+        if self.bcs_client and not self.paper_mode:
+            try:
+                bcs_info = self.bcs_client.get_instrument_info(self.ticker)
+                if bcs_info:
+                    bcs_lot = bcs_info.get('lotSize')
+                    if bcs_lot and int(bcs_lot) > 0:
+                        self.lot_size = int(bcs_lot)
+                    bcs_step = bcs_info.get('minimumStep')
+                    if bcs_step and float(bcs_step) > 0:
+                        self.price_step = float(bcs_step)
+                    bcs_scale = bcs_info.get('scale')
+                    if bcs_scale is not None:
+                        self.scale = int(bcs_scale)
+                    logger.info(f"📋 [{self.name}] Спецификация БКС Trade API: Лот={self.lot_size} шт., Шаг цены={self.price_step}, Точность={self.scale}, Режим=TQBR (primaryBoard проигнорирован)")
+                    return
+            except Exception as e:
+                logger.debug(f"[{self.ticker}] Не удалось загрузить спецификацию из БКС: {e}")
+
+        # 2. Резервный запрос через MOEX ISS
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json"
             params = {'iss.meta': 'off', 'iss.only': 'securities'}
@@ -520,8 +592,11 @@ class LongBot:
                         self.lot_size = int(rows[0][cols.index('LOTSIZE')]) or 1
                     if 'MINSTEP' in cols:
                         self.price_step = float(rows[0][cols.index('MINSTEP')]) or 0.01
+                    if 'DECIMALS' in cols:
+                        self.scale = int(rows[0][cols.index('DECIMALS')]) or 2
+                    logger.info(f"📋 [{self.name}] Спецификация MOEX ISS: Лот={self.lot_size} шт., Шаг цены={self.price_step}, Режим=TQBR")
         except Exception as e:
-            logger.debug(f"[{self.ticker}] Ошибка загрузки параметров: {e}")
+            logger.debug(f"[{self.ticker}] Ошибка загрузки параметров с MOEX: {e}")
 
     def get_moex_price(self) -> Optional[float]:
         try:
@@ -586,7 +661,7 @@ class LongBot:
             free_cash = self.bcs_client.get_account_balance()
             if free_cash is not None and free_cash < cost:
                 self.next_order_retry_time = now + 60.0
-                logger.warning(f"⚠️ [{self.name}] Недостаточно средств на счете БКС: доступно {free_cash:,.2f} ₽ (T365), требуется {cost:,.2f} ₽ на 1 лот. Ожидание пополнения счета...")
+                logger.warning(f"⚠️ [{self.name}] Недостаточно средств на счете БКС: доступно {free_cash:,.2f} ₽ (T365), требуется {cost:,.2f} ₽ на {lots} лот ({qty} шт.). Ожидание пополнения счета...")
                 self.save_state()
                 return
 
@@ -594,10 +669,10 @@ class LongBot:
         if self.bcs_client and not self.paper_mode:
             ok, order_id, err = self.bcs_client.send_order(
                 ticker=self.ticker,
-                class_code=self.class_code,
+                class_code="TQBR",
                 side="BUY",
                 order_type=self.order_type,
-                quantity_lots=lots,
+                quantity_shares=qty,
                 price=price
             )
             if not ok:
@@ -662,10 +737,10 @@ class LongBot:
         if self.bcs_client and not self.paper_mode:
             ok, order_id, err = self.bcs_client.send_order(
                 ticker=self.ticker,
-                class_code=self.class_code,
+                class_code="TQBR",
                 side="BUY",
                 order_type=self.order_type,
-                quantity_lots=lots,
+                quantity_shares=buy_qty,
                 price=price
             )
             if not ok:
@@ -692,17 +767,18 @@ class LongBot:
         """Фиксация прибыли и закрытие цикла"""
         sell_sum = self.current_quantity * price
         profit = sell_sum - self.current_invested
-        profit_pct = (profit / self.current_invested) * 100
-        lots_to_sell = max(1, self.current_quantity // self.lot_size)
+        profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
+        qty_to_sell = int(self.current_quantity)
+        lots_to_sell = max(1, qty_to_sell // self.lot_size)
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
             ok, order_id, err = self.bcs_client.send_order(
                 ticker=self.ticker,
-                class_code=self.class_code,
+                class_code="TQBR",
                 side="SELL",
                 order_type=self.order_type,
-                quantity_lots=lots_to_sell,
+                quantity_shares=qty_to_sell,
                 price=price
             )
             if not ok:
