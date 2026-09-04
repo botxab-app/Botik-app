@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import bcrypt from 'bcryptjs';
 
 export interface StoredUser {
   id: string;
@@ -14,6 +15,24 @@ export interface StoredUser {
   bots?: any[];
   globalRefreshToken?: string;
   customPresets?: any[];
+}
+
+export interface PendingRegistrationRecord {
+  email: string;
+  name: string;
+  passwordHash: string;
+  code: string;
+  expiresAt: number;
+  attempts: number;
+}
+
+export interface VerificationCodeRecord {
+  key: string;
+  email: string;
+  code: string;
+  type: string;
+  expiresAt: number;
+  attempts: number;
 }
 
 export const INITIAL_USER_BOTS = [
@@ -49,12 +68,37 @@ export const INITIAL_USER_BOTS = [
   }
 ];
 
+/**
+ * Generates a salted bcrypt hash for a plaintext password
+ */
+export function hashPassword(password: string): string {
+  const salt = bcrypt.genSaltSync(10);
+  return bcrypt.hashSync(password, salt);
+}
+
+/**
+ * Validates plaintext password against stored hash with fallback support for legacy plaintext
+ */
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || !password) return false;
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+    try {
+      return bcrypt.compareSync(password, storedHash);
+    } catch (e) {
+      console.error('[UserStore] bcrypt comparison error:', e);
+      return false;
+    }
+  }
+  // Fallback for legacy un-hashed entries
+  return storedHash === password;
+}
+
 const DEFAULT_USERS: StoredUser[] = [
   {
     id: 'user-demo-1',
     email: 'trader@botik.ru',
     name: 'Александр Трейдер',
-    passwordHash: 'demo1234',
+    passwordHash: hashPassword('demo1234'),
     createdAt: '2026-01-15T10:00:00.000Z',
     role: 'pro',
     demoBalance: 100000,
@@ -66,7 +110,7 @@ const DEFAULT_USERS: StoredUser[] = [
     id: 'user-demo-2',
     email: 'demo@bcs.ru',
     name: 'Инвестор БКС',
-    passwordHash: 'bcs1234',
+    passwordHash: hashPassword('bcs1234'),
     createdAt: '2026-02-01T12:30:00.000Z',
     role: 'trader',
     demoBalance: 50000,
@@ -78,6 +122,11 @@ const DEFAULT_USERS: StoredUser[] = [
 
 class UserStore {
   private usersFilePath: string;
+  private pendingRegFilePath: string;
+  private verificationCodesFilePath: string;
+
+  private pendingRegistrations: Map<string, PendingRegistrationRecord> = new Map();
+  private verificationCodes: Map<string, VerificationCodeRecord> = new Map();
 
   constructor() {
     const stateDir = path.join(process.cwd(), 'state');
@@ -89,17 +138,149 @@ class UserStore {
       }
     }
     this.usersFilePath = path.join(stateDir, 'users.json');
+    this.pendingRegFilePath = path.join(stateDir, 'pending_registrations.json');
+    this.verificationCodesFilePath = path.join(stateDir, 'verification_codes.json');
+
     this.ensureInitialized();
+    this.loadPendingRegistrations();
+    this.loadVerificationCodes();
+  }
+
+  /**
+   * Atomically writes data to a target JSON file via a temporary file.
+   * Crucial: NEVER swallows errors (EACCES, ENOSPC, etc.) so that failed
+   * disk operations fail explicitly and never report false success.
+   */
+  private atomicWriteJsonSync(targetPath: string, data: any): void {
+    const dir = path.dirname(targetPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tempPath = `${targetPath}.tmp.${Date.now()}.${Math.random().toString(36).substring(2, 8)}`;
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf-8');
+      fs.renameSync(tempPath, targetPath);
+    } catch (err: any) {
+      try {
+        if (fs.existsSync(tempPath)) {
+          fs.unlinkSync(tempPath);
+        }
+      } catch (_) {}
+      console.error(`[UserStore] Fatal write error on ${targetPath}:`, err);
+      throw new Error(`Ошибка записи на диск (${path.basename(targetPath)}): ${err.message || String(err)}`);
+    }
   }
 
   private ensureInitialized(): void {
     try {
       if (!fs.existsSync(this.usersFilePath)) {
-        fs.writeFileSync(this.usersFilePath, JSON.stringify(DEFAULT_USERS, null, 2), 'utf-8');
+        this.saveUsers(DEFAULT_USERS);
+      } else {
+        // Auto-migration: upgrade any existing plaintext passwords in users.json to bcrypt hashes
+        const users = this.getUsers();
+        let migrated = false;
+        for (const u of users) {
+          if (u.passwordHash && !u.passwordHash.startsWith('$2')) {
+            console.log(`[UserStore] Upgrading legacy plaintext password for ${u.email} to bcrypt...`);
+            u.passwordHash = hashPassword(u.passwordHash);
+            migrated = true;
+          }
+        }
+        if (migrated) {
+          this.saveUsers(users);
+          console.log('[UserStore] Successfully upgraded all legacy passwords to bcrypt hashes.');
+        }
+      }
+    } catch (e: any) {
+      console.error('[UserStore] Error initializing users.json:', e);
+      throw e;
+    }
+  }
+
+  /**
+   * Load unexpired pending registrations from persistent disk storage
+   */
+  private loadPendingRegistrations(): void {
+    try {
+      if (fs.existsSync(this.pendingRegFilePath)) {
+        const raw = fs.readFileSync(this.pendingRegFilePath, 'utf-8');
+        const list: PendingRegistrationRecord[] = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          const now = Date.now();
+          let cleaned = false;
+          for (const item of list) {
+            if (item && item.email && item.expiresAt > now) {
+              this.pendingRegistrations.set(item.email.toLowerCase(), item);
+            } else {
+              cleaned = true;
+            }
+          }
+          if (cleaned) {
+            this.savePendingRegistrations();
+          }
+          console.log(`[UserStore] Restored ${this.pendingRegistrations.size} active pending registration(s) from disk`);
+        }
       }
     } catch (e) {
-      console.error('[UserStore] Failed to initialize users.json', e);
+      console.error('[UserStore] Error loading pending_registrations.json:', e);
     }
+  }
+
+  /**
+   * Persist active pending registrations to disk atomically
+   */
+  private savePendingRegistrations(): void {
+    const now = Date.now();
+    const active: PendingRegistrationRecord[] = [];
+    for (const record of this.pendingRegistrations.values()) {
+      if (record.expiresAt > now) {
+        active.push(record);
+      }
+    }
+    this.atomicWriteJsonSync(this.pendingRegFilePath, active);
+  }
+
+  /**
+   * Load unexpired verification codes from persistent disk storage
+   */
+  private loadVerificationCodes(): void {
+    try {
+      if (fs.existsSync(this.verificationCodesFilePath)) {
+        const raw = fs.readFileSync(this.verificationCodesFilePath, 'utf-8');
+        const list: VerificationCodeRecord[] = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          const now = Date.now();
+          let cleaned = false;
+          for (const item of list) {
+            if (item && item.key && item.expiresAt > now) {
+              this.verificationCodes.set(item.key, item);
+            } else {
+              cleaned = true;
+            }
+          }
+          if (cleaned) {
+            this.saveVerificationCodes();
+          }
+          console.log(`[UserStore] Restored ${this.verificationCodes.size} active verification code(s) from disk`);
+        }
+      }
+    } catch (e) {
+      console.error('[UserStore] Error loading verification_codes.json:', e);
+    }
+  }
+
+  /**
+   * Persist active verification codes to disk atomically
+   */
+  private saveVerificationCodes(): void {
+    const now = Date.now();
+    const active: VerificationCodeRecord[] = [];
+    for (const record of this.verificationCodes.values()) {
+      if (record.expiresAt > now) {
+        active.push(record);
+      }
+    }
+    this.atomicWriteJsonSync(this.verificationCodesFilePath, active);
   }
 
   public getUsers(): StoredUser[] {
@@ -117,16 +298,16 @@ class UserStore {
     return DEFAULT_USERS;
   }
 
-  private saveUsers(users: StoredUser[]): void {
-    try {
-      const stateDir = path.dirname(this.usersFilePath);
-      if (!fs.existsSync(stateDir)) {
-        fs.mkdirSync(stateDir, { recursive: true });
-      }
-      fs.writeFileSync(this.usersFilePath, JSON.stringify(users, null, 2), 'utf-8');
-    } catch (e) {
-      console.error('[UserStore] Failed to save users.json', e);
-    }
+  /**
+   * Persist users to users.json.
+   * Re-throws any filesystem error (e.g. EACCES) to prevent false success reports.
+   */
+  public saveUsers(users: StoredUser[]): void {
+    this.atomicWriteJsonSync(this.usersFilePath, users);
+  }
+
+  public verifyPassword(password: string, storedHash: string): boolean {
+    return verifyPassword(password, storedHash);
   }
 
   public findByEmail(email: string): StoredUser | undefined {
@@ -148,9 +329,8 @@ class UserStore {
     return users.find((u) => u.id === identifier || u.email.toLowerCase() === clean);
   }
 
-  public createUser(params: { email: string; name: string; password: string }): StoredUser {
+  public createUser(params: { email: string; name: string; password?: string; passwordHash?: string }): StoredUser {
     const cleanEmail = params.email.trim().toLowerCase();
-    const cleanPassword = params.password.trim();
     const cleanName = params.name.trim() || cleanEmail.split('@')[0];
 
     const users = this.getUsers();
@@ -159,11 +339,20 @@ class UserStore {
       throw new Error('Пользователь с таким email уже зарегистрирован.');
     }
 
+    let finalPasswordHash = params.passwordHash;
+    if (!finalPasswordHash) {
+      const cleanPassword = (params.password || '').trim();
+      if (cleanPassword.length < 5) {
+        throw new Error('Пароль должен содержать минимум 5 символов');
+      }
+      finalPasswordHash = hashPassword(cleanPassword);
+    }
+
     const newUser: StoredUser = {
       id: `user-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       email: cleanEmail,
       name: cleanName,
-      passwordHash: cleanPassword,
+      passwordHash: finalPasswordHash,
       createdAt: new Date().toISOString(),
       role: 'trader',
       demoBalance: 100000,
@@ -175,6 +364,7 @@ class UserStore {
     };
 
     users.push(newUser);
+    // Crucial: saveUsers will throw if write fails (e.g. EACCES), propagating to the caller
     this.saveUsers(users);
     return newUser;
   }
@@ -247,22 +437,26 @@ class UserStore {
       throw new Error('Пользователь с таким email не найден');
     }
 
-    users[index].passwordHash = cleanPassword;
+    // Always store as salted bcrypt hash
+    users[index].passwordHash = hashPassword(cleanPassword);
     this.saveUsers(users);
     return users[index];
   }
 
-  // --- Verification Code Store (Email Confirmation) ---
-  private verificationCodes: Map<string, { code: string; type: string; expiresAt: number; attempts: number }> = new Map();
-  private pendingRegistrations: Map<string, { email: string; name: string; password: string; code: string; expiresAt: number; attempts: number }> = new Map();
+  // --- Verification Code Store (Email Confirmation) with Disk Persistence ---
 
   /**
-   * Stage pending registration and create a 6-digit email confirmation code (expires in 15 minutes)
+   * Stage pending registration and create a 6-digit confirmation code.
+   * Hashed password and code are persisted to disk to survive PM2 restarts.
    */
   public createPendingRegistration(params: { email: string; name: string; password: string }): { code: string; expiresAt: number } {
     const cleanEmail = params.email.trim().toLowerCase();
     const cleanName = params.name.trim() || cleanEmail.split('@')[0];
     const cleanPassword = params.password.trim();
+
+    if (cleanPassword.length < 5) {
+      throw new Error('Пароль должен содержать минимум 5 символов');
+    }
 
     const existing = this.findByEmail(cleanEmail);
     if (existing) {
@@ -272,21 +466,26 @@ class UserStore {
     const code = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
 
+    // Store securely hashed password even in pending registration on disk
+    const passwordHash = hashPassword(cleanPassword);
+
     this.pendingRegistrations.set(cleanEmail, {
       email: cleanEmail,
       name: cleanName,
-      password: cleanPassword,
+      passwordHash,
       code,
       expiresAt,
       attempts: 0,
     });
 
-    console.log(`[UserStore] Pending registration staged for ${cleanEmail}, code: ${code}`);
+    this.savePendingRegistrations();
+
+    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk), code: ${code}`);
     return { code, expiresAt };
   }
 
   /**
-   * Retrieve pending registration
+   * Retrieve pending registration from persistent store
    */
   public getPendingRegistration(email: string) {
     const cleanEmail = email.trim().toLowerCase();
@@ -294,7 +493,7 @@ class UserStore {
   }
 
   /**
-   * Resend verification code for pending registration
+   * Resend verification code for pending registration and persist updated record
    */
   public resendRegistrationCode(email: string): { code: string; expiresAt: number; name: string } | null {
     const cleanEmail = email.trim().toLowerCase();
@@ -310,12 +509,14 @@ class UserStore {
     record.expiresAt = expiresAt;
     record.attempts = 0;
     this.pendingRegistrations.set(cleanEmail, record);
+    this.savePendingRegistrations();
 
     return { code: newCode, expiresAt, name: record.name };
   }
 
   /**
-   * Verify registration code and create active user with emailVerified: true
+   * Verify registration code and create active user in users.json.
+   * Cleans up pending registration and persists state.
    */
   public verifyPendingRegistration(email: string, inputCode: string): StoredUser {
     const cleanEmail = email.trim().toLowerCase();
@@ -328,50 +529,63 @@ class UserStore {
 
     if (Date.now() > record.expiresAt) {
       this.pendingRegistrations.delete(cleanEmail);
+      this.savePendingRegistrations();
       throw new Error('Срок действия кода подтверждения истек (15 минут). Запросите новый код.');
     }
 
     record.attempts += 1;
     if (record.attempts > 6) {
       this.pendingRegistrations.delete(cleanEmail);
+      this.savePendingRegistrations();
       throw new Error('Превышено количество попыток ввода. Заполните форму регистрации повторно.');
     }
 
     if (record.code !== cleanCode) {
+      this.savePendingRegistrations();
       throw new Error('Неверный код подтверждения. Проверьте письмо в почтовом ящике.');
     }
 
-    // Success: create actual user in database
+    // Success: create actual user in database with pre-computed bcrypt hash
     const newUser = this.createUser({
       email: record.email,
       name: record.name,
-      password: record.password,
+      passwordHash: record.passwordHash,
     });
 
-    // Clean up pending registration
+    // Clean up pending registration and persist
     this.pendingRegistrations.delete(cleanEmail);
+    this.savePendingRegistrations();
 
     return newUser;
   }
 
+  /**
+   * Create verification code for password reset or email verification, persisted to disk
+   */
   public createVerificationCode(email: string, type: 'reset_password' | 'verify_email' = 'reset_password'): { code: string; expiresAt: number } {
     const cleanEmail = email.trim().toLowerCase();
-    // Generate a 6-digit numeric verification code
     const code = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
 
     const key = `${cleanEmail}:${type}`;
     this.verificationCodes.set(key, {
+      key,
+      email: cleanEmail,
       code,
       type,
       expiresAt,
       attempts: 0,
     });
 
-    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}): ${code}`);
+    this.saveVerificationCodes();
+
+    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}): ${code} (persisted to disk)`);
     return { code, expiresAt };
   }
 
+  /**
+   * Verify confirmation code from persistent store
+   */
   public verifyCode(email: string, inputCode: string, type: 'reset_password' | 'verify_email' = 'reset_password'): boolean {
     const cleanEmail = email.trim().toLowerCase();
     const key = `${cleanEmail}:${type}`;
@@ -383,23 +597,33 @@ class UserStore {
 
     if (Date.now() > record.expiresAt) {
       this.verificationCodes.delete(key);
+      this.saveVerificationCodes();
       return false;
     }
 
     record.attempts += 1;
     if (record.attempts > 5) {
       this.verificationCodes.delete(key);
+      this.saveVerificationCodes();
       return false;
     }
 
-    return record.code === inputCode.trim();
+    const matches = record.code === inputCode.trim();
+    if (!matches) {
+      this.saveVerificationCodes();
+    }
+    return matches;
   }
 
+  /**
+   * Consume verification code (validates and removes from disk store)
+   */
   public consumeCode(email: string, inputCode: string, type: 'reset_password' | 'verify_email' = 'reset_password'): boolean {
     const isValid = this.verifyCode(email, inputCode, type);
     if (isValid) {
       const cleanEmail = email.trim().toLowerCase();
       this.verificationCodes.delete(`${cleanEmail}:${type}`);
+      this.saveVerificationCodes();
     }
     return isValid;
   }

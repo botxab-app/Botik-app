@@ -595,11 +595,20 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
       });
     }
 
-    if (user.passwordHash !== password.trim()) {
+    if (!userStore.verifyPassword(password.trim(), user.passwordHash)) {
       return res.status(401).json({
         success: false,
         error: 'Неверный пароль. Попробуйте еще раз.'
       });
+    }
+
+    // Auto-upgrade legacy plaintext password if encountered
+    if (!user.passwordHash.startsWith('$2')) {
+      try {
+        userStore.updatePassword(user.email, password.trim());
+      } catch (err) {
+        console.warn('[UserStore] Failed to migrate legacy password hash:', err);
+      }
     }
 
     const userData = userStore.getUserData(user.id);
