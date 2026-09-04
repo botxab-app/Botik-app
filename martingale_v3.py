@@ -285,6 +285,15 @@ class BcsApiClient:
                     instruments = data
                 elif isinstance(data, dict):
                     instruments = data.get('instruments', [])
+                # БКС возвращает несколько объектов (SMAL неполные лоты, SPBRU, TQBR).
+                # Ищем строго инструмент для режима TQBR:
+                for inst in instruments:
+                    if inst.get('ticker') == ticker:
+                        board_codes = [b.get('classCode') for b in inst.get('boards', []) if isinstance(b, dict)]
+                        if 'TQBR' in board_codes:
+                            return inst
+
+                # Резервная проверка:
                 for inst in instruments:
                     if inst.get('ticker') == ticker:
                         return inst
@@ -579,11 +588,11 @@ class LongBot:
 
         # 2. Резервный запрос через MOEX ISS
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json"
-            params = {'iss.meta': 'off', 'iss.only': 'securities'}
-            resp = requests.get(url, params=params, timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json?iss.meta=off&iss.only=securities"
+            req = urllib.request.Request(url, headers={'User-Agent': 'Botik/3.0'})
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
+                data = json.loads(r.read().decode('utf-8'))
                 securities = data.get('securities', {})
                 cols = securities.get('columns', [])
                 rows = securities.get('data', [])
@@ -600,11 +609,11 @@ class LongBot:
 
     def get_moex_price(self) -> Optional[float]:
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json"
-            params = {'iss.meta': 'off'}
-            resp = requests.get(url, params=params, timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json?iss.meta=off"
+            req = urllib.request.Request(url, headers={'User-Agent': 'Botik/3.0'})
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
+                data = json.loads(r.read().decode('utf-8'))
                 md = data.get('marketdata', {})
                 m_cols = md.get('columns', [])
                 m_rows = md.get('data', [])

@@ -56,9 +56,9 @@ class EmailService {
         host: cfg.host,
         port: cfg.port,
         secure: cfg.secure,
-        connectionTimeout: 6000,
-        greetingTimeout: 6000,
-        socketTimeout: 10000,
+        connectionTimeout: 3000,
+        greetingTimeout: 3000,
+        socketTimeout: 5000,
       };
 
       if (cfg.user && cfg.pass) {
@@ -240,7 +240,7 @@ class EmailService {
       };
     } catch (err: any) {
       const rawError = err.message || String(err);
-      console.error(`[EmailService/SMTP] Failed to send email to ${to} via ${cfg.host}:${cfg.port}:`, rawError);
+      console.warn(`[EmailService/SMTP] Предупреждение: не удалось отправить email на ${to} через ${cfg.host}:${cfg.port}: ${rawError}. Активирован резервный режим подтверждения.`);
 
       const diagnosis = this.diagnoseError(rawError, cfg);
 
