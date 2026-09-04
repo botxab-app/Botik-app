@@ -41,6 +41,7 @@ import { BrandLogo } from './components/BrandLogo';
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token'>('dashboard');
+  const [isLoadedFromServer, setIsLoadedFromServer] = useState<boolean>(false);
   const [configs, setConfigs] = useState<BotConfig[]>(() => {
     const user = authService.getCurrentUser();
     return loadSavedConfigs(user?.id);
@@ -71,21 +72,28 @@ export default function App() {
   const [exportModalConfig, setExportModalConfig] = useState<BotConfig | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
 
-  // 1. Cross-Device Synchronization: Fetch user-specific robots & token from server
+  // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
   useEffect(() => {
-    if (!currentUser?.id) return;
+    if (!currentUser?.id) {
+      setIsLoadedFromServer(false);
+      return;
+    }
     let isCancelled = false;
 
     botApiService.getUserData(currentUser.id).then((data) => {
-      if (isCancelled || !data) return;
-      if (data.bots && Array.isArray(data.bots) && data.bots.length > 0) {
+      if (isCancelled || !data) {
+        setIsLoadedFromServer(true);
+        return;
+      }
+      if (Array.isArray(data.bots)) {
         setConfigs(data.bots);
         saveConfigs(data.bots, currentUser.id);
       }
-      if (typeof data.globalRefreshToken === 'string' && data.globalRefreshToken) {
+      if (typeof data.globalRefreshToken === 'string') {
         setGlobalRefreshToken(data.globalRefreshToken);
         saveGlobalRefreshToken(data.globalRefreshToken, currentUser.id);
       }
+      setIsLoadedFromServer(true);
     });
 
     return () => {
@@ -108,9 +116,13 @@ export default function App() {
     });
   }, [configs]);
 
-  // Sync configs to local storage and server database (cross-device sync & Python daemons)
+  // Sync configs to local storage and server database (guarded against overwriting on startup)
   useEffect(() => {
     const userId = currentUser?.id;
+    if (!userId || !isLoadedFromServer) {
+      return;
+    }
+
     // 1. Save locally for instant offline cache
     saveConfigs(configs, userId);
     if (globalRefreshToken) {
@@ -118,12 +130,10 @@ export default function App() {
     }
 
     // 2. Persist to server user database
-    if (userId) {
-      botApiService.saveUserData(userId, {
-        bots: configs,
-        globalRefreshToken: globalRefreshToken
-      });
-    }
+    botApiService.saveUserData(userId, {
+      bots: configs,
+      globalRefreshToken: globalRefreshToken
+    });
 
     // 3. Sync to long_bot_config.json on server for Python background runner
     const payload = {
@@ -501,17 +511,29 @@ export default function App() {
     });
   };
 
-  // Save new or updated bot config from wizard
-  const handleSaveConfig = (savedConfig: BotConfig, autoStart: boolean) => {
-    setConfigs((prev) => {
-      const idx = prev.findIndex((c) => c.id === savedConfig.id);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = savedConfig;
-        return next;
-      }
-      return [savedConfig, ...prev];
-    });
+  // Save new or updated bot config from wizard (Registered users only)
+  const handleSaveConfig = async (savedConfig: BotConfig, autoStart: boolean) => {
+    if (!currentUser?.id) {
+      alert('Только зарегистрированный пользователь может создавать и изменять настройки роботов');
+      return;
+    }
+
+    // Direct persistence to server database
+    const res = await botApiService.addOrUpdateBot(currentUser.id, savedConfig);
+    if (res.success && res.bots) {
+      setConfigs(res.bots);
+      saveConfigs(res.bots, currentUser.id);
+    } else {
+      setConfigs((prev) => {
+        const idx = prev.findIndex((c) => c.id === savedConfig.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = savedConfig;
+          return next;
+        }
+        return [savedConfig, ...prev];
+      });
+    }
 
     setEditingConfig(null);
     setActiveTab('dashboard');
@@ -521,10 +543,22 @@ export default function App() {
     }
   };
 
-  // Delete config
+  // Delete config (Registered users only)
   const handleDeleteConfig = async (configId: string) => {
+    if (!currentUser?.id) {
+      alert('Только зарегистрированный пользователь может удалять настройки роботов');
+      return;
+    }
+
     await botApiService.stopBot(configId);
-    setConfigs((prev) => prev.filter((c) => c.id !== configId));
+    const res = await botApiService.deleteBot(currentUser.id, configId);
+    if (res.success && res.bots) {
+      setConfigs(res.bots);
+      saveConfigs(res.bots, currentUser.id);
+    } else {
+      setConfigs((prev) => prev.filter((c) => c.id !== configId));
+    }
+
     setStates((prev) => {
       const next = { ...prev };
       delete next[configId];
@@ -590,14 +624,15 @@ export default function App() {
       <AuthLandingPage
         onLoginSuccess={(user) => {
           setCurrentUser(user);
+          setIsLoadedFromServer(false);
           const userConfigs = loadSavedConfigs(user.id);
           const userToken = loadGlobalRefreshToken(user.id);
           setConfigs(userConfigs);
           setGlobalRefreshToken(userToken);
 
-          // Immediately pull fresh cloud copy
+          // Immediately pull fresh cloud copy from database
           botApiService.getUserData(user.id).then((data) => {
-            if (data && data.bots && Array.isArray(data.bots) && data.bots.length > 0) {
+            if (data && Array.isArray(data.bots)) {
               setConfigs(data.bots);
               saveConfigs(data.bots, user.id);
             }
@@ -605,6 +640,7 @@ export default function App() {
               setGlobalRefreshToken(data.globalRefreshToken);
               saveGlobalRefreshToken(data.globalRefreshToken, user.id);
             }
+            setIsLoadedFromServer(true);
           });
         }}
       />
@@ -625,6 +661,8 @@ export default function App() {
         onLogout={() => {
           authService.logout();
           setCurrentUser(null);
+          setIsLoadedFromServer(false);
+          setConfigs([]);
         }}
         onOpenCreateModal={() => {
           setEditingConfig(null);

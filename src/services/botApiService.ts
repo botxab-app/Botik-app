@@ -197,14 +197,16 @@ export const botApiService = {
   async getUserData(userIdOrEmail: string): Promise<{ bots?: BotConfig[]; globalRefreshToken?: string; customPresets?: any[]; user?: any } | null> {
     if (!userIdOrEmail) return null;
     try {
-      const res = await fetch(`/api/user/data?userId=${encodeURIComponent(userIdOrEmail)}`);
+      const res = await fetch(`/api/user/data?userId=${encodeURIComponent(userIdOrEmail)}`, {
+        headers: { 'x-user-id': userIdOrEmail }
+      });
       if (!res.ok) return null;
       const json = await res.json();
       if (json.success) {
         return {
-          bots: json.bots,
-          globalRefreshToken: json.globalRefreshToken,
-          customPresets: json.customPresets,
+          bots: json.bots || [],
+          globalRefreshToken: json.globalRefreshToken || '',
+          customPresets: json.customPresets || [],
           user: json.user
         };
       }
@@ -221,7 +223,10 @@ export const botApiService = {
     try {
       const res = await fetch('/api/user/data', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': userIdOrEmail
+        },
         body: JSON.stringify({
           userId: userIdOrEmail,
           bots: data.bots,
@@ -233,6 +238,58 @@ export const botApiService = {
     } catch (e) {
       console.warn('[botApiService] Failed to save user data to server:', e);
       return false;
+    }
+  },
+
+  // 13. Create or update single bot in database (Registered users only)
+  async addOrUpdateBot(userId: string, bot: BotConfig): Promise<{ success: boolean; bot?: BotConfig; bots?: BotConfig[]; message?: string }> {
+    if (!userId) {
+      return { success: false, message: 'Только зарегистрированный пользователь может создавать настройки' };
+    }
+    try {
+      const res = await fetch('/api/user/bots', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': userId
+        },
+        body: JSON.stringify({
+          userId,
+          bot
+        })
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        bot: json.bot,
+        bots: json.bots,
+        message: json.message || json.error
+      };
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Ошибка связи с сервером' };
+    }
+  },
+
+  // 14. Delete single bot from database (Registered users only)
+  async deleteBot(userId: string, botId: string): Promise<{ success: boolean; bots?: BotConfig[]; message?: string }> {
+    if (!userId) {
+      return { success: false, message: 'Только зарегистрированный пользователь может удалять настройки' };
+    }
+    try {
+      const res = await fetch(`/api/user/bots/${encodeURIComponent(botId)}?userId=${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+        headers: {
+          'x-user-id': userId
+        }
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        bots: json.bots,
+        message: json.message || json.error
+      };
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Ошибка связи с сервером' };
     }
   }
 };

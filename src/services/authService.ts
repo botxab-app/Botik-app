@@ -98,7 +98,7 @@ export const authService = {
           }
 
           // Cache user-specific bots & token returned by server
-          if (json.bots && Array.isArray(json.bots)) {
+          if (Array.isArray(json.bots)) {
             saveConfigs(json.bots, user.id);
           }
           if (typeof json.globalRefreshToken === 'string') {

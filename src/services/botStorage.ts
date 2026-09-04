@@ -109,37 +109,39 @@ export function getUserStorageKey(baseKey: string, userId?: string): string {
 
 export function loadSavedConfigs(userId?: string): BotConfig[] {
   try {
-    // 1. Try per-user key first
+    // 1. Try per-user key first for registered users
     if (userId) {
       const userKey = getUserStorageKey(STORAGE_KEYS.CONFIGS, userId);
       const rawUser = localStorage.getItem(userKey);
-      if (rawUser) {
+      if (rawUser !== null) {
         const parsed = JSON.parse(rawUser);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
+      // A registered user with no cached settings starts with empty list []
+      return [];
     }
 
-    // 2. Fallback to default key
+    // 2. Unregistered guest preview fallback
     const raw = localStorage.getItem(STORAGE_KEYS.CONFIGS);
-    if (raw) {
+    if (raw !== null) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed)) return parsed;
     }
   } catch (e) {
     console.error('Failed to load configs from storage', e);
   }
-  return INITIAL_BOT_CONFIGS;
+  return [];
 }
 
 export function saveConfigs(configs: BotConfig[], userId?: string): void {
   try {
-    const raw = JSON.stringify(configs);
+    const raw = JSON.stringify(configs || []);
     if (userId) {
       const userKey = getUserStorageKey(STORAGE_KEYS.CONFIGS, userId);
       localStorage.setItem(userKey, raw);
+    } else {
+      localStorage.setItem(STORAGE_KEYS.CONFIGS, raw);
     }
-    // Also keep legacy global key updated for fallback
-    localStorage.setItem(STORAGE_KEYS.CONFIGS, raw);
   } catch (e) {
     console.error('Failed to save configs to storage', e);
   }

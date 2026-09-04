@@ -307,15 +307,19 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
   try {
     const userId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.query.email as string);
     if (!userId) {
-      return res.status(400).json({ success: false, error: 'Укажите userId или email' });
+      return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь имеет доступ к настройкам' });
     }
 
     const userData = userStore.getUserData(userId);
+    if (!userData) {
+      return res.status(401).json({ success: false, error: 'Пользователь не найден или не авторизован' });
+    }
+
     res.json({
       success: true,
-      bots: userData.bots,
-      globalRefreshToken: userData.globalRefreshToken,
-      customPresets: userData.customPresets,
+      bots: userData.bots || [],
+      globalRefreshToken: userData.globalRefreshToken || '',
+      customPresets: userData.customPresets || [],
       user: userData.user
     });
   } catch (err: any) {
@@ -330,7 +334,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
     const identifier = userId || email || (req.headers['x-user-id'] as string);
 
     if (!identifier) {
-      return res.status(400).json({ success: false, error: 'Укажите идентификатор пользователя (userId или email)' });
+      return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может изменять настройки' });
     }
 
     const updated = userStore.saveUserData(identifier, {
@@ -340,7 +344,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
     });
 
     if (!updated) {
-      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+      return res.status(401).json({ success: false, error: 'Пользователь не найден. Пожалуйста, выполните вход' });
     }
 
     // Sync to long_bot_config.json for active Python runners
@@ -368,10 +372,110 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
 
     res.json({
       success: true,
-      message: 'Конфигурация роботов успешно сохранена в вашем профиле',
-      bots: updated.bots,
+      message: 'Конфигурация роботов успешно сохранена в базе данных',
+      bots: updated.bots || [],
       globalRefreshToken: updated.globalRefreshToken,
       user: userStore.sanitize(updated)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9d. Create or Update single Bot for Registered User
+apiRouter.post('/user/bots', (req: Request, res: Response) => {
+  try {
+    const userId = (req.body?.userId as string) || (req.headers['x-user-id'] as string) || (req.body?.email as string);
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может создавать или изменять настройки роботов' });
+    }
+
+    const botConfig = req.body?.bot || req.body;
+    const result = userStore.addOrUpdateBot(userId, botConfig);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    // Sync to long_bot_config.json
+    const user = userStore.findByEmailOrId(userId);
+    if (user) {
+      const configPath = path.join(process.cwd(), 'long_bot_config.json');
+      const payload = {
+        refresh_token: user.globalRefreshToken || '',
+        userId: user.id,
+        userEmail: user.email,
+        bots: (user.bots || []).map((c: any) => ({
+          id: c.id,
+          name: c.name,
+          ticker: c.ticker,
+          classCode: 'TQBR',
+          E: c.E,
+          P: c.P,
+          Z: c.Z,
+          C: c.C,
+          orderType: c.orderType,
+          token: user.globalRefreshToken || ''
+        }))
+      };
+      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
+    }
+
+    res.json({
+      success: true,
+      message: 'Настройка робота успешно сохранена в базе данных',
+      bot: result.bot,
+      bots: result.bots
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9e. Delete single Bot for Registered User
+apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
+  try {
+    const botId = req.params.id;
+    const userId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.body?.userId as string);
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может удалять настройки роботов' });
+    }
+
+    // Stop background process if active
+    botProcessManager.stopBot(botId);
+
+    const result = userStore.deleteBot(userId, botId);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    // Sync to long_bot_config.json
+    const user = userStore.findByEmailOrId(userId);
+    if (user) {
+      const configPath = path.join(process.cwd(), 'long_bot_config.json');
+      const payload = {
+        refresh_token: user.globalRefreshToken || '',
+        userId: user.id,
+        userEmail: user.email,
+        bots: (user.bots || []).map((c: any) => ({
+          id: c.id,
+          name: c.name,
+          ticker: c.ticker,
+          classCode: 'TQBR',
+          E: c.E,
+          P: c.P,
+          Z: c.Z,
+          C: c.C,
+          orderType: c.orderType,
+          token: user.globalRefreshToken || ''
+        }))
+      };
+      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
+    }
+
+    res.json({
+      success: true,
+      message: 'Робот успешно удален из базы данных',
+      bots: result.bots
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -491,8 +595,8 @@ apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
     res.json({
       success: true,
       user: userStore.sanitize(createdUser),
-      bots: userData.bots,
-      globalRefreshToken: userData.globalRefreshToken,
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
       message: 'Email успешно подтвержден! Ваш аккаунт в BOTIK активирован.'
     });
   } catch (err: any) {
@@ -616,9 +720,9 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
     res.json({
       success: true,
       user: userStore.sanitize(user),
-      bots: userData.bots,
-      globalRefreshToken: userData.globalRefreshToken,
-      customPresets: userData.customPresets
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      customPresets: userData?.customPresets || []
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при авторизации' });
@@ -642,9 +746,9 @@ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
     res.json({
       success: true,
       user: userStore.sanitize(demoUser),
-      bots: userData.bots,
-      globalRefreshToken: userData.globalRefreshToken,
-      customPresets: userData.customPresets
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      customPresets: userData?.customPresets || []
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

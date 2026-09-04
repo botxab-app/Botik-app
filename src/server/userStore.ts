@@ -358,7 +358,7 @@ class UserStore {
       demoBalance: 100000,
       bcsConnected: false,
       emailVerified: true,
-      bots: INITIAL_USER_BOTS,
+      bots: [],
       globalRefreshToken: '',
       customPresets: [],
     };
@@ -369,28 +369,96 @@ class UserStore {
     return newUser;
   }
 
-  public getUserData(identifier: string): { bots: any[]; globalRefreshToken: string; customPresets: any[]; user?: any } {
+  public getUserData(identifier: string): { bots: any[]; globalRefreshToken: string; customPresets: any[]; user?: any } | null {
     const user = this.findByEmailOrId(identifier);
     if (!user) {
-      return { bots: INITIAL_USER_BOTS, globalRefreshToken: '', customPresets: [] };
+      return null;
     }
 
-    // If bots is empty/undefined, initialize with default
-    if (!user.bots || !Array.isArray(user.bots) || user.bots.length === 0) {
-      user.bots = INITIAL_USER_BOTS;
-      const users = this.getUsers();
-      const idx = users.findIndex((u) => u.id === user.id);
-      if (idx !== -1) {
-        users[idx].bots = INITIAL_USER_BOTS;
-        this.saveUsers(users);
-      }
-    }
+    const bots = Array.isArray(user.bots) ? user.bots : [];
 
     return {
-      bots: user.bots,
+      bots,
       globalRefreshToken: user.globalRefreshToken || '',
       customPresets: user.customPresets || [],
       user: this.sanitize(user)
+    };
+  }
+
+  public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; error?: string } {
+    const cleanIdentifier = (identifier || '').trim();
+    if (!cleanIdentifier) {
+      return { success: false, error: 'Идентификатор пользователя не указан', bots: [] };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === cleanIdentifier || u.email.toLowerCase() === cleanIdentifier.toLowerCase());
+    if (idx === -1) {
+      return { success: false, error: 'Только зарегистрированный пользователь может создавать или редактировать настройки роботов', bots: [] };
+    }
+
+    if (!botConfig || typeof botConfig !== 'object') {
+      return { success: false, error: 'Некорректная конфигурация робота', bots: users[idx].bots || [] };
+    }
+
+    const botId = String(botConfig.id || `bot-${Date.now()}`);
+    const currentBots: any[] = Array.isArray(users[idx].bots) ? [...users[idx].bots] : [];
+
+    const existingIdx = currentBots.findIndex((b) => b.id === botId);
+    const sanitizedBot = {
+      ...botConfig,
+      id: botId,
+      name: String(botConfig.name || `Робот ${botConfig.ticker || 'SBER'}`).trim(),
+      ticker: String(botConfig.ticker || 'SBER').trim().toUpperCase(),
+      E: Number(botConfig.E) || 50000,
+      C: Number(botConfig.C) || 0.8,
+      P: Number(botConfig.P) || 1.5,
+      Z: Number(botConfig.Z) || 0.8,
+      orderType: botConfig.orderType === 'limit' ? 'limit' : 'market',
+      color: botConfig.color || '#10b981',
+      notes: botConfig.notes || '',
+      updatedAt: new Date().toISOString(),
+      createdAt: existingIdx !== -1 && currentBots[existingIdx].createdAt ? currentBots[existingIdx].createdAt : new Date().toISOString(),
+      autoRestart: botConfig.autoRestart !== false
+    };
+
+    if (existingIdx !== -1) {
+      currentBots[existingIdx] = sanitizedBot;
+    } else {
+      currentBots.unshift(sanitizedBot);
+    }
+
+    users[idx].bots = currentBots;
+    this.saveUsers(users);
+
+    return {
+      success: true,
+      bot: sanitizedBot,
+      bots: currentBots
+    };
+  }
+
+  public deleteBot(identifier: string, botId: string): { success: boolean; bots: any[]; error?: string } {
+    const cleanIdentifier = (identifier || '').trim();
+    if (!cleanIdentifier) {
+      return { success: false, error: 'Идентификатор пользователя не указан', bots: [] };
+    }
+
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === cleanIdentifier || u.email.toLowerCase() === cleanIdentifier.toLowerCase());
+    if (idx === -1) {
+      return { success: false, error: 'Только зарегистрированный пользователь может удалять настройки роботов', bots: [] };
+    }
+
+    const currentBots: any[] = Array.isArray(users[idx].bots) ? users[idx].bots : [];
+    const nextBots = currentBots.filter((b) => b.id !== botId);
+
+    users[idx].bots = nextBots;
+    this.saveUsers(users);
+
+    return {
+      success: true,
+      bots: nextBots
     };
   }
 
@@ -401,7 +469,7 @@ class UserStore {
       return null;
     }
 
-    if (data.bots && Array.isArray(data.bots)) {
+    if (Array.isArray(data.bots)) {
       users[idx].bots = data.bots;
     }
     if (typeof data.globalRefreshToken === 'string') {
@@ -410,7 +478,7 @@ class UserStore {
         users[idx].bcsConnected = true;
       }
     }
-    if (data.customPresets && Array.isArray(data.customPresets)) {
+    if (Array.isArray(data.customPresets)) {
       users[idx].customPresets = data.customPresets;
     }
 
