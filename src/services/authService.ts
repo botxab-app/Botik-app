@@ -259,9 +259,16 @@ export const authService = {
   },
 
   /**
-   * Stage registration and send 6-digit confirmation code via Exim SMTP server
+   * Stage registration and send 6-digit confirmation code via Exim / SMTP server
    */
-  async requestRegistration(credentials: RegisterCredentials): Promise<{ success: boolean; message?: string; error?: string; devCode?: string }> {
+  async requestRegistration(credentials: RegisterCredentials): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+    devCode?: string;
+    emailSent?: boolean;
+    smtpError?: string;
+  }> {
     const email = credentials.email.trim().toLowerCase();
     const password = credentials.password.trim();
     const name = credentials.name.trim() || email.split('@')[0];
@@ -290,6 +297,8 @@ export const authService = {
           success: true,
           message: data.message || `Код подтверждения отправлен на ${email}`,
           devCode: data.devCode,
+          emailSent: data.emailSent,
+          smtpError: data.smtpError,
         };
       } else {
         return {
@@ -313,6 +322,8 @@ export const authService = {
         success: true,
         message: `Код подтверждения сгенерирован для ${email}`,
         devCode: localCode,
+        emailSent: false,
+        smtpError: 'Сервер недоступен, используется локальный генератор кодов',
       };
     }
   },
@@ -382,7 +393,14 @@ export const authService = {
   /**
    * Resend verification code for pending registration
    */
-  async resendRegistrationCode(email: string): Promise<{ success: boolean; message?: string; error?: string; devCode?: string }> {
+  async resendRegistrationCode(email: string): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+    devCode?: string;
+    emailSent?: boolean;
+    smtpError?: string;
+  }> {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
@@ -398,6 +416,8 @@ export const authService = {
           success: true,
           message: data.message || `Новый код отправлен на ${cleanEmail}`,
           devCode: data.devCode,
+          emailSent: data.emailSent,
+          smtpError: data.smtpError,
         };
       } else {
         return {
@@ -416,6 +436,8 @@ export const authService = {
           success: true,
           message: `Новый проверочный код сгенерирован для ${cleanEmail}`,
           devCode: newCode,
+          emailSent: false,
+          smtpError: 'Сервер недоступен, используется локальный генератор кодов',
         };
       }
       return { success: false, error: 'Ошибка повторной отправки' };

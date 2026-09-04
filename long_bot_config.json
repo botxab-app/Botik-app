@@ -1,17 +1,29 @@
 {
-  "refresh_token": "eyJhbGciOiJIUzUxMiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICJhYTk0ZWExNC1jNDdlLTRhNmQtYjZlYy1hMjQ3NmVjNTYwMTMifQ.eyJleHAiOjE3ODc2ODU5NzMsImlhdCI6MTc3OTkwOTk3MywiZXh0cmFfY2xhaW1zIjp7ImV4dGVybmFsIjp7Imp0aVRyYWRlQXBpIjoiMDEwMDFTRFoifSwiZ3JhbnRUeXBlIjoiZ3JhbnRfdHlwZT1wYXNzd29yZCJ9LCJqdGkiOiJkM2VmN2ZlYS1mYTg1LTQ3OTgtYjFkYy04ODQ3YThjMGVmN2UiLCJpc3MiOiJodHRwczovL2ludC5teWJyb2tlci5nbG9iYWwuYmNzL3RyYWRlLWFwaS1rZXljbG9hay9yZWFsbXMvdHJhZGVhcGkiLCJhdWQiOiJodHRwczovL2ludC5teWJyb2tlci5nbG9iYWwuYmNzL3RyYWRlLWFwaS1rZXljbG9hay9yZWFsbXMvdHJhZGVhcGkiLCJzdWIiOiJmOjhiNzIzOGE3LWQzNzktNDNlMi1hNmQxLTI5OTMzZTdiYzMyNTphMzM1NWQ1ZS1iMDZkLTQ4YTctYTA4Ny0zY2MxMDZiYmJlYTAiLCJ0eXAiOiJSZWZyZXNoIiwiYXpwIjoidHJhZGUtYXBpLXdyaXRlIiwic2lkIjoiZTBmODgyMzEtYTlhMy00YzQzLTk4ZjQtYjJhNTk3NzFmZjIxIiwic2NvcGUiOiJvcGVuaWQgcm9sZXMgYWNyIHdlYi1vcmlnaW5zIGJhc2ljIn0.s8xvTSxOpitfIQ7mKFZdXxqBuaf8U0Q-gn3TevLtw-Bdnz8wFQkm5mej61qhkQAPmyq4MhRv5i1SVv7VH3Y9rw",
+  "refresh_token": "",
   "bots": [
     {
-      "id": "bot-1787610248463",
-      "name": "Робот LKOH (ЛУКОЙЛ)",
-      "ticker": "LKOH",
+      "id": "bot-sber-1",
+      "name": "Сбербанк Лонг-1",
+      "ticker": "SBER",
       "classCode": "TQBR",
       "E": 50000,
       "P": 1.5,
-      "Z": 1,
+      "Z": 0.8,
       "C": 0.8,
+      "orderType": "market",
+      "token": ""
+    },
+    {
+      "id": "bot-gazp-1",
+      "name": "Газпром Осторожный",
+      "ticker": "GAZP",
+      "classCode": "TQBR",
+      "E": 40000,
+      "P": 2,
+      "Z": 1,
+      "C": 0.5,
       "orderType": "limit",
-      "token": "eyJhbGciOiJIUzUxMiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICJhYTk0ZWExNC1jNDdlLTRhNmQtYjZlYy1hMjQ3NmVjNTYwMTMifQ.eyJleHAiOjE3ODc2ODU5NzMsImlhdCI6MTc3OTkwOTk3MywiZXh0cmFfY2xhaW1zIjp7ImV4dGVybmFsIjp7Imp0aVRyYWRlQXBpIjoiMDEwMDFTRFoifSwiZ3JhbnRUeXBlIjoiZ3JhbnRfdHlwZT1wYXNzd29yZCJ9LCJqdGkiOiJkM2VmN2ZlYS1mYTg1LTQ3OTgtYjFkYy04ODQ3YThjMGVmN2UiLCJpc3MiOiJodHRwczovL2ludC5teWJyb2tlci5nbG9iYWwuYmNzL3RyYWRlLWFwaS1rZXljbG9hay9yZWFsbXMvdHJhZGVhcGkiLCJhdWQiOiJodHRwczovL2ludC5teWJyb2tlci5nbG9iYWwuYmNzL3RyYWRlLWFwaS1rZXljbG9hay9yZWFsbXMvdHJhZGVhcGkiLCJzdWIiOiJmOjhiNzIzOGE3LWQzNzktNDNlMi1hNmQxLTI5OTMzZTdiYzMyNTphMzM1NWQ1ZS1iMDZkLTQ4YTctYTA4Ny0zY2MxMDZiYmJlYTAiLCJ0eXAiOiJSZWZyZXNoIiwiYXpwIjoidHJhZGUtYXBpLXdyaXRlIiwic2lkIjoiZTBmODgyMzEtYTlhMy00YzQzLTk4ZjQtYjJhNTk3NzFmZjIxIiwic2NvcGUiOiJvcGVuaWQgcm9sZXMgYWNyIHdlYi1vcmlnaW5zIGJhc2ljIn0.s8xvTSxOpitfIQ7mKFZdXxqBuaf8U0Q-gn3TevLtw-Bdnz8wFQkm5mej61qhkQAPmyq4MhRv5i1SVv7VH3Y9rw"
+      "token": ""
     }
   ]
 }

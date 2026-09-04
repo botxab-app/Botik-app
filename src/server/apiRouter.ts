@@ -448,15 +448,20 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
       password: password.trim(),
     });
 
-    // Send email via Exim SMTP server
+    // Send email via Exim / configured SMTP server
     const emailResult = await emailService.sendVerificationCode(cleanEmail, code, cleanName);
 
     res.json({
       success: true,
       email: cleanEmail,
-      message: `Код подтверждения отправлен на почту ${cleanEmail}`,
+      message: emailResult.simulated
+        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        : `Код подтверждения отправлен на почту ${cleanEmail}`,
       expiresMinutes: 15,
       simulated: emailResult.simulated,
+      emailSent: !emailResult.simulated,
+      smtpError: emailResult.error,
+      configUsed: emailResult.configUsed,
       // Provide devCode for easy testing in sandboxed/offline environments
       devCode: code,
     });
@@ -518,9 +523,14 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
     res.json({
       success: true,
       email: cleanEmail,
-      message: `Новый код подтверждения отправлен на ${cleanEmail}`,
+      message: emailResult.simulated
+        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        : `Новый код подтверждения отправлен на ${cleanEmail}`,
       expiresMinutes: 15,
       simulated: emailResult.simulated,
+      emailSent: !emailResult.simulated,
+      smtpError: emailResult.error,
+      configUsed: emailResult.configUsed,
       devCode: resent.code,
     });
   } catch (err: any) {
@@ -661,15 +671,20 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
 
     const { code, expiresAt } = userStore.createVerificationCode(cleanEmail, 'reset_password');
 
-    // Send email via Exim SMTP
+    // Send email via Exim / SMTP
     const emailResult = await emailService.sendPasswordResetCode(cleanEmail, code);
 
     res.json({
       success: true,
       email: cleanEmail,
-      message: `Код подтверждения отправлен на ${cleanEmail}`,
+      message: emailResult.simulated
+        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        : `Код подтверждения отправлен на ${cleanEmail}`,
       expiresMinutes: 10,
       simulated: emailResult.simulated,
+      emailSent: !emailResult.simulated,
+      smtpError: emailResult.error,
+      configUsed: emailResult.configUsed,
       // Provide dev code for convenience during testing/sandbox
       devCode: code,
     });
@@ -762,8 +777,12 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
 
     res.json({
       success: true,
-      message: `Код подтверждения отправлен на ${cleanEmail}`,
+      message: emailResult.simulated
+        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        : `Код подтверждения отправлен на ${cleanEmail}`,
       simulated: emailResult.simulated,
+      emailSent: !emailResult.simulated,
+      smtpError: emailResult.error,
       devCode: code,
     });
   } catch (err: any) {
@@ -771,12 +790,63 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
   }
 });
 
-// 20. Email/Exim SMTP Service Status
-apiRouter.get('/email/config', (req: Request, res: Response) => {
+// 20. Email / SMTP Service Status & Diagnostics
+apiRouter.get('/email/config', async (req: Request, res: Response) => {
+  const checkConnection = req.query.verify === 'true';
+  const cfg = emailService.getConfig();
+
+  if (checkConnection) {
+    const check = await emailService.verifyConnection();
+    return res.json({
+      success: true,
+      engine: 'Exim / SMTP',
+      connected: check.success,
+      error: check.error,
+      config: {
+        host: cfg.host,
+        port: cfg.port,
+        secure: cfg.secure,
+        from: cfg.from,
+        authConfigured: Boolean(cfg.user && cfg.pass),
+        authUser: cfg.user ? `${cfg.user.substring(0, 3)}***` : '',
+      },
+    });
+  }
+
   res.json({
     success: true,
     engine: 'Exim / SMTP',
-    config: emailService.getConfig(),
+    config: {
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      from: cfg.from,
+      authConfigured: Boolean(cfg.user && cfg.pass),
+      authUser: cfg.user ? `${cfg.user.substring(0, 3)}***` : '',
+    },
   });
+});
+
+// 21. Email Direct Test Endpoint (to test real email delivery)
+apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
+  try {
+    const { to } = req.body || {};
+    if (!to || typeof to !== 'string' || !to.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Укажите email адрес получателя' });
+    }
+
+    const testCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const result = await emailService.sendVerificationCode(to.trim(), testCode, 'Тестовый получатель');
+
+    res.json({
+      success: true,
+      testCode,
+      result,
+      deliveredToSMTP: !result.simulated,
+      diagnosis: result.error || null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка отправки тестового письма' });
+  }
 });
 

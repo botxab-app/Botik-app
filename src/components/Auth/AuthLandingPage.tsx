@@ -45,7 +45,8 @@ import {
   ArrowUpRight,
   Database,
   Terminal,
-  ChevronDown
+  ChevronDown,
+  AlertTriangle
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { User } from '../../types/auth';
@@ -82,6 +83,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [resendTimer, setResendTimer] = useState(0);
+  const [smtpStatus, setSmtpStatus] = useState<{
+    tested: boolean;
+    sent?: boolean;
+    error?: string;
+  } | null>(null);
+  const [showSmtpGuide, setShowSmtpGuide] = useState(false);
 
   // Testimonials carousel index
   const [activeTestimonialIdx, setActiveTestimonialIdx] = useState(0);
@@ -281,6 +288,11 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     if (res.success) {
       setSuccessMessage(res.message || `Код подтверждения отправлен на ${cleanEmail}`);
       if (res.devCode) setDevCode(res.devCode);
+      setSmtpStatus({
+        tested: true,
+        sent: Boolean(res.emailSent),
+        error: res.smtpError,
+      });
       setResendTimer(60);
       setVerificationCode('');
       setAuthTab('register_verify');
@@ -330,6 +342,11 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     if (res.success) {
       setSuccessMessage(res.message || 'Новый проверочный код успешно отправлен');
       if (res.devCode) setDevCode(res.devCode);
+      setSmtpStatus({
+        tested: true,
+        sent: Boolean(res.emailSent),
+        error: res.smtpError,
+      });
       setResendTimer(60);
     } else {
       setErrorMessage(res.error || 'Не удалось отправить код повторно');
@@ -1310,7 +1327,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     <div className="mt-2.5 p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
                         <span className="inline-block w-2 h-2 rounded-full bg-[#00F0FF] animate-pulse"></span>
-                        <span>Тестовый код: <strong className="font-mono text-white text-sm">{devCode}</strong></span>
+                        <span>{smtpStatus?.sent ? 'Код подтверждения:' : 'Код активации (автовыдача):'} <strong className="font-mono text-white text-sm">{devCode}</strong></span>
                       </div>
                       <button
                         type="button"
@@ -1323,13 +1340,61 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   )}
                 </div>
 
-                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-white/5 border border-white/5 text-[11px] text-slate-400">
-                  <span className="flex items-center gap-1.5">
-                    <Send className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Шлюз доставки: Exim SMTP (127.0.0.1:25)</span>
-                  </span>
-                  <span className="text-emerald-400 font-mono font-medium text-[10px]">Готов</span>
-                </div>
+                {/* SMTP Delivery Real-Time Status & Diagnostics */}
+                {smtpStatus?.sent ? (
+                  <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300">
+                    <span className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Письмо успешно отправлено на ваш email через SMTP</span>
+                    </span>
+                    <span className="text-emerald-400 font-mono font-bold text-[10px] uppercase bg-emerald-500/20 px-2 py-0.5 rounded">Доставлено</span>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs space-y-2">
+                    <div className="flex items-start gap-2 text-amber-300">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-semibold text-amber-200">Реальное письмо не отправлено почтовым сервисом</div>
+                        <div className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                          {smtpStatus?.error || 'Служба Exim на 127.0.0.1:25 не отвечает либо порт 25 заблокирован провайдером.'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-1.5 border-t border-amber-500/20 flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => setShowSmtpGuide(!showSmtpGuide)}
+                        className="text-[11px] text-[#00F0FF] hover:underline flex items-center gap-1 cursor-pointer font-medium"
+                      >
+                        <Settings className="w-3 h-3" />
+                        <span>{showSmtpGuide ? 'Скрыть параметры настройки' : 'Как настроить доставку реальных писем?'}</span>
+                      </button>
+                    </div>
+
+                    {showSmtpGuide && (
+                      <div className="mt-2 text-[11px] text-slate-300 bg-black/40 p-2.5 rounded-lg border border-white/10 space-y-1.5 leading-relaxed">
+                        <p className="font-semibold text-white">Для отправки реальных писем на сервере:</p>
+                        <ul className="space-y-1 text-slate-300 text-[10.5px]">
+                          <li>
+                            • <strong>Exim на сервере:</strong> запустите службу <code className="text-cyan-300 bg-white/5 px-1 rounded">sudo systemctl start exim4</code>
+                          </li>
+                          <li>
+                            • <strong>Внешний SMTP (Яндекс / Mail.ru / Gmail):</strong> укажите в <code className="text-cyan-300 bg-white/5 px-1 rounded">.env</code>:
+                            <pre className="mt-1 p-1.5 bg-black/60 rounded text-[10px] text-cyan-200 font-mono overflow-x-auto">
+SMTP_HOST="smtp.yandex.ru"&#10;
+SMTP_PORT="465"&#10;
+SMTP_SECURE="true"&#10;
+SMTP_USER="login@yandex.ru"&#10;
+SMTP_PASS="пароль_приложения"&#10;
+SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
+                            </pre>
+                          </li>
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="submit"

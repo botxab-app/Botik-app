@@ -5,50 +5,101 @@ export interface EmailSendResult {
   messageId?: string;
   simulated?: boolean;
   error?: string;
+  rawError?: string;
+  configUsed?: {
+    host: string;
+    port: number;
+    secure: boolean;
+    from: string;
+  };
 }
 
 class EmailService {
   private transporter: nodemailer.Transporter | null = null;
-  private readonly defaultHost = process.env.SMTP_HOST || '127.0.0.1';
-  private readonly defaultPort = parseInt(process.env.SMTP_PORT || '25', 10);
-  private readonly isSecure = process.env.SMTP_SECURE === 'true' || this.defaultPort === 465;
-  private readonly fromAddress = process.env.SMTP_FROM || 'BOTIK Platform <noreply@botik.local>';
+  private lastConfigSignature = '';
+
+  /**
+   * Retrieves active SMTP configuration from environment variables dynamically.
+   */
+  public getConfig() {
+    const host = process.env.SMTP_HOST || '127.0.0.1';
+    const port = parseInt(process.env.SMTP_PORT || '25', 10);
+    const secure = process.env.SMTP_SECURE === 'true' || port === 465;
+    const user = process.env.SMTP_USER || '';
+    const pass = process.env.SMTP_PASS || '';
+    
+    // Default from address: if user is provided, use user, otherwise noreply@domain
+    let defaultFrom = 'BOTIK Platform <noreply@botik.local>';
+    if (user && user.includes('@')) {
+      defaultFrom = `BOTIK Platform <${user}>`;
+    }
+    const from = process.env.SMTP_FROM || defaultFrom;
+    const ignoreTls = process.env.SMTP_IGNORE_TLS !== 'false';
+
+    return {
+      host,
+      port,
+      secure,
+      user,
+      pass,
+      from,
+      ignoreTls,
+    };
+  }
 
   private getTransporter(): nodemailer.Transporter {
-    if (!this.transporter) {
-      const user = process.env.SMTP_USER;
-      const pass = process.env.SMTP_PASS;
+    const cfg = this.getConfig();
+    const signature = `${cfg.host}:${cfg.port}:${cfg.secure}:${cfg.user}:${cfg.from}:${cfg.ignoreTls}`;
 
-      const transportOptions: nodemailer.TransportOptions = {
-        host: this.defaultHost,
-        port: this.defaultPort,
-        secure: this.isSecure,
-        // Exim on localhost frequently doesn't require authentication
-        ...(user && pass
-          ? {
-              auth: {
-                user,
-                pass,
-              },
-            }
-          : {}),
-        tls: {
-          // Allow self-signed or internal Exim certificates
-          rejectUnauthorized: process.env.SMTP_IGNORE_TLS === 'false',
-        },
-        connectionTimeout: 5000,
-        greetingTimeout: 5000,
-        socketTimeout: 8000,
-      } as any;
+    if (!this.transporter || this.lastConfigSignature !== signature) {
+      const transportOptions: any = {
+        host: cfg.host,
+        port: cfg.port,
+        secure: cfg.secure,
+        connectionTimeout: 6000,
+        greetingTimeout: 6000,
+        socketTimeout: 10000,
+      };
+
+      if (cfg.user && cfg.pass) {
+        transportOptions.auth = {
+          user: cfg.user,
+          pass: cfg.pass,
+        };
+      }
+
+      transportOptions.tls = {
+        rejectUnauthorized: !cfg.ignoreTls,
+      };
 
       this.transporter = nodemailer.createTransport(transportOptions);
-      console.log(`[EmailService] Initialized SMTP transporter for Exim at ${this.defaultHost}:${this.defaultPort}`);
+      this.lastConfigSignature = signature;
+      console.log(`[EmailService] Configured SMTP transporter for ${cfg.host}:${cfg.port} (secure=${cfg.secure}, auth=${Boolean(cfg.user)})`);
     }
+
     return this.transporter;
   }
 
   /**
-   * Send 6-digit confirmation code for new user registration via Exim SMTP
+   * Verify SMTP connection status
+   */
+  public async verifyConnection(): Promise<{ success: boolean; error?: string; config: ReturnType<EmailService['getConfig']> }> {
+    const config = this.getConfig();
+    try {
+      const transporter = this.getTransporter();
+      await transporter.verify();
+      return { success: true, config };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: this.diagnoseError(err.message || String(err), config),
+        config,
+      };
+    }
+  }
+
+  /**
+   * Send 6-digit confirmation code for new user registration via Exim / SMTP
    */
   public async sendVerificationCode(to: string, code: string, name?: string): Promise<EmailSendResult> {
     const cleanTo = to.trim().toLowerCase();
@@ -99,7 +150,7 @@ class EmailService {
       </p>
     </div>
     <div class="footer">
-      Письмо отправлено автоматически сервером Exim платформы BOTIK.<br>
+      Письмо отправлено автоматически сервером платформы BOTIK.<br>
       Пожалуйста, не отвечайте на это письмо.
     </div>
   </div>
@@ -118,7 +169,7 @@ class EmailService {
   }
 
   /**
-   * Send 6-digit confirmation code for password reset via Exim SMTP
+   * Send 6-digit confirmation code for password reset via Exim / SMTP
    */
   public async sendPasswordResetCode(to: string, code: string): Promise<EmailSendResult> {
     const cleanTo = to.trim().toLowerCase();
@@ -157,50 +208,75 @@ class EmailService {
   }
 
   /**
-   * Core send method via Exim SMTP with graceful sandbox/dev fallback
+   * Core send method via configured SMTP with descriptive diagnostics
    */
   private async sendMail(options: { to: string; subject: string; text: string; html: string }): Promise<EmailSendResult> {
     const { to, subject, text, html } = options;
+    const cfg = this.getConfig();
 
     try {
       const transporter = this.getTransporter();
-      console.log(`[Exim/SMTP] Attempting delivery to ${to} via ${this.defaultHost}:${this.defaultPort}...`);
+      console.log(`[EmailService/SMTP] Attempting delivery to ${to} via ${cfg.host}:${cfg.port} (from: ${cfg.from})...`);
 
       const info = await transporter.sendMail({
-        from: this.fromAddress,
+        from: cfg.from,
         to,
         subject,
         text,
         html,
       });
 
-      console.log(`[Exim/SMTP] Email successfully sent to ${to}, Message ID: ${info.messageId}`);
+      console.log(`[EmailService/SMTP] Email successfully delivered to ${to}, Message ID: ${info.messageId}`);
       return {
         success: true,
         messageId: info.messageId,
         simulated: false,
+        configUsed: {
+          host: cfg.host,
+          port: cfg.port,
+          secure: cfg.secure,
+          from: cfg.from,
+        },
       };
     } catch (err: any) {
-      console.warn(`[Exim/SMTP] Delivery through local Exim SMTP (${this.defaultHost}:${this.defaultPort}) encountered an issue:`, err.message);
-      console.log(`[Exim/SMTP] Fallback: Logged outgoing mail message to console for ${to}: [${subject}]`);
+      const rawError = err.message || String(err);
+      console.error(`[EmailService/SMTP] Failed to send email to ${to} via ${cfg.host}:${cfg.port}:`, rawError);
 
-      // In sandbox/preview container where Exim is not running locally or port 25 is outbound blocked,
-      // return success with simulated=true and log error so registration flow remains operable.
+      const diagnosis = this.diagnoseError(rawError, cfg);
+
       return {
-        success: true,
+        success: true, // Do not throw fatal 500 so fallback simulation and devCode remain available
         simulated: true,
-        error: `Exim SMTP (${this.defaultHost}:${this.defaultPort}): ${err.message}`,
+        error: diagnosis,
+        rawError,
+        configUsed: {
+          host: cfg.host,
+          port: cfg.port,
+          secure: cfg.secure,
+          from: cfg.from,
+        },
       };
     }
   }
 
-  public getConfig() {
-    return {
-      host: this.defaultHost,
-      port: this.defaultPort,
-      secure: this.isSecure,
-      from: this.fromAddress,
-    };
+  private diagnoseError(rawError: string, cfg: ReturnType<EmailService['getConfig']>): string {
+    const errLower = rawError.toLowerCase();
+    if (errLower.includes('econnrefused') || errLower.includes('connection refused')) {
+      return `Служба Exim / SMTP не запущена на ${cfg.host}:${cfg.port} (соединение отклонено). Запустите службу 'sudo systemctl start exim4' или настройте внешний SMTP в файле .env`;
+    }
+    if (errLower.includes('timeout') || errLower.includes('etimedout') || errLower.includes('esockettimedout')) {
+      return `Таймаут подключения к ${cfg.host}:${cfg.port}. Исходящий порт 25 заблокирован хостингом (стандартная защита от спама). Рекомендуется использовать защищенный SMTP на порту 465 (SSL) или 587 с паролем приложения (Яндекс, Mail.ru, Gmail)`;
+    }
+    if (errLower.includes('eauth') || errLower.includes('invalid login') || errLower.includes('535') || errLower.includes('authentication failed')) {
+      return `Ошибка авторизации SMTP (неверный логин или пароль приложения). Проверьте параметры SMTP_USER и SMTP_PASS в файле .env`;
+    }
+    if (errLower.includes('sender address') || errLower.includes('domain of sender') || errLower.includes('sender verify')) {
+      return `Почтовый сервер отклонил адрес отправителя '${cfg.from}'. Укажите реальный зарегистрированный почтовый домен в переменной SMTP_FROM`;
+    }
+    if (errLower.includes('enotfound') || errLower.includes('eai_again')) {
+      return `DNS-адрес почтового сервера '${cfg.host}' не найден. Проверьте правильность SMTP_HOST в .env`;
+    }
+    return `Ошибка отправки через ${cfg.host}:${cfg.port}: ${rawError}`;
   }
 }
 
