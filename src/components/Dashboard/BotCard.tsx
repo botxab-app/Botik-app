@@ -327,7 +327,7 @@ export const BotCard: React.FC<BotCardProps> = ({
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-xs shadow-sm transition-all cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Запустить (Python)</span>
+              <span>Запустить робота</span>
             </button>
           )}
 

@@ -3,7 +3,6 @@ import {
   BookOpen, 
   HelpCircle, 
   KeyRound, 
-  Terminal, 
   Layers, 
   CheckCircle2, 
   AlertTriangle,
@@ -99,27 +98,6 @@ export const KnowledgeView: React.FC = () => {
 
         <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-300">
           ⚠️ <strong>Безопасность:</strong> Никогда не передавайте ваш токен посторонним лицам. Бот использует его исключительно для совершения сделок по вашей стратегии через официальный шлюз БКС.
-        </div>
-      </div>
-
-      {/* SECTION 4: RUNNING STANDALONE PYTHON ROBOT */}
-      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl space-y-4 shadow-xs transition-colors">
-        <div className="flex items-center gap-3 text-indigo-600 dark:text-indigo-400 font-bold text-base">
-          <Terminal className="w-5 h-5" />
-          <span>4. Как запустить оригинальный скрипт на ПК или VPS?</span>
-        </div>
-
-        <p className="text-sm text-gray-700 dark:text-slate-300 leading-relaxed">
-          Вы можете скачать готовый файл конфигурации и запустить оригинальный Python-скрипт <code className="text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-1 py-0.5 rounded font-bold font-mono">martingale_v3.py</code> в терминале:
-        </p>
-
-        <div className="p-4 rounded-2xl bg-gray-900 dark:bg-slate-950 text-gray-100 font-mono text-xs space-y-2 border border-transparent dark:border-slate-800">
-          <div className="text-gray-400 dark:text-slate-400"># 1. Установка необходимых библиотек Python:</div>
-          <div className="text-emerald-400">pip install requests websocket-client urllib3</div>
-          <div className="text-gray-400 dark:text-slate-400 pt-2"># 2. Запуск одного робота:</div>
-          <div className="text-white">python martingale_v3.py</div>
-          <div className="text-gray-400 dark:text-slate-400 pt-2"># 3. Или запуск параллельного менеджера:</div>
-          <div className="text-white">python run_all_bots.py</div>
         </div>
       </div>
 
