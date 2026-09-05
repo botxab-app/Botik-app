@@ -29,7 +29,7 @@ class EmailService {
     const pass = process.env.SMTP_PASS || '';
     
     // Default from address: if user is provided, use user, otherwise noreply@domain
-    let defaultFrom = 'BOTIK Platform <noreply@botik.local>';
+    let defaultFrom = 'BOTIK Platform <noreply@botik.online>';
     if (user && user.includes('@')) {
       defaultFrom = `BOTIK Platform <${user}>`;
     }
