@@ -221,6 +221,7 @@ class BcsApiClient:
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
     INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
+    SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
 
     def __init__(self, refresh_token: str):
         self.refresh_token = refresh_token.strip()
@@ -302,6 +303,27 @@ class BcsApiClient:
         except Exception as e:
             logger.debug(f"[BCS API] Ошибка получения спецификации инструмента {ticker}: {e}")
         return None
+
+    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает актуальное расписание сессий из BCS Information Service:
+        GET https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule?classCode=TQBR&ticker=...
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return None
+        url = f"{self.SCHEDULE_URL}?classCode={urllib.parse.quote(class_code)}&ticker={urllib.parse.quote(ticker)}"
+        try:
+            ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            })
+            with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                return json.loads(resp.read().decode('utf-8'))
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка получения расписания торгов {ticker}: {e}")
+            return None
 
     def get_account_balance(self) -> Optional[float]:
         """Получает доступный остаток свободных рублей (T365) из БКС портфеля"""
@@ -531,34 +553,96 @@ class LongBot:
             self.bcs_client = None
 
         self._last_schedule_log_time = 0.0
+        self.ignore_schedule = bool(config.get('ignoreSchedule', False))
+        self._schedule_cache = None
+        self._schedule_cache_time = 0.0
+        self._last_schedule_reason = ""
 
         # Загрузка характеристик акции (приоритет: BCS Information Service)
         self._load_instrument_info()
         logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
 
-    def check_schedule(self) -> bool:
-        """Проверка доступности торгов на MOEX TQBR (по московскому времени UTC+3)"""
-        # UTC + 3 hours
+    def check_schedule(self) -> Tuple[bool, str]:
+        """
+        Проверка доступности торгов на MOEX TQBR.
+        Приоритет 1: Официальный BCS Information Service (актуальное суточное расписание сессий).
+        Приоритет 2 (резервный): Расписание сессий MOEX TQBR (UTC+3).
+        """
+        if getattr(self, 'ignore_schedule', False):
+            return True, "Принудительный режим (--ignore-schedule)"
+
+        # 1. Запрос динамического суточного расписания из БКС Trade API (кэш 60 сек)
+        if self.bcs_client and not self.paper_mode:
+            now_ts = time_module.time()
+            if not hasattr(self, '_schedule_cache') or self._schedule_cache is None or now_ts - getattr(self, '_schedule_cache_time', 0.0) > 60:
+                self._schedule_cache = self.bcs_client.get_trading_schedule(self.ticker, self.class_code or 'TQBR')
+                self._schedule_cache_time = now_ts
+
+            if self._schedule_cache and isinstance(self._schedule_cache, dict):
+                daily_schedule = self._schedule_cache.get('dailySchedule', [])
+                now_utc = datetime.now(timezone.utc).time()
+
+                def _parse_time(t_str: str) -> Optional[time]:
+                    if not t_str:
+                        return None
+                    try:
+                        if 'T' in t_str:
+                            dt = datetime.fromisoformat(t_str.replace('Z', '+00:00'))
+                            return dt.astimezone(timezone.utc).time()
+                        parts = t_str.split(':')
+                        h = int(parts[0])
+                        m = int(parts[1]) if len(parts) > 1 else 0
+                        s = int(parts[2]) if len(parts) > 2 else 0
+                        return time(h, m, s)
+                    except Exception:
+                        return None
+
+                def _is_in_range(now_t: time, start_t: time, end_t: time) -> bool:
+                    if start_t <= end_t:
+                        return start_t <= now_t <= end_t
+                    # Переход через полночь (например, 16:00 - 01:00)
+                    return now_t >= start_t or now_t <= end_t
+
+                # Ищем сессию, активную в текущий момент времени
+                matched_session = None
+                for session in daily_schedule:
+                    st = _parse_time(session.get('startDate', ''))
+                    et = _parse_time(session.get('endDate', ''))
+                    if st and et and _is_in_range(now_utc, st, et):
+                        matched_session = session
+                        break
+
+                if matched_session:
+                    s_type = matched_session.get('tradingSessionType', 'Сессия')
+                    s_status = str(matched_session.get('tradingSessionStatus', '')).upper()
+                    if s_status == 'OPEN':
+                        return True, f"БКС API: '{s_type}' (OPEN)"
+                    else:
+                        return False, f"БКС API: '{s_type}' ({s_status})"
+
+                # Если сессии не совпали, проверяем общий флаг рабочего дня
+                is_work_day = self._schedule_cache.get('isWorkDay', self._schedule_cache.get('isWorkingDay'))
+                if is_work_day is False:
+                    return False, "БКС API: выходной день"
+
+        # 2. Резервный расчет по расписанию MOEX TQBR (UTC+3)
         utc_now = datetime.now(timezone.utc)
         msk_now = utc_now + timedelta(hours=3)
         current_time = msk_now.time()
         weekday = msk_now.weekday()
 
-        # Суббота (5) и Воскресенье (6) - выходные
-        if weekday >= 5:
-            return False
-
-        # Будни: основная сессия 09:50 - 18:50, вечерняя сессия 19:00 - 23:50 МСК
         main_start = time(9, 50)
         main_end = time(18, 50)
         evening_start = time(19, 0)
         evening_end = time(23, 50)
 
-        if main_start <= current_time <= main_end:
-            return True
-        if evening_start <= current_time <= evening_end:
-            return True
-        return False
+        if main_start <= current_time <= main_end or evening_start <= current_time <= evening_end:
+            if weekday < 5:
+                return True, "MOEX: Торговая сессия буднего дня"
+            else:
+                return False, f"MOEX: Выходной день (день недели {weekday})"
+
+        return False, f"MOEX: Вне торговых часов ({current_time.strftime('%H:%M')} МСК)"
 
     def _load_instrument_info(self):
         """
@@ -830,6 +914,7 @@ class LongBot:
                 "last_price": round(self.cached_price, 4),
                 "last_order_id": self.last_order_id,
                 "is_live_broker": bool(self.bcs_client and not self.paper_mode),
+                "market_status": getattr(self, '_last_schedule_reason', ""),
                 "pid": os.getpid(),
                 "updated_at": datetime.now().isoformat()
             }
@@ -844,12 +929,13 @@ class LongBot:
             return
 
         # Проверка часов работы биржи
-        is_market_open = self.check_schedule()
+        is_market_open, schedule_reason = self.check_schedule()
+        self._last_schedule_reason = schedule_reason
         if not is_market_open:
             now = time_module.time()
             if now - self._last_schedule_log_time > 120:
                 self._last_schedule_log_time = now
-                logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты (сессия: 09:50–23:50 МСК). Ожидание открытия биржи...")
+                logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты ({schedule_reason}). Ожидание открытия биржи...")
             self.save_state()
             return
 
@@ -902,6 +988,7 @@ def main():
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
     parser.add_argument("--token", type=str, default="", help="Refresh Token БКС")
+    parser.add_argument("--ignore-schedule", action="store_true", help="Игнорировать проверку расписания торгов")
     parser.add_argument("--config-file", type=str, default="long_bot_config.json", help="Путь к файлу конфигурации")
     args = parser.parse_args()
 
@@ -915,7 +1002,8 @@ def main():
         "P": args.drop,
         "Z": args.tp,
         "C": args.multiplier,
-        "orderType": args.order_type
+        "orderType": args.order_type,
+        "ignoreSchedule": args.ignore_schedule
     }
     token = args.token
 

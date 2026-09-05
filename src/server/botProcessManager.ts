@@ -140,6 +140,10 @@ class BotProcessManager {
         args.push('--token', config.token);
       }
 
+      if ((config as any).ignoreSchedule) {
+        args.push('--ignore-schedule');
+      }
+
       this.appendLog(botId, `Запуск Python процесса: python3 ${args.join(' ')}`);
 
       const pyProcess = spawn('python3', args, {

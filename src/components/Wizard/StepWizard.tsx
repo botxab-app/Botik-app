@@ -177,7 +177,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
           <button
             onClick={onCancel}
-            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-750 transition-colors cursor-pointer"
+            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
           >
             Отмена
           </button>
@@ -294,11 +294,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   placeholder="Например: OZON, TATN, AFLT..."
                   value={customTickerInput}
                   onChange={(e) => setCustomTickerInput(e.target.value.toUpperCase())}
-                  className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-750 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
+                  className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 focus:border-indigo-500 dark:focus:border-indigo-500 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
                 />
                 <button
                   type="submit"
-                  className="px-5 py-2.5 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 text-gray-700 dark:text-slate-200 text-sm font-semibold rounded-xl border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors shrink-0 cursor-pointer"
+                  className="px-5 py-2.5 bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white text-sm font-semibold rounded-xl border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors shrink-0 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   Проверить
                 </button>
@@ -378,7 +378,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     className={`py-3 px-4 rounded-xl border text-center font-bold text-sm transition-all cursor-pointer ${
                       E === val
                         ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                        : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-200 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-750'
+                        : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-200 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-700'
                     }`}
                   >
                     {val.toLocaleString('ru-RU')} ₽
@@ -693,7 +693,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-750 transition-all"
+                  className="w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 focus:border-indigo-500 dark:focus:border-indigo-500 transition-all"
                 />
               </div>
 
@@ -812,7 +812,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <button
                 type="button"
                 onClick={() => handleFinish(false)}
-                className="py-3 px-6 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 text-gray-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
+                className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
               >
                 <Save className="w-4 h-4" />
                 <span>Сохранить в список</span>
@@ -827,7 +827,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             <button
               type="button"
               onClick={() => setCurrentStep((prev) => Math.max(1, prev - 1))}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-750 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4" />
               <span>Назад</span>
