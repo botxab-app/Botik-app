@@ -777,10 +777,10 @@ export default function App() {
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <BrandLogo size="sm" variant="auto" />
-            <span className="text-gray-500 dark:text-slate-400">— Платформа автоматизации торговли Martingale (BCS / MOEX)</span>
+            <span className="text-gray-500 dark:text-slate-400">— Платформа умной автоматизации и алготрейдинга Moex</span>
           </div>
           <div className="text-gray-400 dark:text-slate-400">
-            <span>Встроенный запуск Python 3.10 • child_process background daemon</span>
+            <span>© 2026 BOTIK Inc. Все права защищены.</span>
           </div>
         </div>
       </footer>
