@@ -50,6 +50,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
   // Strategy parameters matching martingale v 3.py
   const [E, setE] = useState<number>(initialConfig?.E || 50000);
+  const [eInputValue, setEInputValue] = useState<string>(String(initialConfig?.E || 50000));
   const [C, setC] = useState<number>(initialConfig?.C ?? 0.8);
   const [P, setP] = useState<number>(initialConfig?.P ?? 1.5);
   const [Z, setZ] = useState<number>(initialConfig?.Z ?? 0.8);
@@ -59,6 +60,32 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   );
   const [color, setColor] = useState<string>(initialConfig?.color || '#10b981');
   const [notes, setNotes] = useState<string>(initialConfig?.notes || '');
+
+  const updateE = (newE: number) => {
+    setE(newE);
+    setEInputValue(String(newE));
+  };
+
+  const handleEInputChange = (raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '');
+    setEInputValue(digitsOnly);
+    const num = Number(digitsOnly);
+    if (num > 0) {
+      setE(num);
+    }
+  };
+
+  const handleEInputBlur = () => {
+    const num = Number(eInputValue);
+    if (!num || num < 1000) {
+      setE(1000);
+      setEInputValue('1000');
+    } else {
+      const clamped = Math.min(50000000, Math.round(num));
+      setE(clamped);
+      setEInputValue(String(clamped));
+    }
+  };
 
   // Simulation result for live feedback
   const [simulation, setSimulation] = useState<SimulationResult>({
@@ -98,9 +125,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   useEffect(() => {
     if (selectedSecurity) {
       const price = selectedSecurity.lastPrice || 100;
+      const validE = Math.max(1000, E || 1000);
       const sim = simulateMartingaleGrid(
         ticker,
-        E,
+        validE,
         C,
         P,
         Z,
@@ -123,6 +151,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     if (!customTickerInput.trim()) return;
     const clean = customTickerInput.trim().toUpperCase();
     setTicker(clean);
+  };
+
+  const handleNextStep = () => {
+    if (currentStep === 2) {
+      handleEInputBlur();
+    }
+    setCurrentStep((prev) => Math.min(5, prev + 1));
   };
 
   const handleFinish = (autoStart: boolean) => {
@@ -374,7 +409,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   <button
                     key={val}
                     type="button"
-                    onClick={() => setE(val)}
+                    onClick={() => updateE(val)}
                     className={`py-3 px-4 rounded-xl border text-center font-bold text-sm transition-all cursor-pointer ${
                       E === val
                         ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -390,15 +425,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             {/* Custom E Slider & Input */}
             <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-4">
               <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-gray-700 dark:text-slate-200">Точная сумма кошелька (E):</span>
+                <div>
+                  <span className="text-sm font-semibold text-gray-700 dark:text-slate-200">Точная сумма кошелька (E):</span>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">Свободный ввод любой суммы от 1 000 ₽</p>
+                </div>
                 <div className="flex items-center gap-2">
                   <input
-                    type="number"
-                    min={1000}
-                    max={5000000}
-                    step={1000}
-                    value={E}
-                    onChange={(e) => setE(Math.max(1000, Number(e.target.value)))}
+                    type="text"
+                    inputMode="numeric"
+                    value={eInputValue}
+                    onChange={(e) => handleEInputChange(e.target.value)}
+                    onBlur={handleEInputBlur}
+                    placeholder="50000"
                     className="w-36 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-700 text-right text-indigo-700 dark:text-indigo-400 font-bold text-base focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
                   />
                   <span className="text-gray-500 dark:text-slate-400 font-bold text-sm">₽</span>
@@ -410,8 +448,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 min={10000}
                 max={300000}
                 step={5000}
-                value={E}
-                onChange={(e) => setE(Number(e.target.value))}
+                value={Math.min(300000, Math.max(10000, E))}
+                onChange={(e) => updateE(Number(e.target.value))}
                 className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
               />
               <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500 font-mono">
@@ -421,6 +459,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 <span>300 000+ ₽</span>
               </div>
             </div>
+
+            {/* Warning if budget is too small for selected stock */}
+            {simulation.warning && (
+              <div className="p-3.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>{simulation.warning}</div>
+              </div>
+            )}
 
             {/* Dynamic initial calculation preview */}
             {selectedSecurity && (
@@ -839,7 +885,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           {currentStep < 5 && (
             <button
               type="button"
-              onClick={() => setCurrentStep((prev) => Math.min(5, prev + 1))}
+              onClick={handleNextStep}
               className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all cursor-pointer"
             >
               <span>Далее</span>
