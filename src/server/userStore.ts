@@ -132,11 +132,12 @@ class UserStore {
     const stateDir = path.join(process.cwd(), 'state');
     if (!fs.existsSync(stateDir)) {
       try {
-        fs.mkdirSync(stateDir, { recursive: true });
+        fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       } catch (e) {
         console.error('[UserStore] Failed to create state directory', e);
       }
     }
+    try { fs.chmodSync(stateDir, 0o700); } catch (_) {}
     this.usersFilePath = path.join(stateDir, 'users.json');
     this.pendingRegFilePath = path.join(stateDir, 'pending_registrations.json');
     this.verificationCodesFilePath = path.join(stateDir, 'verification_codes.json');
@@ -150,16 +151,22 @@ class UserStore {
    * Atomically writes data to a target JSON file via a temporary file.
    * Crucial: NEVER swallows errors (EACCES, ENOSPC, etc.) so that failed
    * disk operations fail explicitly and never report false success.
+   * Ensures secure permissions (0o600) so sensitive tokens and data cannot be read by other users.
    */
   private atomicWriteJsonSync(targetPath: string, data: any): void {
     const dir = path.dirname(targetPath);
     if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
+    try { fs.chmodSync(dir, 0o700); } catch (_) {}
+
     const tempPath = `${targetPath}.tmp.${Date.now()}.${Math.random().toString(36).substring(2, 8)}`;
     try {
-      fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf-8');
+      fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
       fs.renameSync(tempPath, targetPath);
+      try {
+        fs.chmodSync(targetPath, 0o600);
+      } catch (_) {}
     } catch (err: any) {
       try {
         if (fs.existsSync(tempPath)) {

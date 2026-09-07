@@ -44,13 +44,45 @@ class BotProcessManager {
   private maxLogsPerBot = 500;
 
   constructor() {
-    // Ensure logs and state dirs exist
+    // Ensure logs and state dirs exist with secure permissions (chmod 700)
     try {
-      if (!fs.existsSync('logs')) fs.mkdirSync('logs', { recursive: true });
-      if (!fs.existsSync('state')) fs.mkdirSync('state', { recursive: true });
+      if (!fs.existsSync('logs')) {
+        fs.mkdirSync('logs', { recursive: true, mode: 0o700 });
+      }
+      try { fs.chmodSync('logs', 0o700); } catch (_) {}
+
+      if (!fs.existsSync('state')) {
+        fs.mkdirSync('state', { recursive: true, mode: 0o700 });
+      }
+      try { fs.chmodSync('state', 0o700); } catch (_) {}
     } catch (e) {
       console.error('Error creating dirs:', e);
     }
+  }
+
+  /**
+   * Sanitizes log line to strip and mask any auth tokens, JWT keys, or credentials
+   */
+  public sanitizeLogMessage(rawLine: string): string {
+    if (!rawLine) return '';
+    let sanitized = rawLine;
+
+    // Mask JWT tokens (header.payload.signature)
+    sanitized = sanitized.replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*/g, (match) => {
+      if (match.length <= 10) return '***';
+      return `${match.slice(0, 4)}***${match.slice(-4)}`;
+    });
+
+    // Mask Bearer tokens
+    sanitized = sanitized.replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, 'Bearer ***MASKED***');
+
+    // Mask CLI token arguments if any slip through
+    sanitized = sanitized.replace(/--token\s+[^\s]+/gi, '--token ***MASKED***');
+
+    // Mask token fields in JSON strings
+    sanitized = sanitized.replace(/"(refresh_token|token|access_token|password)":\s*"[^"]+"/gi, '"$1": "***"');
+
+    return sanitized;
   }
 
   public getSystemInfo() {
@@ -67,8 +99,11 @@ class BotProcessManager {
   public appendLog(botId: string, rawLine: string) {
     if (!rawLine || !rawLine.trim()) return;
 
+    // Clean sensitive tokens before storing in logs
+    const cleanedLine = this.sanitizeLogMessage(rawLine.trim());
+
     let level: 'info' | 'warn' | 'error' | 'trade' | 'action' = 'info';
-    const lower = rawLine.toLowerCase();
+    const lower = cleanedLine.toLowerCase();
 
     if (lower.includes('[error]') || lower.includes('ошибка') || lower.includes('err')) {
       level = 'error';
@@ -80,14 +115,14 @@ class BotProcessManager {
       level = 'action';
     }
 
-    const timeMatch = rawLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
+    const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
     const timestamp = timeMatch ? timeMatch[0] : new Date().toLocaleTimeString('ru-RU');
 
     const entry: LogEntry = {
       id: `${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
       timestamp,
       level,
-      message: rawLine.trim(),
+      message: cleanedLine,
       botId
     };
 
@@ -124,6 +159,7 @@ class BotProcessManager {
     }
 
     try {
+      // Build safe CLI arguments: NEVER pass secrets via CLI flags!
       const args = [
         'martingale_v3.py',
         '--bot-id', botId,
@@ -136,18 +172,22 @@ class BotProcessManager {
         '--order-type', config.orderType || 'market',
       ];
 
-      if (config.token) {
-        args.push('--token', config.token);
-      }
-
       if ((config as any).ignoreSchedule) {
         args.push('--ignore-schedule');
       }
 
       this.appendLog(botId, `Запуск Python процесса: python3 ${args.join(' ')}`);
 
+      // Pass token strictly via isolated child process environment variables (not in ps aux)
+      const childEnv = {
+        ...process.env,
+        PYTHONUNBUFFERED: '1',
+        ...(config.token ? { BCS_TOKEN: config.token, REFRESH_TOKEN: config.token } : {})
+      };
+
       const pyProcess = spawn('python3', args, {
         cwd: process.cwd(),
+        env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: false
       });

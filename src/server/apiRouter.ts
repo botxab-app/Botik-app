@@ -281,12 +281,20 @@ apiRouter.post('/bots/:id/clear-logs', (req: Request, res: Response) => {
   }
 });
 
+// Helper to write config files with strict chmod 600 permissions
+function writeSecureJsonSync(filePath: string, data: any): void {
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch (_) {}
+}
+
 // 9. Sync/Save long_bot_config.json
 apiRouter.post('/config/sync', (req: Request, res: Response) => {
   try {
     const configData = req.body;
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
-    fs.writeFileSync(configPath, JSON.stringify(configData, null, 2), 'utf-8');
+    writeSecureJsonSync(configPath, configData);
     
     // Also if userId is attached, save to that user
     if (configData && configData.userId) {
@@ -367,7 +375,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
           token: globalRefreshToken || updated.globalRefreshToken || ''
         }))
       };
-      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
+      writeSecureJsonSync(configPath, payload);
     }
 
     res.json({

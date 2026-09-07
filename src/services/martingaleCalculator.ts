@@ -32,6 +32,34 @@ export function calculateInitialCapital(
 }
 
 /**
+ * Calculates the exact minimum wallet budget E required to purchase at least 1 lot
+ * within the strategy's risk rules (5% for E >= 50k, 10% for 5k <= E < 50k, 20% for E < 5k).
+ */
+export function calculateMinRequiredBudget(
+  currentPrice: number,
+  lotSize: number = 1
+): number {
+  const minLotCost = currentPrice * lotSize;
+  if (minLotCost <= 0) return 0;
+
+  // Tier 1: E < 5000, max limit is 20% -> requires E >= minLotCost / 0.20
+  const reqTier1 = minLotCost / 0.20;
+  if (reqTier1 < 5000) {
+    return Math.ceil(reqTier1);
+  }
+
+  // Tier 2: 5000 <= E < 50000, max limit is 10% -> requires E >= minLotCost / 0.10
+  const reqTier2 = minLotCost / 0.10;
+  if (reqTier2 < 50000) {
+    return Math.ceil(reqTier2);
+  }
+
+  // Tier 3: E >= 50000, max limit is 5% -> requires E >= minLotCost / 0.05
+  const reqTier3 = minLotCost / 0.05;
+  return Math.ceil(reqTier3);
+}
+
+/**
  * Generates a full grid projection of additions under the Martingale strategy.
  * Useful for user visual preview, safety checks, and step-by-step ladder view.
  */
@@ -61,6 +89,10 @@ export function simulateMartingaleGrid(
   const initialM = calculateInitialCapital(E, currentPrice, lotSize);
 
   if (!initialM) {
+    const currentMaxPct = E >= 50000 ? 5 : E >= 5000 ? 10 : 20;
+    const currentMaxAllowed = (E * currentMaxPct) / 100;
+    const minRequiredBudget = calculateMinRequiredBudget(currentPrice, lotSize);
+
     return {
       maxSteps: 0,
       maxDropAllowedPct: 0,
@@ -68,7 +100,7 @@ export function simulateMartingaleGrid(
       firstQuantity: 0,
       firstCost: 0,
       steps: [],
-      warning: `Бюджета ${E.toLocaleString('ru-RU')} ₽ недостаточно для покупки 1 лота (${lotSize} шт. = ${minLotCost.toFixed(2)} ₽) при стартовом лимите. Увеличьте бюджет минимум до ${(minLotCost * 5).toFixed(0)} ₽.`,
+      warning: `Бюджета ${E.toLocaleString('ru-RU')} ₽ недостаточно для покупки 1 лота (${lotSize} шт. = ${minLotCost.toFixed(2)} ₽) при стартовом лимите ${currentMaxPct}% (макс. ${currentMaxAllowed.toLocaleString('ru-RU')} ₽). Увеличьте бюджет минимум до ${minRequiredBudget.toLocaleString('ru-RU')} ₽ либо выберите акцию с меньшей стоимостью лота.`,
       isViable: false,
     };
   }

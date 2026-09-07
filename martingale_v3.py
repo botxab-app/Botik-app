@@ -9,6 +9,7 @@ import sys
 import io
 import os
 import argparse
+import re
 from datetime import datetime, timedelta, time, timezone
 import time as time_module
 from typing import Dict, Optional, List, Tuple, Literal, Any
@@ -107,7 +108,35 @@ except ImportError:
     HAS_WEBSOCKET = False
     websocket = None
 
-# ====================== ДЕДУПЛИКАЦИЯ ЛОГОВ ======================
+# ====================== ДЕДУПЛИКАЦИЯ И МАСКИРОВАНИЕ ЛОГОВ ======================
+class TokenMaskingFilter(logging.Filter):
+    """Автоматически маскирует любые секретные токены, ключи и Bearer в записях лога"""
+    JWT_PATTERN = re.compile(r'eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*')
+    BEARER_PATTERN = re.compile(r'Bearer\s+[a-zA-Z0-9._-]+', re.IGNORECASE)
+    JSON_TOKEN_PATTERN = re.compile(r'"(refresh_token|token|access_token)":\s*"[^"]+"', re.IGNORECASE)
+
+    def filter(self, record):
+        try:
+            if isinstance(record.msg, str):
+                record.msg = self.mask_secrets(record.msg)
+            if record.args:
+                if isinstance(record.args, dict):
+                    record.args = {k: (self.mask_secrets(v) if isinstance(v, str) else v) for k, v in record.args.items()}
+                elif isinstance(record.args, tuple):
+                    record.args = tuple(self.mask_secrets(a) if isinstance(a, str) else a for a in record.args)
+        except Exception:
+            pass
+        return True
+
+    @classmethod
+    def mask_secrets(cls, text: str) -> str:
+        if not isinstance(text, str) or len(text) < 10:
+            return text
+        text = cls.JWT_PATTERN.sub(lambda m: f"{m.group(0)[:4]}***{m.group(0)[-4:]}" if len(m.group(0)) > 10 else "***", text)
+        text = cls.BEARER_PATTERN.sub('Bearer ***MASKED***', text)
+        text = cls.JSON_TOKEN_PATTERN.sub(r'"\1": "***"', text)
+        return text
+
 class DedupFilter(logging.Filter):
     """Фильтр для удаления дублирующихся логов"""
     def __init__(self, flush_interval: int = 10, max_cache: int = 200):
@@ -200,14 +229,33 @@ console_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s',
 console_handler.setFormatter(console_formatter)
 logger.addHandler(console_handler)
 
+token_masking_filter = TokenMaskingFilter()
+logger.addFilter(token_masking_filter)
+
 try:
-    os.makedirs('logs', exist_ok=True)
-    os.makedirs('state', exist_ok=True)
+    os.makedirs('logs', mode=0o700, exist_ok=True)
+    os.makedirs('state', mode=0o700, exist_ok=True)
     try:
-        file_handler = RotatingFileHandler('logs/long_bot.log', maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+        os.chmod('logs', 0o700)
+        os.chmod('state', 0o700)
+    except Exception:
+        pass
+
+    log_path = 'logs/long_bot.log'
+    try:
+        file_handler = RotatingFileHandler(log_path, maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
     except (PermissionError, OSError):
-        file_handler = RotatingFileHandler(f'logs/long_bot_{os.getpid()}.log', maxBytes=5*1024*1024, backupCount=2, encoding='utf-8')
+        log_path = f'logs/long_bot_{os.getpid()}.log'
+        file_handler = RotatingFileHandler(log_path, maxBytes=5*1024*1024, backupCount=2, encoding='utf-8')
+    
+    try:
+        if os.path.exists(log_path):
+            os.chmod(log_path, 0o600)
+    except Exception:
+        pass
+
     file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    file_handler.addFilter(token_masking_filter)
     logger.addHandler(file_handler)
 except Exception as log_err:
     logger.warning(f"⚠️ Не удалось подключить запись в файл logs/long_bot.log ({log_err}). Логирование продолжается в консоль.")
@@ -1005,7 +1053,7 @@ def main():
         "orderType": args.order_type,
         "ignoreSchedule": args.ignore_schedule
     }
-    token = args.token
+    token = args.token or os.environ.get('BCS_TOKEN', '').strip() or os.environ.get('REFRESH_TOKEN', '').strip()
 
     if os.path.exists(args.config_file):
         try:
