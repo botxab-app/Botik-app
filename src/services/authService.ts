@@ -645,6 +645,15 @@ export const authService = {
       if (res.ok && data.success && data.user) {
         const updatedUser: User = data.user;
         localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+        sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+
+        // Also update local users cache
+        const users = getStoredUsers();
+        const idx = users.findIndex(u => u.id === current.id || u.email.toLowerCase() === current.email.toLowerCase());
+        if (idx !== -1) {
+          users[idx] = { ...users[idx], ...updatedUser };
+          saveUsers(users);
+        }
         return { success: true, user: updatedUser };
       }
     } catch (e) {

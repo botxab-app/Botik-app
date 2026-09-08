@@ -19,7 +19,7 @@ export const KnowledgeView: React.FC = () => {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
           <BookOpen className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-          <span>База знаний: Как устроен робот Martingale v3</span>
+          <span>База знаний: Как устроен робот Антимартингейл</span>
         </h1>
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
           Простые и понятные объяснения для новичков и опытных трейдеров без лишних усложнений
@@ -30,7 +30,7 @@ export const KnowledgeView: React.FC = () => {
       <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-4 shadow-xs transition-colors">
         <div className="flex items-center gap-3 text-indigo-600 dark:text-indigo-400 font-bold text-base">
           <Lightbulb className="w-5 h-5" />
-          <span>1. Как работает стратегия Мартингейла на пальцах?</span>
+          <span>1. Как работает стратегия Антимартингейла на пальцах?</span>
         </div>
         <p className="text-sm text-gray-700 dark:text-slate-300 leading-relaxed">
           Представьте, что вы хотите купить яблоки. Вы купили 1 яблоко за 100 ₽. Если цена яблок упала до 80 ₽, вы покупаете еще 1 яблоко. Теперь у вас 2 яблока общей стоимостью 180 ₽, а значит средняя цена одного яблока стала <strong className="text-gray-900 dark:text-white">90 ₽</strong>!
@@ -46,7 +46,7 @@ export const KnowledgeView: React.FC = () => {
       <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-4 shadow-xs transition-colors">
         <div className="flex items-center gap-3 text-indigo-600 dark:text-indigo-400 font-bold text-base">
           <Layers className="w-5 h-5" />
-          <span>2. Что значат параметры в скрипте martingale v 3.py?</span>
+          <span>2. Что значат параметры в  Антимартингейл</span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -90,10 +90,10 @@ export const KnowledgeView: React.FC = () => {
         </div>
 
         <ol className="space-y-3 text-xs text-gray-700 dark:text-slate-300 list-decimal list-inside leading-relaxed">
-          <li>Откройте личный кабинет или веб-версию терминала БКС (<strong className="text-gray-900 dark:text-white">trade-api.bcs.ru</strong> / <strong className="text-gray-900 dark:text-white">be.broker.ru</strong>).</li>
-          <li>Перейдите в раздел <strong className="dark:text-white">Настройки / API ключи / Токены</strong>.</li>
+          <li>Откройте личный кабинет или веб-версию терминала БКС (<strong className="text-gray-900 dark:text-white">bcs.ru</strong>).</li>
+          <li>Перейдите в раздел <strong className="dark:text-white">Профиль / Счета и тарифы / Токены API</strong>.</li>
           <li>Сгенерируйте <strong className="text-indigo-600 dark:text-indigo-400">Refresh Token</strong> (он действует до 90 дней).</li>
-          <li>Вставьте полученный токен в приложении Botik во вкладке <strong className="dark:text-white">"БКС Токен"</strong>. Токен сохранится в файл <code className="text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-1 py-0.5 rounded">long_bot_config.json</code>.</li>
+          <li>Вставьте полученный токен в приложении Botik во вкладке <strong className="dark:text-white">"БКС Токен"</strong>.</li>
         </ol>
 
         <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-transparent text-xs text-amber-900 dark:text-amber-300">

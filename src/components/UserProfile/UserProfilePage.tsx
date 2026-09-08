@@ -74,8 +74,53 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
     }
   }, [currentUser]);
 
-  // Handle avatar upload via file dialog
-  const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Helper to optimize and square-crop avatar to crisp lightweight JPEG
+  const resizeImageToAvatarBase64 = (file: File, maxDim = 320): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+      reader.onload = (e) => {
+        const rawBase64 = e.target?.result as string;
+        const img = new Image();
+        img.onerror = () => reject(new Error('Не удалось декодировать изображение'));
+        img.onload = () => {
+          try {
+            const canvas = document.createElement('canvas');
+            const { width, height } = img;
+
+            // Square center-crop so the avatar looks perfect in rounded containers
+            const minSide = Math.min(width, height);
+            const startX = (width - minSide) / 2;
+            const startY = (height - minSide) / 2;
+
+            const targetSize = Math.min(minSide, maxDim);
+            canvas.width = targetSize;
+            canvas.height = targetSize;
+
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(rawBase64);
+              return;
+            }
+
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, startX, startY, minSide, minSide, 0, 0, targetSize, targetSize);
+
+            const compressedBase64 = canvas.toDataURL('image/jpeg', 0.88);
+            resolve(compressedBase64);
+          } catch (_) {
+            resolve(rawBase64);
+          }
+        };
+        img.src = rawBase64;
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  // Handle avatar upload via file dialog with automatic compression
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -84,19 +129,19 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
       return;
     }
 
-    if (file.size > 3 * 1024 * 1024) {
-      setProfileErrorMsg('Размер изображения не должен превышать 3 МБ');
+    if (file.size > 10 * 1024 * 1024) {
+      setProfileErrorMsg('Размер изображения не должен превышать 10 МБ');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
+    try {
+      setProfileErrorMsg(null);
+      const base64 = await resizeImageToAvatarBase64(file, 320);
       setAvatarPreview(base64);
       setProfileSuccessMsg('Изображение выбрано. Нажмите «Сохранить изменения» для применения.');
-      setProfileErrorMsg(null);
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      setProfileErrorMsg(err.message || 'Ошибка обработки изображения');
+    }
   };
 
   const handleRemoveAvatar = () => {

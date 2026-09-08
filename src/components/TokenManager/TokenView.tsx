@@ -143,7 +143,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
           <span>Срок действия и автообновление:</span>
         </h3>
         <p className="text-xs text-gray-600 dark:text-slate-400 leading-relaxed">
-          Refresh Token в БКС действует <strong>90 дней</strong>. Робот <code className="bg-gray-100 dark:bg-slate-800 px-1.5 py-0.5 rounded text-indigo-600 dark:text-indigo-400 font-mono">martingale v 3.py</code> автоматически обновляет сессионные access-токены каждые 24 часа. Если токен истекает через 7 дней или меньше, в логах появится предупреждение, и вы сможете обновить его прямо в этом интерфейсе без перезапуска роботов.
+          Refresh Token в БКС действует <strong>90 дней</strong>. Робот автоматически обновляет сессионные access-токены каждые 24 часа. Если токен истекает через 7 дней или меньше, в логах появится предупреждение, и вы сможете обновить его прямо в этом интерфейсе без перезапуска роботов.
         </p>
       </div>
 

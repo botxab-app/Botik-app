@@ -260,7 +260,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <span>Пошаговый конфигуратор робота</span>
             </h1>
             <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-              Настройте параметры оригинального робота Martingale v3 без написания кода
+              Настройте параметры оригинального робота Антимартингейл без написания кода
             </p>
           </div>
           <button
@@ -523,7 +523,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 2 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Кошелек робота (Параметр E)</h2>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Кошелек робота (E)</h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Укажите, какую максимальную сумму в рублях вы выделяете этому роботу. Робот никогда не потратит больше этой суммы!
               </p>
@@ -766,7 +766,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 4 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Тейк-профит (Параметр Z%)</h2>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Тейк-профит (Z%)</h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
                 Цель прибыли. Как только цена поднимается на Z% выше вашей средней цены покупки, робот фиксирует прибыль.
               </p>
@@ -953,7 +953,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Summary Box */}
             <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
-              <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для martingale v 3.py:</div>
+              <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Антимартингейл:</div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
                 <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
                   <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>

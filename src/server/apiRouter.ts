@@ -7,7 +7,8 @@ import { emailService } from './emailService';
 
 export const apiRouter = express.Router();
 
-apiRouter.use(express.json());
+apiRouter.use(express.json({ limit: '15mb' }));
+apiRouter.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // 1. System info & status
 apiRouter.get('/system', (req: Request, res: Response) => {
@@ -653,9 +654,7 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
     res.json({
       success: true,
       email: cleanEmail,
-      message: emailResult.simulated
-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
-        : `Код подтверждения отправлен на почту ${cleanEmail}`,
+      message: `Код подтверждения отправлен на почту ${cleanEmail}`,
       expiresMinutes: 15,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
@@ -722,9 +721,7 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
     res.json({
       success: true,
       email: cleanEmail,
-      message: emailResult.simulated
-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
-        : `Новый код подтверждения отправлен на ${cleanEmail}`,
+      message: `Новый код подтверждения отправлен на ${cleanEmail}`,
       expiresMinutes: 15,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,

@@ -289,7 +289,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     setIsLoading(false);
 
     if (res.success) {
-      setSuccessMessage(res.message || `Код подтверждения отправлен на ${cleanEmail}`);
+      setErrorMessage(null);
+      setSuccessMessage(null);
       if (res.devCode) setDevCode(res.devCode);
       setSmtpStatus({
         tested: true,
@@ -343,7 +344,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     setIsLoading(false);
 
     if (res.success) {
-      setSuccessMessage(res.message || 'Новый проверочный код успешно отправлен');
+      setErrorMessage(null);
+      setSuccessMessage('Новый код подтверждения отправлен на ваш email');
       if (res.devCode) setDevCode(res.devCode);
       setSmtpStatus({
         tested: true,
@@ -376,21 +378,21 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     },
     {
       id: 2,
-      quote: "«Интеллектуальные сценарии и непрерывная автономная работа 24/7. Лучший AI-ассистент для трейдинга и продуктивности.»",
+      quote: "«Автоматизированные сценарии и непрерывная автономная работа 24/7. Лучший торговый бот для трейдинга и инвестиций.»",
       name: "Максим Сидоров",
       role: "Руководитель проектов",
       avatar: "https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=150&auto=format&fit=crop&q=80"
     },
     {
       id: 3,
-      quote: "«Интеграция с нашими рабочими инструментами заняла считанные минуты. Экономит часы рутинной работы каждый день!»",
+      quote: "«Интеграция с нашим рабочим брокером БКС заняла считанные минуты. Экономит часы рутинной работы каждый день!»",
       name: "Анна Денисова",
       role: "Финтех-аналитик",
       avatar: "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=150&auto=format&fit=crop&q=80"
     },
     {
       id: 4,
-      quote: "«AI-ассистент превзошел все ожидания. Визуальная аналитика, точность и надежность пресетов на высшем уровне.»",
+      quote: "«Антимартингейл превзошел все ожидания. Визуальная аналитика, точность и надежность пресетов на высшем уровне.»",
       name: "Дмитрий Морозов",
       role: "Product Owner & Алготрейдер",
       avatar: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80"
@@ -495,7 +497,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             <h1 className="text-4xl sm:text-6xl lg:text-[62px] font-black uppercase tracking-tight leading-[1.05] text-transparent bg-clip-text bg-gradient-to-br from-white via-[#F0FDF4] to-[#38BDF8] drop-shadow-[0_0_35px_rgba(56,189,248,0.35)]">
               Революция<br />
               В вашей<br />
-              Продуктивности<br />
+              Автоматизации<br />
               <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#38BDF8] via-[#818CF8] to-[#F472B6]">
                 С BOTIK
               </span>
@@ -503,7 +505,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {/* Subheading */}
             <p className="mt-6 text-base sm:text-lg text-slate-300 font-normal leading-relaxed max-w-xl">
-              Раскройте мощь интеллектуальной автоматизации. Общайтесь, организуйте задачи и управляйте каждым днем с персональным AI-помощником.
+              Запусти своего настоящего торгового бота за 5 минут. Торгуй,
+              создавай свои настройки и управляйте множеством запущенных ботов одновременно.
             </p>
 
             {/* Action Buttons */}
@@ -513,12 +516,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                 onClick={() => openAuth('register')}
                 className="px-7 py-3.5 rounded-full font-bold text-sm tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_30px_rgba(236,72,153,0.55)] hover:shadow-[0_0_40px_rgba(236,72,153,0.75)] hover:scale-[1.02] active:scale-95 transition-all cursor-pointer"
               >
-                Скачать приложение
+                Начать бесплатно
               </button>
 
               {/* Secondary Dark Outline Glass Pill */}
               <button
-                onClick={() => handleQuickDemoAccess()}
+                onClick={() => setActiveModalInfo('how_it_works')}
                 className="px-7 py-3.5 rounded-full font-semibold text-sm tracking-wide text-white bg-[#0A1128]/80 hover:bg-[#111C3D] border border-[#38BDF8]/40 hover:border-[#38BDF8] shadow-[0_0_20px_rgba(56,189,248,0.2)] hover:shadow-[0_0_25px_rgba(56,189,248,0.35)] transition-all cursor-pointer"
               >
                 Узнать больше
@@ -767,17 +770,17 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {/* Title */}
             <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
-              AI-Ассистент
+              Торговый бот
             </h3>
 
             {/* Subtitle */}
             <div className="text-xs font-semibold text-[#00F0FF] mb-3">
-              Чат-бот и авто-задачи
+              Бот для Moex
             </div>
 
             {/* Description */}
             <p className="text-sm text-slate-400 leading-relaxed font-normal">
-              Интеллектуальный помощник для управления задачами, генерации стратегий и выполнения рутинных торговых операций 24/7.
+              Простой и доступный бот для торговли на Московской бирже, настройка стратегий и выполнения торговых операций 24/7.
             </p>
           </div>
 
@@ -797,7 +800,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {/* Title */}
             <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
-              Умные Сценарии
+              Умные настройки
             </h3>
 
             {/* Subtitle */}
@@ -826,7 +829,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {/* Title */}
             <h3 className="text-xl font-black uppercase tracking-wide text-white mb-1">
-              Трекинг Проектов
+              Контроль процесса
             </h3>
 
             {/* Subtitle */}
@@ -851,7 +854,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
           <div className="lg:col-span-6 text-left">
             <h2 className="text-3xl sm:text-5xl font-black uppercase tracking-tight text-white leading-tight">
               Интеграция с<br />
-              Вашими сервисами
+              Вашими брокерами
             </h2>
             <p className="mt-5 text-base text-slate-300 max-w-md font-normal leading-relaxed">
               Объедините все ваши любимые рабочие инструменты и API брокеров в единую экосистему BOTIK. Высокая скорость, точность и надежность.
@@ -1044,8 +1047,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
       {/* ================= 7. AUTHENTICATION MODAL (Login / Register / Reset) ================= */}
       {isAuthModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="relative w-full max-w-md rounded-3xl bg-gradient-to-b from-[#0D152D] to-[#070B18] border border-white/20 p-6 sm:p-8 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_40px_rgba(56,189,248,0.2)] text-left overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
+          <div className="relative w-full max-w-md max-h-[92vh] flex flex-col rounded-3xl bg-gradient-to-b from-[#0D152D] to-[#070B18] border border-white/20 shadow-[0_25px_80px_rgba(0,0,0,0.9),0_0_40px_rgba(56,189,248,0.2)] text-left overflow-hidden">
             
             {/* Ambient Modal Glow */}
             <div className="absolute -top-20 -right-20 w-48 h-48 bg-[#EC4899]/30 rounded-full blur-[60px] pointer-events-none" />
@@ -1054,13 +1057,15 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             {/* Close Button */}
             <button
               onClick={() => setIsAuthModalOpen(false)}
-              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 hover:bg-white/10 transition-colors cursor-pointer z-10"
+              className="absolute top-4 right-4 sm:top-5 sm:right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 hover:bg-white/10 transition-colors cursor-pointer z-20"
             >
               <X className="w-5 h-5" />
             </button>
 
-            {/* Header / Logo inside modal */}
-            <div className="mb-6 text-center">
+            {/* Scrollable Modal Body */}
+            <div className="overflow-y-auto p-6 sm:p-8 overscroll-contain flex-1">
+              {/* Header / Logo inside modal */}
+              <div className="mb-6 text-center">
               <BrandLogo size="md" variant="dark" className="justify-center mb-3" />
               <h2 className="text-xl font-bold text-white">
                 {authTab === 'login' && 'Вход в личный кабинет'}
@@ -1074,7 +1079,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               <p className="text-xs text-slate-400 mt-1">
                 {authTab === 'login' && 'Управляйте своими AI-роботами и стратегиями'}
                 {authTab === 'register' && 'Создайте аккаунт и начните автоматизацию'}
-                {authTab === 'register_verify' && `Код подтверждения отправлен через Exim на ${email}`}
+                {authTab === 'register_verify' && `Мы отправили 6-значный код на ${email}`}
                 {authTab === 'forgot' && 'Мы отправим код для сброса пароля'}
                 {authTab === 'verify' && `Код отправлен на ${email}`}
                 {authTab === 'reset' && 'Задайте новый надежный пароль'}
@@ -1308,7 +1313,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2 flex items-center justify-center gap-2"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{isLoading ? 'Отправка письма через Exim...' : 'Зарегистрироваться и получить код'}</span>
+                  <span>{isLoading ? 'Отправка кода подтверждения...' : 'Зарегистрироваться и получить код'}</span>
                 </button>
 
                 <div className="pt-2 text-center text-xs text-slate-400">
@@ -1327,21 +1332,21 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             {/* 2b. REGISTER EMAIL VERIFICATION FORM (EXIM SMTP) */}
             {authTab === 'register_verify' && (
               <form onSubmit={handleVerifyRegistration} className="space-y-4">
-                <div className="flex flex-col items-center justify-center p-3 rounded-xl bg-[#00F0FF]/5 border border-[#00F0FF]/20 text-center">
+                <div className="flex flex-col items-center justify-center p-3 rounded-2xl bg-[#00F0FF]/5 border border-[#00F0FF]/20 text-center">
                   <div className="w-10 h-10 rounded-xl bg-[#00F0FF]/10 flex items-center justify-center text-[#00F0FF] mb-2 border border-[#00F0FF]/30">
                     <Mail className="w-5 h-5" />
                   </div>
                   <p className="text-xs text-slate-300">
-                    На ваш email отправлено письмо с 6-значным кодом подтверждения:
+                    Код подтверждения отправлен на адрес:
                   </p>
-                  <span className="font-mono text-xs text-[#00F0FF] font-bold mt-1 bg-white/5 px-2.5 py-0.5 rounded-lg border border-white/10">
+                  <span className="font-mono text-xs text-[#00F0FF] font-bold mt-1 bg-white/5 px-3 py-1 rounded-lg border border-white/10">
                     {email}
                   </span>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Код подтверждения из письма
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5 text-center">
+                    Введите 6-значный код
                   </label>
                   <div className="relative">
                     <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
@@ -1352,83 +1357,14 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                       placeholder="••••••"
                       maxLength={6}
                       autoFocus
-                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-center font-mono tracking-[0.35em] text-xl font-bold focus:outline-none focus:border-[#00F0FF] transition-all"
+                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-center font-mono tracking-[0.35em] text-2xl font-bold focus:outline-none focus:border-[#00F0FF] transition-all"
                       required
                     />
                   </div>
-
-                  {devCode && (
-                    <div className="mt-2.5 p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <span className="inline-block w-2 h-2 rounded-full bg-[#00F0FF] animate-pulse"></span>
-                        <span>{smtpStatus?.sent ? 'Код подтверждения:' : 'Код активации (автовыдача):'} <strong className="font-mono text-white text-sm">{devCode}</strong></span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setVerificationCode(devCode)}
-                        className="text-[11px] font-semibold text-[#00F0FF] hover:underline cursor-pointer bg-white/10 px-2 py-0.5 rounded"
-                      >
-                        Вставить
-                      </button>
-                    </div>
-                  )}
+                  <p className="text-[11px] text-slate-400 text-center mt-1.5">
+                    Проверьте входящие сообщения или папку «Спам»
+                  </p>
                 </div>
-
-                {/* SMTP Delivery Real-Time Status & Diagnostics */}
-                {smtpStatus?.sent ? (
-                  <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300">
-                    <span className="flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                      <span>Письмо успешно отправлено на ваш email через SMTP</span>
-                    </span>
-                    <span className="text-emerald-400 font-mono font-bold text-[10px] uppercase bg-emerald-500/20 px-2 py-0.5 rounded">Доставлено</span>
-                  </div>
-                ) : (
-                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs space-y-2">
-                    <div className="flex items-start gap-2 text-amber-300">
-                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold text-amber-200">Реальное письмо не отправлено почтовым сервисом</div>
-                        <div className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
-                          {smtpStatus?.error || 'Служба Exim на 127.0.0.1:25 не отвечает либо порт 25 заблокирован провайдером.'}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="pt-1.5 border-t border-amber-500/20 flex items-center justify-between">
-                      <button
-                        type="button"
-                        onClick={() => setShowSmtpGuide(!showSmtpGuide)}
-                        className="text-[11px] text-[#00F0FF] hover:underline flex items-center gap-1 cursor-pointer font-medium"
-                      >
-                        <Settings className="w-3 h-3" />
-                        <span>{showSmtpGuide ? 'Скрыть параметры настройки' : 'Как настроить доставку реальных писем?'}</span>
-                      </button>
-                    </div>
-
-                    {showSmtpGuide && (
-                      <div className="mt-2 text-[11px] text-slate-300 bg-black/40 p-2.5 rounded-lg border border-white/10 space-y-1.5 leading-relaxed">
-                        <p className="font-semibold text-white">Для отправки реальных писем на сервере:</p>
-                        <ul className="space-y-1 text-slate-300 text-[10.5px]">
-                          <li>
-                            • <strong>Exim на сервере:</strong> запустите службу <code className="text-cyan-300 bg-white/5 px-1 rounded">sudo systemctl start exim4</code>
-                          </li>
-                          <li>
-                            • <strong>Внешний SMTP (Яндекс / Mail.ru / Gmail):</strong> укажите в <code className="text-cyan-300 bg-white/5 px-1 rounded">.env</code>:
-                            <pre className="mt-1 p-1.5 bg-black/60 rounded text-[10px] text-cyan-200 font-mono overflow-x-auto">
-SMTP_HOST="smtp.yandex.ru"&#10;
-SMTP_PORT="465"&#10;
-SMTP_SECURE="true"&#10;
-SMTP_USER="login@yandex.ru"&#10;
-SMTP_PASS="пароль_приложения"&#10;
-SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
-                            </pre>
-                          </li>
-                        </ul>
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 <button
                   type="submit"
@@ -1519,11 +1455,6 @@ SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
                       required
                     />
                   </div>
-                  {devCode && (
-                    <div className="mt-2 p-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-yellow-300 text-[11px]">
-                      Код разработчика (симуляция): <span className="font-mono font-bold">{devCode}</span>
-                    </div>
-                  )}
                 </div>
 
                 <button
@@ -1601,6 +1532,7 @@ SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
               </div>
             )}
 
+            </div>
           </div>
         </div>
       )}
@@ -1705,12 +1637,24 @@ SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
                 <h3 className="text-2xl font-black uppercase text-white mb-2">Скачать BOTIK</h3>
                 <p className="text-xs text-slate-400 mb-6">Доступно для Web, macOS, Windows и мобильных устройств</p>
                 <div className="grid grid-cols-2 gap-4 text-xs">
-                  <button onClick={handleQuickDemoAccess} className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#00F0FF] flex flex-col items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setActiveModalInfo(null);
+                      openAuth('register');
+                    }}
+                    className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#00F0FF] flex flex-col items-center gap-2 cursor-pointer transition-all hover:scale-[1.02]"
+                  >
                     <Globe className="w-6 h-6 text-[#00F0FF]" />
                     <span className="font-bold text-white">Веб-версия (PWA)</span>
                     <span className="text-[10px] text-slate-400">Открыть в браузере</span>
                   </button>
-                  <button onClick={handleQuickDemoAccess} className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#EC4899] flex flex-col items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setActiveModalInfo(null);
+                      openAuth('register');
+                    }}
+                    className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#EC4899] flex flex-col items-center gap-2 cursor-pointer transition-all hover:scale-[1.02]"
+                  >
                     <Smartphone className="w-6 h-6 text-[#EC4899]" />
                     <span className="font-bold text-white">iOS & Android</span>
                     <span className="text-[10px] text-slate-400">Установить на телефон</span>

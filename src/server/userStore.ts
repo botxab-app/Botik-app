@@ -521,15 +521,16 @@ class UserStore {
 
   public updateProfile(userId: string, updates: { name?: string; avatar?: string }): StoredUser {
     const users = this.getUsers();
-    const index = users.findIndex((u) => u.id === userId);
+    const cleanId = (userId || '').trim();
+    const index = users.findIndex((u) => u.id === cleanId || u.email.toLowerCase() === cleanId.toLowerCase());
     if (index === -1) {
       throw new Error('Пользователь не найден');
     }
     if (typeof updates.name === 'string' && updates.name.trim()) {
       users[index].name = updates.name.trim();
     }
-    if (typeof updates.avatar === 'string') {
-      users[index].avatar = updates.avatar;
+    if (updates.avatar !== undefined) {
+      users[index].avatar = updates.avatar || '';
     }
     this.saveUsers(users);
     return users[index];
