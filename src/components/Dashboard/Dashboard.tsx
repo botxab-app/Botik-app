@@ -110,7 +110,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
         
         {/* TOTAL BUDGET E */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
           <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
             <Wallet className="w-5 h-5" />
           </div>
@@ -123,7 +123,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* CURRENT INVESTED */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
           <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/80 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
             <Layers className="w-5 h-5" />
           </div>
@@ -136,7 +136,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* TOTAL P&L */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
           <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
             <TrendingUp className="w-5 h-5" />
           </div>
@@ -149,7 +149,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* ACTIVE INSTANCES & CYCLES */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 shadow-xs flex items-center gap-3.5 transition-colors">
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
           <div className="w-11 h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
             <Activity className="w-5 h-5" />
           </div>
@@ -163,7 +163,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </div>
 
       {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
-      <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">
+      <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">
         
         {/* Search & Filter */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
@@ -174,11 +174,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
               placeholder="Поиск по тикеру или имени..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 transition-all"
+              className="w-full pl-9 pr-3 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-transparent rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 transition-all"
             />
           </div>
 
-          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl border border-gray-200/60 dark:border-slate-700 shrink-0">
+          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl border border-gray-200/60 dark:border-transparent shrink-0">
             {(['all', 'active', 'stopped'] as const).map((mode) => (
               <button
                 key={mode}
@@ -199,7 +199,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 shrink-0 w-full md:w-auto">
           <button
             onClick={onStartAll}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/80 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-transparent transition-colors whitespace-nowrap cursor-pointer"
             title="Запустить всех роботов"
           >
             <Play className="w-3.5 h-3.5 fill-current shrink-0" />
@@ -209,7 +209,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <button
             onClick={onStopAll}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/80 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-transparent transition-colors whitespace-nowrap cursor-pointer"
             title="Остановить всех роботов"
           >
             <Square className="w-3.5 h-3.5 shrink-0" />
@@ -231,7 +231,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* BOTS GRID */}
       {filteredConfigs.length === 0 ? (
-        <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs space-y-4 transition-colors">
+        <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs space-y-4 transition-colors">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
             <Bot className="w-7 h-7" />
           </div>

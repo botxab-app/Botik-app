@@ -52,6 +52,7 @@ import confetti from 'canvas-confetti';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
+import { LegalModal } from '../Legal/LegalModal';
 
 interface AuthLandingPageProps {
   onLoginSuccess: (user: User) => void;
@@ -67,6 +68,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [isDemoVideoOpen, setIsDemoVideoOpen] = useState(false);
   const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'how_it_works' | 'pricing' | 'download' | 'docs' | null>(null);
+  const [showLegalModal, setShowLegalModal] = useState(false);
+  const [legalInitialTab, setLegalInitialTab] = useState<'risk' | 'terms' | 'privacy'>('risk');
 
   // Form states
   const [email, setEmail] = useState('');
@@ -1021,9 +1024,19 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             </button>
           </div>
 
-          {/* Right: Copyright */}
-          <div className="text-xs text-slate-500">
-            © 2026 BOTIK Inc. Все права защищены.
+          {/* Right: Copyright & Legal */}
+          <div className="text-xs text-slate-500 flex items-center gap-2">
+            <span>© 2026 BOTIK Inc.</span>
+            <span>•</span>
+            <button 
+              onClick={() => {
+                setLegalInitialTab('risk');
+                setShowLegalModal(true);
+              }} 
+              className="text-[#00F0FF] hover:underline cursor-pointer"
+            >
+              Правовая информация
+            </button>
           </div>
 
         </div>
@@ -1264,7 +1277,28 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     className="rounded border-slate-700 bg-slate-800 text-[#00F0FF]"
                   />
                   <label htmlFor="terms" className="text-[11px] text-slate-400">
-                    Согласен с условиями сервиса и политикой конфиденциальности
+                    Согласен с{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalInitialTab('terms');
+                        setShowLegalModal(true);
+                      }}
+                      className="text-[#00F0FF] hover:underline cursor-pointer"
+                    >
+                      условиями сервиса
+                    </button>{' '}
+                    и{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalInitialTab('privacy');
+                        setShowLegalModal(true);
+                      }}
+                      className="text-[#00F0FF] hover:underline cursor-pointer"
+                    >
+                      политикой конфиденциальности
+                    </button>
                   </label>
                 </div>
 
@@ -1717,6 +1751,13 @@ SMTP_FROM="BOTIK &lt;login@yandex.ru&gt;"
           </div>
         </div>
       )}
+
+      {/* LEGAL & REGULATORY MODAL */}
+      <LegalModal
+        isOpen={showLegalModal}
+        onClose={() => setShowLegalModal(false)}
+        initialTab={legalInitialTab}
+      />
 
     </div>
   );

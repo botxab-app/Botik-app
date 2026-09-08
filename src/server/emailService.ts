@@ -1,4 +1,6 @@
 import nodemailer from 'nodemailer';
+import fs from 'fs';
+import path from 'path';
 
 export interface EmailSendResult {
   success: boolean;
@@ -208,23 +210,158 @@ class EmailService {
   }
 
   /**
+   * Send user support/feedback message to info@ralys.ru with direct Reply-To to the user
+   */
+  public async sendFeedbackEmail(params: {
+    userEmail: string;
+    userName?: string;
+    category?: string;
+    subject?: string;
+    message: string;
+    systemDiagnostics?: any;
+  }): Promise<EmailSendResult> {
+    const cleanUserEmail = params.userEmail.trim().toLowerCase();
+    const senderName = params.userName?.trim() || 'Пользователь BOTIK';
+    const category = params.category?.trim() || 'Общий вопрос / Помощь';
+    const sub = params.subject?.trim() || 'Обращение в службу поддержки';
+    const targetEmail = process.env.FEEDBACK_EMAIL || 'info@ralys.ru';
+
+    const emailSubject = `[BOTIK Помощь] ${category}: ${sub}`;
+
+    // Format safe diagnostics block (without secrets)
+    let diagHtml = '';
+    let diagText = '';
+    if (params.systemDiagnostics) {
+      const diagJson = JSON.stringify(params.systemDiagnostics, null, 2);
+      diagHtml = `
+      <div style="margin-top: 24px; padding: 16px; background-color: #070d1f; border-radius: 8px; border: 1px solid #1e3a6a; font-family: monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; word-break: break-all;">
+        <strong style="color: #38bdf8;">Диагностическая информация клиента:</strong><br>${diagJson}
+      </div>`;
+      diagText = `\n\nДиагностическая информация:\n${diagJson}`;
+    }
+
+    const htmlContent = `
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; }
+    .container { max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+    .header { padding: 24px 28px; background: linear-gradient(180deg, rgba(6,182,212,0.15) 0%, rgba(17,30,59,0) 100%); border-bottom: 1px solid #1e3a6a; }
+    .logo-text { font-size: 22px; font-weight: 900; color: #38bdf8; letter-spacing: 1px; margin: 0; }
+    .subtitle { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .badge { display: inline-block; padding: 4px 10px; background-color: rgba(56, 189, 248, 0.15); border: 1px solid #0284c7; border-radius: 6px; font-size: 12px; color: #38bdf8; font-weight: 600; margin-top: 10px; }
+    .content { padding: 28px; }
+    .meta-box { background-color: #070d1f; border: 1px solid #1e293b; border-radius: 10px; padding: 16px; margin-bottom: 20px; font-size: 14px; }
+    .meta-row { display: flex; margin-bottom: 8px; }
+    .meta-label { width: 140px; color: #94a3b8; font-weight: 500; }
+    .meta-val { color: #f1f5f9; font-weight: 600; }
+    .message-box { background-color: #0d1933; border-left: 4px solid #38bdf8; border-radius: 6px; padding: 18px; font-size: 15px; line-height: 1.6; color: #e2e8f0; white-space: pre-wrap; }
+    .footer { padding: 18px 28px; background-color: #0a1122; border-top: 1px solid #1e293b; font-size: 12px; color: #64748b; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="logo-text">BOTIK • СЛУЖБА ПОДДЕРЖКИ</div>
+      <div class="subtitle">Новое входящее обращение пользователя</div>
+      <div class="badge">${category}</div>
+    </div>
+    <div class="content">
+      <div class="meta-box">
+        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Отправитель:</span> <strong style="color: #fff;">${senderName}</strong></div>
+        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Email для ответа:</span> <a href="mailto:${cleanUserEmail}" style="color: #38bdf8; text-decoration: underline;">${cleanUserEmail}</a></div>
+        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Тема:</span> <strong style="color: #fff;">${sub}</strong></div>
+        <div><span style="color: #94a3b8;">Дата:</span> <span style="color: #cbd5e1;">${new Date().toLocaleString('ru-RU')}</span></div>
+      </div>
+
+      <div style="font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: #38bdf8; margin-bottom: 8px;">Текст сообщения:</div>
+      <div class="message-box">${params.message.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
+
+      ${diagHtml}
+    </div>
+    <div class="footer">
+      Для ответа пользователю нажмите <strong>«Ответить» (Reply)</strong> в вашем почтовом клиенте.<br>
+      Письмо автоматически уйдет на <strong>${cleanUserEmail}</strong>.
+    </div>
+  </div>
+</body>
+</html>
+`;
+
+    const textContent = `Новое обращение в службу поддержки BOTIK:
+Категория: ${category}
+Тема: ${sub}
+От: ${senderName} (${cleanUserEmail})
+Дата: ${new Date().toLocaleString('ru-RU')}
+
+Сообщение:
+----------------------------------------
+${params.message}
+----------------------------------------${diagText}
+
+Для ответа просто ответьте на это письмо (Reply-To настроен на ${cleanUserEmail}).`;
+
+    // Persist a backup copy in state/feedback_messages.json
+    try {
+      const stateDir = path.join(process.cwd(), 'state');
+      if (!fs.existsSync(stateDir)) fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const feedbackPath = path.join(stateDir, 'feedback_messages.json');
+      let records: any[] = [];
+      if (fs.existsSync(feedbackPath)) {
+        try {
+          records = JSON.parse(fs.readFileSync(feedbackPath, 'utf-8'));
+        } catch (_) {}
+      }
+      records.push({
+        id: `fb_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        userEmail: cleanUserEmail,
+        userName: senderName,
+        category,
+        subject: sub,
+        message: params.message,
+        createdAt: new Date().toISOString(),
+        deliveredTo: targetEmail,
+      });
+      fs.writeFileSync(feedbackPath, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      try { fs.chmodSync(feedbackPath, 0o600); } catch (_) {}
+    } catch (saveErr) {
+      console.warn('[EmailService] Failed to persist feedback backup:', saveErr);
+    }
+
+    return this.sendMail({
+      to: targetEmail,
+      subject: emailSubject,
+      text: textContent,
+      html: htmlContent,
+      replyTo: cleanUserEmail,
+    });
+  }
+
+  /**
    * Core send method via configured SMTP with descriptive diagnostics
    */
-  private async sendMail(options: { to: string; subject: string; text: string; html: string }): Promise<EmailSendResult> {
-    const { to, subject, text, html } = options;
+  private async sendMail(options: { to: string; subject: string; text: string; html: string; replyTo?: string }): Promise<EmailSendResult> {
+    const { to, subject, text, html, replyTo } = options;
     const cfg = this.getConfig();
 
     try {
       const transporter = this.getTransporter();
-      console.log(`[EmailService/SMTP] Attempting delivery to ${to} via ${cfg.host}:${cfg.port} (from: ${cfg.from})...`);
+      console.log(`[EmailService/SMTP] Attempting delivery to ${to} via ${cfg.host}:${cfg.port} (from: ${cfg.from}, replyTo: ${replyTo || 'none'})...`);
 
-      const info = await transporter.sendMail({
+      const mailOpts: any = {
         from: cfg.from,
         to,
         subject,
         text,
         html,
-      });
+      };
+      if (replyTo) {
+        mailOpts.replyTo = replyTo;
+      }
+
+      const info = await transporter.sendMail(mailOpts);
 
       console.log(`[EmailService/SMTP] Email successfully delivered to ${to}, Message ID: ${info.messageId}`);
       return {

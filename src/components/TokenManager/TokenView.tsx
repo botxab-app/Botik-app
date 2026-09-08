@@ -68,7 +68,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
       </div>
 
       {/* TOKEN CARD */}
-      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl space-y-5 shadow-xs transition-colors">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-5 shadow-xs transition-colors">
         
         <div>
           <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
@@ -80,7 +80,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
               placeholder="Вставьте скопированный Refresh Token из БКС..."
               value={inputToken}
               onChange={(e) => setInputToken(e.target.value)}
-              className="w-full pl-4 pr-12 py-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-slate-100 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800/90 placeholder-gray-400 dark:placeholder-slate-400"
+              className="w-full pl-4 pr-12 py-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent rounded-xl text-gray-900 dark:text-slate-100 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800/90 placeholder-gray-400 dark:placeholder-slate-400"
             />
             <button
               type="button"
@@ -97,8 +97,8 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
           <div
             className={`p-4 rounded-2xl border text-xs flex items-start gap-3 ${
               testResult.valid
-                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300'
-                : 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-800 dark:text-rose-300'
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-transparent text-emerald-800 dark:text-emerald-300'
+                : 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-transparent text-rose-800 dark:text-rose-300'
             }`}
           >
             {testResult.valid ? (
@@ -128,7 +128,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
             type="button"
             onClick={handleTestToken}
             disabled={isChecking || !inputToken.trim()}
-            className="py-3 px-6 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 text-gray-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
+            className="py-3 px-6 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 text-gray-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-transparent shadow-2xs transition-all cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${isChecking ? 'animate-spin' : ''}`} />
             <span>Проверить токен</span>
@@ -137,7 +137,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
       </div>
 
       {/* QUICK INSTRUCTIONS */}
-      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl shadow-xs space-y-4 transition-colors">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl shadow-xs space-y-4 transition-colors">
         <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
           <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
           <span>Срок действия и автообновление:</span>

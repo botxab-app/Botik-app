@@ -93,7 +93,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       </div>
 
       {/* CONTROLS BAR */}
-      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shadow-xs transition-colors">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shadow-xs transition-colors">
         
         {/* Ticker & Price */}
         <div>
@@ -221,7 +221,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       {/* SUMMARY DIAGNOSTICS */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent shadow-xs space-y-2 transition-colors">
           <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Запас прочности стратегии:
           </span>
@@ -234,7 +234,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
           </p>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent shadow-xs space-y-2 transition-colors">
           <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Стартовый вход (M):
           </span>
@@ -246,7 +246,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
           </p>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
+        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent shadow-xs space-y-2 transition-colors">
           <span className="text-xs text-gray-500 dark:text-slate-400 font-semibold uppercase tracking-wider">
             Потенциал прибыли за 1 цикл:
           </span>
@@ -260,7 +260,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
       </div>
 
       {/* LADDER TABLE */}
-      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl shadow-xs space-y-4 transition-colors">
+      <div className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl shadow-xs space-y-4 transition-colors">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
             <Layers className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />

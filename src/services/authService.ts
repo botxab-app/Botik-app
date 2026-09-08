@@ -613,6 +613,7 @@ export const authService = {
         id: users[index].id,
         email: users[index].email,
         name: users[index].name,
+        avatar: users[index].avatar,
         createdAt: users[index].createdAt,
         role: users[index].role,
         demoBalance: users[index].demoBalance,
@@ -620,6 +621,81 @@ export const authService = {
       };
       localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
       return { success: true, user, message: 'Пароль успешно обновлен' };
+    }
+  },
+
+  async updateProfile(updates: { name?: string; avatar?: string }): Promise<{ success: boolean; user?: User; error?: string }> {
+    const current = this.getCurrentUser();
+    if (!current?.id) {
+      return { success: false, error: 'Пользователь не авторизован' };
+    }
+
+    try {
+      const res = await fetch('/api/user/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: current.id,
+          name: updates.name,
+          avatar: updates.avatar
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok && data.success && data.user) {
+        const updatedUser: User = data.user;
+        localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+        return { success: true, user: updatedUser };
+      }
+    } catch (e) {
+      console.warn('[authService] Server update profile failed, fallback to local', e);
+    }
+
+    // Fallback: update local storage
+    const updatedUser: User = {
+      ...current,
+      ...(updates.name ? { name: updates.name } : {}),
+      ...(updates.avatar !== undefined ? { avatar: updates.avatar } : {})
+    };
+    localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+
+    // Update local users array
+    const users = getStoredUsers();
+    const idx = users.findIndex(u => u.id === current.id);
+    if (idx !== -1) {
+      if (updates.name) users[idx].name = updates.name;
+      if (updates.avatar !== undefined) users[idx].avatar = updates.avatar;
+      saveUsers(users);
+    }
+
+    return { success: true, user: updatedUser };
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; error?: string }> {
+    const current = this.getCurrentUser();
+    if (!current?.id) {
+      return { success: false, error: 'Пользователь не авторизован' };
+    }
+
+    try {
+      const res = await fetch('/api/user/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: current.id,
+          currentPassword,
+          newPassword
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        return { success: true };
+      } else {
+        return { success: false, error: data.error || 'Ошибка смены пароля' };
+      }
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка сети при смене пароля' };
     }
   },
 

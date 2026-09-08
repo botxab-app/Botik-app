@@ -37,10 +37,13 @@ import { User } from './types/auth';
 import { authService } from './services/authService';
 import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 import { BrandLogo } from './components/BrandLogo';
+import { SupportWidget } from './components/Support/SupportWidget';
+import { LegalModal } from './components/Legal/LegalModal';
+import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile'>('dashboard');
   const [isLoadedFromServer, setIsLoadedFromServer] = useState<boolean>(false);
   const [configs, setConfigs] = useState<BotConfig[]>(() => {
     const user = authService.getCurrentUser();
@@ -71,6 +74,7 @@ export default function App() {
   const [logsBotConfig, setLogsBotConfig] = useState<BotConfig | null>(null);
   const [exportModalConfig, setExportModalConfig] = useState<BotConfig | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
+  const [showLegalModal, setShowLegalModal] = useState<boolean>(false);
 
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
   useEffect(() => {
@@ -748,6 +752,22 @@ export default function App() {
             onSaveToken={handleSaveGlobalToken}
           />
         )}
+
+        {activeTab === 'profile' && (
+          <UserProfilePage
+            currentUser={currentUser}
+            onUserUpdate={(updated) => setCurrentUser(updated)}
+            onLogout={() => {
+              authService.logout();
+              setCurrentUser(null);
+              setIsLoadedFromServer(false);
+              setConfigs([]);
+            }}
+            bots={configs}
+            globalRefreshToken={globalRefreshToken}
+            onNavigateToToken={() => setActiveTab('token')}
+          />
+        )}
       </main>
 
       {/* LOGS TERMINAL DRAWER */}
@@ -779,11 +799,32 @@ export default function App() {
             <BrandLogo size="sm" variant="auto" />
             <span className="text-gray-500 dark:text-slate-400">— Платформа умной автоматизации и алготрейдинга Moex</span>
           </div>
-          <div className="text-gray-400 dark:text-slate-400">
-            <span>© 2026 BOTIK Inc. Все права защищены.</span>
+          <div className="text-gray-400 dark:text-slate-400 flex items-center gap-2">
+            <span>© 2026 BOTIK Inc.</span>
+            <span>•</span>
+            <button
+              id="btn-footer-legal"
+              onClick={() => setShowLegalModal(true)}
+              className="text-cyan-600 dark:text-cyan-400 hover:text-cyan-700 dark:hover:text-cyan-300 underline underline-offset-4 font-medium transition-colors cursor-pointer"
+            >
+              Правовая информация
+            </button>
           </div>
         </div>
       </footer>
+
+      {/* FLOATING SUPPORT WIDGET */}
+      <SupportWidget
+        currentUser={currentUser}
+        serverInfo={serverInfo}
+        activeBotsCount={Object.values(processStatuses).filter((p: any) => p?.status === 'running').length}
+      />
+
+      {/* LEGAL & REGULATORY MODAL */}
+      <LegalModal
+        isOpen={showLegalModal}
+        onClose={() => setShowLegalModal(false)}
+      />
 
     </div>
   );

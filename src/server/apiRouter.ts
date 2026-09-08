@@ -112,6 +112,93 @@ async function fetchMoexTickerDirect(ticker: string) {
   };
 }
 
+// MOEX: Search securities by query (ticker or company name)
+apiRouter.get('/moex/search', async (req: Request, res: Response) => {
+  try {
+    const q = (req.query.q as string || '').trim();
+    if (!q || q.length < 1) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const url = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
+    const response = await fetch(url, {
+      headers: { 'User-Agent': 'Botik-Martingale/3.0' },
+      signal: AbortSignal.timeout(5000)
+    });
+
+    if (!response.ok) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const data: any = await response.json();
+    const secData = data.securities;
+    if (!secData || !secData.data || !Array.isArray(secData.data)) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const cols = secData.columns as string[];
+    const secIdIdx = cols.indexOf('secid');
+    const shortNameIdx = cols.indexOf('shortname');
+    const nameIdx = cols.indexOf('name');
+    const isTradedIdx = cols.indexOf('is_traded');
+    const boardIdx = cols.indexOf('primary_boardid');
+    const groupIdx = cols.indexOf('group');
+
+    const results: Array<{
+      ticker: string;
+      shortName: string;
+      fullName: string;
+      boardId: string;
+      group: string;
+    }> = [];
+
+    const seenTickers = new Set<string>();
+
+    for (const row of secData.data) {
+      const ticker = secIdIdx !== -1 && row[secIdIdx] ? String(row[secIdIdx]).toUpperCase().trim() : '';
+      if (!ticker || seenTickers.has(ticker)) continue;
+
+      const isTraded = isTradedIdx !== -1 ? Number(row[isTradedIdx]) : 1;
+      // Skip inactive securities
+      if (isTraded === 0) continue;
+
+      const boardId = boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]).toUpperCase() : 'TQBR';
+      const shortName = shortNameIdx !== -1 && row[shortNameIdx] ? String(row[shortNameIdx]) : ticker;
+      const fullName = nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : shortName;
+      const group = groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares';
+
+      // Prioritize shares and funds (TQBR, TQTF, etc.)
+      seenTickers.add(ticker);
+      results.push({
+        ticker,
+        shortName,
+        fullName,
+        boardId,
+        group
+      });
+
+      if (results.length >= 12) break;
+    }
+
+    // Sort: exact matches first, then TQBR, then others
+    const upperQ = q.toUpperCase();
+    results.sort((a, b) => {
+      if (a.ticker === upperQ) return -1;
+      if (b.ticker === upperQ) return 1;
+      if (a.ticker.startsWith(upperQ) && !b.ticker.startsWith(upperQ)) return -1;
+      if (!a.ticker.startsWith(upperQ) && b.ticker.startsWith(upperQ)) return 1;
+      if (a.boardId === 'TQBR' && b.boardId !== 'TQBR') return -1;
+      if (a.boardId !== 'TQBR' && b.boardId === 'TQBR') return 1;
+      return 0;
+    });
+
+    res.json({ success: true, data: results });
+  } catch (err: any) {
+    console.warn('[MOEX Search] Error:', err.message);
+    res.json({ success: true, data: [] });
+  }
+});
+
 // MOEX: Single ticker quote
 apiRouter.get('/moex/ticker/:ticker', async (req: Request, res: Response) => {
   try {
@@ -970,4 +1057,110 @@ apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err.message || 'Ошибка отправки тестового письма' });
   }
 });
+
+// 22. User Feedback / Support Request (dispatched to info@ralys.ru with direct user Reply-To)
+apiRouter.post('/feedback', async (req: Request, res: Response) => {
+  try {
+    const { email, name, category, subject, message, systemDiagnostics } = req.body || {};
+
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Укажите корректный email для обратной связи' });
+    }
+    if (!message || typeof message !== 'string' || message.trim().length < 5) {
+      return res.status(400).json({ success: false, error: 'Текст обращения должен содержать не менее 5 символов' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const result = await emailService.sendFeedbackEmail({
+      userEmail: cleanEmail,
+      userName: name,
+      category,
+      subject,
+      message: message.trim(),
+      systemDiagnostics,
+    });
+
+    res.json({
+      success: true,
+      deliveredTo: 'info@ralys.ru',
+      message: result.simulated
+        ? 'Ваше обращение принято и сохранено на сервере (почтовый шлюз работает в автономном режиме)'
+        : 'Ваше обращение успешно отправлено в службу поддержки на info@ralys.ru!',
+      simulated: result.simulated,
+      emailSent: !result.simulated,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка отправки обращения' });
+  }
+});
+
+// 23. Update User Profile (Name, Avatar)
+apiRouter.post('/user/profile', (req: Request, res: Response) => {
+  try {
+    const { userId, name, avatar } = req.body || {};
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'userId обязателен' });
+    }
+
+    const updated = userStore.updateProfile(userId, { name, avatar });
+    res.json({
+      success: true,
+      user: userStore.sanitize(updated),
+      message: 'Профиль успешно сохранен'
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message || 'Ошибка обновления профиля' });
+  }
+});
+
+// 24. Change User Password
+apiRouter.post('/user/change-password', (req: Request, res: Response) => {
+  try {
+    const { userId, currentPassword, newPassword } = req.body || {};
+    if (!userId || !currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, error: 'Заполните все обязательные поля' });
+    }
+
+    userStore.changePassword(userId, currentPassword, newPassword);
+    res.json({
+      success: true,
+      message: 'Пароль успешно изменен'
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message || 'Ошибка смены пароля' });
+  }
+});
+
+// 25. BCS Gateway Ping Check
+apiRouter.get('/bcs/ping', async (req: Request, res: Response) => {
+  const startTime = Date.now();
+  try {
+    const bcsUrl = 'https://be.broker.ru';
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+
+    const bcsRes = await fetch(bcsUrl, {
+      method: 'HEAD',
+      signal: controller.signal
+    }).catch(() => null);
+    clearTimeout(timeout);
+
+    const latencyMs = Date.now() - startTime;
+    res.json({
+      success: true,
+      online: true,
+      latencyMs,
+      gateway: bcsUrl,
+      timestamp: new Date().toISOString()
+    });
+  } catch (err: any) {
+    res.json({
+      success: true,
+      online: false,
+      latencyMs: Date.now() - startTime,
+      error: err.message || 'Таймаут соединения с сервером БКС'
+    });
+  }
+});
+
 

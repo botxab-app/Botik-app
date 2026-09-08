@@ -291,5 +291,35 @@ export const botApiService = {
     } catch (e: any) {
       return { success: false, message: e.message || 'Ошибка связи с сервером' };
     }
+  },
+
+  // 15. Send support / feedback email to info@ralys.ru
+  async sendFeedback(data: {
+    email: string;
+    name?: string;
+    category?: string;
+    subject?: string;
+    message: string;
+    systemDiagnostics?: any;
+  }): Promise<{ success: boolean; message: string; simulated?: boolean; emailSent?: boolean }> {
+    try {
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        message: json.message || json.error || 'Ошибка отправки обращения',
+        simulated: json.simulated,
+        emailSent: json.emailSent
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        message: e.message || 'Ошибка сети при отправке обращения'
+      };
+    }
   }
 };

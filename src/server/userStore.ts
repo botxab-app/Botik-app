@@ -6,6 +6,7 @@ export interface StoredUser {
   id: string;
   email: string;
   name: string;
+  avatar?: string;
   passwordHash: string;
   createdAt: string;
   role: 'trader' | 'pro' | 'admin';
@@ -514,6 +515,40 @@ class UserStore {
 
     // Always store as salted bcrypt hash
     users[index].passwordHash = hashPassword(cleanPassword);
+    this.saveUsers(users);
+    return users[index];
+  }
+
+  public updateProfile(userId: string, updates: { name?: string; avatar?: string }): StoredUser {
+    const users = this.getUsers();
+    const index = users.findIndex((u) => u.id === userId);
+    if (index === -1) {
+      throw new Error('Пользователь не найден');
+    }
+    if (typeof updates.name === 'string' && updates.name.trim()) {
+      users[index].name = updates.name.trim();
+    }
+    if (typeof updates.avatar === 'string') {
+      users[index].avatar = updates.avatar;
+    }
+    this.saveUsers(users);
+    return users[index];
+  }
+
+  public changePassword(userId: string, currentPassword: string, newPassword: string): StoredUser {
+    const users = this.getUsers();
+    const index = users.findIndex((u) => u.id === userId);
+    if (index === -1) {
+      throw new Error('Пользователь не найден');
+    }
+    if (!verifyPassword(currentPassword, users[index].passwordHash)) {
+      throw new Error('Неверный текущий пароль');
+    }
+    const cleanNew = newPassword.trim();
+    if (cleanNew.length < 5) {
+      throw new Error('Новый пароль должен содержать минимум 5 символов');
+    }
+    users[index].passwordHash = hashPassword(cleanNew);
     this.saveUsers(users);
     return users[index];
   }

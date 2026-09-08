@@ -72,10 +72,10 @@ export const BotCard: React.FC<BotCardProps> = ({
   const walletUsedPct = config.E > 0 ? (currentInvested / config.E) * 100 : 0;
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col justify-between">
+    <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-2xl overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col justify-between">
       
       {/* CARD TOP HEADER */}
-      <div className="p-5 border-b border-gray-100 dark:border-slate-800 space-y-3">
+      <div className="p-5 border-b border-gray-100 dark:border-transparent space-y-3">
         <div className="flex items-center justify-between gap-3">
           
           <div className="flex items-center gap-2.5 min-w-0">
@@ -88,7 +88,7 @@ export const BotCard: React.FC<BotCardProps> = ({
                 <span className="font-bold text-base text-gray-900 dark:text-white tracking-tight truncate">
                   {config.name}
                 </span>
-                <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-700 dark:text-slate-300 text-xs font-mono font-bold shrink-0">
+                <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-700 dark:text-slate-300 text-xs font-mono font-bold shrink-0">
                   {config.ticker}
                 </span>
               </div>
@@ -101,22 +101,22 @@ export const BotCard: React.FC<BotCardProps> = ({
           {/* STATUS BADGE */}
           <div className="shrink-0 flex items-center gap-1.5">
             {processInfo?.state?.is_live_broker && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60" title="Прямая отправка в биржевой стакан БКС через REST API">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-transparent" title="Прямая отправка в биржевой стакан БКС через REST API">
                 ⚡ БКС LIVE
               </span>
             )}
             {isRunning ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                 <span>{processInfo?.pid ? `PID ${processInfo.pid}` : currentQuantity > 0 ? 'В позиции' : 'Активен'}</span>
               </span>
             ) : isPaused ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-transparent">
                 <span className="w-2 h-2 rounded-full bg-amber-500" />
                 <span>Пауза</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200 dark:border-slate-700">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200 dark:border-transparent">
                 <span className="w-2 h-2 rounded-full bg-gray-400 dark:bg-slate-500" />
                 <span>Остановлен</span>
               </span>
@@ -125,7 +125,7 @@ export const BotCard: React.FC<BotCardProps> = ({
         </div>
 
         {/* CURRENT ACTION STRIP & PID BADGE */}
-        <div className="flex items-center justify-between text-xs px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200/80 dark:border-slate-700 text-gray-700 dark:text-slate-300">
+        <div className="flex items-center justify-between text-xs px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200/80 dark:border-transparent text-gray-700 dark:text-slate-300">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <span className="text-gray-400 dark:text-slate-400 font-mono text-[11px] font-medium shrink-0">СТАТУС:</span>
             <span className="font-semibold text-indigo-600 dark:text-indigo-400 truncate">
@@ -133,7 +133,7 @@ export const BotCard: React.FC<BotCardProps> = ({
             </span>
           </div>
           {processInfo?.pid && (
-            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/60 shrink-0 ml-2">
+            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-transparent shrink-0 ml-2">
               Python PID: {processInfo.pid}
             </span>
           )}
@@ -145,7 +145,7 @@ export const BotCard: React.FC<BotCardProps> = ({
         
         {/* PRICE & POSITION SUMMARY */}
         <div className="grid grid-cols-2 gap-3">
-          <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-700/80">
+          <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-transparent">
             <span className="text-[11px] text-gray-500 dark:text-slate-400 block">Текущая цена:</span>
             <div className="text-lg font-bold text-gray-900 dark:text-white font-mono mt-0.5">
               {price.toFixed(2)} ₽
@@ -155,7 +155,7 @@ export const BotCard: React.FC<BotCardProps> = ({
             </span>
           </div>
 
-          <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-700/80">
+          <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-transparent">
             <span className="text-[11px] text-gray-500 dark:text-slate-400 block">Средняя цена входа:</span>
             <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400 font-mono mt-0.5">
               {currentQuantity > 0 ? `${avg.toFixed(2)} ₽` : '—'}
@@ -168,7 +168,7 @@ export const BotCard: React.FC<BotCardProps> = ({
 
         {/* LADDER TRIGGERS (TAKE PROFIT & DROP THRESHOLD) */}
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/60 dark:border-emerald-800/40 flex flex-col justify-between">
+          <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/60 dark:border-transparent flex flex-col justify-between">
             <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400 font-semibold">
               <span className="flex items-center gap-1">
                 <Target className="w-3.5 h-3.5" />
@@ -183,7 +183,7 @@ export const BotCard: React.FC<BotCardProps> = ({
             </span>
           </div>
 
-          <div className="p-2.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/40 border border-rose-200/60 dark:border-rose-800/40 flex flex-col justify-between">
+          <div className="p-2.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/40 border border-rose-200/60 dark:border-transparent flex flex-col justify-between">
             <div className="flex items-center justify-between text-rose-700 dark:text-rose-400 font-semibold">
               <span className="flex items-center gap-1">
                 <TrendingDown className="w-3.5 h-3.5" />

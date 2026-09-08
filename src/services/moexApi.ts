@@ -321,3 +321,117 @@ export async function fetchBatchMoexQuotes(tickers: string[]): Promise<Record<st
 
   return result;
 }
+
+export interface MoexSearchResult {
+  ticker: string;
+  shortName: string;
+  fullName: string;
+  boardId: string;
+  group: string;
+}
+
+/**
+ * Search MOEX securities by ticker or name with ISS API and local cache
+ */
+export async function searchMoexSecurities(query: string): Promise<MoexSearchResult[]> {
+  const q = (query || '').trim();
+  if (!q) return [];
+  const upperQ = q.toUpperCase();
+
+  // Local matches from POPULAR_MOEX_STOCKS
+  const localMatches: MoexSearchResult[] = POPULAR_MOEX_STOCKS
+    .filter(
+      (s) =>
+        s.ticker.toUpperCase().includes(upperQ) ||
+        s.shortName.toLowerCase().includes(q.toLowerCase()) ||
+        s.fullName.toLowerCase().includes(q.toLowerCase())
+    )
+    .map((s) => ({
+      ticker: s.ticker,
+      shortName: s.shortName,
+      fullName: s.fullName,
+      boardId: s.boardId || 'TQBR',
+      group: 'stock_shares',
+    }));
+
+  // 1. Try server-side MOEX proxy endpoint
+  try {
+    const res = await fetch(`/api/moex/search?q=${encodeURIComponent(q)}`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data) && json.data.length > 0) {
+        // Merge with local results, avoiding duplicates
+        const seen = new Set<string>();
+        const merged: MoexSearchResult[] = [];
+
+        // Exact match first
+        for (const item of [...json.data, ...localMatches]) {
+          const key = item.ticker.toUpperCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(item);
+          }
+        }
+        return merged.slice(0, 10);
+      }
+    }
+  } catch (_) {
+    // Continue to direct browser fallback
+  }
+
+  // 2. Direct browser fallback to MOEX ISS API
+  try {
+    const directUrl = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
+    const directRes = await fetch(directUrl, { signal: AbortSignal.timeout(4000) });
+    if (directRes.ok) {
+      const data = await directRes.json();
+      const secData = data.securities;
+      if (secData && Array.isArray(secData.data)) {
+        const cols = secData.columns as string[];
+        const secIdIdx = cols.indexOf('secid');
+        const shortNameIdx = cols.indexOf('shortname');
+        const nameIdx = cols.indexOf('name');
+        const isTradedIdx = cols.indexOf('is_traded');
+        const boardIdx = cols.indexOf('primary_boardid');
+        const groupIdx = cols.indexOf('group');
+
+        const directList: MoexSearchResult[] = [];
+        const seen = new Set<string>();
+
+        for (const row of secData.data) {
+          const tick = secIdIdx !== -1 && row[secIdIdx] ? String(row[secIdIdx]).toUpperCase().trim() : '';
+          if (!tick || seen.has(tick)) continue;
+          if (isTradedIdx !== -1 && Number(row[isTradedIdx]) === 0) continue;
+
+          seen.add(tick);
+          directList.push({
+            ticker: tick,
+            shortName: shortNameIdx !== -1 && row[shortNameIdx] ? String(row[shortNameIdx]) : tick,
+            fullName: nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : tick,
+            boardId: boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]) : 'TQBR',
+            group: groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares',
+          });
+
+          if (directList.length >= 10) break;
+        }
+
+        // Merge with local matches
+        const finalMerged: MoexSearchResult[] = [];
+        const finalSeen = new Set<string>();
+        for (const item of [...directList, ...localMatches]) {
+          if (!finalSeen.has(item.ticker)) {
+            finalSeen.add(item.ticker);
+            finalMerged.push(item);
+          }
+        }
+        return finalMerged.slice(0, 10);
+      }
+    }
+  } catch (_) {}
+
+  // 3. Fallback: local matches
+  return localMatches.slice(0, 10);
+}
+

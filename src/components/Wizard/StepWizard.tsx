@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Check, 
   ChevronRight, 
@@ -17,11 +17,13 @@ import {
   HelpCircle,
   BarChart3,
   Sliders,
-  DollarSign
+  DollarSign,
+  Loader2,
+  Search
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult } from '../../types/bot';
-import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo } from '../../services/moexApi';
+import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 
 interface StepWizardProps {
@@ -47,6 +49,49 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   );
   const [isLoadingTicker, setIsLoadingTicker] = useState<boolean>(false);
   const [tickerError, setTickerError] = useState<string | null>(null);
+
+  // Autocomplete search state (Variant A - MOEX ISS API)
+  const [searchResults, setSearchResults] = useState<MoexSearchResult[]>([]);
+  const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [showDropdown, setShowDropdown] = useState<boolean>(false);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+
+  // Debounced search when customTickerInput changes
+  useEffect(() => {
+    const query = customTickerInput.trim();
+    if (!query) {
+      setSearchResults([]);
+      setIsSearching(false);
+      setShowDropdown(false);
+      return;
+    }
+
+    setIsSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const results = await searchMoexSecurities(query);
+        setSearchResults(results);
+        setShowDropdown(true);
+      } catch (err) {
+        console.warn('Search error:', err);
+      } finally {
+        setIsSearching(false);
+      }
+    }, 250);
+
+    return () => clearTimeout(timer);
+  }, [customTickerInput]);
+
+  // Close dropdown on click outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (searchContainerRef.current && !searchContainerRef.current.contains(event.target as Node)) {
+        setShowDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   // Strategy parameters matching martingale v 3.py
   const [E, setE] = useState<number>(initialConfig?.E || 50000);
@@ -146,11 +191,19 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setTickerError(null);
   };
 
+  const handleSelectSearchResult = (res: MoexSearchResult) => {
+    setTicker(res.ticker);
+    setCustomTickerInput(res.ticker);
+    setShowDropdown(false);
+    setTickerError(null);
+  };
+
   const handleCustomTickerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customTickerInput.trim()) return;
     const clean = customTickerInput.trim().toUpperCase();
     setTicker(clean);
+    setShowDropdown(false);
   };
 
   const handleNextStep = () => {
@@ -212,14 +265,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
           <button
             onClick={onCancel}
-            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
+            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
           >
             Отмена
           </button>
         </div>
 
         {/* STEPPER BAR */}
-        <div className="grid grid-cols-5 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs transition-colors">
+        <div className="grid grid-cols-5 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs transition-colors">
           {stepTitles.map((step) => {
             const isActive = currentStep === step.num;
             const isDone = currentStep > step.num;
@@ -229,7 +282,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 onClick={() => setCurrentStep(step.num)}
                 className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                   isActive
-                    ? 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800/80 text-indigo-900 dark:text-indigo-200'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-transparent text-indigo-900 dark:text-indigo-200'
                     : isDone
                     ? 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
                     : 'text-gray-400 dark:text-slate-500 hover:text-gray-600 dark:hover:text-slate-300'
@@ -261,7 +314,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       </div>
 
       {/* STEP CONTAINER */}
-      <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
+      <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
         
         {/* STEP 1: SELECT TICKER */}
         {currentStep === 1 && (
@@ -318,19 +371,37 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             </div>
 
-            {/* Custom ticker input */}
-            <div className="pt-2">
+            {/* Custom ticker input with live MOEX autocomplete dropdown */}
+            <div className="pt-2 relative" ref={searchContainerRef}>
               <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
                 Или введите другой тикер:
               </label>
-              <form onSubmit={handleCustomTickerSubmit} className="flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Например: OZON, TATN, AFLT..."
-                  value={customTickerInput}
-                  onChange={(e) => setCustomTickerInput(e.target.value.toUpperCase())}
-                  className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 focus:border-indigo-500 dark:focus:border-indigo-500 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
-                />
+              <form onSubmit={handleCustomTickerSubmit} className="flex gap-2 relative">
+                <div className="relative flex-1">
+                  <input
+                    type="text"
+                    placeholder="Например: OZON, TATN, AFLT или название..."
+                    value={customTickerInput}
+                    onChange={(e) => {
+                      setCustomTickerInput(e.target.value.toUpperCase());
+                      setShowDropdown(true);
+                    }}
+                    onFocus={() => {
+                      if (customTickerInput.trim().length >= 1) {
+                        setShowDropdown(true);
+                      }
+                    }}
+                    className="w-full pl-10 pr-10 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 focus:border-indigo-500 dark:focus:border-indigo-500 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500 placeholder:normal-case"
+                  />
+                  <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 dark:text-slate-500 pointer-events-none">
+                    <Search className="w-4 h-4" />
+                  </div>
+                  {isSearching && (
+                    <div className="absolute right-3.5 top-1/2 -translate-y-1/2 text-indigo-500 pointer-events-none">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    </div>
+                  )}
+                </div>
                 <button
                   type="submit"
                   className="px-5 py-2.5 bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white text-sm font-semibold rounded-xl border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors shrink-0 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -338,6 +409,65 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   Проверить
                 </button>
               </form>
+
+              {/* Autocomplete Dropdown List */}
+              {showDropdown && customTickerInput.trim().length >= 1 && (
+                <div className="absolute left-0 right-0 z-30 mt-1.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-transparent rounded-2xl shadow-xl overflow-hidden max-h-64 overflow-y-auto">
+                  {isSearching && searchResults.length === 0 ? (
+                    <div className="p-4 text-xs text-gray-500 dark:text-slate-400 flex items-center justify-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+                      <span>Поиск на Мосбирже (MOEX ISS)...</span>
+                    </div>
+                  ) : searchResults.length > 0 ? (
+                    <div className="divide-y divide-gray-100 dark:divide-slate-800/60">
+                      {searchResults.map((item) => {
+                        const isCurrent = ticker === item.ticker;
+                        return (
+                          <button
+                            key={item.ticker}
+                            type="button"
+                            onClick={() => handleSelectSearchResult(item)}
+                            className={`w-full p-3 text-left flex items-center justify-between transition-colors cursor-pointer ${
+                              isCurrent
+                                ? 'bg-indigo-50/80 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-200'
+                                : 'hover:bg-gray-50 dark:hover:bg-slate-800/80 text-gray-900 dark:text-slate-100'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-bold font-mono text-xs shrink-0">
+                                {item.ticker}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="font-semibold text-xs truncate text-gray-900 dark:text-white">
+                                  {item.shortName || item.fullName}
+                                </div>
+                                {item.fullName && item.fullName !== item.shortName && (
+                                  <div className="text-[11px] text-gray-400 dark:text-slate-500 truncate">
+                                    {item.fullName}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 ml-3">
+                              <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400">
+                                {item.boardId || 'TQBR'}
+                              </span>
+                              {isCurrent && (
+                                <Check className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 stroke-[3]" />
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="p-4 text-xs text-gray-500 dark:text-slate-400 text-center">
+                      Бумага с тикером &laquo;{customTickerInput}&raquo; не найдена на Мосбирже
+                    </div>
+                  )}
+                </div>
+              )}
+
               {tickerError && (
                 <div className="mt-2 text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
                   <ShieldAlert className="w-4 h-4 shrink-0" />

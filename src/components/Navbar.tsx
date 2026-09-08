@@ -18,8 +18,8 @@ import { BrandLogo } from './BrandLogo';
 import { ThemeToggle } from './ThemeToggle';
 
 interface NavbarProps {
-  activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token';
-  setActiveTab: (tab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token') => void;
+  activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile';
+  setActiveTab: (tab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile') => void;
   activeBotsCount: number;
   totalBotsCount: number;
   hasValidToken: boolean;
@@ -237,6 +237,18 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <BookOpen className="w-4 h-4" />
                 <span>База знаний</span>
               </button>
+
+              <button
+                onClick={() => setActiveTab('profile')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'profile'
+                    ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 font-semibold shadow-2xs border border-cyan-200 dark:border-cyan-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <UserIcon className="w-4 h-4 text-cyan-500" />
+                <span>Кабинет</span>
+              </button>
             </nav>
 
             {/* Right Scroll Arrow */}
@@ -273,21 +285,36 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {currentUser && (
               <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 dark:border-slate-800 shrink-0">
-                <div className="hidden lg:flex flex-col text-right">
-                  <span className="text-xs font-bold text-gray-800 dark:text-slate-200 leading-tight truncate max-w-[130px]">
-                    {currentUser.name || currentUser.email.split('@')[0]}
-                  </span>
-                  <span className="text-[10px] text-gray-400 dark:text-slate-400 truncate max-w-[130px]">
-                    {currentUser.email}
-                  </span>
-                </div>
-
-                <div 
-                  className="w-7 h-7 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-indigo-500 to-emerald-400 text-white font-bold text-xs flex items-center justify-center shadow-xs ring-1 ring-black/5 shrink-0 select-none"
-                  title={`${currentUser.name} (${currentUser.email})`}
+                {/* Clickable Profile trigger */}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('profile')}
+                  className="flex items-center gap-2 group cursor-pointer hover:opacity-90 transition-opacity text-left"
+                  title="Открыть Личный кабинет"
                 >
-                  {(currentUser.name || currentUser.email || 'U').charAt(0).toUpperCase()}
-                </div>
+                  <div className="hidden lg:flex flex-col text-right">
+                    <span className="text-xs font-bold text-gray-800 dark:text-slate-200 group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors leading-tight truncate max-w-[130px]">
+                      {currentUser.name || currentUser.email.split('@')[0]}
+                    </span>
+                    <span className="text-[10px] text-gray-400 dark:text-slate-400 truncate max-w-[130px]">
+                      {currentUser.email}
+                    </span>
+                  </div>
+
+                  <div 
+                    className="w-7 h-7 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-xs flex items-center justify-center shadow-xs ring-1 ring-black/5 shrink-0 overflow-hidden"
+                  >
+                    {currentUser.avatar ? (
+                      <img 
+                        src={currentUser.avatar} 
+                        alt={currentUser.name} 
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      (currentUser.name || currentUser.email || 'U').charAt(0).toUpperCase()
+                    )}
+                  </div>
+                </button>
 
                 {onLogout && (
                   <button
@@ -383,6 +410,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             >
               Обучение
+            </button>
+            <button
+              onClick={() => setActiveTab('profile')}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
+                activeTab === 'profile' 
+                  ? 'bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
+              }`}
+            >
+              Кабинет
             </button>
           </div>
 
