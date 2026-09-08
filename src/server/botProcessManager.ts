@@ -38,12 +38,23 @@ export interface LogEntry {
   botId: string;
 }
 
+interface ActiveBotRecord {
+  botId: string;
+  pid: number;
+  startedAt: string;
+  ticker?: string;
+  name?: string;
+}
+
 class BotProcessManager {
-  private processes: Map<string, { process: ChildProcess; startedAt: Date }> = new Map();
+  private processes: Map<string, { process?: ChildProcess; pid: number; startedAt: Date }> = new Map();
   private logs: Map<string, LogEntry[]> = new Map();
   private maxLogsPerBot = 500;
+  private activeBotsFilePath: string;
 
   constructor() {
+    this.activeBotsFilePath = path.join(process.cwd(), 'state', 'active_bots.json');
+
     // Ensure logs and state dirs exist with secure permissions (chmod 700)
     try {
       if (!fs.existsSync('logs')) {
@@ -57,6 +68,73 @@ class BotProcessManager {
       try { fs.chmodSync('state', 0o700); } catch (_) {}
     } catch (e) {
       console.error('Error creating dirs:', e);
+    }
+
+    // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery)
+    this.recoverRunningBots();
+  }
+
+  /**
+   * Проверяет живой ли процесс ОС по PID
+   */
+  private isPidAlive(pid: number): boolean {
+    try {
+      // Отправка сигнала 0 проверяет существование процесса без его остановки
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Восстанавливает связь с уже запущенными фоновыми процессами ботов после перезапуска Node.js/PM2
+   */
+  private recoverRunningBots() {
+    try {
+      if (!fs.existsSync(this.activeBotsFilePath)) return;
+
+      const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
+      const records: ActiveBotRecord[] = JSON.parse(raw);
+      const stillAlive: ActiveBotRecord[] = [];
+
+      for (const record of records) {
+        if (record.pid && this.isPidAlive(record.pid)) {
+          this.processes.set(record.botId, {
+            pid: record.pid,
+            startedAt: new Date(record.startedAt || Date.now())
+          });
+          stillAlive.push(record);
+          this.appendLog(
+            record.botId,
+            `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
+          );
+        }
+      }
+
+      // Сохраняем актуальный список живых процессов
+      fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(stillAlive, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    } catch (e) {
+      console.error('[BotProcessManager] Ошибка восстановления активных ботов:', e);
+    }
+  }
+
+  /**
+   * Сохраняет активные боты на диск
+   */
+  private saveActiveBots() {
+    try {
+      const records: ActiveBotRecord[] = [];
+      for (const [botId, item] of this.processes.entries()) {
+        records.push({
+          botId,
+          pid: item.pid,
+          startedAt: item.startedAt.toISOString()
+        });
+      }
+      fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    } catch (e) {
+      console.error('[BotProcessManager] Ошибка сохранения active_bots.json:', e);
     }
   }
 
@@ -111,7 +189,7 @@ class BotProcessManager {
       level = 'warn';
     } else if (lower.includes('тейк-профит') || lower.includes('покупка') || lower.includes('усреднение') || lower.includes('продажа')) {
       level = 'trade';
-    } else if (lower.includes('старт') || lower.includes('запущен') || lower.includes('инициализирован')) {
+    } else if (lower.includes('старт') || lower.includes('запущен') || lower.includes('инициализирован') || lower.includes('переподключился')) {
       level = 'action';
     }
 
@@ -151,11 +229,17 @@ class BotProcessManager {
 
     if (this.processes.has(botId)) {
       const running = this.processes.get(botId)!;
-      return {
-        success: true,
-        pid: running.process.pid,
-        message: `Робот ${botId} уже выполняется (PID: ${running.process.pid})`
-      };
+      if (this.isPidAlive(running.pid)) {
+        return {
+          success: true,
+          pid: running.pid,
+          message: `Робот ${botId} уже выполняется (PID: ${running.pid})`
+        };
+      } else {
+        // Мертвый процесс — очищаем
+        this.processes.delete(botId);
+        this.saveActiveBots();
+      }
     }
 
     try {
@@ -185,15 +269,24 @@ class BotProcessManager {
         ...(config.token ? { BCS_TOKEN: config.token, REFRESH_TOKEN: config.token } : {})
       };
 
+      // DETACHED: true позволяет процессу Python жить независимо от родительского процесса Node.js
       const pyProcess = spawn('python3', args, {
         cwd: process.cwd(),
         env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
-        detached: false
+        detached: true
       });
 
       const pid = pyProcess.pid;
-      this.processes.set(botId, { process: pyProcess, startedAt: new Date() });
+      if (!pid) {
+        throw new Error('Не удалось получить PID запущенного процесса');
+      }
+
+      // Отвязываем процесс от event-loop Node.js, чтобы перезапуск Node/PM2 не блокировался
+      pyProcess.unref();
+
+      this.processes.set(botId, { process: pyProcess, pid, startedAt: new Date() });
+      this.saveActiveBots();
 
       pyProcess.stdout?.on('data', (data) => {
         const lines = data.toString('utf-8').split('\n');
@@ -216,17 +309,19 @@ class BotProcessManager {
       pyProcess.on('exit', (code, signal) => {
         this.appendLog(botId, `Процесс завершился с кодом: ${code || 0}, сигнал: ${signal || 'none'}`);
         this.processes.delete(botId);
+        this.saveActiveBots();
       });
 
       pyProcess.on('error', (err) => {
         this.appendLog(botId, `[ERROR] Ошибка запуска процесса: ${err.message}`);
         this.processes.delete(botId);
+        this.saveActiveBots();
       });
 
       return {
         success: true,
         pid,
-        message: `Фоновый процесс Python запущен (PID: ${pid})`
+        message: `Фоновый процесс Python запущен в автономном режиме (PID: ${pid})`
       };
     } catch (e: any) {
       return {
@@ -238,24 +333,45 @@ class BotProcessManager {
 
   public stopBot(botId: string): { success: boolean; message: string } {
     if (!this.processes.has(botId)) {
+      // Проверим, возможно процесс записан в state/active_bots.json
+      if (fs.existsSync(this.activeBotsFilePath)) {
+        try {
+          const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
+          const records: ActiveBotRecord[] = JSON.parse(raw);
+          const rec = records.find((r) => r.botId === botId);
+          if (rec && rec.pid && this.isPidAlive(rec.pid)) {
+            process.kill(rec.pid, 'SIGTERM');
+            const updated = records.filter((r) => r.botId !== botId);
+            fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(updated, null, 2), { encoding: 'utf-8', mode: 0o600 });
+            return { success: true, message: `Процесс робота ${botId} (PID: ${rec.pid}) остановлен.` };
+          }
+        } catch (_) {}
+      }
       return { success: true, message: `Робот ${botId} не запущен.` };
     }
 
     const item = this.processes.get(botId)!;
+    const pid = item.pid;
+
     try {
-      this.appendLog(botId, `Отправка сигнала SIGTERM процессу PID: ${item.process.pid}`);
-      item.process.kill('SIGTERM');
+      this.appendLog(botId, `Отправка сигнала SIGTERM процессу PID: ${pid}`);
+      
+      if (item.process) {
+        try { item.process.kill('SIGTERM'); } catch (_) {}
+      } else if (pid && this.isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGTERM'); } catch (_) {}
+      }
 
       setTimeout(() => {
-        if (this.processes.has(botId)) {
+        if (pid && this.isPidAlive(pid)) {
           try {
-            item.process.kill('SIGKILL');
+            process.kill(pid, 'SIGKILL');
           } catch (_) {}
-          this.processes.delete(botId);
         }
       }, 2000);
 
       this.processes.delete(botId);
+      this.saveActiveBots();
       return { success: true, message: `Процесс робота ${botId} остановлен.` };
     } catch (e: any) {
       return { success: false, message: `Ошибка при остановке процесса: ${e.message}` };
@@ -263,28 +379,50 @@ class BotProcessManager {
   }
 
   public getBotProcessStatus(botId: string, ticker: string = 'SBER', name: string = ''): BotProcessInfo {
-    const isRunning = this.processes.has(botId);
-    const proc = isRunning ? this.processes.get(botId)! : null;
-    const botLogs = this.logs.get(botId) || [];
-    const lastLog = botLogs.length > 0 ? botLogs[botLogs.length - 1].message : '';
+    const item = this.processes.get(botId);
+    let isRunning = false;
+    let pid: number | null = null;
+    let startedAt: string | null = null;
+    let uptimeSeconds = 0;
+
+    if (item) {
+      if (this.isPidAlive(item.pid)) {
+        isRunning = true;
+        pid = item.pid;
+        startedAt = item.startedAt.toISOString();
+        uptimeSeconds = Math.floor((Date.now() - item.startedAt.getTime()) / 1000);
+      } else {
+        // Процесс уже завершился
+        this.processes.delete(botId);
+        this.saveActiveBots();
+      }
+    }
 
     let state: any = undefined;
     const statePath = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
     if (fs.existsSync(statePath)) {
       try {
         state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+        // Если в state есть PID и процесс живой в ОС, но не числился в processes Map
+        if (!isRunning && state.pid && this.isPidAlive(state.pid)) {
+          isRunning = true;
+          pid = state.pid;
+          this.processes.set(botId, { pid: state.pid, startedAt: new Date(state.updated_at || Date.now()) });
+          this.saveActiveBots();
+        }
       } catch (_) {}
     }
 
-    const uptimeSeconds = proc ? Math.floor((Date.now() - proc.startedAt.getTime()) / 1000) : 0;
+    const botLogs = this.logs.get(botId) || [];
+    const lastLog = botLogs.length > 0 ? botLogs[botLogs.length - 1].message : '';
 
     return {
       botId,
       ticker,
       name: name || `Робот ${ticker}`,
-      pid: proc?.process.pid || (state?.pid || null),
+      pid: pid || (state?.pid || null),
       status: isRunning ? 'running' : 'stopped',
-      startedAt: proc ? proc.startedAt.toISOString() : null,
+      startedAt,
       uptimeSeconds,
       lastLog,
       logsCount: botLogs.length,

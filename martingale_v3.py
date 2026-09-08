@@ -608,7 +608,39 @@ class LongBot:
 
         # Загрузка характеристик акции (приоритет: BCS Information Service)
         self._load_instrument_info()
+
+        # Восстановление сохраненного состояния (если бот был перезапущен)
+        self._restore_saved_state()
+
         logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+
+    def _restore_saved_state(self):
+        """Восстанавливает состояние сетки и позиции при перезапуске процесса бота"""
+        state_file = f"state/bot_{self.bot_id}_state.json"
+        if not os.path.exists(state_file):
+            return
+
+        try:
+            with open(state_file, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+
+            if saved.get('ticker') == self.ticker and saved.get('position_open'):
+                self.position_open = True
+                self.current_step = int(saved.get('current_step', self.current_step))
+                self.current_quantity = int(saved.get('current_quantity', self.current_quantity))
+                self.average_price = float(saved.get('average_price', self.average_price))
+                self.current_invested = float(saved.get('current_invested', self.current_invested))
+                self.last_trade_price = float(saved.get('last_trade_price', self.last_trade_price))
+                self.last_trade_quantity = int(saved.get('current_quantity', self.current_quantity))
+                self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
+                self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
+                self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
+                logger.info(f"🔄 [{self.name}] Успешно восстановлено сохраненное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽")
+            elif 'total_realized_profit' in saved:
+                self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
+                self.cycles_completed = int(saved.get('cycles_completed', 0))
+        except Exception as e:
+            logger.warning(f"⚠️ [{self.name}] Ошибка чтения файла сохраненного состояния {state_file}: {e}")
 
     def check_schedule(self) -> Tuple[bool, str]:
         """
