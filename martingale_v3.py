@@ -564,12 +564,25 @@ class LongBot:
         self.cycles_completed = 0
         self.last_order_id = ""
         self.next_order_retry_time = 0.0
+        self._last_low_balance_warn = 0.0
 
         self.is_running = True
         self.cached_price = 0.0
         self.paper_mode = not bool(self.refresh_token and len(self.refresh_token) > 20)
 
-        # Подключение клиента BCS Trade API
+        self._last_schedule_log_time = 0.0
+        self.ignore_schedule = bool(config.get('ignoreSchedule', False))
+        self._schedule_cache = None
+        self._schedule_cache_time = 0.0
+        self._last_schedule_reason = ""
+
+        # 1. Сначала восстанавливаем сохраненное локальное состояние (накопленный профит, история)
+        self._restore_saved_state()
+
+        # 2. Загрузка характеристик акции (приоритет: BCS Information Service)
+        self._load_instrument_info()
+
+        # 3. Подключение клиента BCS Trade API и реконсилиация с реальным портфелем
         if not self.paper_mode and self.refresh_token:
             self.bcs_client = BcsApiClient(self.refresh_token)
             auth_ok = self.bcs_client.refresh_access_token()
@@ -581,36 +594,14 @@ class LongBot:
                 if self.free_cash is not None:
                     logger.info(f"💰 [{self.name}] Баланс T365 БКС: {self.free_cash:,.2f} ₽")
                 
-                # Проверяем существующую позицию в портфеле БКС
-                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-                if real_qty is not None and real_qty > 0:
-                    self.current_quantity = int(real_qty)
-                    self.average_price = real_avg if real_avg and real_avg > 0 else 0.0
-                    self.current_invested = self.current_quantity * self.average_price
-                    self.last_trade_price = self.average_price
-                    self.last_trade_quantity = self.current_quantity
-                    self.position_open = True
-                    logger.info(f"💼 [{self.name}] Синхронизирована существующая позиция из БКС: {self.current_quantity} шт. по средней {self.average_price:.2f} ₽")
-                else:
-                    logger.info(f"💼 [{self.name}] Позиция по {self.ticker} в БКС отсутствует (0 шт.)")
+                # Реконсилиация: фактический биржевой портфель БКС имеет абсолютный приоритет
+                self._reconcile_with_bcs_portfolio()
             else:
                 self.free_cash = None
                 logger.warning(f"⚠️ [{self.name}] Не удалось авторизоваться в БКС. Робот работает в режиме локальной эмуляции.")
         else:
             self.free_cash = None
             self.bcs_client = None
-
-        self._last_schedule_log_time = 0.0
-        self.ignore_schedule = bool(config.get('ignoreSchedule', False))
-        self._schedule_cache = None
-        self._schedule_cache_time = 0.0
-        self._last_schedule_reason = ""
-
-        # Загрузка характеристик акции (приоритет: BCS Information Service)
-        self._load_instrument_info()
-
-        # Восстановление сохраненного состояния (если бот был перезапущен)
-        self._restore_saved_state()
 
         logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
 
@@ -635,12 +626,63 @@ class LongBot:
                 self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
                 self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
                 self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
-                logger.info(f"🔄 [{self.name}] Успешно восстановлено сохраненное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽")
+                logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽")
             elif 'total_realized_profit' in saved:
                 self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
                 self.cycles_completed = int(saved.get('cycles_completed', 0))
         except Exception as e:
             logger.warning(f"⚠️ [{self.name}] Ошибка чтения файла сохраненного состояния {state_file}: {e}")
+
+    def _reconcile_with_bcs_portfolio(self):
+        """
+        Сверяет локальное состояние с фактическим портфелем БКС.
+        Реальные данные брокера имеют абсолютный приоритет над локальным JSON-файлом.
+        """
+        if not self.bcs_client:
+            return
+
+        real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+        if real_qty is not None and real_qty > 0:
+            target_qty = int(real_qty)
+            target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
+
+            if self.position_open and self.current_quantity == target_qty:
+                if target_avg > 0:
+                    self.average_price = target_avg
+                    self.current_invested = self.current_quantity * self.average_price
+                logger.info(f"💼 [{self.name}] Позиция подтверждена портфелем БКС: {self.current_quantity} шт. по средней {self.average_price:.2f} ₽")
+            else:
+                saved_qty = self.current_quantity if self.position_open else 0
+                logger.warning(
+                    f"⚠️ [{self.name}] Реконсилиация с БКС: в файле состояния было {saved_qty} шт., "
+                    f"но в портфеле БКС {target_qty} шт. (средняя {target_avg:.2f} ₽). "
+                    f"Фактическая позиция БКС принята за основу!"
+                )
+                self.position_open = True
+                self.current_quantity = target_qty
+                self.average_price = target_avg
+                self.current_invested = self.current_quantity * self.average_price
+                self.last_trade_price = self.average_price
+                self.last_trade_quantity = self.current_quantity
+                self.save_state()
+        elif real_qty == 0.0:
+            if self.position_open and self.current_quantity > 0:
+                logger.warning(
+                    f"⚠️ [{self.name}] Реконсилиация с БКС: в файле состояния числилось {self.current_quantity} шт., "
+                    f"но в портфеле БКС позиция отсутствует (0 шт.). Позиция сброшена в 0 (ожидание стартового входа)."
+                )
+                self.position_open = False
+                self.current_step = 0
+                self.current_quantity = 0
+                self.average_price = 0.0
+                self.current_invested = 0.0
+                self.last_trade_price = 0.0
+                self.last_trade_quantity = 0
+                self.save_state()
+            else:
+                logger.info(f"💼 [{self.name}] Позиция по {self.ticker} в БКС отсутствует (0 шт.)")
+        else:
+            logger.warning(f"⚠️ [{self.name}] Не удалось получить снимок портфеля из БКС. Сохранено локальное состояние.")
 
     def check_schedule(self) -> Tuple[bool, str]:
         """
@@ -824,6 +866,23 @@ class LongBot:
         if now < self.next_order_retry_time:
             return
 
+        # Дополнительная проверка: если в портфеле БКС уже есть позиция по тикеру, не дублируем покупку
+        if self.bcs_client and not self.paper_mode:
+            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None and real_qty > 0:
+                target_qty = int(real_qty)
+                target_avg = real_avg if real_avg and real_avg > 0 else price
+                logger.info(f"💼 [{self.name}] Обнаружена существующая позиция в БКС перед стартом ({target_qty} шт. по ср. {target_avg:.2f} ₽). Позиция подхвачена.")
+                self.current_step = 0
+                self.current_quantity = target_qty
+                self.average_price = target_avg
+                self.current_invested = self.current_quantity * self.average_price
+                self.last_trade_price = self.average_price
+                self.last_trade_quantity = self.current_quantity
+                self.position_open = True
+                self.save_state()
+                return
+
         m_cost = self.calculate_initial_m(price)
         lots = max(1, int(m_cost / (self.lot_size * price)))
         qty = lots * self.lot_size
@@ -903,7 +962,10 @@ class LongBot:
         if self.bcs_client and not self.paper_mode:
             free_cash = self.bcs_client.get_account_balance()
             if free_cash is not None and free_cash < buy_cost:
-                logger.warning(f"⚠️ [{self.name}] Недостаточно средств БКС для усреднения: доступно {free_cash:,.2f} ₽ (T365), нужно {buy_cost:,.2f} ₽. Докупка отложена.")
+                now = time_module.time()
+                if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
+                    self._last_low_balance_warn = now
+                    logger.warning(f"⚠️ [{self.name}] Недостаточно средств БКС для усреднения: доступно {free_cash:,.2f} ₽ (T365), нужно {buy_cost:,.2f} ₽. Докупка отложена.")
                 return
 
         order_info = ""
@@ -938,14 +1000,35 @@ class LongBot:
 
     def execute_take_profit(self, price: float):
         """Фиксация прибыли и закрытие цикла"""
-        sell_sum = self.current_quantity * price
-        profit = sell_sum - self.current_invested
-        profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
         qty_to_sell = int(self.current_quantity)
         lots_to_sell = max(1, qty_to_sell // self.lot_size)
+        sell_sum = qty_to_sell * price
+        profit = sell_sum - self.current_invested
+        profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
+            # Защита от перепродажи/шорта: сверка фактического остатка в портфеле БКС
+            real_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None:
+                if real_qty <= 0:
+                    logger.warning(f"⚠️ [{self.name}] Позиция по {self.ticker} в БКС уже закрыта (0 шт.). Завершение цикла без отправки ордера.")
+                    self.total_realized_profit += profit
+                    self.cycles_completed += 1
+                    self.position_open = False
+                    self.current_step = 0
+                    self.current_quantity = 0
+                    self.average_price = 0.0
+                    self.current_invested = 0.0
+                    self.last_trade_price = 0.0
+                    self.last_trade_quantity = 0
+                    self.save_state()
+                    return
+                elif real_qty < qty_to_sell:
+                    logger.warning(f"⚠️ [{self.name}] Коррекция объема продажи: в боте {qty_to_sell} шт., в БКС фактически доступно {int(real_qty)} шт. Отправка ордера на {int(real_qty)} шт.")
+                    qty_to_sell = int(real_qty)
+                    lots_to_sell = max(1, qty_to_sell // self.lot_size)
+
             ok, order_id, err = self.bcs_client.send_order(
                 ticker=self.ticker,
                 class_code="TQBR",
@@ -963,7 +1046,7 @@ class LongBot:
         self.total_realized_profit += profit
         self.cycles_completed += 1
 
-        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {self.current_quantity} акций ({lots_to_sell} лот) по {price:.2f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
+        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.2f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
 
         self.position_open = False
         self.current_step = 0
