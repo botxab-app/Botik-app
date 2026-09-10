@@ -940,64 +940,6 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
         </div>
       </section>
 
-      {/* ================= 5. TESTIMONIALS / SOCIAL PROOF SECTION ("НАМ ДОВЕРЯЮТ") ================= */}
-      <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 text-center">
-        <h2 className="text-2xl sm:text-4xl font-black uppercase tracking-wider text-white mb-10">
-          Нам Доверяют
-        </h2>
-
-        {/* Testimonials Cards Grid / Carousel */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 text-left">
-          {testimonials.map((t, idx) => {
-            const isActive = idx === activeTestimonialIdx;
-            return (
-              <div
-                key={t.id}
-                onClick={() => setActiveTestimonialIdx(idx)}
-                className={`p-6 rounded-3xl backdrop-blur-xl border transition-all duration-300 cursor-pointer ${
-                  isActive
-                    ? 'bg-gradient-to-b from-[#111C3D] to-[#091024] border-[#EC4899]/60 shadow-[0_10px_30px_rgba(236,72,153,0.25)] scale-[1.02]'
-                    : 'bg-white/[0.03] border-white/10 hover:border-white/20 hover:bg-white/[0.05]'
-                }`}
-              >
-                {/* Quote Text */}
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed italic mb-6 min-h-[70px]">
-                  {t.quote}
-                </p>
-
-                {/* Author Info */}
-                <div className="flex items-center gap-3">
-                  <img
-                    src={t.avatar}
-                    alt={t.name}
-                    className="w-10 h-10 rounded-full object-cover border border-white/20"
-                  />
-                  <div>
-                    <div className="text-xs font-bold text-white">{t.name}</div>
-                    <div className="text-[10px] text-slate-400">{t.role}</div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Carousel Pagination Dots */}
-        <div className="mt-8 flex items-center justify-center gap-2">
-          {testimonials.map((_, idx) => (
-            <button
-              key={idx}
-              onClick={() => setActiveTestimonialIdx(idx)}
-              className={`h-2 rounded-full transition-all duration-300 cursor-pointer ${
-                idx === activeTestimonialIdx
-                  ? 'w-7 bg-gradient-to-r from-[#00F0FF] to-[#EC4899]'
-                  : 'w-2 bg-slate-700 hover:bg-slate-500'
-              }`}
-            />
-          ))}
-        </div>
-      </section>
-
       {/* ================= 6. FOOTER ================= */}
       <footer className="relative z-10 border-t border-white/10 mt-12 py-10 bg-[#020617]/80 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-6">
