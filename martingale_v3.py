@@ -569,6 +569,8 @@ class LongBot:
         self.is_running = True
         self.cached_price = 0.0
         self.paper_mode = not bool(self.refresh_token and len(self.refresh_token) > 20)
+        self.bcs_client = None
+        self.free_cash = None
 
         self._last_schedule_log_time = 0.0
         self.ignore_schedule = bool(config.get('ignoreSchedule', False))
@@ -576,13 +578,10 @@ class LongBot:
         self._schedule_cache_time = 0.0
         self._last_schedule_reason = ""
 
-        # 1. Сначала восстанавливаем сохраненное локальное состояние (накопленный профит, история)
+        # 1. Восстанавливаем сохраненное локальное состояние (накопленный профит, история шагов)
         self._restore_saved_state()
 
-        # 2. Загрузка характеристик акции (приоритет: BCS Information Service)
-        self._load_instrument_info()
-
-        # 3. Подключение клиента BCS Trade API и реконсилиация с реальным портфелем
+        # 2. Подключение клиента BCS Trade API
         if not self.paper_mode and self.refresh_token:
             self.bcs_client = BcsApiClient(self.refresh_token)
             auth_ok = self.bcs_client.refresh_access_token()
@@ -593,15 +592,17 @@ class LongBot:
                 self.free_cash = self.bcs_client.get_account_balance()
                 if self.free_cash is not None:
                     logger.info(f"💰 [{self.name}] Баланс T365 БКС: {self.free_cash:,.2f} ₽")
-                
-                # Реконсилиация: фактический биржевой портфель БКС имеет абсолютный приоритет
-                self._reconcile_with_bcs_portfolio()
             else:
                 self.free_cash = None
+                self.bcs_client = None
                 logger.warning(f"⚠️ [{self.name}] Не удалось авторизоваться в БКС. Робот работает в режиме локальной эмуляции.")
-        else:
-            self.free_cash = None
-            self.bcs_client = None
+
+        # 3. Загрузка характеристик акции (приоритет: BCS Information Service)
+        self._load_instrument_info()
+
+        # 4. Реконсилиация: фактический биржевой портфель БКС имеет абсолютный приоритет
+        if self.bcs_client and not self.paper_mode:
+            self._reconcile_with_bcs_portfolio()
 
         logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
 
