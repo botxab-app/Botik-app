@@ -1124,6 +1124,11 @@ def handle_signal(signum, frame):
 
 signal.signal(signal.SIGTERM, handle_signal)
 signal.signal(signal.SIGINT, handle_signal)
+if hasattr(signal, 'SIGPIPE'):
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    except Exception:
+        pass
 
 def main():
     parser = argparse.ArgumentParser(description="Martingale v3 Trading Robot Engine")

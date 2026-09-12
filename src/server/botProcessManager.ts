@@ -38,16 +38,38 @@ export interface LogEntry {
   botId: string;
 }
 
-interface ActiveBotRecord {
+export interface ActiveBotConfig {
+  id: string;
+  ticker: string;
+  name?: string;
+  E?: number;
+  P?: number;
+  Z?: number;
+  C?: number;
+  orderType?: string;
+  ignoreSchedule?: boolean;
+}
+
+export interface ActiveBotRecord {
   botId: string;
   pid: number;
   startedAt: string;
   ticker?: string;
   name?: string;
+  config?: ActiveBotConfig;
+  desiredState?: 'running' | 'stopped';
+}
+
+interface ProcessItem {
+  process?: ChildProcess;
+  pid: number;
+  startedAt: Date;
+  config?: ActiveBotConfig;
+  desiredState?: 'running' | 'stopped';
 }
 
 class BotProcessManager {
-  private processes: Map<string, { process?: ChildProcess; pid: number; startedAt: Date }> = new Map();
+  private processes: Map<string, ProcessItem> = new Map();
   private logs: Map<string, LogEntry[]> = new Map();
   private maxLogsPerBot = 500;
   private activeBotsFilePath: string;
@@ -67,10 +89,10 @@ class BotProcessManager {
       }
       try { fs.chmodSync('state', 0o700); } catch (_) {}
     } catch (e) {
-      console.error('Error creating dirs:', e);
+      console.error('[BotProcessManager] Ошибка создания директорий logs/state:', e);
     }
 
-    // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery)
+    // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery & Auto-recovery)
     this.recoverRunningBots();
   }
 
@@ -88,7 +110,44 @@ class BotProcessManager {
   }
 
   /**
-   * Восстанавливает связь с уже запущенными фоновыми процессами ботов после перезапуска Node.js/PM2
+   * Поиск токена БКС для автоматического восстановления робота после перезагрузки ОС
+   */
+  private getAvailableToken(botId?: string): string {
+    // 1. Проверяем переменные окружения
+    if (process.env.BCS_TOKEN) return process.env.BCS_TOKEN.trim();
+    if (process.env.REFRESH_TOKEN) return process.env.REFRESH_TOKEN.trim();
+
+    // 2. Проверяем long_bot_config.json
+    const configPath = path.join(process.cwd(), 'long_bot_config.json');
+    if (fs.existsSync(configPath)) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        if (cfg.refresh_token) return cfg.refresh_token.trim();
+        if (botId && Array.isArray(cfg.bots)) {
+          const bot = cfg.bots.find((b: any) => b.id === botId);
+          if (bot && bot.token) return bot.token.trim();
+        }
+      } catch (_) {}
+    }
+
+    // 3. Проверяем state/users.json
+    const usersPath = path.join(process.cwd(), 'state', 'users.json');
+    if (fs.existsSync(usersPath)) {
+      try {
+        const usersData = JSON.parse(fs.readFileSync(usersPath, 'utf-8'));
+        const users = usersData.users || [];
+        for (const u of users) {
+          if (u.globalRefreshToken) return u.globalRefreshToken.trim();
+        }
+      } catch (_) {}
+    }
+
+    return '';
+  }
+
+  /**
+   * Восстанавливает связь с уже запущенными фоновыми процессами ботов после перезапуска Node.js/PM2,
+   * либо автоматически запускает ботов после полной перезагрузки операционной системы.
    */
   private recoverRunningBots() {
     try {
@@ -100,20 +159,43 @@ class BotProcessManager {
 
       for (const record of records) {
         if (record.pid && this.isPidAlive(record.pid)) {
+          // 1. ZERO-DOWNTIME RECOVERY: Процесс Python пережил рестарт Node.js (например, pm2 restart botik)
           this.processes.set(record.botId, {
             pid: record.pid,
-            startedAt: new Date(record.startedAt || Date.now())
+            startedAt: new Date(record.startedAt || Date.now()),
+            config: record.config,
+            desiredState: 'running'
           });
           stillAlive.push(record);
           this.appendLog(
             record.botId,
             `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
           );
+        } else if (record.desiredState === 'running' && record.config) {
+          // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
+          const token = this.getAvailableToken(record.botId);
+          if (token) {
+            console.log(`[BotProcessManager] Автозапуск робота ${record.botId} после перезагрузки системы...`);
+            setTimeout(() => {
+              this.startBot({
+                ...record.config!,
+                token
+              });
+              this.appendLog(
+                record.botId,
+                `🚀 [Автозапуск] Сервер был перезагружен. Робот ${record.name || record.botId} автоматически перезапущен (Auto-recovery on boot).`
+              );
+            }, 1500);
+          } else {
+            this.appendLog(
+              record.botId,
+              `⚠️ [Автозапуск] Сервер перезагружен, но токен БКС не найден для робота ${record.botId}. Требуется ручной запуск.`
+            );
+          }
         }
       }
 
-      // Сохраняем актуальный список живых процессов
-      fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(stillAlive, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      this.saveActiveBots();
     } catch (e) {
       console.error('[BotProcessManager] Ошибка восстановления активных ботов:', e);
     }
@@ -129,7 +211,11 @@ class BotProcessManager {
         records.push({
           botId,
           pid: item.pid,
-          startedAt: item.startedAt.toISOString()
+          startedAt: item.startedAt.toISOString(),
+          ticker: item.config?.ticker,
+          name: item.config?.name,
+          config: item.config,
+          desiredState: item.desiredState || 'running'
         });
       }
       fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
@@ -183,13 +269,25 @@ class BotProcessManager {
     let level: 'info' | 'warn' | 'error' | 'trade' | 'action' = 'info';
     const lower = cleanedLine.toLowerCase();
 
-    if (lower.includes('[error]') || lower.includes('ошибка') || lower.includes('err')) {
+    if (lower.includes('[error]') || lower.includes('ошибка') || lower.includes('err') || lower.includes('[stderr]')) {
       level = 'error';
     } else if (lower.includes('[warning]') || lower.includes('[warn]') || lower.includes('предупреждение')) {
       level = 'warn';
-    } else if (lower.includes('тейк-профит') || lower.includes('покупка') || lower.includes('усреднение') || lower.includes('продажа')) {
+    } else if (
+      lower.includes('тейк-профит') ||
+      lower.includes('покупка') ||
+      lower.includes('усреднение') ||
+      lower.includes('продажа') ||
+      lower.includes('старт цикла')
+    ) {
       level = 'trade';
-    } else if (lower.includes('старт') || lower.includes('запущен') || lower.includes('инициализирован') || lower.includes('переподключился')) {
+    } else if (
+      lower.includes('старт') ||
+      lower.includes('запущен') ||
+      lower.includes('инициализирован') ||
+      lower.includes('переподключился') ||
+      lower.includes('автозапуск')
+    ) {
       level = 'action';
     }
 
@@ -212,6 +310,81 @@ class BotProcessManager {
     if (botLogs.length > this.maxLogsPerBot) {
       botLogs.shift();
     }
+
+    // Сохраняем системную запись в постоянный файл лога logs/bot_<id>.log
+    try {
+      const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+      const formattedLog = `${timestamp} - LongBot - ${level.toUpperCase()} - ${cleanedLine}\n`;
+      fs.appendFileSync(logPath, formattedLog, { encoding: 'utf-8', mode: 0o600 });
+    } catch (_) {}
+  }
+
+  /**
+   * Быстрое чтение последних строк лога напрямую из файла на диске.
+   * Гарантирует доступ ко всей истории даже после перезапуска Node.js/PM2.
+   */
+  public readLogsFromFile(botId: string, limit = 100): LogEntry[] {
+    const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    if (!fs.existsSync(logPath)) return [];
+    try {
+      const stat = fs.statSync(logPath);
+      if (stat.size === 0) return [];
+
+      // Читаем не более 256KB с конца файла для максимальной производительности
+      const maxBytes = 256 * 1024;
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = stat.size - start;
+      const buffer = Buffer.alloc(length);
+      const fd = fs.openSync(logPath, 'r');
+      fs.readSync(fd, buffer, 0, length, start);
+      fs.closeSync(fd);
+
+      const content = buffer.toString('utf-8');
+      const lines = content.split('\n').filter((l) => l.trim().length > 0);
+      const recentLines = lines.slice(-limit);
+
+      return recentLines.map((line, idx) => {
+        const cleanedLine = this.sanitizeLogMessage(line.trim());
+        let level: 'info' | 'warn' | 'error' | 'trade' | 'action' = 'info';
+        const lower = cleanedLine.toLowerCase();
+
+        if (lower.includes('[error]') || lower.includes('ошибка') || lower.includes('err') || lower.includes('[stderr]')) {
+          level = 'error';
+        } else if (lower.includes('[warning]') || lower.includes('[warn]') || lower.includes('предупреждение')) {
+          level = 'warn';
+        } else if (
+          lower.includes('тейк-профит') ||
+          lower.includes('покупка') ||
+          lower.includes('усреднение') ||
+          lower.includes('продажа') ||
+          lower.includes('старт цикла')
+        ) {
+          level = 'trade';
+        } else if (
+          lower.includes('старт') ||
+          lower.includes('запущен') ||
+          lower.includes('инициализирован') ||
+          lower.includes('переподключился') ||
+          lower.includes('автозапуск')
+        ) {
+          level = 'action';
+        }
+
+        const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
+        const timestamp = timeMatch ? timeMatch[0] : new Date().toLocaleTimeString('ru-RU');
+
+        return {
+          id: `file_${start}_${idx}_${botId}`,
+          timestamp,
+          level,
+          message: cleanedLine,
+          botId
+        };
+      });
+    } catch (e) {
+      console.error(`[BotProcessManager] Ошибка чтения логов из ${logPath}:`, e);
+      return [];
+    }
   }
 
   public startBot(config: {
@@ -224,6 +397,7 @@ class BotProcessManager {
     C?: number;
     orderType?: string;
     token?: string;
+    ignoreSchedule?: boolean;
   }): { success: boolean; pid?: number; message: string } {
     const botId = config.id;
 
@@ -256,7 +430,7 @@ class BotProcessManager {
         '--order-type', config.orderType || 'market',
       ];
 
-      if ((config as any).ignoreSchedule) {
+      if (config.ignoreSchedule) {
         args.push('--ignore-schedule');
       }
 
@@ -269,13 +443,30 @@ class BotProcessManager {
         ...(config.token ? { BCS_TOKEN: config.token, REFRESH_TOKEN: config.token } : {})
       };
 
-      // DETACHED: true позволяет процессу Python жить независимо от родительского процесса Node.js
+      // Ensure logs directory exists
+      const logDir = path.join(process.cwd(), 'logs');
+      if (!fs.existsSync(logDir)) {
+        fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+      }
+
+      const logFilePath = path.join(logDir, `bot_${botId}.log`);
+      // Открываем файловый дескриптор в режиме append
+      const outFd = fs.openSync(logFilePath, 'a', 0o600);
+
+      // DETACHED + ПРЯМОЙ ВЫВОД В ФАЙЛ:
+      // stdio: ['ignore', outFd, outFd] полностью отвязывает процесс Python от Node.js pipes!
+      // При pm2 restart botik или перезапуске Node процесс Python не получает SIGPIPE и продолжает торговать без перебоев!
       const pyProcess = spawn('python3', args, {
         cwd: process.cwd(),
         env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', outFd, outFd],
         detached: true
       });
+
+      // Закрываем дескриптор в родительском процессе Node.js (дочерний сохраняет свой)
+      try {
+        fs.closeSync(outFd);
+      } catch (_) {}
 
       const pid = pyProcess.pid;
       if (!pid) {
@@ -285,26 +476,24 @@ class BotProcessManager {
       // Отвязываем процесс от event-loop Node.js, чтобы перезапуск Node/PM2 не блокировался
       pyProcess.unref();
 
-      this.processes.set(botId, { process: pyProcess, pid, startedAt: new Date() });
+      this.processes.set(botId, {
+        process: pyProcess,
+        pid,
+        startedAt: new Date(),
+        config: {
+          id: config.id,
+          ticker: config.ticker,
+          name: config.name,
+          E: config.E,
+          P: config.P,
+          Z: config.Z,
+          C: config.C,
+          orderType: config.orderType,
+          ignoreSchedule: config.ignoreSchedule
+        },
+        desiredState: 'running'
+      });
       this.saveActiveBots();
-
-      pyProcess.stdout?.on('data', (data) => {
-        const lines = data.toString('utf-8').split('\n');
-        for (const line of lines) {
-          if (line.trim()) {
-            this.appendLog(botId, line);
-          }
-        }
-      });
-
-      pyProcess.stderr?.on('data', (data) => {
-        const lines = data.toString('utf-8').split('\n');
-        for (const line of lines) {
-          if (line.trim()) {
-            this.appendLog(botId, `[STDERR] ${line}`);
-          }
-        }
-      });
 
       pyProcess.on('exit', (code, signal) => {
         this.appendLog(botId, `Процесс завершился с кодом: ${code || 0}, сигнал: ${signal || 'none'}`);
@@ -332,33 +521,30 @@ class BotProcessManager {
   }
 
   public stopBot(botId: string): { success: boolean; message: string } {
-    if (!this.processes.has(botId)) {
-      // Проверим, возможно процесс записан в state/active_bots.json
-      if (fs.existsSync(this.activeBotsFilePath)) {
-        try {
-          const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
-          const records: ActiveBotRecord[] = JSON.parse(raw);
-          const rec = records.find((r) => r.botId === botId);
-          if (rec && rec.pid && this.isPidAlive(rec.pid)) {
-            process.kill(rec.pid, 'SIGTERM');
-            const updated = records.filter((r) => r.botId !== botId);
-            fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(updated, null, 2), { encoding: 'utf-8', mode: 0o600 });
-            return { success: true, message: `Процесс робота ${botId} (PID: ${rec.pid}) остановлен.` };
-          }
-        } catch (_) {}
-      }
-      return { success: true, message: `Робот ${botId} не запущен.` };
+    let pid: number | null = null;
+    let procItem: ProcessItem | undefined = this.processes.get(botId);
+
+    if (procItem) {
+      pid = procItem.pid;
+    } else if (fs.existsSync(this.activeBotsFilePath)) {
+      try {
+        const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
+        const records: ActiveBotRecord[] = JSON.parse(raw);
+        const rec = records.find((r) => r.botId === botId);
+        if (rec && rec.pid) pid = rec.pid;
+      } catch (_) {}
     }
 
-    const item = this.processes.get(botId)!;
-    const pid = item.pid;
+    // Фиксируем намерение пользователя остановить бота
+    this.processes.delete(botId);
+    this.saveActiveBots();
 
-    try {
+    if (pid && this.isPidAlive(pid)) {
       this.appendLog(botId, `Отправка сигнала SIGTERM процессу PID: ${pid}`);
-      
-      if (item.process) {
-        try { item.process.kill('SIGTERM'); } catch (_) {}
-      } else if (pid && this.isPidAlive(pid)) {
+
+      if (procItem && procItem.process) {
+        try { procItem.process.kill('SIGTERM'); } catch (_) {}
+      } else {
         try { process.kill(pid, 'SIGTERM'); } catch (_) {}
       }
 
@@ -368,14 +554,12 @@ class BotProcessManager {
             process.kill(pid, 'SIGKILL');
           } catch (_) {}
         }
-      }, 2000);
+      }, 3000);
 
-      this.processes.delete(botId);
-      this.saveActiveBots();
-      return { success: true, message: `Процесс робота ${botId} остановлен.` };
-    } catch (e: any) {
-      return { success: false, message: `Ошибка при остановке процесса: ${e.message}` };
+      return { success: true, message: `Процесс робота ${botId} (PID: ${pid}) остановлен.` };
     }
+
+    return { success: true, message: `Робот ${botId} не запущен.` };
   }
 
   public getBotProcessStatus(botId: string, ticker: string = 'SBER', name: string = ''): BotProcessInfo {
@@ -407,13 +591,17 @@ class BotProcessManager {
         if (!isRunning && state.pid && this.isPidAlive(state.pid)) {
           isRunning = true;
           pid = state.pid;
-          this.processes.set(botId, { pid: state.pid, startedAt: new Date(state.updated_at || Date.now()) });
+          this.processes.set(botId, {
+            pid: state.pid,
+            startedAt: new Date(state.updated_at || Date.now()),
+            desiredState: 'running'
+          });
           this.saveActiveBots();
         }
       } catch (_) {}
     }
 
-    const botLogs = this.logs.get(botId) || [];
+    const botLogs = this.getLogs(botId, 50);
     const lastLog = botLogs.length > 0 ? botLogs[botLogs.length - 1].message : '';
 
     return {
@@ -431,12 +619,22 @@ class BotProcessManager {
   }
 
   public getLogs(botId: string, limit = 100): LogEntry[] {
+    const fileLogs = this.readLogsFromFile(botId, limit);
+    if (fileLogs.length > 0) {
+      return fileLogs;
+    }
     const list = this.logs.get(botId) || [];
     return list.slice(-limit);
   }
 
   public clearLogs(botId: string) {
     this.logs.set(botId, []);
+    const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    if (fs.existsSync(logPath)) {
+      try {
+        fs.writeFileSync(logPath, '', { encoding: 'utf-8', mode: 0o600 });
+      } catch (_) {}
+    }
   }
 
   public stopAll(): { count: number } {

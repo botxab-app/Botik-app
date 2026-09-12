@@ -294,7 +294,8 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       Z: body.Z,
       C: body.C,
       orderType: body.orderType,
-      token: body.token
+      token: body.token,
+      ignoreSchedule: body.ignoreSchedule
     });
     res.json(result);
   } catch (err: any) {
@@ -327,7 +328,8 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         Z: b.Z,
         C: b.C,
         orderType: b.orderType,
-        token: req.body.token || b.token
+        token: req.body.token || b.token,
+        ignoreSchedule: b.ignoreSchedule
       })
     );
     res.json({ success: true, results });
