@@ -270,6 +270,30 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       }
     }
 
+    // Also check bot_data directory for isolated bot workdirs (Идея №4)
+    const botDataDir = path.join(process.cwd(), 'bot_data');
+    if (fs.existsSync(botDataDir)) {
+      try {
+        const dirs = fs.readdirSync(botDataDir);
+        for (const d of dirs) {
+          if (!knownBotIds.has(d)) {
+            let ticker = 'TQBR';
+            let name = `Робот ${d}`;
+            const cfgPath = path.join(botDataDir, d, 'config.json');
+            if (fs.existsSync(cfgPath)) {
+              try {
+                const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+                if (cfg.ticker) ticker = cfg.ticker;
+                if (cfg.name) name = cfg.name;
+              } catch (_) {}
+            }
+            knownBotIds.add(d);
+            configs.push({ id: d, ticker, name });
+          }
+        }
+      } catch (_) {}
+    }
+
     const statuses = configs.map((c) =>
       botProcessManager.getBotProcessStatus(c.id, c.ticker, c.name)
     );

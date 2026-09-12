@@ -23,6 +23,7 @@ from logging.handlers import RotatingFileHandler
 import threading
 import traceback
 import signal
+import atexit
 
 # ====================== ИСПРАВЛЕНИЕ КОДИРОВКИ ======================
 if sys.platform == 'win32':
@@ -537,7 +538,7 @@ class BcsApiClient:
 
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
 class LongBot:
-    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None):
+    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None):
         self.bot_id = bot_id or config.get('id', str(uuid.uuid4())[:8])
         self.name = config.get('name', f"Робот {config.get('ticker', 'TQBR')}")
         self.ticker = config.get('ticker', 'SBER')
@@ -549,6 +550,23 @@ class LongBot:
         self.Z = float(config.get('Z', 0.8))
         self.order_type = config.get('orderType', 'market').lower()
         self.refresh_token = (token or config.get('token', '')).strip()
+
+        # Изолированный рабочий каталог робота (Идея №4: workdir sandbox)
+        self.workdir = (workdir or config.get('workdir', '')).strip()
+        if not self.workdir:
+            self.workdir = os.path.join(os.getcwd(), 'bot_data', self.bot_id)
+        try:
+            os.makedirs(self.workdir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(self.workdir, 0o700)
+            except Exception:
+                pass
+        except Exception as e:
+            logger.warning(f"⚠️ [{self.name}] Ошибка создания каталога workdir {self.workdir}: {e}")
+
+        # Гарантия взаимного исключения: захват bot.pid с проверкой живого процесса в ОС
+        self._acquire_pid_lock()
+        atexit.register(self._release_pid_lock)
 
         self.lot_size = 1
         self.price_step = 0.01
@@ -600,16 +618,75 @@ class LongBot:
         # 3. Загрузка характеристик акции (приоритет: BCS Information Service)
         self._load_instrument_info()
 
-        # 4. Реконсилиация: фактический биржевой портфель БКС имеет абсолютный приоритет
+        # 4. Preflight Check: брокерский портфель БКС имеет абсолютный приоритет над локальным JSON
+        self.preflight_passed = False
         if self.bcs_client and not self.paper_mode:
-            self._reconcile_with_bcs_portfolio()
+            self.run_preflight(max_retries=5, retry_delay=1.5)
+        else:
+            self.preflight_passed = True
 
-        logger.info(f"[{self.name}] Инициализирован: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+        logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+
+    def _is_pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def _acquire_pid_lock(self):
+        """Гарантирует, что в данном workdir работает только один процесс (Mutual Exclusion)"""
+        pid_file = os.path.join(self.workdir, "bot.pid")
+        my_pid = os.getpid()
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, 'r', encoding='utf-8') as pf:
+                    old_pid_str = pf.read().strip()
+                if old_pid_str.isdigit():
+                    old_pid = int(old_pid_str)
+                    if old_pid != my_pid and self._is_pid_alive(old_pid):
+                        logger.error(
+                            f"❌ [{self.name}] [PID LOCK] Процесс робота с PID {old_pid} уже активен в каталоге {self.workdir}! "
+                            f"Запуск дублирующего процесса отменен во избежание задвоения сделок на бирже."
+                        )
+                        sys.exit(1)
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Проверка bot.pid: {e}")
+
+        try:
+            with open(pid_file, 'w', encoding='utf-8') as pf:
+                pf.write(str(my_pid))
+            try:
+                os.chmod(pid_file, 0o600)
+            except Exception:
+                pass
+        except Exception as e:
+            logger.warning(f"⚠️ [{self.name}] Не удалось сохранить bot.pid: {e}")
+
+    def _release_pid_lock(self):
+        """Очистка bot.pid при завершении работы процесса"""
+        pid_file = os.path.join(self.workdir, "bot.pid")
+        try:
+            if os.path.exists(pid_file):
+                with open(pid_file, 'r', encoding='utf-8') as pf:
+                    stored_pid = pf.read().strip()
+                if stored_pid == str(os.getpid()):
+                    os.remove(pid_file)
+        except Exception:
+            pass
 
     def _restore_saved_state(self):
         """Восстанавливает состояние сетки и позиции при перезапуске процесса бота"""
-        state_file = f"state/bot_{self.bot_id}_state.json"
-        if not os.path.exists(state_file):
+        workdir_state = os.path.join(self.workdir, "state.json")
+        legacy_state = f"state/bot_{self.bot_id}_state.json"
+
+        state_file = None
+        if os.path.exists(workdir_state):
+            state_file = workdir_state
+        elif os.path.exists(legacy_state):
+            state_file = legacy_state
+
+        if not state_file:
             return
 
         try:
@@ -627,63 +704,86 @@ class LongBot:
                 self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
                 self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
                 self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
-                logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽")
+                logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽ (из {state_file})")
             elif 'total_realized_profit' in saved:
                 self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
                 self.cycles_completed = int(saved.get('cycles_completed', 0))
         except Exception as e:
             logger.warning(f"⚠️ [{self.name}] Ошибка чтения файла сохраненного состояния {state_file}: {e}")
 
-    def _reconcile_with_bcs_portfolio(self):
+    def run_preflight(self, max_retries: int = 8, retry_delay: float = 1.5) -> bool:
         """
-        Сверяет локальное состояние с фактическим портфелем БКС.
-        Реальные данные брокера имеют абсолютный приоритет над локальным JSON-файлом.
+        Preflight-проверка перед началом торгов (по концепции bot_recovery_supervisor.py).
+        Бот НЕ имеет права начинать цикл или совершать сделки, пока реальный портфель 
+        и позиция не будут гарантированно подтверждены шлюзом БКС.
         """
-        if not self.bcs_client:
-            return
+        if not self.bcs_client or self.paper_mode:
+            self.preflight_passed = True
+            return True
 
-        real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-        if real_qty is not None and real_qty > 0:
-            target_qty = int(real_qty)
-            target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
+        logger.info(f"🔍 [{self.name}] [PREFLIGHT] Запуск проверки реального состояния счета у брокера БКС...")
+        for attempt in range(1, max_retries + 1):
+            try:
+                # 1. Проверяем валидность токена
+                if not self.bcs_client.refresh_access_token():
+                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Ожидание авторизации в БКС...")
+                    time_module.sleep(retry_delay)
+                    continue
 
-            if self.position_open and self.current_quantity == target_qty:
-                if target_avg > 0:
+                # 2. Запрашиваем подтверждённую позицию из портфеля БКС
+                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+                if real_qty is None:
+                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Портфель БКС пока не ответил, повтор...")
+                    time_module.sleep(retry_delay)
+                    continue
+
+                # 3. Синхронизируем локальное состояние строго с брокером
+                if real_qty > 0:
+                    target_qty = int(real_qty)
+                    target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
+                    self.position_open = True
+                    self.current_quantity = target_qty
                     self.average_price = target_avg
                     self.current_invested = self.current_quantity * self.average_price
-                logger.info(f"💼 [{self.name}] Позиция подтверждена портфелем БКС: {self.current_quantity} шт. по средней {self.average_price:.2f} ₽")
-            else:
-                saved_qty = self.current_quantity if self.position_open else 0
-                logger.warning(
-                    f"⚠️ [{self.name}] Реконсилиация с БКС: в файле состояния было {saved_qty} шт., "
-                    f"но в портфеле БКС {target_qty} шт. (средняя {target_avg:.2f} ₽). "
-                    f"Фактическая позиция БКС принята за основу!"
-                )
-                self.position_open = True
-                self.current_quantity = target_qty
-                self.average_price = target_avg
-                self.current_invested = self.current_quantity * self.average_price
-                self.last_trade_price = self.average_price
-                self.last_trade_quantity = self.current_quantity
+                    self.last_trade_price = self.average_price
+                    self.last_trade_quantity = self.current_quantity
+                    logger.info(
+                        f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер БКС подтвердил позицию: {self.current_quantity} шт. "
+                        f"по средней {self.average_price:.2f} ₽. Сетка мартингейла активна."
+                    )
+                else:
+                    saved_qty = self.current_quantity if self.position_open else 0
+                    if saved_qty > 0:
+                        logger.warning(
+                            f"🔄 [{self.name}] [PREFLIGHT CORRECTION] В локальном файле числилось {saved_qty} шт., "
+                            f"но в реальном портфеле БКС 0 шт. (акции проданы). Позиция сброшена в 0, бот готов к новому циклу."
+                        )
+                    else:
+                        logger.info(f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер подтвердил: на счете 0 акций {self.ticker}. Ожидание стартовой точки входа.")
+                    self.position_open = False
+                    self.current_step = 0
+                    self.current_quantity = 0
+                    self.average_price = 0.0
+                    self.current_invested = 0.0
+                    self.last_trade_price = 0.0
+                    self.last_trade_quantity = 0
+
+                # 4. Обновляем баланс свободных рублей
+                self.free_cash = self.bcs_client.get_account_balance()
                 self.save_state()
-        elif real_qty == 0.0:
-            if self.position_open and self.current_quantity > 0:
-                logger.warning(
-                    f"⚠️ [{self.name}] Реконсилиация с БКС: в файле состояния числилось {self.current_quantity} шт., "
-                    f"но в портфеле БКС позиция отсутствует (0 шт.). Позиция сброшена в 0 (ожидание стартового входа)."
-                )
-                self.position_open = False
-                self.current_step = 0
-                self.current_quantity = 0
-                self.average_price = 0.0
-                self.current_invested = 0.0
-                self.last_trade_price = 0.0
-                self.last_trade_quantity = 0
-                self.save_state()
-            else:
-                logger.info(f"💼 [{self.name}] Позиция по {self.ticker} в БКС отсутствует (0 шт.)")
-        else:
-            logger.warning(f"⚠️ [{self.name}] Не удалось получить снимок портфеля из БКС. Сохранено локальное состояние.")
+                self.preflight_passed = True
+                return True
+
+            except Exception as exc:
+                logger.warning(f"⚠️ [{self.name}] [PREFLIGHT #{attempt}] Ошибка проверки портфеля: {exc}")
+                time_module.sleep(retry_delay)
+
+        logger.error(
+            f"❌ [{self.name}] [PREFLIGHT FAILED] Не удалось подтвердить реальную позицию у брокера за {max_retries} попыток! "
+            f"Торговые операции временно заблокированы для защиты счета."
+        )
+        self.preflight_passed = False
+        return False
 
     def check_schedule(self) -> Tuple[bool, str]:
         """
@@ -867,6 +967,25 @@ class LongBot:
         if now < self.next_order_retry_time:
             return
 
+        # Защита от дублирующего открытия: проверяем, нет ли уже открытой позиции в БКС
+        if self.bcs_client and not self.paper_mode:
+            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None and real_qty > 0:
+                target_qty = int(real_qty)
+                target_avg = real_avg if real_avg and real_avg > 0 else price
+                logger.warning(
+                    f"🛡️ [{self.name}] [PRE-TRADE CHECK] В портфеле БКС уже числится {target_qty} шт. (средняя {target_avg:.2f} ₽). "
+                    f"Повторный стартовый ордер отменен. Позиция принята на сопровождение."
+                )
+                self.position_open = True
+                self.current_quantity = target_qty
+                self.average_price = target_avg
+                self.current_invested = self.current_quantity * self.average_price
+                self.last_trade_price = self.average_price
+                self.last_trade_quantity = self.current_quantity
+                self.save_state()
+                return
+
         m_cost = self.calculate_initial_m(price)
         lots = max(1, int(m_cost / (self.lot_size * price)))
         qty = lots * self.lot_size
@@ -898,6 +1017,15 @@ class LongBot:
                 return
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
+
+            # Синхронизация с фактическим исполнением в БКС
+            time_module.sleep(1.0)
+            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None and real_qty > 0:
+                qty = int(real_qty)
+                if real_avg and real_avg > 0:
+                    price = real_avg
+                cost = qty * price
 
         self.current_step = 0
         self.current_quantity = qty
@@ -968,9 +1096,22 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
 
-        new_total_invested = self.current_invested + buy_cost
-        new_total_qty = self.current_quantity + buy_qty
-        new_avg_price = new_total_invested / new_total_qty
+            # Синхронизация с фактическим исполнением в БКС
+            time_module.sleep(1.0)
+            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None and real_qty > 0:
+                new_total_qty = int(real_qty)
+                if real_avg and real_avg > 0:
+                    new_avg_price = real_avg
+                new_total_invested = new_total_qty * new_avg_price
+            else:
+                new_total_invested = self.current_invested + buy_cost
+                new_total_qty = self.current_quantity + buy_qty
+                new_avg_price = new_total_invested / new_total_qty
+        else:
+            new_total_invested = self.current_invested + buy_cost
+            new_total_qty = self.current_quantity + buy_qty
+            new_avg_price = new_total_invested / new_total_qty
 
         self.current_step += 1
         self.current_quantity = new_total_qty
@@ -1026,6 +1167,19 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Продажа: Заявка #{order_id}]"
 
+            # Проверяем фактическое списание акций брокером
+            time_module.sleep(1.2)
+            post_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
+            if post_qty is not None and post_qty > 0:
+                logger.warning(
+                    f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. (частичное исполнение). "
+                    f"Позиция скорректирована, цикл продолжается."
+                )
+                self.current_quantity = int(post_qty)
+                self.current_invested = self.current_quantity * self.average_price
+                self.save_state()
+                return
+
         self.total_realized_profit += profit
         self.cycles_completed += 1
 
@@ -1043,7 +1197,8 @@ class LongBot:
         self.save_state()
 
     def save_state(self):
-        state_file = f"state/bot_{self.bot_id}_state.json"
+        workdir_state = os.path.join(self.workdir, "state.json")
+        legacy_state = f"state/bot_{self.bot_id}_state.json"
         try:
             state_data = {
                 "bot_id": self.bot_id,
@@ -1063,15 +1218,45 @@ class LongBot:
                 "last_order_id": self.last_order_id,
                 "is_live_broker": bool(self.bcs_client and not self.paper_mode),
                 "market_status": getattr(self, '_last_schedule_reason', ""),
+                "preflight_passed": getattr(self, 'preflight_passed', True),
+                "workdir": self.workdir,
                 "pid": os.getpid(),
                 "updated_at": datetime.now().isoformat()
             }
-            with open(state_file, 'w', encoding='utf-8') as f:
+
+            # 1. Сохранение в изолированный workdir (Основной источник правды)
+            with open(workdir_state, 'w', encoding='utf-8') as f:
                 json.dump(state_data, f, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(workdir_state, 0o600)
+            except Exception:
+                pass
+
+            # 2. Зеркалирование в legacy state/bot_<id>_state.json для обратной совместимости
+            try:
+                os.makedirs('state', mode=0o700, exist_ok=True)
+                with open(legacy_state, 'w', encoding='utf-8') as f:
+                    json.dump(state_data, f, ensure_ascii=False, indent=2)
+                try:
+                    os.chmod(legacy_state, 0o600)
+                except Exception:
+                    pass
+            except Exception:
+                pass
         except Exception:
             pass
 
     def run_tick(self):
+        # Если Preflight еще не пройден — блокируем любые сделки и пробуем перепроверить брокера
+        if self.bcs_client and not self.paper_mode and not getattr(self, 'preflight_passed', False):
+            now = time_module.time()
+            if now - getattr(self, '_last_preflight_retry', 0.0) > 10.0:
+                self._last_preflight_retry = now
+                self.run_preflight(max_retries=2, retry_delay=1.0)
+            if not getattr(self, 'preflight_passed', False):
+                self.save_state()
+                return
+
         price = self.get_moex_price()
         if not price or price <= 0:
             return
@@ -1114,6 +1299,7 @@ class LongBot:
 
     def stop(self):
         self.is_running = False
+        self._release_pid_lock()
         self.save_state()
         logger.info(f"[{self.name}] Процесс LongBot (PID: {os.getpid()}) корректно завершен.")
 
@@ -1141,6 +1327,7 @@ def main():
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
     parser.add_argument("--token", type=str, default="", help="Refresh Token БКС")
+    parser.add_argument("--workdir", type=str, default="", help="Изолированный рабочий каталог бота (workdir)")
     parser.add_argument("--ignore-schedule", action="store_true", help="Игнорировать проверку расписания торгов")
     parser.add_argument("--config-file", type=str, default="long_bot_config.json", help="Путь к файлу конфигурации")
     args = parser.parse_args()
@@ -1156,6 +1343,7 @@ def main():
         "Z": args.tp,
         "C": args.multiplier,
         "orderType": args.order_type,
+        "workdir": args.workdir,
         "ignoreSchedule": args.ignore_schedule
     }
     token = args.token or os.environ.get('BCS_TOKEN', '').strip() or os.environ.get('REFRESH_TOKEN', '').strip()
@@ -1174,7 +1362,7 @@ def main():
         except Exception as e:
             logger.error(f"Ошибка чтения {args.config_file}: {e}")
 
-    bot = LongBot(config=config, token=token, bot_id=args.bot_id)
+    bot = LongBot(config=config, token=token, bot_id=args.bot_id, workdir=args.workdir)
     bot.run_loop(poll_interval=2.5)
 
 if __name__ == "__main__":

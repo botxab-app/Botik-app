@@ -68,8 +68,15 @@ interface ProcessItem {
   desiredState?: 'running' | 'stopped';
 }
 
+interface CrashStat {
+  count: number;
+  lastCrash: number;
+  timer?: NodeJS.Timeout;
+}
+
 class BotProcessManager {
   private processes: Map<string, ProcessItem> = new Map();
+  private crashStats: Map<string, CrashStat> = new Map();
   private logs: Map<string, LogEntry[]> = new Map();
   private maxLogsPerBot = 500;
   private activeBotsFilePath: string;
@@ -77,7 +84,7 @@ class BotProcessManager {
   constructor() {
     this.activeBotsFilePath = path.join(process.cwd(), 'state', 'active_bots.json');
 
-    // Ensure logs and state dirs exist with secure permissions (chmod 700)
+    // Ensure logs, state, and bot_data workdirs exist with secure permissions (chmod 700)
     try {
       if (!fs.existsSync('logs')) {
         fs.mkdirSync('logs', { recursive: true, mode: 0o700 });
@@ -88,12 +95,70 @@ class BotProcessManager {
         fs.mkdirSync('state', { recursive: true, mode: 0o700 });
       }
       try { fs.chmodSync('state', 0o700); } catch (_) {}
+
+      if (!fs.existsSync('bot_data')) {
+        fs.mkdirSync('bot_data', { recursive: true, mode: 0o700 });
+      }
+      try { fs.chmodSync('bot_data', 0o700); } catch (_) {}
     } catch (e) {
-      console.error('[BotProcessManager] Ошибка создания директорий logs/state:', e);
+      console.error('[BotProcessManager] Ошибка создания директорий logs/state/bot_data:', e);
     }
 
     // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery & Auto-recovery)
     this.recoverRunningBots();
+  }
+
+  /**
+   * Возвращает путь к изолированному рабочему каталогу робота (Идея №4: workdir sandbox)
+   */
+  public getBotWorkdir(botId: string): string {
+    const workdir = path.join(process.cwd(), 'bot_data', botId);
+    if (!fs.existsSync(workdir)) {
+      try {
+        fs.mkdirSync(workdir, { recursive: true, mode: 0o700 });
+        try { fs.chmodSync(workdir, 0o700); } catch (_) {}
+      } catch (e) {
+        console.error(`[BotProcessManager] Ошибка создания workdir ${workdir}:`, e);
+      }
+    }
+    return workdir;
+  }
+
+  /**
+   * Возвращает актуальный путь к файлу состояния робота (с приоритетом workdir)
+   */
+  public getBotStatePath(botId: string): string {
+    const workdirState = path.join(process.cwd(), 'bot_data', botId, 'state.json');
+    if (fs.existsSync(workdirState)) {
+      return workdirState;
+    }
+    const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
+    if (fs.existsSync(legacyState)) {
+      return legacyState;
+    }
+    return workdirState;
+  }
+
+  /**
+   * Возвращает актуальный путь к файлу логов робота (с приоритетом workdir)
+   */
+  public getBotLogPath(botId: string): string {
+    const workdirLog = path.join(process.cwd(), 'bot_data', botId, 'bot.log');
+    if (fs.existsSync(workdirLog)) {
+      return workdirLog;
+    }
+    const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    if (fs.existsSync(legacyLog)) {
+      return legacyLog;
+    }
+    return workdirLog;
+  }
+
+  /**
+   * Возвращает путь к PID lock-файлу робота
+   */
+  public getBotPidPath(botId: string): string {
+    return path.join(this.getBotWorkdir(botId), 'bot.pid');
   }
 
   /**
@@ -198,6 +263,57 @@ class BotProcessManager {
       this.saveActiveBots();
     } catch (e) {
       console.error('[BotProcessManager] Ошибка восстановления активных ботов:', e);
+    }
+
+    // 3. WORKDIR SCAN: Дополнительно сканируем каталог bot_data/*/bot.pid
+    // Если процесс запущен в изолированном каталоге, но отсутствовал в active_bots.json
+    try {
+      const botDataDir = path.join(process.cwd(), 'bot_data');
+      if (fs.existsSync(botDataDir)) {
+        const entries = fs.readdirSync(botDataDir);
+        let discoveredCount = 0;
+        for (const bId of entries) {
+          if (this.processes.has(bId)) continue;
+          const pidPath = path.join(botDataDir, bId, 'bot.pid');
+          if (fs.existsSync(pidPath)) {
+            try {
+              const pidStr = fs.readFileSync(pidPath, 'utf-8').trim();
+              const p = parseInt(pidStr, 10);
+              if (p && this.isPidAlive(p)) {
+                let cfg: any = undefined;
+                const cfgPath = path.join(botDataDir, bId, 'config.json');
+                if (fs.existsSync(cfgPath)) {
+                  try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')); } catch (_) {}
+                }
+                const statePath = path.join(botDataDir, bId, 'state.json');
+                let startedDate = new Date();
+                if (fs.existsSync(statePath)) {
+                  try {
+                    const s = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+                    if (s.updated_at) startedDate = new Date(s.updated_at);
+                  } catch (_) {}
+                }
+                this.processes.set(bId, {
+                  pid: p,
+                  startedAt: startedDate,
+                  config: cfg,
+                  desiredState: 'running'
+                });
+                discoveredCount++;
+                this.appendLog(
+                  bId,
+                  `🔄 [Workdir] Обнаружен активный процесс робота в ${pidPath} (PID: ${p}). Сервер восстановил подключение.`
+                );
+              }
+            } catch (_) {}
+          }
+        }
+        if (discoveredCount > 0) {
+          this.saveActiveBots();
+        }
+      }
+    } catch (e) {
+      console.error('[BotProcessManager] Ошибка сканирования workdir каталогов:', e);
     }
   }
 
@@ -311,11 +427,13 @@ class BotProcessManager {
       botLogs.shift();
     }
 
-    // Сохраняем системную запись в постоянный файл лога logs/bot_<id>.log
+    // Сохраняем системную запись в постоянный файл лога bot_data/<id>/bot.log и зеркалируем в logs/bot_<id>.log
     try {
-      const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
       const formattedLog = `${timestamp} - LongBot - ${level.toUpperCase()} - ${cleanedLine}\n`;
-      fs.appendFileSync(logPath, formattedLog, { encoding: 'utf-8', mode: 0o600 });
+      const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
+      fs.appendFileSync(workdirLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
+      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+      fs.appendFileSync(legacyLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
     } catch (_) {}
   }
 
@@ -324,7 +442,7 @@ class BotProcessManager {
    * Гарантирует доступ ко всей истории даже после перезапуска Node.js/PM2.
    */
   public readLogsFromFile(botId: string, limit = 100): LogEntry[] {
-    const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    const logPath = this.getBotLogPath(botId);
     if (!fs.existsSync(logPath)) return [];
     try {
       const stat = fs.statSync(logPath);
@@ -417,6 +535,20 @@ class BotProcessManager {
     }
 
     try {
+      // Изолированный рабочий каталог бота (Идея №4: workdir sandbox)
+      const workdir = this.getBotWorkdir(botId);
+
+      // Сохраняем изолированную конфигурацию бота без чувствительных токенов
+      try {
+        const sanitizedConfig = { ...config };
+        delete (sanitizedConfig as any).token;
+        fs.writeFileSync(
+          path.join(workdir, 'config.json'),
+          JSON.stringify(sanitizedConfig, null, 2),
+          { encoding: 'utf-8', mode: 0o600 }
+        );
+      } catch (_) {}
+
       // Build safe CLI arguments: NEVER pass secrets via CLI flags!
       const args = [
         'martingale_v3.py',
@@ -428,6 +560,7 @@ class BotProcessManager {
         '--tp', String(config.Z || 0.8),
         '--multiplier', String(config.C || 0.8),
         '--order-type', config.orderType || 'market',
+        '--workdir', workdir,
       ];
 
       if (config.ignoreSchedule) {
@@ -443,14 +576,8 @@ class BotProcessManager {
         ...(config.token ? { BCS_TOKEN: config.token, REFRESH_TOKEN: config.token } : {})
       };
 
-      // Ensure logs directory exists
-      const logDir = path.join(process.cwd(), 'logs');
-      if (!fs.existsSync(logDir)) {
-        fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
-      }
-
-      const logFilePath = path.join(logDir, `bot_${botId}.log`);
-      // Открываем файловый дескриптор в режиме append
+      // Прямой вывод в изолированный файл лога bot_data/<id>/bot.log
+      const logFilePath = path.join(workdir, 'bot.log');
       const outFd = fs.openSync(logFilePath, 'a', 0o600);
 
       // DETACHED + ПРЯМОЙ ВЫВОД В ФАЙЛ:
@@ -472,6 +599,11 @@ class BotProcessManager {
       if (!pid) {
         throw new Error('Не удалось получить PID запущенного процесса');
       }
+
+      // Записываем PID в файл блокировки bot.pid
+      try {
+        fs.writeFileSync(path.join(workdir, 'bot.pid'), String(pid), { encoding: 'utf-8', mode: 0o600 });
+      } catch (_) {}
 
       // Отвязываем процесс от event-loop Node.js, чтобы перезапуск Node/PM2 не блокировался
       pyProcess.unref();
@@ -495,13 +627,55 @@ class BotProcessManager {
       });
       this.saveActiveBots();
 
+      // Сброс счетчика аварий после 60 секунд непрерывной стабильной работы
+      const stabilityTimer = setTimeout(() => {
+        if (this.processes.has(botId) && this.isPidAlive(pid)) {
+          this.crashStats.delete(botId);
+        }
+      }, 60000);
+
       pyProcess.on('exit', (code, signal) => {
-        this.appendLog(botId, `Процесс завершился с кодом: ${code || 0}, сигнал: ${signal || 'none'}`);
+        clearTimeout(stabilityTimer);
+        const item = this.processes.get(botId);
+        const desiredState = item?.desiredState;
+        const configSnapshot = item?.config || config;
+
+        this.appendLog(botId, `Процесс завершился с кодом: ${code ?? 0}, сигнал: ${signal || 'none'}`);
         this.processes.delete(botId);
         this.saveActiveBots();
+
+        // Supervisor Exponential Backoff Recovery:
+        // Если бот должен был работать (desiredState === 'running') и завершился аварийно (code !== 0):
+        if (desiredState === 'running' && code !== 0 && code !== null) {
+          const stats = this.crashStats.get(botId) || { count: 0, lastCrash: 0 };
+          stats.count += 1;
+          stats.lastCrash = Date.now();
+
+          // Экспоненциальная задержка: 5с, 10с, 20с, 40с, 80с, макс 120с
+          const delayMs = Math.min(120000, 5000 * Math.pow(2, Math.min(stats.count - 1, 5)));
+          this.appendLog(
+            botId,
+            `⚠️ [Supervisor] Аварийный сбой процесса бота (код: ${code}). Перезапуск через ${delayMs / 1000} сек. (сбой #${stats.count})...`
+          );
+
+          if (stats.timer) clearTimeout(stats.timer);
+          stats.timer = setTimeout(() => {
+            const token = this.getAvailableToken(botId);
+            if (token && configSnapshot) {
+              this.appendLog(botId, `🔄 [Supervisor] Автоматический перезапуск бота после сбоя (попытка #${stats.count})...`);
+              this.startBot({
+                ...configSnapshot,
+                token
+              });
+            }
+          }, delayMs);
+
+          this.crashStats.set(botId, stats);
+        }
       });
 
       pyProcess.on('error', (err) => {
+        clearTimeout(stabilityTimer);
         this.appendLog(botId, `[ERROR] Ошибка запуска процесса: ${err.message}`);
         this.processes.delete(botId);
         this.saveActiveBots();
@@ -521,6 +695,13 @@ class BotProcessManager {
   }
 
   public stopBot(botId: string): { success: boolean; message: string } {
+    // Отменяем любые запланированные автоперезапуски от Supervisor
+    const crash = this.crashStats.get(botId);
+    if (crash?.timer) {
+      clearTimeout(crash.timer);
+    }
+    this.crashStats.delete(botId);
+
     let pid: number | null = null;
     let procItem: ProcessItem | undefined = this.processes.get(botId);
 
@@ -535,9 +716,29 @@ class BotProcessManager {
       } catch (_) {}
     }
 
+    // Если PID еще не найден, проверяем bot.pid в изолированном workdir
+    if (!pid) {
+      const pidPath = this.getBotPidPath(botId);
+      if (fs.existsSync(pidPath)) {
+        try {
+          const stored = fs.readFileSync(pidPath, 'utf-8').trim();
+          const p = parseInt(stored, 10);
+          if (p && this.isPidAlive(p)) pid = p;
+        } catch (_) {}
+      }
+    }
+
     // Фиксируем намерение пользователя остановить бота
     this.processes.delete(botId);
     this.saveActiveBots();
+
+    // Удаляем PID lock-файл
+    try {
+      const pidPath = this.getBotPidPath(botId);
+      if (fs.existsSync(pidPath)) {
+        fs.unlinkSync(pidPath);
+      }
+    } catch (_) {}
 
     if (pid && this.isPidAlive(pid)) {
       this.appendLog(botId, `Отправка сигнала SIGTERM процессу PID: ${pid}`);
@@ -583,7 +784,7 @@ class BotProcessManager {
     }
 
     let state: any = undefined;
-    const statePath = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
+    const statePath = this.getBotStatePath(botId);
     if (fs.existsSync(statePath)) {
       try {
         state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
@@ -599,6 +800,27 @@ class BotProcessManager {
           this.saveActiveBots();
         }
       } catch (_) {}
+    }
+
+    // Если процесс все еще не распознан, проверяем изолированный bot.pid
+    if (!isRunning) {
+      const pidPath = this.getBotPidPath(botId);
+      if (fs.existsSync(pidPath)) {
+        try {
+          const stored = fs.readFileSync(pidPath, 'utf-8').trim();
+          const p = parseInt(stored, 10);
+          if (p && this.isPidAlive(p)) {
+            isRunning = true;
+            pid = p;
+            this.processes.set(botId, {
+              pid: p,
+              startedAt: new Date(state?.updated_at || Date.now()),
+              desiredState: 'running'
+            });
+            this.saveActiveBots();
+          }
+        } catch (_) {}
+      }
     }
 
     const botLogs = this.getLogs(botId, 50);
@@ -629,6 +851,12 @@ class BotProcessManager {
 
   public clearLogs(botId: string) {
     this.logs.set(botId, []);
+    const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
+    if (fs.existsSync(workdirLog)) {
+      try {
+        fs.writeFileSync(workdirLog, '', { encoding: 'utf-8', mode: 0o600 });
+      } catch (_) {}
+    }
     const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
     if (fs.existsSync(logPath)) {
       try {
