@@ -867,23 +867,6 @@ class LongBot:
         if now < self.next_order_retry_time:
             return
 
-        # Дополнительная проверка: если в портфеле БКС уже есть позиция по тикеру, не дублируем покупку
-        if self.bcs_client and not self.paper_mode:
-            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-            if real_qty is not None and real_qty > 0:
-                target_qty = int(real_qty)
-                target_avg = real_avg if real_avg and real_avg > 0 else price
-                logger.info(f"💼 [{self.name}] Обнаружена существующая позиция в БКС перед стартом ({target_qty} шт. по ср. {target_avg:.2f} ₽). Позиция подхвачена.")
-                self.current_step = 0
-                self.current_quantity = target_qty
-                self.average_price = target_avg
-                self.current_invested = self.current_quantity * self.average_price
-                self.last_trade_price = self.average_price
-                self.last_trade_quantity = self.current_quantity
-                self.position_open = True
-                self.save_state()
-                return
-
         m_cost = self.calculate_initial_m(price)
         lots = max(1, int(m_cost / (self.lot_size * price)))
         qty = lots * self.lot_size
@@ -1013,9 +996,7 @@ class LongBot:
             real_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
             if real_qty is not None:
                 if real_qty <= 0:
-                    logger.warning(f"⚠️ [{self.name}] Позиция по {self.ticker} в БКС уже закрыта (0 шт.). Завершение цикла без отправки ордера.")
-                    self.total_realized_profit += profit
-                    self.cycles_completed += 1
+                    logger.warning(f"⚠️ [{self.name}] Позиция по {self.ticker} в БКС уже закрыта (0 шт.). Сброс позиции в ноль без начисления фиктивной прибыли.")
                     self.position_open = False
                     self.current_step = 0
                     self.current_quantity = 0
@@ -1023,6 +1004,7 @@ class LongBot:
                     self.current_invested = 0.0
                     self.last_trade_price = 0.0
                     self.last_trade_quantity = 0
+                    self.next_order_retry_time = time_module.time() + 5.0
                     self.save_state()
                     return
                 elif real_qty < qty_to_sell:
@@ -1056,6 +1038,8 @@ class LongBot:
         self.current_invested = 0.0
         self.last_trade_price = 0.0
         self.last_trade_quantity = 0
+        # Пауза 10 сек для синхронизации клиринга БКС и высвобождения средств перед новым циклом
+        self.next_order_retry_time = time_module.time() + 10.0
         self.save_state()
 
     def save_state(self):
