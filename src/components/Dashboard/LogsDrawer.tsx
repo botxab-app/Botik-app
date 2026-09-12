@@ -123,11 +123,11 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
                 </span>
                 <span className="flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-200 dark:border-emerald-800/60 font-medium">
                   <Cpu className="w-3 h-3" />
-                  <span>Python stdout live stream</span>
+                  <span>Live</span>
                 </span>
               </div>
               <span className="text-[11px] text-gray-500 dark:text-slate-400">
-                Журнал консоли фонового процесса Python LongBot
+                Журнал консоли фонового процесса
               </span>
             </div>
           </div>
