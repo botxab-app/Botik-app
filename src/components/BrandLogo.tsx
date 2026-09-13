@@ -9,6 +9,7 @@ interface BrandLogoProps {
   iconPosition?: 'left' | 'right';
   className?: string;
   onClick?: () => void;
+  showIcon?: boolean;
 }
 
 /**
@@ -210,6 +211,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   iconPosition = 'right',
   className = '',
   onClick,
+  showIcon = false,
 }) => {
   // Scaling configuration
   const config = {
@@ -298,7 +300,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         onClick ? 'cursor-pointer' : ''
       } ${className}`}
     >
-      {iconPosition === 'left' ? [mascotElement, textElement] : [textElement, mascotElement]}
+      {showIcon ? (iconPosition === 'left' ? [mascotElement, textElement] : [textElement, mascotElement]) : textElement}
     </div>
   );
 };
