@@ -16,6 +16,7 @@ import {
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo } from '../../services/moexApi';
 import { simulateMartingaleGrid } from '../../services/martingaleCalculator';
 import { MoexSecurity, BotConfig } from '../../types/bot';
+import { formatMoexPrice } from '../../utils/formatPrice';
 
 interface MartingaleVisualizerProps {
   onUseConfig: (config: Partial<BotConfig>) => void;
@@ -25,6 +26,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
   const [selectedTicker, setSelectedTicker] = useState('SBER');
   const [currentPrice, setCurrentPrice] = useState(269.52);
   const [lotSize, setLotSize] = useState(1);
+  const [tickerScale, setTickerScale] = useState<number | undefined>(undefined);
   const [E, setE] = useState(50000);
   const [C, setC] = useState(0.8);
   const [P, setP] = useState(1.5);
@@ -39,11 +41,13 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
     if (found) {
       setCurrentPrice(found.lastPrice);
       setLotSize(found.lotSize);
+      setTickerScale(found.scale ?? found.decimals);
     }
     fetchMoexTickerInfo(selectedTicker).then((sec) => {
       if (isMounted && sec && sec.lastPrice) {
         setCurrentPrice(sec.lastPrice);
         setLotSize(sec.lotSize || 1);
+        setTickerScale(sec.scale ?? sec.decimals);
       }
     });
     return () => { isMounted = false; };
@@ -107,12 +111,12 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
           >
             {POPULAR_MOEX_STOCKS.map((s) => (
               <option key={s.ticker} value={s.ticker}>
-                {s.ticker} ({s.shortName}) — {s.lastPrice} ₽
+                {s.ticker} ({s.shortName}) — {formatMoexPrice(s.lastPrice, s.scale ?? s.decimals)} ₽
               </option>
             ))}
           </select>
           <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-1">
-            1 лот = {lotSize} шт. ({(lotSize * currentPrice).toFixed(1)} ₽)
+            1 лот = {lotSize} шт. ({formatMoexPrice(lotSize * currentPrice, tickerScale)} ₽)
           </div>
         </div>
 
@@ -298,7 +302,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
                     {st.step === 0 ? 'Старт' : `#${st.step}`}
                   </td>
                   <td className="py-3 px-4 text-gray-900 dark:text-white font-semibold">
-                    {st.price.toFixed(2)} ₽
+                    {formatMoexPrice(st.price, tickerScale)} ₽
                   </td>
                   <td className="py-3 px-4 text-rose-600 dark:text-rose-400">
                     {st.totalDropPct === 0 ? '0.0%' : `-${st.totalDropPct.toFixed(1)}%`}
@@ -310,10 +314,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
                     {st.totalQuantity} шт. ({st.totalInvested.toFixed(0)} ₽)
                   </td>
                   <td className="py-3 px-4 text-indigo-600 dark:text-indigo-400 font-bold">
-                    {st.averagePrice.toFixed(2)} ₽
+                    {formatMoexPrice(st.averagePrice, tickerScale)} ₽
                   </td>
                   <td className="py-3 px-4 text-emerald-600 dark:text-emerald-400 font-bold">
-                    {st.takeProfitPrice.toFixed(2)} ₽
+                    {formatMoexPrice(st.takeProfitPrice, tickerScale)} ₽
                   </td>
                   <td className="py-3 px-4 text-right text-emerald-600 dark:text-emerald-400 font-bold">
                     +{st.profitIfHit.toFixed(2)} ₽

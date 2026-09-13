@@ -562,7 +562,8 @@ class BcsApiClient:
         side: str,
         order_type: str,
         quantity_shares: int,
-        price: float
+        price: float,
+        scale: Optional[int] = None
     ) -> Tuple[bool, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """
         Отправляет торговый ордер в стакан БКС и отслеживает фактическое исполнение:
@@ -570,6 +571,7 @@ class BcsApiClient:
         order_type: 'market' -> '1', 'limit' -> '2'
         quantity_shares: количество акций (штук).
         class_code: режим торгов — ВСЕГДА TQBR.
+        scale: точность знаков после запятой (если не указана, определяется автоматически по значению цены).
         Возвращает: (успех, order_id_или_client_order_id, текст_ошибки, информация_об_исполнении)
         """
         if not self.refresh_access_token() or not self.access_token:
@@ -584,6 +586,10 @@ class BcsApiClient:
         # ВСЕГДА используем TQBR (primaryBoard игнорируется согласно требованиям):
         target_board = "TQBR"
 
+        # Определение точности округления цены
+        price_decimals = scale if (scale is not None and scale >= 0) else (6 if price < 0.1 else (4 if price < 1.0 else 2))
+        rounded_price = float(round(price, price_decimals))
+
         payload = {
             "clientOrderId": client_order_id,
             "ticker": ticker,
@@ -591,7 +597,7 @@ class BcsApiClient:
             "side": side_code,
             "orderType": order_type_code,
             "orderQuantity": int(quantity_shares),
-            "price": float(round(price, 4))
+            "price": rounded_price
         }
 
         try:
@@ -610,7 +616,7 @@ class BcsApiClient:
 
             logger.info(
                 f"⚡ [BCS TRADE API] Заявка {side_name} {quantity_shares} шт. ({ticker}, {target_board}) "
-                f"по {price:.2f} ₽ успешно зарегистрирована в стакане БКС! [ClientOrderId: {client_order_id}]"
+                f"по {price:.{price_decimals}f} ₽ успешно зарегистрирована в стакане БКС! [ClientOrderId: {client_order_id}]"
             )
 
             # Опрашиваем официальный статус заявки (watch mode до 5 секунд)
@@ -643,14 +649,14 @@ class BcsApiClient:
                     logger.info(
                         f"✅ [BCS TRADE API] СДЕЛКА ИСПОЛНЕНА БИРЖЕЙ! "
                         f"{side_name} {int(executed_qty or quantity_shares)} шт. {ticker} "
-                        f"по факт. цене {avg_price:.2f} ₽ (Сумма: {total_val:,.2f} ₽{comm_str}) | [Ордер #{exec_id}]"
+                        f"по факт. цене {avg_price:.{price_decimals}f} ₽ (Сумма: {total_val:,.2f} ₽{comm_str}) | [Ордер #{exec_id}]"
                     )
                     return True, exec_id, None, exec_info
 
                 # 1 = PARTIALLY_FILLED
                 if status_code == 1:
                     logger.warning(
-                        f"⏳ [BCS TRADE API] Сделка частично исполнена: {executed_qty}/{quantity_shares} шт. по {avg_price:.2f} ₽. Заявка остаётся в стакане."
+                        f"⏳ [BCS TRADE API] Сделка частично исполнена: {executed_qty}/{quantity_shares} шт. по {avg_price:.{price_decimals}f} ₽. Заявка остаётся в стакане."
                     )
                     return True, exec_id, None, exec_info
 
@@ -1147,7 +1153,8 @@ class LongBot:
                 side="BUY",
                 order_type=self.order_type,
                 quantity_shares=qty,
-                price=price
+                price=price,
+                scale=self.scale
             )
             if not ok:
                 self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
@@ -1185,7 +1192,8 @@ class LongBot:
         self.last_trade_quantity = qty
         self.position_open = True
 
-        logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.2f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
+        scale_val = getattr(self, 'scale', 2) or 2
+        logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
         self.save_state()
 
     def execute_averaging_trade(self, price: float):
@@ -1238,7 +1246,8 @@ class LongBot:
                 side="BUY",
                 order_type=self.order_type,
                 quantity_shares=buy_qty,
-                price=price
+                price=price,
+                scale=self.scale
             )
             if not ok:
                 logger.warning(f"⏳ [{self.name}] Усреднение отложено: БКС отклонил заявку ({err}).")
@@ -1280,7 +1289,8 @@ class LongBot:
         self.last_trade_price = price
         self.last_trade_quantity = buy_qty
 
-        logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.2f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.2f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
+        scale_val = getattr(self, 'scale', 2) or 2
+        logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
         self.save_state()
 
     def execute_take_profit(self, price: float):
@@ -1319,7 +1329,8 @@ class LongBot:
                 side="SELL",
                 order_type=self.order_type,
                 quantity_shares=qty_to_sell,
-                price=price
+                price=price,
+                scale=self.scale
             )
             if not ok:
                 logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: БКС отклонил заявку ({err}).")
@@ -1352,7 +1363,8 @@ class LongBot:
         self.total_realized_profit += profit
         self.cycles_completed += 1
 
-        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.2f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
+        scale_val = getattr(self, 'scale', 2) or 2
+        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.{scale_val}f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
 
         self.position_open = False
         self.current_step = 0
@@ -1369,6 +1381,9 @@ class LongBot:
         workdir_state = os.path.join(self.workdir, "state.json")
         legacy_state = f"state/bot_{self.bot_id}_state.json"
         try:
+            scale_val = getattr(self, 'scale', 2) or 2
+            round_digits = max(4, scale_val)
+
             state_data = {
                 "bot_id": self.bot_id,
                 "ticker": self.ticker,
@@ -1376,14 +1391,15 @@ class LongBot:
                 "position_open": self.position_open,
                 "current_step": self.current_step,
                 "current_quantity": self.current_quantity,
-                "average_price": round(self.average_price, 4),
+                "average_price": round(self.average_price, round_digits),
                 "current_invested": round(self.current_invested, 2),
-                "last_trade_price": round(self.last_trade_price, 4),
-                "take_profit_price": round(self.average_price * (1 + self.Z / 100.0), 4) if self.position_open else 0.0,
-                "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), 4) if self.position_open else 0.0,
+                "last_trade_price": round(self.last_trade_price, round_digits),
+                "take_profit_price": round(self.average_price * (1 + self.Z / 100.0), round_digits) if self.position_open else 0.0,
+                "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), round_digits) if self.position_open else 0.0,
                 "total_realized_profit": round(self.total_realized_profit, 2),
                 "cycles_completed": self.cycles_completed,
-                "last_price": round(self.cached_price, 4),
+                "last_price": round(self.cached_price, round_digits),
+                "scale": scale_val,
                 "last_order_id": self.last_order_id,
                 "is_live_broker": bool(self.bcs_client and not self.paper_mode),
                 "market_status": getattr(self, '_last_schedule_reason', ""),

@@ -31,6 +31,7 @@ export interface BotProcessStatus {
     total_realized_profit: number;
     cycles_completed: number;
     last_price: number;
+    scale?: number;
     updated_at: string;
   };
 }

@@ -25,6 +25,7 @@ import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult } from '../../types/bot';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
+import { formatMoexPrice } from '../../utils/formatPrice';
 
 interface StepWizardProps {
   initialConfig?: Partial<BotConfig>;
@@ -359,7 +360,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       <div className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">{sec.shortName}</div>
                       <div className="mt-2 flex items-baseline justify-between">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white font-mono">
-                          {sec.lastPrice.toFixed(2)} ₽
+                          {formatMoexPrice(sec.lastPrice, sec.scale ?? sec.decimals)} ₽
                         </span>
                         <span className={`text-[11px] font-medium ${sec.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {sec.changePct >= 0 ? '+' : ''}{sec.changePct.toFixed(2)}%
@@ -500,7 +501,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 <div className="text-right shrink-0">
                   <div className="text-xs text-gray-500 dark:text-slate-400">Текущая котировка:</div>
                   <div className="text-xl font-bold text-gray-900 dark:text-white font-mono">
-                    {selectedSecurity.lastPrice.toFixed(2)} ₽
+                    {formatMoexPrice(selectedSecurity.lastPrice, selectedSecurity.scale ?? selectedSecurity.decimals)} ₽
                   </div>
                 </div>
               </div>
@@ -740,7 +741,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       <span className="font-medium text-gray-800 dark:text-slate-200">{st.label}</span>
                     </div>
                     <div className="flex items-center gap-4 text-right font-mono">
-                      <span className="text-gray-500 dark:text-slate-400">{st.price.toFixed(2)} ₽</span>
+                      <span className="text-gray-500 dark:text-slate-400">
+                        {formatMoexPrice(st.price, selectedSecurity?.scale ?? selectedSecurity?.decimals)} ₽
+                      </span>
                       <span className="text-indigo-600 dark:text-indigo-400 font-semibold">+{st.buyQuantity} шт.</span>
                       <span className="text-gray-900 dark:text-white font-bold w-20">{st.buyCost.toFixed(0)} ₽</span>
                     </div>
@@ -819,7 +822,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       +{(simulation.firstCost * (Z / 100)).toFixed(2)} ₽
                     </div>
                     <div className="text-[11px] text-gray-400 dark:text-slate-500 mt-0.5">
-                      Продажа {simulation.firstQuantity} шт. по {(selectedSecurity.lastPrice * (1 + Z / 100)).toFixed(2)} ₽
+                      Продажа {simulation.firstQuantity} шт. по {formatMoexPrice(selectedSecurity.lastPrice * (1 + Z / 100), selectedSecurity.scale ?? selectedSecurity.decimals)} ₽
                     </div>
                   </div>
 

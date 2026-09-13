@@ -55,6 +55,7 @@ async function fetchMoexTickerDirect(ticker: string) {
   const shortNameIdx = secCols.indexOf('SHORTNAME');
   const secNameIdx = secCols.indexOf('SECNAME');
   const minStepIdx = secCols.indexOf('MINSTEP');
+  const decimalsIdx = secCols.indexOf('DECIMALS');
   const prevPriceIdx = secCols.indexOf('PREVPRICE');
 
   const prevPrice = prevPriceIdx !== -1 && secRow[prevPriceIdx] ? Number(secRow[prevPriceIdx]) : 0;
@@ -95,6 +96,7 @@ async function fetchMoexTickerDirect(ticker: string) {
 
   const lotSize = lotSizeIdx !== -1 && secRow[lotSizeIdx] ? Number(secRow[lotSizeIdx]) : 1;
   const priceStep = minStepIdx !== -1 && secRow[minStepIdx] ? Number(secRow[minStepIdx]) : 0.01;
+  const decimals = decimalsIdx !== -1 && secRow[decimalsIdx] ? Number(secRow[decimalsIdx]) : undefined;
   const shortName = shortNameIdx !== -1 && secRow[shortNameIdx] ? String(secRow[shortNameIdx]) : cleanTicker;
   const fullName = secNameIdx !== -1 && secRow[secNameIdx] ? String(secRow[secNameIdx]) : cleanTicker;
 
@@ -104,6 +106,8 @@ async function fetchMoexTickerDirect(ticker: string) {
     fullName,
     lotSize,
     priceStep,
+    scale: decimals,
+    decimals,
     lastPrice,
     changePct,
     highPrice,

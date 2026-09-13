@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
+import { formatMoexPrice } from '../../utils/formatPrice';
 
 interface BotCardProps {
   config: BotConfig;
@@ -68,6 +69,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   const currentQuantity = processInfo?.state?.current_quantity ?? state?.currentQuantity ?? 0;
   const totalPnlRub = processInfo?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
   const cyclesCompleted = processInfo?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0;
+  const scale = processInfo?.state?.scale ?? state?.scale;
 
   const walletUsedPct = config.E > 0 ? (currentInvested / config.E) * 100 : 0;
 
@@ -148,7 +150,7 @@ export const BotCard: React.FC<BotCardProps> = ({
           <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-transparent">
             <span className="text-[11px] text-gray-500 dark:text-slate-400 block">Текущая цена:</span>
             <div className="text-lg font-bold text-gray-900 dark:text-white font-mono mt-0.5">
-              {price.toFixed(2)} ₽
+              {formatMoexPrice(price, scale)} ₽
             </div>
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
               {isServerProcessRunning ? '🟢 Python Daemon (MOEX)' : state?.wsConnected ? '🟢 WebSocket онлайн' : '🔵 REST MOEX'}
@@ -158,7 +160,7 @@ export const BotCard: React.FC<BotCardProps> = ({
           <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-transparent">
             <span className="text-[11px] text-gray-500 dark:text-slate-400 block">Средняя цена входа:</span>
             <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400 font-mono mt-0.5">
-              {currentQuantity > 0 ? `${avg.toFixed(2)} ₽` : '—'}
+              {currentQuantity > 0 ? `${formatMoexPrice(avg, scale)} ₽` : '—'}
             </div>
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
               {currentQuantity > 0 ? `${currentQuantity} шт. в портфеле` : 'Позиция не открыта'}
@@ -176,7 +178,7 @@ export const BotCard: React.FC<BotCardProps> = ({
               </span>
             </div>
             <div className="text-sm font-bold text-gray-900 dark:text-white font-mono mt-1">
-              {targetTp.toFixed(2)} ₽
+              {formatMoexPrice(targetTp, scale)} ₽
             </div>
             <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5">
               {distanceToTpPct > 0 ? `Осталось +${distanceToTpPct.toFixed(2)}%` : '🎯 Достигнут!'}
@@ -191,7 +193,7 @@ export const BotCard: React.FC<BotCardProps> = ({
               </span>
             </div>
             <div className="text-sm font-bold text-gray-900 dark:text-white font-mono mt-1">
-              {dropThresh.toFixed(2)} ₽
+              {formatMoexPrice(dropThresh, scale)} ₽
             </div>
             <span className="text-[10px] text-rose-700 dark:text-rose-400 font-medium mt-0.5">
               {distanceToDropPct > 0 ? `Запас -${distanceToDropPct.toFixed(2)}%` : '⚡ Порог усреднения!'}

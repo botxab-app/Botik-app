@@ -173,6 +173,7 @@ export const POPULAR_MOEX_STOCKS: MoexSecurity[] = [
     lotSize: 1,
     priceStep: 0.005,
     lastPrice: 51.16,
+    scale: 3,
     changePct: -3.60,
     highPrice: 53.50,
     lowPrice: 50.80,
@@ -180,6 +181,23 @@ export const POPULAR_MOEX_STOCKS: MoexSecurity[] = [
     boardId: 'TQBR',
     isPopular: true,
     sector: 'Финансы'
+  },
+  {
+    ticker: 'TGKA',
+    shortName: 'ТГК-1',
+    fullName: 'ПАО ТГК-1',
+    lotSize: 10000,
+    priceStep: 0.000002,
+    lastPrice: 0.004622,
+    scale: 6,
+    decimals: 6,
+    changePct: 0.85,
+    highPrice: 0.004700,
+    lowPrice: 0.004580,
+    volume: 85000000,
+    boardId: 'TQBR',
+    isPopular: true,
+    sector: 'Энергетика'
   }
 ];
 
@@ -221,6 +239,7 @@ export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity 
         const shortNameIdx = secCols.indexOf('SHORTNAME');
         const secNameIdx = secCols.indexOf('SECNAME');
         const minStepIdx = secCols.indexOf('MINSTEP');
+        const decimalsIdx = secCols.indexOf('DECIMALS');
         const prevPriceIdx = secCols.indexOf('PREVPRICE');
 
         const prevPrice = prevPriceIdx !== -1 && secRow[prevPriceIdx] ? Number(secRow[prevPriceIdx]) : 0;
@@ -260,6 +279,7 @@ export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity 
 
         const lotSize = lotSizeIdx !== -1 && secRow[lotSizeIdx] ? Number(secRow[lotSizeIdx]) : 1;
         const priceStep = minStepIdx !== -1 && secRow[minStepIdx] ? Number(secRow[minStepIdx]) : 0.01;
+        const decimals = decimalsIdx !== -1 && secRow[decimalsIdx] ? Number(secRow[decimalsIdx]) : undefined;
         const shortName = shortNameIdx !== -1 && secRow[shortNameIdx] ? String(secRow[shortNameIdx]) : cleanTicker;
         const fullName = secNameIdx !== -1 && secRow[secNameIdx] ? String(secRow[secNameIdx]) : cleanTicker;
 
@@ -269,6 +289,8 @@ export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity 
           fullName,
           lotSize,
           priceStep,
+          scale: decimals,
+          decimals,
           lastPrice,
           changePct,
           highPrice,

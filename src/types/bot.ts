@@ -38,6 +38,7 @@ export interface BotState {
   currentPrice: number;
   dropThreshold: number;
   targetTakeProfitPrice: number;
+  scale?: number;
   freeCash: number;
   totalEquity: number;
   totalPnlRub: number;
@@ -60,6 +61,8 @@ export interface MoexSecurity {
   fullName: string;
   lotSize: number;
   priceStep: number;
+  scale?: number;
+  decimals?: number;
   lastPrice: number;
   changePct: number;
   highPrice: number;
