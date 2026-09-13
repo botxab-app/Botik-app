@@ -269,8 +269,23 @@ class BcsApiClient:
     """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}"
     INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
     SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
+
+    STATUS_MAP = {
+        0: "NEW",
+        1: "PARTIALLY_FILLED",
+        2: "FILLED",
+        4: "CANCELLED",
+        5: "REPLACED",
+        6: "CANCEL_PENDING",
+        8: "REJECTED",
+        9: "REPLACE_PENDING",
+        10: "PENDING_NEW",
+    }
+    TERMINAL_OK = {2}
+    TERMINAL_FAILED = {4, 5, 8}
 
     def __init__(self, refresh_token: str):
         self.refresh_token = refresh_token.strip()
@@ -447,6 +462,99 @@ class BcsApiClient:
             logger.debug(f"[BCS API] Ошибка получения портфеля: {e}")
             return None, None
 
+    def get_order_status(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает фактический статус заявки по clientOrderId из БКС Trade API:
+        GET https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{clientOrderId}
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return None
+        url = self.ORDER_STATUS_URL.format(client_order_id)
+        try:
+            ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            })
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                order_data = data.get('data') if isinstance(data, dict) else None
+                if not isinstance(order_data, dict):
+                    return None
+
+                try:
+                    status_code = int(order_data.get('orderStatus', -1))
+                except (TypeError, ValueError):
+                    status_code = -1
+
+                status_text = self.STATUS_MAP.get(status_code, f"UNKNOWN({status_code})")
+
+                def _as_float(key: str) -> float:
+                    try:
+                        return float(order_data.get(key, 0) or 0)
+                    except (TypeError, ValueError):
+                        return 0.0
+
+                return {
+                    "status_code": status_code,
+                    "status_text": status_text,
+                    "clientOrderId": order_data.get("clientOrderId") or client_order_id,
+                    "orderId": order_data.get("orderId"),
+                    "ticker": order_data.get("ticker"),
+                    "classCode": order_data.get("classCode"),
+                    "side": order_data.get("side"),
+                    "orderType": order_data.get("orderType"),
+                    "price": _as_float("price"),
+                    "averagePrice": _as_float("averagePrice"),
+                    "orderQuantity": _as_float("orderQuantity"),
+                    "executedQuantity": _as_float("executedQuantity"),
+                    "remainedQuantity": _as_float("remainedQuantity"),
+                    "commission": _as_float("commission"),
+                    "executionValue": _as_float("executionValue"),
+                    "rejectReason": (
+                        order_data.get("rejectReason")
+                        or order_data.get("reject_reason")
+                        or order_data.get("rejectMessage")
+                        or order_data.get("message")
+                        or ""
+                    ),
+                    "clientCode": order_data.get("clientCode", ""),
+                    "raw": order_data,
+                }
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                # 404 означает, что заявка ещё регистрируется брокером в торговой системе
+                return None
+            logger.debug(f"[BCS API] Ошибка получения статуса заявки {client_order_id} (HTTP {e.code})")
+            return None
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка запроса статуса заявки {client_order_id}: {e}")
+            return None
+
+    def wait_for_order_execution(
+        self,
+        client_order_id: str,
+        timeout: float = 6.0,
+        poll_interval: float = 0.5
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Опрашивает статус ордера в течение timeout сек до получения терминального состояния
+        (FILLED=2, CANCELLED=4, REJECTED=8)
+        """
+        deadline = time_module.time() + timeout
+        last_status = None
+        while time_module.time() < deadline:
+            time_module.sleep(poll_interval)
+            status_info = self.get_order_status(client_order_id)
+            if status_info:
+                last_status = status_info
+                code = status_info["status_code"]
+                # 2 = FILLED, 4 = CANCELLED, 5 = REPLACED, 8 = REJECTED
+                if code in self.TERMINAL_OK or code in self.TERMINAL_FAILED:
+                    return status_info
+        return last_status
+
     def send_order(
         self,
         ticker: str,
@@ -455,19 +563,21 @@ class BcsApiClient:
         order_type: str,
         quantity_shares: int,
         price: float
-    ) -> Tuple[bool, Optional[str], Optional[str]]:
+    ) -> Tuple[bool, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """
-        Отправляет торговый ордер в стакан БКС:
+        Отправляет торговый ордер в стакан БКС и отслеживает фактическое исполнение:
         side: 'BUY'/'1' -> '1', 'SELL'/'2' -> '2'
         order_type: 'market' -> '1', 'limit' -> '2'
-        quantity_shares: количество акций (штук). В БКС orderQuantity - это количество ШТУК базового актива, кратное лоту!
-        class_code: режим торгов — ВСЕГДА TQBR (primaryBoard игнорируется).
+        quantity_shares: количество акций (штук).
+        class_code: режим торгов — ВСЕГДА TQBR.
+        Возвращает: (успех, order_id_или_client_order_id, текст_ошибки, информация_об_исполнении)
         """
         if not self.refresh_access_token() or not self.access_token:
-            return False, None, "Не удалось получить действующий access_token БКС"
+            return False, None, "Не удалось получить действующий access_token БКС", None
 
         client_order_id = str(uuid.uuid4())
         side_code = "1" if str(side).upper() in ['BUY', '1', 'B', 'LONG', 'ПОКУПКА'] else "2"
+        side_name = "ПОКУПКИ" if side_code == "1" else "ПРОДАЖИ"
         # В BCS API: 1 = Market, 2 = Limit
         order_type_code = "1" if str(order_type).lower() in ['market', '1', 'm', 'рыночная'] else "2"
 
@@ -497,43 +607,72 @@ class BcsApiClient:
                 res_raw = resp.read().decode('utf-8')
                 res = json.loads(res_raw) if res_raw else {}
                 order_id = res.get('orderId') or res.get('clientOrderId') or client_order_id
-                status = res.get('status', 'OK')
 
-            # Проверяем фактический статус регистрации заявки на бирже через БКС API
-            time_module.sleep(0.5)
-            verify_url = f"https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{client_order_id}"
-            try:
-                v_req = urllib.request.Request(verify_url, headers={
-                    'Authorization': f'Bearer {self.access_token}',
-                    'User-Agent': 'Botik-Martingale/3.0'
-                })
-                with urllib.request.urlopen(v_req, timeout=5, context=ctx) as v_resp:
-                    v_data = json.loads(v_resp.read().decode('utf-8')).get('data', {})
-                    order_status = str(v_data.get('orderStatus', ''))
-                    reject_reason = v_data.get('rejectReason', '')
-                    client_code = v_data.get('clientCode', '')
+            logger.info(
+                f"⚡ [BCS TRADE API] Заявка {side_name} {quantity_shares} шт. ({ticker}, {target_board}) "
+                f"по {price:.2f} ₽ успешно зарегистрирована в стакане БКС! [ClientOrderId: {client_order_id}]"
+            )
 
-                    # 8 = REJECTED (Отклонена биржей / брокером)
-                    if order_status == '8':
-                        reason_msg = reject_reason or 'Отклонено брокером'
-                        if 'Transaction not available' in reason_msg:
-                            reason_msg = 'Биржа закрыта (вне торговой сессии MOEX TQBR)'
-                        logger.error(f"❌ [BCS TRADE API] Заявка {client_order_id} отклонена БКС (Счет: {client_code})! Причина: {reason_msg}")
-                        return False, client_order_id, reason_msg
-                    
-                    logger.info(f"⚡ [BCS TRADE API] Заявка {'ПОКУПКИ' if side_code == '1' else 'ПРОДАЖИ'} {quantity_shares} шт. ({ticker}, {target_board}) по {price:.2f} ₽ зарегистрирована в БКС! Статус: {order_status or status}, Счет: {client_code}, ID: {order_id}")
-                    return True, order_id, None
-            except Exception as e_ver:
-                logger.warning(f"⚠️ [BCS TRADE API] Заявка отправлена, проверка статуса: {e_ver}")
-                return True, order_id, None
+            # Опрашиваем официальный статус заявки (watch mode до 5 секунд)
+            exec_info = self.wait_for_order_execution(client_order_id, timeout=5.0, poll_interval=0.5)
+
+            if exec_info:
+                status_code = exec_info.get('status_code', -1)
+                status_text = exec_info.get('status_text', 'UNKNOWN')
+                executed_qty = exec_info.get('executedQuantity', 0.0)
+                avg_price = exec_info.get('averagePrice', 0.0) or price
+                client_code = exec_info.get('clientCode', '')
+                exec_id = exec_info.get('orderId') or order_id
+
+                # 8 = REJECTED, 4 = CANCELLED
+                if status_code in self.TERMINAL_FAILED:
+                    reason = exec_info.get('rejectReason') or f"Биржевой статус {status_text}"
+                    if 'Transaction not available' in reason:
+                        reason = 'Биржа закрыта (вне торговой сессии MOEX TQBR)'
+                    logger.error(
+                        f"❌ [BCS TRADE API] Заявка {client_order_id} ОТКЛОНЕНА биржей! "
+                        f"Статус: {status_text} (код: {status_code}). Счет: {client_code}. Причина: {reason}"
+                    )
+                    return False, client_order_id, reason, exec_info
+
+                # 2 = FILLED (Полностью исполнена)
+                if status_code == 2 or (executed_qty > 0 and executed_qty >= quantity_shares):
+                    commission = exec_info.get('commission', 0.0)
+                    total_val = exec_info.get('executionValue', executed_qty * avg_price) or (executed_qty * avg_price)
+                    comm_str = f", Комиссия: {commission:.2f} ₽" if commission > 0 else ""
+                    logger.info(
+                        f"✅ [BCS TRADE API] СДЕЛКА ИСПОЛНЕНА БИРЖЕЙ! "
+                        f"{side_name} {int(executed_qty or quantity_shares)} шт. {ticker} "
+                        f"по факт. цене {avg_price:.2f} ₽ (Сумма: {total_val:,.2f} ₽{comm_str}) | [Ордер #{exec_id}]"
+                    )
+                    return True, exec_id, None, exec_info
+
+                # 1 = PARTIALLY_FILLED
+                if status_code == 1:
+                    logger.warning(
+                        f"⏳ [BCS TRADE API] Сделка частично исполнена: {executed_qty}/{quantity_shares} шт. по {avg_price:.2f} ₽. Заявка остаётся в стакане."
+                    )
+                    return True, exec_id, None, exec_info
+
+                # 0 = NEW (еще висит в стакане лимиткой)
+                logger.info(
+                    f"🔄 [BCS TRADE API] Заявка размещена в стакане и ожидает встречных заявок (Статус: {status_text}, Код: {status_code})"
+                )
+                return True, exec_id, None, exec_info
+
+            # Если БКС за 5 сек не успел обновить статус, заявка принята к исполнению
+            logger.info(
+                f"📡 [BCS TRADE API] Заявка {side_name} {quantity_shares} шт. принята шлюзом БКС. Ожидание финального клиринга."
+            )
+            return True, order_id, None, None
 
         except urllib.error.HTTPError as e:
             err_text = e.read().decode('utf-8', errors='ignore')
             logger.error(f"❌ [BCS TRADE API] Ошибка выставления заявки (HTTP {e.code}): {err_text}")
-            return False, None, f"HTTP {e.code}: {err_text}"
+            return False, None, f"HTTP {e.code}: {err_text}", None
         except Exception as e:
             logger.error(f"❌ [BCS TRADE API] Ошибка отправки заявки: {e}")
-            return False, None, str(e)
+            return False, None, str(e), None
 
 
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
@@ -1002,7 +1141,7 @@ class LongBot:
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
-            ok, order_id, err = self.bcs_client.send_order(
+            ok, order_id, err, exec_info = self.bcs_client.send_order(
                 ticker=self.ticker,
                 class_code="TQBR",
                 side="BUY",
@@ -1018,14 +1157,25 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
 
-            # Синхронизация с фактическим исполнением в БКС
-            time_module.sleep(1.0)
-            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-            if real_qty is not None and real_qty > 0:
-                qty = int(real_qty)
-                if real_avg and real_avg > 0:
-                    price = real_avg
+            # Синхронизация с фактическим исполнением из exec_info или портфеля БКС
+            if exec_info and exec_info.get("status_code") == 2:
+                exec_qty = exec_info.get("executedQuantity", 0.0)
+                exec_avg = exec_info.get("averagePrice", 0.0)
+                if exec_qty > 0:
+                    qty = int(exec_qty)
+                    lots = max(1, qty // self.lot_size)
+                if exec_avg > 0:
+                    price = exec_avg
                 cost = qty * price
+            else:
+                time_module.sleep(1.0)
+                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+                if real_qty is not None and real_qty > 0:
+                    qty = int(real_qty)
+                    lots = max(1, qty // self.lot_size)
+                    if real_avg and real_avg > 0:
+                        price = real_avg
+                    cost = qty * price
 
         self.current_step = 0
         self.current_quantity = qty
@@ -1082,7 +1232,7 @@ class LongBot:
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
-            ok, order_id, err = self.bcs_client.send_order(
+            ok, order_id, err, exec_info = self.bcs_client.send_order(
                 ticker=self.ticker,
                 class_code="TQBR",
                 side="BUY",
@@ -1097,7 +1247,17 @@ class LongBot:
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
 
             # Синхронизация с фактическим исполнением в БКС
-            time_module.sleep(1.0)
+            if exec_info and exec_info.get("status_code") == 2:
+                exec_qty = exec_info.get("executedQuantity", 0.0)
+                exec_avg = exec_info.get("averagePrice", 0.0)
+                if exec_qty > 0:
+                    buy_qty = int(exec_qty)
+                    lots = max(1, buy_qty // self.lot_size)
+                if exec_avg > 0:
+                    price = exec_avg
+                buy_cost = buy_qty * price
+
+            time_module.sleep(0.5)
             real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
             if real_qty is not None and real_qty > 0:
                 new_total_qty = int(real_qty)
@@ -1153,7 +1313,7 @@ class LongBot:
                     qty_to_sell = int(real_qty)
                     lots_to_sell = max(1, qty_to_sell // self.lot_size)
 
-            ok, order_id, err = self.bcs_client.send_order(
+            ok, order_id, err, exec_info = self.bcs_client.send_order(
                 ticker=self.ticker,
                 class_code="TQBR",
                 side="SELL",
@@ -1167,12 +1327,21 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Продажа: Заявка #{order_id}]"
 
+            # Учитываем фактическую цену исполнения продажи
+            if exec_info and exec_info.get("status_code") == 2:
+                exec_avg = exec_info.get("averagePrice", 0.0)
+                if exec_avg > 0:
+                    price = exec_avg
+                    sell_sum = qty_to_sell * price
+                    profit = sell_sum - self.current_invested
+                    profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
+
             # Проверяем фактическое списание акций брокером
-            time_module.sleep(1.2)
+            time_module.sleep(1.0)
             post_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
             if post_qty is not None and post_qty > 0:
                 logger.warning(
-                    f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. (частичное исполнение). "
+                    f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. (частичное исполнение или заявка в стакане). "
                     f"Позиция скорректирована, цикл продолжается."
                 )
                 self.current_quantity = int(post_qty)
