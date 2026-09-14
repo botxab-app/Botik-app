@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <!-- Outer Drop Shadow -->
+    <filter id="badge-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.8" />
+    </filter>
+
+    <!-- Intense Cyan Glow -->
+    <filter id="cyan-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#00F0FF" flood-opacity="0.95" />
+      <feDropShadow dx="0" dy="0" stdDeviation="12" flood-color="#00D4FF" flood-opacity="0.65" />
+    </filter>
+
+    <!-- Outer Chrome Bevel Gradient -->
+    <linearGradient id="chrome-rim-outer" x1="15%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="16%" stop-color="#E2E8F0" />
+      <stop offset="38%" stop-color="#64748B" />
+      <stop offset="55%" stop-color="#334155" />
+      <stop offset="78%" stop-color="#CBD5E1" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+
+    <!-- Mid Steel Step -->
+    <linearGradient id="steel-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#94A3B8" />
+      <stop offset="30%" stop-color="#F8FAFC" />
+      <stop offset="65%" stop-color="#475569" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+
+    <!-- Electric Cyan Glowing Ring Gradient -->
+    <linearGradient id="cyan-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="30%" stop-color="#00F0FF" />
+      <stop offset="70%" stop-color="#00B4D8" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+
+    <!-- Inner Chrome Lip Gradient -->
+    <linearGradient id="inner-chrome-lip" x1="20%" y1="20%" x2="80%" y2="80%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#94A3B8" />
+      <stop offset="70%" stop-color="#1E293B" />
+      <stop offset="100%" stop-color="#64748B" />
+    </linearGradient>
+
+    <!-- Center Deep Dark Cyber Disk Radial Gradient -->
+    <radialGradient id="center-disk-bg" cx="50%" cy="46%" r="56%">
+      <stop offset="0%" stop-color="#113359" />
+      <stop offset="42%" stop-color="#0B2342" />
+      <stop offset="78%" stop-color="#05152C" />
+      <stop offset="100%" stop-color="#020914" />
+    </radialGradient>
+
+    <!-- Glass Dome Glare Reflection -->
+    <linearGradient id="glass-glare" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.3" />
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.1" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0" />
+    </linearGradient>
+
+    <!-- Chrome Text Face Gradient (BOTI) -->
+    <linearGradient id="chrome-text-face" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="26%" stop-color="#F1F5F9" />
+      <stop offset="50%" stop-color="#CBD5E1" />
+      <stop offset="75%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#64748B" />
+    </linearGradient>
+
+    <!-- Cyan Text Face Gradient (K) -->
+    <linearGradient id="cyan-k-face" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD" />
+      <stop offset="24%" stop-color="#38BDF8" />
+      <stop offset="60%" stop-color="#00C4EE" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+
+    <!-- Inner Disk Clip for Grid and Glare -->
+    <clipPath id="inner-disk-clip">
+      <circle cx="256" cy="256" r="202" />
+    </clipPath>
+  </defs>
+
+  <!-- Base Badge with Outer Shadow -->
+  <g filter="url(#badge-shadow)">
+    <!-- 1. Outer Chrome Rim -->
+    <circle cx="256" cy="256" r="246" fill="url(#chrome-rim-outer)" />
+    <!-- Outer rim shine edge -->
+    <circle cx="256" cy="256" r="245" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.6" />
+    
+    <!-- 2. Mid Steel Step -->
+    <circle cx="256" cy="256" r="236" fill="url(#steel-mid)" />
+
+    <!-- 3. Neon Cyan Glow Channel -->
+    <circle cx="256" cy="256" r="226" fill="none" stroke="url(#cyan-ring-grad)" stroke-width="7" filter="url(#cyan-glow)" />
+    <circle cx="256" cy="256" r="226" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-opacity="0.85" />
+
+    <!-- 4. Inner Beveled Chrome Ring -->
+    <circle cx="256" cy="256" r="218" fill="url(#inner-chrome-lip)" />
+    <circle cx="256" cy="256" r="203" fill="none" stroke="#00F0FF" stroke-width="2.5" opacity="0.8" />
+
+    <!-- 5. Center Cyber Navy Disk -->
+    <circle cx="256" cy="256" r="202" fill="url(#center-disk-bg)" />
+  </g>
+
+  <!-- Clipped Elements Inside the Disk: Grid & Glass Gloss -->
+  <g clip-path="url(#inner-disk-clip)">
+    <!-- Tech Grid Lines -->
+    <g stroke="#00E5FF" stroke-width="1.2" stroke-opacity="0.18">
+      <!-- Vertical Lines -->
+      <line x1="126" y1="54" x2="126" y2="458" />
+      <line x1="178" y1="54" x2="178" y2="458" />
+      <line x1="230" y1="54" x2="230" y2="458" />
+      <line x1="282" y1="54" x2="282" y2="458" />
+      <line x1="334" y1="54" x2="334" y2="458" />
+      <line x1="386" y1="54" x2="386" y2="458" />
+
+      <!-- Horizontal Lines -->
+      <line x1="54" y1="126" x2="458" y2="126" />
+      <line x1="54" y1="178" x2="458" y2="178" />
+      <line x1="54" y1="230" x2="458" y2="230" />
+      <line x1="54" y1="282" x2="458" y2="282" />
+      <line x1="54" y1="334" x2="458" y2="334" />
+      <line x1="54" y1="386" x2="458" y2="386" />
+    </g>
+
+    <!-- Spherical Glass Dome Highlight / Arc -->
+    <path
+      d="M 115,225 C 130,110 382,110 397,225 C 345,160 167,160 115,225 Z"
+      fill="url(#glass-glare)"
+    />
+    <ellipse cx="256" cy="145" rx="110" ry="50" fill="#FFFFFF" fill-opacity="0.08" />
+  </g>
+
+  <!-- 6. 3D "BOTIK" EMBOSSED TEXT (Centered) -->
+  <g style="font-family: 'Montserrat', 'Arial Black', 'Impact', 'Segoe UI', system-ui, sans-serif; font-weight: 900; font-size: 106px; letter-spacing: 2px;">
+    
+    <!-- Base 3D Depth Extrusions (Shifting down by 7px and 4px) -->
+    <text text-anchor="middle" x="256" y="299" fill="#01162B">
+      <tspan>BOTI</tspan><tspan>K</tspan>
+    </text>
+    <text text-anchor="middle" x="256" y="296" fill="#02294A" stroke="#011B33" stroke-width="4" stroke-linejoin="round">
+      <tspan>BOTI</tspan><tspan>K</tspan>
+    </text>
+    <text text-anchor="middle" x="256" y="294" fill="#033B66" stroke="#00C4EE" stroke-width="2" stroke-linejoin="round">
+      <tspan>BOTI</tspan><tspan>K</tspan>
+    </text>
+
+    <!-- Intense Glowing Cyan Stroke Layer -->
+    <text text-anchor="middle" x="256" y="291" fill="none" stroke="#00F0FF" stroke-width="12" stroke-linejoin="round" stroke-linecap="round" filter="url(#cyan-glow)">
+      <tspan>BOTI</tspan><tspan stroke="#00E5FF">K</tspan>
+    </text>
+
+    <!-- Sharp Chrome Borders for Letters -->
+    <text text-anchor="middle" x="256" y="291" fill="none" stroke="#E2E8F0" stroke-width="4" stroke-linejoin="round">
+      <tspan stroke="#94A3B8">BOTI</tspan><tspan stroke="#BAE6FD">K</tspan>
+    </text>
+
+    <!-- Main Front Faces -->
+    <text text-anchor="middle" x="256" y="291">
+      <tspan fill="url(#chrome-text-face)">BOTI</tspan><tspan fill="url(#cyan-k-face)">K</tspan>
+    </text>
+
+    <!-- Top Highlight Glints -->
+    <text text-anchor="middle" x="256" y="291" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-dasharray="12 28" stroke-linecap="round">
+      <tspan>BOTI</tspan><tspan stroke-dasharray="6 18">K</tspan>
+    </text>
+  </g>
+</svg>

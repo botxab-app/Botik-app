@@ -264,6 +264,105 @@ except Exception as log_err:
 dedup_filter = DedupFilter(flush_interval=10)
 logger.addFilter(dedup_filter)
 
+# ====================== РАСШИФРОВКА ПРИЧИН ОТКАЗА BCS TRADE API ======================
+# Числовые коды OrdRejReason (стандарт FIX 4.4)
+REJECT_REASON_CODES: Dict[int, str] = {
+    1: "Неизвестный инструмент (тикер не найден)",
+    2: "Торговая сессия закрыта (биржа не принимает заявки)",
+    3: "Заявка превышает лимит (слишком большой объём)",
+    4: "Слишком поздно для ввода заявки",
+    5: "Неизвестная заявка (OrderID не найден)",
+    6: "Дубликат заявки (clientOrderId уже использовался)",
+    7: "Цена вне допустимого диапазона MOEX",
+    8: "Инструмент приостановлен / торги остановлены",
+    9: "Торги по инструменту запрещены",
+    10: "Неверный идентификатор пользователя / нет прав",
+    11: "Неподдерживаемая характеристика заявки (тип, TIF и т.п.)",
+    12: "Недостаточно средств / превышен лимит позиции",
+    13: "Некорректное количество (не кратно лоту, 0 или отрицательное)",
+    14: "Некорректная цена (не кратна шагу, отрицательная)",
+    15: "Неизвестный счёт / счёт заблокирован",
+    16: "Цена не соответствует текущей рыночной",
+    17: "Кросс-сделка запрещена",
+    18: "Заявка отклонена по правилам риск-менеджмента",
+    99: "Другая причина (подробности в текстовом поле)",
+}
+
+# Текстовые причины (на случай, если API вернёт строку)
+TEXT_REASON_HINTS: Dict[str, str] = {
+    "insufficient funds": "Недостаточно средств на счёте",
+    "insufficient position": "Недостаточно бумаг в позиции (продажа больше, чем есть)",
+    "invalid price": "Некорректная цена (не кратна шагу или вне диапазона)",
+    "invalid quantity": "Некорректное количество (не кратно лоту)",
+    "market closed": "Рынок закрыт / торговая сессия не активна",
+    "trading session closed": "Торговая сессия закрыта",
+    "transaction not available": "Биржа закрыта (вне торговой сессии MOEX TQBR)",
+    "unknown instrument": "Неизвестный инструмент",
+    "unknown ticker": "Тикер не найден на бирже",
+    "duplicate": "Дубликат заявки (clientOrderId уже использовался)",
+    "not authorized": "Нет прав на торговлю этим инструментом",
+    "risk": "Отклонено риск-менеджментом",
+    "limit exceeded": "Превышен лимит (объём или позиция)",
+}
+
+
+def explain_reject_reason(reason_raw: Any, order_data: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Превращает сырое значение rejectReason от BCS в понятное объяснение на русском языке.
+    """
+    if reason_raw is None or reason_raw == "" or reason_raw == 0:
+        return "Причина не указана брокером (поле rejectReason пустое)"
+
+    # Число или число в float
+    if isinstance(reason_raw, (int, float)):
+        code = int(reason_raw)
+        if code in REJECT_REASON_CODES:
+            return f"{REJECT_REASON_CODES[code]} (код {code})"
+        return f"Неизвестный биржевой код причины: {code}"
+
+    # Строка
+    if isinstance(reason_raw, str):
+        stripped = reason_raw.strip()
+        if stripped.isdigit():
+            code = int(stripped)
+            if code in REJECT_REASON_CODES:
+                return f"{REJECT_REASON_CODES[code]} (код {code})"
+            return f"Неизвестный биржевой код причины: {code}"
+
+        lower = stripped.lower()
+        for pattern, explanation in TEXT_REASON_HINTS.items():
+            if pattern in lower:
+                return f"{explanation} (исходный текст: «{stripped}»)"
+
+        return f"Причина от брокера: «{stripped}»"
+
+    return f"Причина от брокера: {reason_raw!r}"
+
+
+def extract_http_error_detail(err_text: str) -> str:
+    """
+    Извлекает понятную причину ошибки из тела HTTP-ответа БКС (JSON или текст).
+    """
+    if not err_text:
+        return "пустой ответ шлюза"
+    try:
+        data = json.loads(err_text)
+        if isinstance(data, dict):
+            for key in ("message", "error_description", "error", "description", "reason"):
+                val = data.get(key)
+                if val and isinstance(val, str) and val.strip():
+                    return explain_reject_reason(val.strip(), data)
+            if isinstance(data.get("data"), dict):
+                nested = data["data"]
+                for key in ("rejectReason", "reject_reason", "rejectMessage", "message", "error_description", "reason"):
+                    val = nested.get(key)
+                    if val is not None and val != "":
+                        return explain_reject_reason(val, nested)
+    except Exception:
+        pass
+    return err_text.strip()[:300]
+
+
 # ====================== BCS TRADE API CLIENT ======================
 class BcsApiClient:
     """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
@@ -496,6 +595,17 @@ class BcsApiClient:
                     except (TypeError, ValueError):
                         return 0.0
 
+                reason_candidates = [
+                    order_data.get("rejectReason"),
+                    order_data.get("reject_reason"),
+                    order_data.get("rejectMessage"),
+                    order_data.get("message"),
+                    order_data.get("text"),
+                    order_data.get("description"),
+                ]
+                reason_raw = next((v for v in reason_candidates if v not in (None, "", 0)), None)
+                reject_human = explain_reject_reason(reason_raw, order_data)
+
                 return {
                     "status_code": status_code,
                     "status_text": status_text,
@@ -512,13 +622,9 @@ class BcsApiClient:
                     "remainedQuantity": _as_float("remainedQuantity"),
                     "commission": _as_float("commission"),
                     "executionValue": _as_float("executionValue"),
-                    "rejectReason": (
-                        order_data.get("rejectReason")
-                        or order_data.get("reject_reason")
-                        or order_data.get("rejectMessage")
-                        or order_data.get("message")
-                        or ""
-                    ),
+                    "rejectReason": reject_human,
+                    "rejectReasonRaw": reason_raw,
+                    "rejectReasonHuman": reject_human,
                     "clientCode": order_data.get("clientCode", ""),
                     "raw": order_data,
                 }
@@ -632,14 +738,14 @@ class BcsApiClient:
 
                 # 8 = REJECTED, 4 = CANCELLED
                 if status_code in self.TERMINAL_FAILED:
-                    reason = exec_info.get('rejectReason') or f"Биржевой статус {status_text}"
-                    if 'Transaction not available' in reason:
-                        reason = 'Биржа закрыта (вне торговой сессии MOEX TQBR)'
+                    reason = exec_info.get('rejectReasonHuman') or exec_info.get('rejectReason') or f"Биржевой статус {status_text}"
+                    raw_code = exec_info.get('rejectReasonRaw')
+                    raw_detail = f" [код: {raw_code}]" if raw_code and str(raw_code) not in reason else ""
                     logger.error(
                         f"❌ [BCS TRADE API] Заявка {client_order_id} ОТКЛОНЕНА биржей! "
-                        f"Статус: {status_text} (код: {status_code}). Счет: {client_code}. Причина: {reason}"
+                        f"Статус: {status_text} (код: {status_code}). Счет: {client_code}. Причина: {reason}{raw_detail}"
                     )
-                    return False, client_order_id, reason, exec_info
+                    return False, client_order_id, f"{reason}{raw_detail}", exec_info
 
                 # 2 = FILLED (Полностью исполнена)
                 if status_code == 2 or (executed_qty > 0 and executed_qty >= quantity_shares):
@@ -673,10 +779,45 @@ class BcsApiClient:
             return True, order_id, None, None
 
         except urllib.error.HTTPError as e:
-            err_text = e.read().decode('utf-8', errors='ignore')
-            logger.error(f"❌ [BCS TRADE API] Ошибка выставления заявки (HTTP {e.code}): {err_text}")
-            return False, None, f"HTTP {e.code}: {err_text}", None
+            err_raw = e.read().decode('utf-8', errors='ignore')
+            detail = extract_http_error_detail(err_raw)
+            err_msg = f"HTTP {e.code}: {detail}"
+            logger.error(f"❌ [BCS TRADE API] Ошибка выставления заявки: {err_msg}")
+            return False, None, err_msg, None
         except Exception as e:
+            is_timeout = "timed out" in str(e).lower() or "timeout" in str(e).lower()
+            if is_timeout:
+                logger.warning(
+                    f"⏱️ [BCS TRADE API] Таймаут ответа шлюза БКС при отправке заявки ({e}). "
+                    f"Проверяем статус заявки в БКС по ClientOrderId {client_order_id}..."
+                )
+                time_module.sleep(1.5)
+                recovery_info = self.wait_for_order_execution(client_order_id, timeout=4.0, poll_interval=0.5)
+                if recovery_info:
+                    status_code = recovery_info.get('status_code', -1)
+                    status_text = recovery_info.get('status_text', 'UNKNOWN')
+                    exec_id = recovery_info.get('orderId') or client_order_id
+                    if status_code in self.TERMINAL_OK or (recovery_info.get('executedQuantity', 0.0) >= quantity_shares and quantity_shares > 0):
+                        avg_price = recovery_info.get('averagePrice', 0.0) or price
+                        logger.info(
+                            f"✅ [BCS TRADE API] [TIMEOUT RECOVERY] Заявка {client_order_id} была успешно зарегистрирована и ИСПОЛНЕНА биржей, "
+                            f"несмотря на задержку HTTP-ответа! Факт. цена {avg_price:.{price_decimals}f} ₽ [Ордер #{exec_id}]"
+                        )
+                        return True, exec_id, None, recovery_info
+                    elif status_code in self.TERMINAL_FAILED:
+                        reason = recovery_info.get('rejectReasonHuman') or recovery_info.get('rejectReason') or f"Биржевой статус {status_text}"
+                        raw_code = recovery_info.get('rejectReasonRaw')
+                        raw_detail = f" [код: {raw_code}]" if raw_code and str(raw_code) not in reason else ""
+                        logger.error(
+                            f"❌ [BCS TRADE API] Заявка {client_order_id} зарегистрирована в БКС, но ОТКЛОНЕНА биржей. "
+                            f"Статус: {status_text}. Причина: {reason}{raw_detail}"
+                        )
+                        return False, client_order_id, f"{reason}{raw_detail}", recovery_info
+                    elif status_code in (0, 1):
+                        logger.info(
+                            f"🔄 [BCS TRADE API] [TIMEOUT RECOVERY] Заявка {client_order_id} успешно находится в стакане БКС (Статус: {status_text})!"
+                        )
+                        return True, exec_id, None, recovery_info
             logger.error(f"❌ [BCS TRADE API] Ошибка отправки заявки: {e}")
             return False, None, str(e), None
 
