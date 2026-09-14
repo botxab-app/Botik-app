@@ -134,7 +134,11 @@ export const BotCard: React.FC<BotCardProps> = ({
               {formatMoexPrice(price, scale)} ₽
             </div>
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
-              {isServerProcessRunning ? '🟢 Python Daemon (MOEX)' : state?.wsConnected ? '🟢 WebSocket онлайн' : '🔵 REST MOEX'}
+              {isServerProcessRunning
+                ? (processInfo?.state?.bcs_ws_connected || processInfo?.state?.price_source === 'bcs_ws'
+                    ? '🟢 WebSocket БКС (M1)'
+                    : '🟢 Python Daemon (MOEX)')
+                : state?.wsConnected ? '🟢 WebSocket онлайн' : '🔵 REST MOEX'}
             </span>
           </div>
 

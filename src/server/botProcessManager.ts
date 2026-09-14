@@ -26,6 +26,8 @@ export interface BotProcessInfo {
     last_price: number;
     last_order_id?: string;
     is_live_broker?: boolean;
+    price_source?: string;
+    bcs_ws_connected?: boolean;
     updated_at: string;
   };
 }

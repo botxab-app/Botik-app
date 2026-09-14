@@ -24,6 +24,9 @@ import threading
 import traceback
 import signal
 import atexit
+import struct
+import socket
+import base64
 
 # ====================== ИСПРАВЛЕНИЕ КОДИРОВКИ ======================
 if sys.platform == 'win32':
@@ -422,6 +425,12 @@ class BcsApiClient:
             except Exception as e:
                 logger.error(f"❌ [BCS API] Сетевая ошибка авторизации БКС: {e}")
                 return False
+
+    def get_valid_token(self) -> Optional[str]:
+        """Возвращает валидный access_token для WebSocket/REST, обновляя его при необходимости"""
+        if self.refresh_access_token():
+            return self.access_token
+        return None
 
     def get_instrument_info(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
@@ -822,6 +831,227 @@ class BcsApiClient:
             return False, None, str(e), None
 
 
+# ====================== WEBSOCKET КЛИЕНТ КОТИРОВОК БКС (M1 СВЕЧИ) ======================
+class BcsMarketDataWsClient:
+    """
+    Автономный WebSocket-клиент котировок БКС (trade-api-market-data-connector).
+    Подключается по wss://ws.broker.ru/trade-api-market-data-connector/api/v1/market-data/ws
+    Подписывается на минутные свечи (M1) для мгновенного отслеживания цены закрытия (close).
+    НЕ логирует свечи в файл или консоль, чтобы исключить замусоривание логов системы.
+    Вся работа выполняется в фоновом демоническом потоке (daemon thread).
+    """
+    WS_HOST = "ws.broker.ru"
+    WS_PORT = 443
+    WS_PATH = "/trade-api-market-data-connector/api/v1/market-data/ws"
+
+    def __init__(self, token_provider, ticker: str, class_code: str = "TQBR", on_price_update=None):
+        self.token_provider = token_provider
+        self.ticker = ticker.strip().upper()
+        self.class_code = class_code.strip().upper() or "TQBR"
+        self.on_price_update = on_price_update
+        self.is_running = False
+        self.is_connected = False
+        self.last_price: float = 0.0
+        self.last_update_time: float = 0.0
+        self.thread: Optional[threading.Thread] = None
+        self._sock = None
+
+    def start(self):
+        if self.is_running:
+            return
+        self.is_running = True
+        self.thread = threading.Thread(target=self._run_loop, name=f"BcsWs-{self.ticker}", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.is_running = False
+        self.is_connected = False
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+        b0 = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        mask = os.urandom(4)
+        if length <= 125:
+            hdr = bytes([b0, 0x80 | length]) + mask
+        elif length <= 65535:
+            hdr = bytes([b0, 0x80 | 126]) + struct.pack('!H', length) + mask
+        else:
+            hdr = bytes([b0, 0x80 | 127]) + struct.pack('!Q', length) + mask
+        masked = bytearray(length)
+        for i in range(length):
+            masked[i] = payload[i] ^ mask[i % 4]
+        return hdr + bytes(masked)
+
+    def _read_bytes(self, sock, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            if not self.is_running:
+                raise ConnectionResetError("Остановлен клиентом")
+            try:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionResetError("Удаленный сервер закрыл сокет")
+                buf.extend(chunk)
+            except socket.timeout:
+                continue
+        return bytes(buf)
+
+    def _read_frame(self, sock) -> Tuple[int, bytes]:
+        b0_b1 = self._read_bytes(sock, 2)
+        b0, b1 = b0_b1[0], b0_b1[1]
+        opcode = b0 & 0x0F
+        is_masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            len_bytes = self._read_bytes(sock, 2)
+            length = struct.unpack('!H', len_bytes)[0]
+        elif length == 127:
+            len_bytes = self._read_bytes(sock, 8)
+            length = struct.unpack('!Q', len_bytes)[0]
+
+        mask = None
+        if is_masked:
+            mask = self._read_bytes(sock, 4)
+
+        payload = self._read_bytes(sock, length) if length > 0 else b''
+        if is_masked and mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _run_loop(self):
+        reconnect_delay = 3.0
+        while self.is_running:
+            token = self.token_provider.get_valid_token() if hasattr(self.token_provider, 'get_valid_token') else None
+            if not token:
+                time_module.sleep(reconnect_delay)
+                continue
+
+            sock = None
+            try:
+                raw_sock = socket.create_connection((self.WS_HOST, self.WS_PORT), timeout=8.0)
+                raw_sock.settimeout(2.0)
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=self.WS_HOST)
+                self._sock = sock
+
+                key = base64.b64encode(os.urandom(16)).decode('ascii')
+                handshake_req = (
+                    f"GET {self.WS_PATH} HTTP/1.1\r\n"
+                    f"Host: {self.WS_HOST}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    "User-Agent: Botik-Martingale/3.0\r\n\r\n"
+                )
+                sock.sendall(handshake_req.encode('utf-8'))
+
+                # Чтение ответа HTTP 101
+                resp_buf = bytearray()
+                while b'\r\n\r\n' not in resp_buf:
+                    if not self.is_running:
+                        break
+                    try:
+                        chunk = sock.recv(512)
+                        if not chunk:
+                            break
+                        resp_buf.extend(chunk)
+                    except socket.timeout:
+                        continue
+
+                if b' 101 ' not in resp_buf:
+                    status_line = resp_buf.split(b'\r\n')[0].decode('utf-8', errors='ignore') if resp_buf else 'нет ответа'
+                    time_module.sleep(reconnect_delay)
+                    reconnect_delay = min(15.0, reconnect_delay * 1.5)
+                    continue
+
+                self.is_connected = True
+                reconnect_delay = 3.0
+
+                # Отправка подписки на свечи M1
+                sub_msg = json.dumps({
+                    "subscribeType": 0,
+                    "dataType": 1,
+                    "timeFrame": "M1",
+                    "instruments": [{"ticker": self.ticker, "classCode": self.class_code}]
+                }).encode('utf-8')
+                sock.sendall(self._encode_frame(sub_msg, opcode=0x1))
+
+                last_ping = time_module.time()
+
+                # Цикл чтения входящих сообщений
+                while self.is_running:
+                    now = time_module.time()
+                    # Keepalive ping каждые 25 сек
+                    if now - last_ping > 25.0:
+                        try:
+                            sock.sendall(self._encode_frame(b'', opcode=0x9))
+                            last_ping = now
+                        except Exception:
+                            break
+
+                    try:
+                        opcode, payload = self._read_frame(sock)
+                    except socket.timeout:
+                        continue
+                    except Exception:
+                        break
+
+                    if opcode == 0x8:  # Close
+                        break
+                    elif opcode == 0x9:  # Server Ping -> Pong
+                        try:
+                            sock.sendall(self._encode_frame(payload, opcode=0xA))
+                        except Exception:
+                            break
+                    elif opcode == 0xA:  # Pong
+                        continue
+                    elif opcode == 0x1:  # Text JSON
+                        try:
+                            data = json.loads(payload.decode('utf-8', errors='ignore'))
+                            r_type = data.get('responseType')
+                            if r_type == 'CandleStick':
+                                # ЧИСТЫЕ ЛОГИ: свечи НЕ логируются в файл или консоль
+                                close_val = data.get('close')
+                                if close_val is not None and float(close_val) > 0:
+                                    p = float(close_val)
+                                    self.last_price = p
+                                    self.last_update_time = time_module.time()
+                                    if self.on_price_update:
+                                        self.on_price_update(p)
+                            elif r_type == 'CandleStickSuccess':
+                                logger.info(f"🟢 [{self.ticker}] WebSocket котировок БКС успешно подключен (M1 свечи {self.class_code}).")
+                            elif 'errors' in data:
+                                err_info = data.get('errors')
+                                logger.warning(f"⚠️ [{self.ticker}] Сообщение от WebSocket БКС: {err_info}")
+                        except Exception:
+                            pass
+
+            except Exception as conn_err:
+                if self.is_connected:
+                    self.is_connected = False
+                    logger.warning(f"⚠️ [{self.ticker}] Разрыв WebSocket БКС ({conn_err}). Активирован резервный поток MOEX ISS...")
+            finally:
+                self.is_connected = False
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                self._sock = None
+
+            if self.is_running:
+                time_module.sleep(reconnect_delay)
+                reconnect_delay = min(15.0, reconnect_delay * 1.5)
+
+
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
 class LongBot:
     def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None):
@@ -872,6 +1102,9 @@ class LongBot:
 
         self.is_running = True
         self.cached_price = 0.0
+        self.price_source = "moex_iss"
+        self.bcs_ws_client: Optional[BcsMarketDataWsClient] = None
+        self.bcs_ws_started: bool = False
         self.paper_mode = not bool(self.refresh_token and len(self.refresh_token) > 20)
         self.bcs_client = None
         self.free_cash = None
@@ -1058,6 +1291,8 @@ class LongBot:
                 self.free_cash = self.bcs_client.get_account_balance()
                 self.save_state()
                 self.preflight_passed = True
+                if self.position_open and self.bcs_client and not self.paper_mode:
+                    self.start_bcs_websocket()
                 return True
 
             except Exception as exc:
@@ -1235,6 +1470,56 @@ class LongBot:
             logger.debug(f"[{self.ticker}] Ошибка запроса котировки MOEX: {e}")
         return self.cached_price if self.cached_price > 0 else None
 
+    def get_current_price(self) -> Optional[float]:
+        """
+        Получение актуальной рыночной цены:
+        1. Если WebSocket БКС активен, подключен и получил свечу M1 <= 15 сек назад — возвращаем цену close из свечи БКС.
+        2. Fallback: MOEX ISS TQBR (если WebSocket отключен, еще не запущен до исполнения стартовой сделки или данные устарели).
+        """
+        now = time_module.time()
+        if (
+            self.bcs_ws_client
+            and self.bcs_ws_client.is_connected
+            and self.bcs_ws_client.last_price > 0
+            and (now - self.bcs_ws_client.last_update_time) <= 15.0
+        ):
+            self.cached_price = self.bcs_ws_client.last_price
+            self.price_source = "bcs_ws"
+            return self.cached_price
+
+        # Резервный источник (Fallback): официальный шлюз MOEX ISS TQBR
+        moex_price = self.get_moex_price()
+        if moex_price and moex_price > 0:
+            self.price_source = "moex_iss"
+            return moex_price
+
+        return self.cached_price if self.cached_price > 0 else None
+
+    def start_bcs_websocket(self):
+        """
+        Запуск WebSocket-потока котировок БКС (M1 свечи).
+        Включается СТРОГО ПОСЛЕ того, как стартовая заявка исполнена и позиция гарантированно открыта.
+        """
+        if self.bcs_ws_started or not self.bcs_client or self.paper_mode:
+            return
+        try:
+            self.bcs_ws_started = True
+            self.bcs_ws_client = BcsMarketDataWsClient(
+                token_provider=self.bcs_client,
+                ticker=self.ticker,
+                class_code=self.class_code or "TQBR",
+                on_price_update=self._on_bcs_ws_price
+            )
+            self.bcs_ws_client.start()
+            logger.info(f"⚡ [{self.name}] Стартовая заявка подтверждена. Запущен WebSocket котировок БКС (M1 свечи {self.ticker}).")
+        except Exception as e:
+            logger.warning(f"⚠️ [{self.name}] Не удалось запустить WebSocket БКС ({e}). Робот продолжает работу по резервному потоку MOEX ISS.")
+
+    def _on_bcs_ws_price(self, price: float):
+        if price > 0:
+            self.cached_price = price
+            self.price_source = "bcs_ws"
+
     def calculate_initial_m(self, price: float) -> float:
         if self.E >= 50000:
             pct = 0.05
@@ -1270,6 +1555,8 @@ class LongBot:
                 self.last_trade_price = self.average_price
                 self.last_trade_quantity = self.current_quantity
                 self.save_state()
+                if self.bcs_client and not self.paper_mode:
+                    self.start_bcs_websocket()
                 return
 
         m_cost = self.calculate_initial_m(price)
@@ -1336,6 +1623,10 @@ class LongBot:
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
         self.save_state()
+
+        # Включение WebSocket БКС ТОЛЬКО ПОСЛЕ успешного исполнения стартовой заявки
+        if self.bcs_client and not self.paper_mode:
+            self.start_bcs_websocket()
 
     def execute_averaging_trade(self, price: float):
         """Шаг усреднения сетки Мартингейла (точная логика martingale_v3.py)"""
@@ -1540,6 +1831,8 @@ class LongBot:
                 "total_realized_profit": round(self.total_realized_profit, 2),
                 "cycles_completed": self.cycles_completed,
                 "last_price": round(self.cached_price, round_digits),
+                "price_source": getattr(self, 'price_source', 'moex_iss'),
+                "bcs_ws_connected": bool(getattr(self, 'bcs_ws_client', None) and self.bcs_ws_client.is_connected),
                 "scale": scale_val,
                 "last_order_id": self.last_order_id,
                 "is_live_broker": bool(self.bcs_client and not self.paper_mode),
@@ -1583,7 +1876,8 @@ class LongBot:
                 self.save_state()
                 return
 
-        price = self.get_moex_price()
+        # Приоритет: WebSocket БКС (если уже открыта позиция и соединение активно), fallback: MOEX ISS
+        price = self.get_current_price()
         if not price or price <= 0:
             return
 
@@ -1625,6 +1919,11 @@ class LongBot:
 
     def stop(self):
         self.is_running = False
+        if getattr(self, 'bcs_ws_client', None):
+            try:
+                self.bcs_ws_client.stop()
+            except Exception:
+                pass
         self._release_pid_lock()
         self.save_state()
         logger.info(f"[{self.name}] Процесс LongBot (PID: {os.getpid()}) корректно завершен.")
