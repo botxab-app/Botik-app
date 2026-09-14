@@ -306,6 +306,14 @@ TEXT_REASON_HINTS: Dict[str, str] = {
     "not authorized": "Нет прав на торговлю этим инструментом",
     "risk": "Отклонено риск-менеджментом",
     "limit exceeded": "Превышен лимит (объём или позиция)",
+    "запрещен данный тип заявки": "Рыночные заявки запрещены биржей в текущей фазе торгов/аукциона MOEX",
+    "запрещен тип заявки": "Рыночные заявки запрещены биржей в текущей фазе торгов/аукциона MOEX",
+    "auction": "Период биржевого аукциона MOEX: данный тип заявки запрещен",
+    "аукцион": "Период биржевого аукциона MOEX: данный тип заявки запрещен",
+    "trading session phase": "Текущая фаза сессии MOEX не поддерживает данный тип ордера",
+    "order type not supported": "Тип заявки не поддерживается биржей в текущем режиме торгов",
+    "market order not allowed": "Рыночные заявки запрещены в текущей фазе аукциона MOEX",
+    "unsupported order type": "Тип заявки не поддерживается биржей в данной фазе торгов",
 }
 
 
@@ -701,6 +709,22 @@ class BcsApiClient:
         # ВСЕГДА используем TQBR (primaryBoard игнорируется согласно требованиям):
         target_board = "TQBR"
 
+        # Предохранитель Варианта Б: Проверка запрета рыночных заявок в фазе биржевых аукционов MOEX
+        utc_now = datetime.now(timezone.utc)
+        msk_dt = utc_now + timedelta(hours=3)
+        msk_time = msk_dt.time()
+        is_weekday = msk_dt.weekday() < 5
+        is_opening_auction = is_weekday and (time(9, 50) <= msk_time < time(10, 0))
+        is_closing_auction = is_weekday and (time(18, 40) <= msk_time < time(18, 50))
+        is_evening_auction = is_weekday and (time(19, 0) <= msk_time < time(19, 5))
+        is_any_auction = is_opening_auction or is_closing_auction or is_evening_auction
+
+        if order_type_code == "1" and is_any_auction:
+            auction_desc = "открытия (09:50–10:00)" if is_opening_auction else ("закрытия (18:40–18:50)" if is_closing_auction else "открытия вечерней сессии (19:00–19:05)")
+            block_msg = f"Рыночные заявки заблокированы предохранителем бота: на MOEX идет аукцион {auction_desc}. Рыночные заявки запрещены регламентом биржи."
+            logger.warning(f"⏸️ [BCS TRADE API] {block_msg}")
+            return False, None, block_msg, None
+
         # Определение точности округления цены
         price_decimals = scale if (scale is not None and scale >= 0) else (6 if price < 0.1 else (4 if price < 1.0 else 2))
         rounded_price = float(round(price, price_decimals))
@@ -729,9 +753,10 @@ class BcsApiClient:
                 res = json.loads(res_raw) if res_raw else {}
                 order_id = res.get('orderId') or res.get('clientOrderId') or client_order_id
 
+            auction_tag = " [АУКЦИОН MOEX: Лимитная заявка участвует в сборе заявок]" if is_any_auction else ""
             logger.info(
                 f"⚡ [BCS TRADE API] Заявка {side_name} {quantity_shares} шт. ({ticker}, {target_board}) "
-                f"по {price:.{price_decimals}f} ₽ успешно зарегистрирована в стакане БКС! [ClientOrderId: {client_order_id}]"
+                f"по {price:.{price_decimals}f} ₽ успешно зарегистрирована в стакане БКС! [ClientOrderId: {client_order_id}]{auction_tag}"
             )
 
             # Опрашиваем официальный статус заявки (watch mode до 5 секунд)
@@ -1359,7 +1384,14 @@ class LongBot:
                 if matched_session:
                     s_type = matched_session.get('tradingSessionType', 'Сессия')
                     s_status = str(matched_session.get('tradingSessionStatus', '')).upper()
+                    is_auction = any(k in s_type.lower() for k in ('аукцион', 'auction'))
+                    is_market_order = getattr(self, 'order_type', 'market') == 'market'
+
                     if s_status == 'OPEN':
+                        if is_auction and is_market_order:
+                            return False, f"БКС API: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
+                        elif is_auction and not is_market_order:
+                            return True, f"БКС API: '{s_type}' (лимитные заявки разрешены биржей)"
                         return True, f"БКС API: '{s_type}' (OPEN)"
                     else:
                         return False, f"БКС API: '{s_type}' ({s_status})"
@@ -1375,18 +1407,45 @@ class LongBot:
         current_time = msk_now.time()
         weekday = msk_now.weekday()
 
-        main_start = time(9, 50)
-        main_end = time(18, 50)
-        evening_start = time(19, 0)
-        evening_end = time(23, 50)
+        if weekday >= 5:
+            return False, f"MOEX: Выходной день (день недели {weekday + 1})"
 
-        if main_start <= current_time <= main_end or evening_start <= current_time <= evening_end:
-            if weekday < 5:
-                return True, "MOEX: Торговая сессия буднего дня"
+        is_market_order = getattr(self, 'order_type', 'market') == 'market'
+
+        # 1. Аукцион открытия (09:50:00 - 09:59:59 МСК)
+        if time(9, 50) <= current_time < time(10, 0):
+            if is_market_order:
+                return False, f"MOEX: Аукцион открытия (09:50–10:00 МСК). Рыночные заявки заблокированы биржей, ожидание старта в 10:00:00 ({current_time.strftime('%H:%M:%S')} МСК)"
             else:
-                return False, f"MOEX: Выходной день (день недели {weekday})"
+                return True, f"MOEX: Аукцион открытия (09:50–10:00 МСК). Лимитные заявки разрешены биржей"
 
-        return False, f"MOEX: Вне торговых часов ({current_time.strftime('%H:%M')} МСК)"
+        # 2. Основная сессия непрерывных торгов (10:00:00 - 18:39:59 МСК)
+        if time(10, 0) <= current_time < time(18, 40):
+            return True, "MOEX: Основная сессия непрерывных торгов (10:00–18:40 МСК)"
+
+        # 3. Аукцион закрытия (18:40:00 - 18:49:59 МСК)
+        if time(18, 40) <= current_time < time(18, 50):
+            if is_market_order:
+                return False, f"MOEX: Аукцион закрытия (18:40–18:50 МСК). Рыночные заявки заблокированы биржей, пауза до возобновления торгов ({current_time.strftime('%H:%M:%S')} МСК)"
+            else:
+                return True, f"MOEX: Аукцион закрытия (18:40–18:50 МСК). Лимитные заявки разрешены биржей"
+
+        # 4. Промежуточный клиринговый перерыв (18:50:00 - 18:59:59 МСК)
+        if time(18, 50) <= current_time < time(19, 0):
+            return False, f"MOEX: Клиринговый перерыв (18:50–19:00 МСК). Торги приостановлены"
+
+        # 5. Аукцион открытия вечерней сессии (19:00:00 - 19:04:59 МСК)
+        if time(19, 0) <= current_time < time(19, 5):
+            if is_market_order:
+                return False, f"MOEX: Аукцион открытия вечерней сессии (19:00–19:05 МСК). Рыночные заявки на паузе до 19:05:00 ({current_time.strftime('%H:%M:%S')} МСК)"
+            else:
+                return True, f"MOEX: Аукцион открытия вечерней сессии (19:00–19:05 МСК). Лимитные заявки разрешены биржей"
+
+        # 6. Вечерняя сессия непрерывных торгов (19:05:00 - 23:50:00 МСК)
+        if time(19, 5) <= current_time <= time(23, 50):
+            return True, "MOEX: Вечерняя торговая сессия (19:05–23:50 МСК)"
+
+        return False, f"MOEX: Вне торговых часов ({current_time.strftime('%H:%M')} МСК). Открытие в 09:50/10:00"
 
     def _load_instrument_info(self):
         """
@@ -1886,9 +1945,14 @@ class LongBot:
         self._last_schedule_reason = schedule_reason
         if not is_market_open:
             now = time_module.time()
-            if now - self._last_schedule_log_time > 120:
+            is_auction = any(k in schedule_reason.lower() for k in ('аукцион', 'auction'))
+            log_interval = 30 if is_auction else 120
+            if now - self._last_schedule_log_time > log_interval:
                 self._last_schedule_log_time = now
-                logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты ({schedule_reason}). Ожидание открытия биржи...")
+                if is_auction:
+                    logger.info(f"⏸️ [{self.name}] {schedule_reason}")
+                else:
+                    logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты ({schedule_reason}). Ожидание открытия биржи...")
             self.save_state()
             return
 

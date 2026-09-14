@@ -77,7 +77,7 @@ export const KnowledgeView: React.FC = () => {
 
           <div className="p-3.5 rounded-2xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent space-y-1">
             <span className="font-bold text-purple-600 dark:text-purple-400 font-mono text-sm">Тип заявки (Market / Limit)</span>
-            <p className="text-gray-600 dark:text-slate-400">Market — быстро по рынку. Limit — точная заявка в стакан биржи без проскальзываний.</p>
+            <p className="text-gray-600 dark:text-slate-400">Market — мгновенно по рынку (в аукционах ожидает 10:00). Limit — точная заявка в стакан (разрешена и в аукционах открытия/закрытия).</p>
           </div>
         </div>
       </div>
