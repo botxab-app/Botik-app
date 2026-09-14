@@ -716,7 +716,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 </button>
 
                 <a
-                  href="https://be.broker.ru"
+                  href="https://lk.bcs.ru"
                   target="_blank"
                   rel="noreferrer"
                   className="px-4 py-2 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-transparent text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5"
