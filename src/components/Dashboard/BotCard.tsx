@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { 
   Play, 
   Square, 
@@ -15,7 +15,6 @@ import {
   Sparkles,
   ArrowUpRight,
   ArrowDownRight,
-  Zap,
   Info,
   Cpu
 } from 'lucide-react';
@@ -34,7 +33,7 @@ interface BotCardProps {
   onOpenLogs: (config: BotConfig) => void;
   onDelete: (id: string) => void;
   onExport?: (config: BotConfig) => void;
-  onSimulatePriceChange: (configId: string, changePct: number) => void;
+  onSimulatePriceChange?: (configId: string, changePct: number) => void;
 }
 
 export const BotCard: React.FC<BotCardProps> = ({
@@ -48,10 +47,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onOpenLogs,
   onDelete,
   onExport,
-  onSimulatePriceChange,
 }) => {
-  const [showSimControls, setShowSimControls] = useState(false);
-
   const isServerProcessRunning = processInfo?.status === 'running';
   const isRunning = isServerProcessRunning || state?.status === 'running' || state?.status === 'take_profit';
   const isPaused = state?.status === 'paused';
@@ -77,7 +73,7 @@ export const BotCard: React.FC<BotCardProps> = ({
     <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-2xl overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col justify-between">
       
       {/* CARD TOP HEADER */}
-      <div className="p-5 border-b border-gray-100 dark:border-transparent space-y-3">
+      <div className="p-5 border-b border-gray-100 dark:border-transparent">
         <div className="flex items-center justify-between gap-3">
           
           <div className="flex items-center gap-2.5 min-w-0">
@@ -124,21 +120,6 @@ export const BotCard: React.FC<BotCardProps> = ({
               </span>
             )}
           </div>
-        </div>
-
-        {/* CURRENT ACTION STRIP & PID BADGE */}
-        <div className="flex items-center justify-between text-xs px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200/80 dark:border-transparent text-gray-700 dark:text-slate-300">
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <span className="text-gray-400 dark:text-slate-400 font-mono text-[11px] font-medium shrink-0">СТАТУС:</span>
-            <span className="font-semibold text-indigo-600 dark:text-indigo-400 truncate">
-              {processInfo?.lastLog || state?.currentAction || 'Ожидание команды...'}
-            </span>
-          </div>
-          {processInfo?.pid && (
-            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-transparent shrink-0 ml-2">
-              Python PID: {processInfo.pid}
-            </span>
-          )}
         </div>
       </div>
 
@@ -240,61 +221,6 @@ export const BotCard: React.FC<BotCardProps> = ({
               {cyclesCompleted} циклов
             </span>
           </div>
-        </div>
-
-        {/* INTERACTIVE PRICE SIMULATOR ACCORDION */}
-        <div className="pt-1">
-          <button
-            type="button"
-            onClick={() => setShowSimControls(!showSimControls)}
-            className="w-full py-1.5 px-3 rounded-xl bg-gray-50 dark:bg-slate-800/80 hover:bg-gray-100 dark:hover:bg-slate-800 border border-gray-200 dark:border-slate-700 text-[11px] font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white flex items-center justify-between transition-colors cursor-pointer"
-          >
-            <span className="flex items-center gap-1.5">
-              <Zap className="w-3 h-3 text-amber-500" />
-              <span>Тестирование реакции робота (Симулятор)</span>
-            </span>
-            <span className="text-[10px] text-gray-400 dark:text-slate-400">{showSimControls ? 'Скрыть' : 'Показать'}</span>
-          </button>
-
-          {showSimControls && (
-            <div className="p-3 mt-2 rounded-xl bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 space-y-2">
-              <div className="text-[11px] text-gray-500 dark:text-slate-400 font-medium">
-                Имитировать движение цены на бирже:
-              </div>
-              <div className="grid grid-cols-4 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onSimulatePriceChange(config.id, -config.P)}
-                  className="py-1.5 px-2 rounded-lg bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold border border-rose-200 dark:border-rose-800/60 transition-colors cursor-pointer"
-                  title="Уронить цену на процент усреднения P%"
-                >
-                  -{config.P}% (Спад)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSimulatePriceChange(config.id, -0.5)}
-                  className="py-1.5 px-2 rounded-lg bg-rose-50/60 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 text-[11px] font-medium border border-rose-200/60 dark:border-rose-800/40 transition-colors cursor-pointer"
-                >
-                  -0.5%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSimulatePriceChange(config.id, +0.5)}
-                  className="py-1.5 px-2 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium border border-emerald-200/60 dark:border-emerald-800/40 transition-colors cursor-pointer"
-                >
-                  +0.5%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSimulatePriceChange(config.id, +config.Z)}
-                  className="py-1.5 px-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold border border-emerald-200 dark:border-emerald-800/60 transition-colors cursor-pointer"
-                  title="Поднять цену до тейк-профита Z%"
-                >
-                  +{config.Z}% (Тейк)
-                </button>
-              </div>
-            </div>
-          )}
         </div>
 
       </div>
