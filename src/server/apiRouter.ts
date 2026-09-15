@@ -567,8 +567,9 @@ apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может удалять настройки роботов' });
     }
 
-    // Stop background process if active
+    // Stop background process if active and remove isolated bot secrets
     botProcessManager.stopBot(botId);
+    botProcessManager.deleteBotData(botId);
 
     const result = userStore.deleteBot(userId, botId);
     if (!result.success) {

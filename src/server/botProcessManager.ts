@@ -166,6 +166,25 @@ class BotProcessManager {
   }
 
   /**
+   * Возвращает путь к изолированному файлу секретов бота (.secrets.json с правами 0600)
+   */
+  public getBotSecretsPath(botId: string): string {
+    return path.join(this.getBotWorkdir(botId), '.secrets.json');
+  }
+
+  /**
+   * Удаляет изолированные файлы секретов робота при удалении бота
+   */
+  public deleteBotData(botId: string): void {
+    try {
+      const secretsPath = this.getBotSecretsPath(botId);
+      if (fs.existsSync(secretsPath)) {
+        fs.unlinkSync(secretsPath);
+      }
+    } catch (_) {}
+  }
+
+  /**
    * Проверяет живой ли процесс ОС по PID
    */
   public isPidAlive(pid: number): boolean {
@@ -182,6 +201,20 @@ class BotProcessManager {
    * Поиск токена БКС для автоматического восстановления робота после перезагрузки ОС
    */
   private getAvailableToken(botId?: string): string {
+    // 0. ПРИОРИТЕТ: Проверяем изолированный файл .secrets.json конкретного бота с правами 0600
+    if (botId) {
+      const botSecretsPath = this.getBotSecretsPath(botId);
+      if (fs.existsSync(botSecretsPath)) {
+        try {
+          const sec = JSON.parse(fs.readFileSync(botSecretsPath, 'utf-8'));
+          const token = sec?.bcs_refresh_token || sec?.token || sec?.refresh_token;
+          if (token && typeof token === 'string' && token.trim().length > 10) {
+            return token.trim();
+          }
+        } catch (_) {}
+      }
+    }
+
     // 1. Проверяем переменные окружения
     if (process.env.BCS_TOKEN) return process.env.BCS_TOKEN.trim();
     if (process.env.REFRESH_TOKEN) return process.env.REFRESH_TOKEN.trim();
@@ -553,6 +586,34 @@ class BotProcessManager {
         );
       } catch (_) {}
 
+      // Изолированное безопасное сохранение токена в bot_data/<id>/.secrets.json с правами 0600
+      let effectiveToken = config.token?.trim() || '';
+      if (effectiveToken) {
+        try {
+          const secretsPath = this.getBotSecretsPath(botId);
+          fs.writeFileSync(
+            secretsPath,
+            JSON.stringify(
+              {
+                bcs_refresh_token: effectiveToken,
+                updatedAt: new Date().toISOString()
+              },
+              null,
+              2
+            ),
+            { encoding: 'utf-8', mode: 0o600 }
+          );
+          try {
+            fs.chmodSync(secretsPath, 0o600);
+          } catch (_) {}
+        } catch (e) {
+          console.error(`[BotProcessManager] Ошибка записи ${botId}/.secrets.json:`, e);
+        }
+      } else {
+        // Если токен не передан напрямую, восстанавливаем из .secrets.json или других защищенных источников
+        effectiveToken = this.getAvailableToken(botId);
+      }
+
       // Build safe CLI arguments: NEVER pass secrets via CLI flags!
       const args = [
         'martingale_v3.py',
@@ -577,7 +638,7 @@ class BotProcessManager {
       const childEnv = {
         ...process.env,
         PYTHONUNBUFFERED: '1',
-        ...(config.token ? { BCS_TOKEN: config.token, REFRESH_TOKEN: config.token } : {})
+        ...(effectiveToken ? { BCS_TOKEN: effectiveToken, REFRESH_TOKEN: effectiveToken } : {})
       };
 
       // Прямой вывод в изолированный файл лога bot_data/<id>/bot.log

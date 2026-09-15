@@ -9,3 +9,5 @@ state/
 .env*
 !.env.example
 long_bot_config.json
+.secrets.json
+**/.secrets.json

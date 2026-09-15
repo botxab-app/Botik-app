@@ -234,9 +234,9 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Controls & Sub-tabs */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-[#151923] p-4 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
         <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40">
+          <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-transparent">
             <Mail className="w-5 h-5" />
           </div>
           <div>
@@ -252,12 +252,12 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 bg-gray-100 dark:bg-slate-900 p-1 rounded-xl">
+        <div className="flex items-center gap-2 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl">
           <button
             onClick={() => setSubTab('compose')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
               subTab === 'compose'
-                ? 'bg-white dark:bg-[#151923] text-gray-900 dark:text-white shadow-2xs'
+                ? 'bg-white dark:bg-slate-700/80 text-gray-900 dark:text-white shadow-2xs'
                 : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
@@ -268,7 +268,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
             onClick={() => setSubTab('history')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
               subTab === 'history'
-                ? 'bg-white dark:bg-[#151923] text-gray-900 dark:text-white shadow-2xs'
+                ? 'bg-white dark:bg-slate-700/80 text-gray-900 dark:text-white shadow-2xs'
                 : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
@@ -307,7 +307,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
           <div className="lg:col-span-2 space-y-6">
             
             {/* Quick Templates */}
-            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-3">
+            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-gray-700 dark:text-slate-300 flex items-center gap-1.5">
                   <Sparkles className="w-4 h-4 text-amber-500" />
@@ -321,7 +321,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                     key={idx}
                     type="button"
                     onClick={() => handleApplyPreset(p)}
-                    className="p-3 text-left rounded-xl bg-gray-50 dark:bg-slate-900 hover:bg-rose-50/50 dark:hover:bg-rose-950/30 border border-gray-200/80 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-800 transition-all text-xs cursor-pointer group"
+                    className="p-3 text-left rounded-xl bg-gray-50 dark:bg-slate-800/70 hover:bg-rose-50/50 dark:hover:bg-rose-950/30 border border-gray-200/80 dark:border-transparent hover:border-rose-300 dark:hover:border-rose-800 transition-all text-xs cursor-pointer group"
                   >
                     <div className="font-semibold text-gray-800 dark:text-slate-200 group-hover:text-rose-600 dark:group-hover:text-rose-400 line-clamp-1">
                       {p.title}
@@ -335,13 +335,13 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
             </div>
 
             {/* Audience Selector */}
-            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-bold text-gray-800 dark:text-slate-200 flex items-center gap-1.5">
                   <Users className="w-4 h-4 text-rose-500" />
                   Целевая аудитория получателей:
                 </label>
-                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-transparent">
                   {getEstimatedRecipientsCount()} адресатов
                 </span>
               </div>
@@ -353,7 +353,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
                     audience === 'all'
                       ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   Все пользователи
@@ -366,7 +366,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
                     audience === 'pro'
                       ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   Тариф PRO
@@ -381,7 +381,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
                     audience === 'trader'
                       ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   Трейдеры
@@ -396,7 +396,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
                     audience === 'active_bots'
                       ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   С роботами
@@ -411,7 +411,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
                     audience === 'custom'
                       ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   Выборочно
@@ -423,7 +423,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
               {/* If custom selected, show quick user checklist */}
               {audience === 'custom' && (
-                <div className="p-3 bg-gray-50 dark:bg-slate-900/60 rounded-xl border border-gray-200 dark:border-slate-800 max-h-44 overflow-y-auto space-y-1.5">
+                <div className="p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent max-h-44 overflow-y-auto space-y-1.5">
                   <div className="text-[11px] text-gray-500 mb-2 flex justify-between">
                     <span>Выберите конкретных пользователей для рассылки:</span>
                     <button
@@ -437,7 +437,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   {users.map(u => (
                     <label
                       key={u.id}
-                      className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-[#151923] border border-gray-200/80 dark:border-slate-800 hover:bg-gray-50 dark:hover:bg-slate-800 cursor-pointer text-xs"
+                      className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent hover:bg-gray-50 dark:hover:bg-slate-800 cursor-pointer text-xs"
                     >
                       <div className="flex items-center gap-2">
                         <input
@@ -459,7 +459,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
             </div>
 
             {/* Email Message Content Fields */}
-            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
               <div>
                 <label className="block text-xs font-bold text-gray-800 dark:text-slate-200 mb-1.5">
                   Тема письма (Subject):
@@ -469,7 +469,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   placeholder="Например: Обновление торговой платформы BOTIK"
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500 transition-colors"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-900 dark:text-white focus:outline-none focus:border-rose-500 transition-colors"
                 />
               </div>
 
@@ -501,12 +501,12 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   placeholder="Введите текст сообщения. Двойной перенос строки автоматически разделит абзацы в письме..."
                   value={messageText}
                   onChange={(e) => setMessageText(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500 transition-colors font-sans leading-relaxed"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-900 dark:text-white focus:outline-none focus:border-rose-500 transition-colors font-sans leading-relaxed"
                 />
               </div>
 
               {/* Optional Call to Action Button */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-gray-100 dark:border-slate-800">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-gray-100 dark:border-transparent">
                 <div>
                   <label className="block text-[11px] font-semibold text-gray-600 dark:text-slate-400 mb-1">
                     Текст кнопки перехода (опционально):
@@ -516,7 +516,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                     value={actionText}
                     onChange={(e) => setActionText(e.target.value)}
                     placeholder="Перейти в личный кабинет"
-                    className="w-full px-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
+                    className="w-full px-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
                   />
                 </div>
                 <div>
@@ -528,18 +528,18 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                     value={actionUrl}
                     onChange={(e) => setActionUrl(e.target.value)}
                     placeholder="https://botik.online"
-                    className="w-full px-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
+                    className="w-full px-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
                   />
                 </div>
               </div>
 
               {/* Action Buttons */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-gray-100 dark:border-slate-800">
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-gray-100 dark:border-transparent">
                 <button
                   type="button"
                   onClick={handleSendTestToMe}
                   disabled={sending || !subject || !messageText}
-                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl border border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl border border-gray-200 dark:border-transparent hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <Eye className="w-4 h-4 text-indigo-500" />
                   Отправить тест на мой email ({currentUser.email})
@@ -568,7 +568,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
             {/* Live Result Report */}
             {sendResult && (
-              <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-emerald-200 dark:border-emerald-900/60 shadow-xs space-y-3">
+              <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-emerald-200 dark:border-transparent shadow-xs space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-emerald-600 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4" />
@@ -578,7 +578,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                 </div>
 
                 <div className="grid grid-cols-3 gap-3">
-                  <div className="p-3 bg-gray-50 dark:bg-slate-900 rounded-xl text-center">
+                  <div className="p-3 bg-gray-50 dark:bg-slate-800/80 rounded-xl text-center">
                     <div className="text-[11px] text-gray-400">Всего получателей</div>
                     <div className="text-xl font-bold font-mono text-gray-900 dark:text-white mt-0.5">
                       {sendResult.recipientsCount}
@@ -599,9 +599,9 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                 </div>
 
                 {sendResult.results.length > 0 && (
-                  <div className="max-h-36 overflow-y-auto space-y-1 text-[11px] font-mono p-2 bg-gray-50 dark:bg-slate-900/80 rounded-xl border border-gray-100 dark:border-slate-800">
+                  <div className="max-h-36 overflow-y-auto space-y-1 text-[11px] font-mono p-2 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-100 dark:border-transparent">
                     {sendResult.results.map((r, i) => (
-                      <div key={i} className="flex items-center justify-between py-1 border-b border-gray-100 dark:border-slate-800/50 last:border-0">
+                      <div key={i} className="flex items-center justify-between py-1 border-b border-gray-100 dark:border-transparent last:border-0">
                         <span className="text-gray-700 dark:text-slate-300">{r.email}</span>
                         {r.success ? (
                           <span className="text-emerald-600 flex items-center gap-1 font-semibold">
@@ -621,8 +621,8 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
           {/* Right Column: Live Email Preview (1 col) */}
           <div className="space-y-4">
-            <div className="bg-white dark:bg-[#151923] p-4 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
-              <div className="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-slate-800 mb-3">
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+              <div className="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-transparent mb-3">
                 <span className="text-xs font-bold text-gray-800 dark:text-slate-200 flex items-center gap-1.5">
                   <Eye className="w-4 h-4 text-rose-500" />
                   Предпросмотр письма в почтовике:
@@ -633,7 +633,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
               </div>
 
               {/* Email Client Mockup */}
-              <div className="bg-[#0b1329] text-white rounded-xl p-4 text-xs font-sans shadow-inner border border-slate-800 space-y-3">
+              <div className="bg-[#0b1329] text-white rounded-xl p-4 text-xs font-sans shadow-inner border border-transparent space-y-3">
                 <div className="border-b border-slate-800/80 pb-2 text-[11px] text-slate-400 space-y-1">
                   <div>
                     <span className="text-slate-500">От:</span> BOTIK Platform &lt;noreply@botik.online&gt;
@@ -677,7 +677,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
             </div>
 
             {/* SMTP Settings Reminder Box */}
-            <div className="bg-gray-50 dark:bg-slate-900/60 p-4 rounded-2xl border border-gray-200 dark:border-slate-800 text-xs space-y-2">
+            <div className="bg-gray-50 dark:bg-slate-900 p-4 rounded-2xl border border-gray-200 dark:border-transparent text-xs space-y-2">
               <div className="font-bold text-gray-800 dark:text-slate-200 flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-indigo-500" />
                 Параметры доставки SMTP
@@ -692,8 +692,8 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
       {/* SUBTAB 2: HISTORY */}
       {subTab === 'history' && (
-        <div className="bg-white dark:bg-[#151923] rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs overflow-hidden">
-          <div className="p-4 border-b border-gray-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs overflow-hidden">
+          <div className="p-4 border-b border-gray-200 dark:border-transparent flex items-center justify-between">
             <div className="flex items-center gap-2">
               <History className="w-4 h-4 text-indigo-500" />
               <h3 className="text-sm font-bold text-gray-900 dark:text-white">
@@ -712,7 +712,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-gray-50 dark:bg-slate-900/50 text-gray-500 border-b border-gray-200 dark:border-slate-800 font-semibold">
+              <thead className="bg-gray-50 dark:bg-slate-800/60 text-gray-500 border-b border-gray-200 dark:border-transparent font-semibold">
                 <tr>
                   <th className="py-3 px-4">Дата / Время</th>
                   <th className="py-3 px-4">Тема рассылки</th>
@@ -722,7 +722,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   <th className="py-3 px-4 text-right">Действия</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
+              <tbody className="divide-y divide-gray-100 dark:divide-slate-800/40">
                 {history.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-gray-400">
@@ -787,8 +787,8 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
       {/* Campaign Details Modal */}
       {previewCampaign && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#151923] w-full max-w-lg rounded-2xl border border-gray-200 dark:border-slate-800 shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-gray-100 dark:border-slate-800 pb-3">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-2xl border border-gray-200 dark:border-transparent shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-gray-100 dark:border-transparent pb-3">
               <div>
                 <h3 className="text-sm font-bold text-gray-900 dark:text-white">
                   Детали рассылки
@@ -820,7 +820,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
 
               <div>
                 <div className="text-gray-500 text-[11px] mb-1">Текст письма:</div>
-                <div className="p-3 rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-gray-800 dark:text-slate-200 whitespace-pre-wrap text-[11px] leading-relaxed">
+                <div className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent text-gray-800 dark:text-slate-200 whitespace-pre-wrap text-[11px] leading-relaxed">
                   {previewCampaign.messageText}
                 </div>
               </div>
@@ -841,10 +841,10 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
               )}
             </div>
 
-            <div className="pt-3 border-t border-gray-100 dark:border-slate-800 flex justify-end">
+            <div className="pt-3 border-t border-gray-100 dark:border-transparent flex justify-end">
               <button
                 onClick={() => setPreviewCampaign(null)}
-                className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 text-xs font-semibold hover:bg-gray-200 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 text-xs font-semibold hover:bg-gray-200 dark:hover:bg-slate-700 cursor-pointer"
               >
                 Закрыть
               </button>

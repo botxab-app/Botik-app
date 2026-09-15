@@ -1322,7 +1322,12 @@ class LongBot:
                 # 3. Синхронизируем локальное состояние строго с брокером
                 if real_qty > 0:
                     target_qty = int(real_qty)
-                    target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
+                    # Если количество совпадает с сохраненным состоянием цикла и средняя уже рассчитана ботом,
+                    # сохраняем среднюю цену цикла мартингейла (так как portfolio API брокера может возвращать усреднение с учетом старых сделок/налогов)
+                    if self.position_open and self.current_quantity == target_qty and self.average_price > 0:
+                        target_avg = self.average_price
+                    else:
+                        target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
                     self.position_open = True
                     self.current_quantity = target_qty
                     self.average_price = target_avg
@@ -1699,6 +1704,15 @@ class LongBot:
                 if exec_avg > 0:
                     price = exec_avg
                 cost = qty * price
+            elif exec_info and exec_info.get("status_code") == 1:
+                exec_qty = exec_info.get("executedQuantity", 0.0)
+                exec_avg = exec_info.get("averagePrice", 0.0)
+                if exec_qty > 0:
+                    qty = int(exec_qty)
+                    lots = max(1, qty // self.lot_size)
+                if exec_avg > 0:
+                    price = exec_avg
+                cost = qty * price
             else:
                 time_module.sleep(1.0)
                 real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
@@ -1794,22 +1808,21 @@ class LongBot:
                 if exec_avg > 0:
                     price = exec_avg
                 buy_cost = buy_qty * price
+            elif exec_info and exec_info.get("status_code") == 1:
+                # Частичное исполнение заявки
+                exec_qty = exec_info.get("executedQuantity", 0.0)
+                exec_avg = exec_info.get("averagePrice", 0.0)
+                if exec_qty > 0:
+                    buy_qty = int(exec_qty)
+                    lots = max(1, buy_qty // self.lot_size)
+                if exec_avg > 0:
+                    price = exec_avg
+                buy_cost = buy_qty * price
 
-            time_module.sleep(0.5)
-            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-            if real_qty is not None and real_qty > 0:
-                new_total_qty = int(real_qty)
-                if real_avg and real_avg > 0:
-                    new_avg_price = real_avg
-                new_total_invested = new_total_qty * new_avg_price
-            else:
-                new_total_invested = self.current_invested + buy_cost
-                new_total_qty = self.current_quantity + buy_qty
-                new_avg_price = new_total_invested / new_total_qty
-        else:
-            new_total_invested = self.current_invested + buy_cost
-            new_total_qty = self.current_quantity + buy_qty
-            new_avg_price = new_total_invested / new_total_qty
+        # Рассчитываем новую позицию строго математически: предыдущая позиция + исполненная заявка усреднения
+        new_total_invested = self.current_invested + buy_cost
+        new_total_qty = self.current_quantity + buy_qty
+        new_avg_price = new_total_invested / new_total_qty if new_total_qty > 0 else price
 
         self.current_step += 1
         self.current_quantity = new_total_qty
@@ -1872,22 +1885,38 @@ class LongBot:
                 exec_avg = exec_info.get("averagePrice", 0.0)
                 if exec_avg > 0:
                     price = exec_avg
-                    sell_sum = qty_to_sell * price
-                    profit = sell_sum - self.current_invested
-                    profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
-
-            # Проверяем фактическое списание акций брокером
-            time_module.sleep(1.0)
-            post_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
-            if post_qty is not None and post_qty > 0:
-                logger.warning(
-                    f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. (частичное исполнение или заявка в стакане). "
-                    f"Позиция скорректирована, цикл продолжается."
-                )
-                self.current_quantity = int(post_qty)
-                self.current_invested = self.current_quantity * self.average_price
-                self.save_state()
-                return
+                sell_sum = qty_to_sell * price
+                profit = sell_sum - self.current_invested
+                profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
+            elif exec_info and exec_info.get("status_code") == 1:
+                exec_qty = exec_info.get("executedQuantity", 0.0)
+                exec_avg = exec_info.get("averagePrice", 0.0) or price
+                if exec_qty > 0 and exec_qty < qty_to_sell:
+                    sold_qty = int(exec_qty)
+                    sold_sum = sold_qty * exec_avg
+                    partial_profit = sold_sum - (sold_qty * self.average_price)
+                    self.total_realized_profit += partial_profit
+                    logger.warning(
+                        f"⚠️ [{self.name}] Частичное исполнение тейк-профита: продано {sold_qty} из {qty_to_sell} шт. "
+                        f"Остаток в позиции: {qty_to_sell - sold_qty} шт."
+                    )
+                    self.current_quantity = qty_to_sell - sold_qty
+                    self.current_invested = self.current_quantity * self.average_price
+                    self.save_state()
+                    return
+            else:
+                # Если статус заявки не был подтвержден в течение таймаута (exec_info отсутствует), проверяем портфель
+                time_module.sleep(1.0)
+                post_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
+                if post_qty is not None and post_qty > 0 and post_qty < qty_to_sell:
+                    logger.warning(
+                        f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. "
+                        f"Позиция скорректирована, цикл продолжается."
+                    )
+                    self.current_quantity = int(post_qty)
+                    self.current_invested = self.current_quantity * self.average_price
+                    self.save_state()
+                    return
 
         self.total_realized_profit += profit
         self.cycles_completed += 1
