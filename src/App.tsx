@@ -39,7 +39,9 @@ import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 import { BrandLogo } from './components/BrandLogo';
 import { SupportWidget } from './components/Support/SupportWidget';
 import { LegalModal } from './components/Legal/LegalModal';
+import { DonationModal } from './components/Support/DonationModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
+import { Heart } from 'lucide-react';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
@@ -75,6 +77,7 @@ export default function App() {
   const [exportModalConfig, setExportModalConfig] = useState<BotConfig | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showLegalModal, setShowLegalModal] = useState<boolean>(false);
+  const [showDonateModal, setShowDonateModal] = useState<boolean>(false);
 
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
   useEffect(() => {
@@ -795,12 +798,21 @@ export default function App() {
       {/* FOOTER */}
       <footer className="border-t border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0E121A] py-6 px-4 text-center text-xs text-gray-500 dark:text-slate-400 mt-8 transition-colors duration-200">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2 sm:gap-3 text-center sm:text-left">
             <BrandLogo size="sm" variant="auto" />
-            <span className="text-gray-500 dark:text-slate-400">— Платформа умной автоматизации и алготрейдинга Moex</span>
+            <span className="text-gray-500 dark:text-slate-400">Платформа умной автоматизации и алготрейдинга</span>
           </div>
-          <div className="text-gray-400 dark:text-slate-400 flex items-center gap-2">
+          <div className="text-gray-400 dark:text-slate-400 flex flex-wrap items-center justify-center gap-2.5">
             <span>© 2026 BOTIK Inc.</span>
+            <span>•</span>
+            <button
+              id="btn-footer-donate"
+              onClick={() => setShowDonateModal(true)}
+              className="inline-flex items-center gap-1.5 text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 font-medium transition-colors cursor-pointer group"
+            >
+              <Heart className="w-3.5 h-3.5 fill-rose-500/20 group-hover:scale-110 transition-transform text-rose-500" />
+              <span>Поддержать</span>
+            </button>
             <span>•</span>
             <button
               id="btn-footer-legal"
@@ -824,6 +836,12 @@ export default function App() {
       <LegalModal
         isOpen={showLegalModal}
         onClose={() => setShowLegalModal(false)}
+      />
+
+      {/* DONATION MODAL */}
+      <DonationModal
+        isOpen={showDonateModal}
+        onClose={() => setShowDonateModal(false)}
       />
 
     </div>

@@ -53,6 +53,8 @@ import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
 import { LegalModal } from '../Legal/LegalModal';
+import { DonationModal } from '../Support/DonationModal';
+import { Heart } from 'lucide-react';
 
 interface AuthLandingPageProps {
   onLoginSuccess: (user: User) => void;
@@ -69,6 +71,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [isDemoVideoOpen, setIsDemoVideoOpen] = useState(false);
   const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'how_it_works' | 'pricing' | 'download' | 'docs' | null>(null);
   const [showLegalModal, setShowLegalModal] = useState(false);
+  const [showDonateModal, setShowDonateModal] = useState(false);
   const [legalInitialTab, setLegalInitialTab] = useState<'risk' | 'terms' | 'privacy'>('risk');
 
   // Form states
@@ -945,9 +948,9 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-6">
           
           {/* Left: Brand Logo & Tagline */}
-          <div className="flex flex-col items-center md:items-start">
+          <div className="flex flex-col items-center md:items-start text-center md:text-left">
             <BrandLogo size="md" variant="dark" />
-            <span className="text-xs text-slate-400 mt-2">Платформа умной автоматизации и алготрейдинга</span>
+            <span className="text-xs text-slate-400 mt-2 text-center md:text-left">Платформа умной автоматизации и алготрейдинга</span>
           </div>
 
           {/* Center: Navigation Links */}
@@ -970,8 +973,16 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
           </div>
 
           {/* Right: Copyright & Legal */}
-          <div className="text-xs text-slate-500 flex items-center gap-2">
+          <div className="text-xs text-slate-500 flex flex-wrap items-center justify-center gap-2.5">
             <span>© 2026 BOTIK Inc.</span>
+            <span>•</span>
+            <button
+              onClick={() => setShowDonateModal(true)}
+              className="inline-flex items-center gap-1.5 text-rose-400 hover:text-rose-300 font-medium transition-colors cursor-pointer group"
+            >
+              <Heart className="w-3.5 h-3.5 fill-rose-500/20 group-hover:scale-110 transition-transform text-rose-500" />
+              <span>Поддержать</span>
+            </button>
             <span>•</span>
             <button 
               onClick={() => {
@@ -1643,6 +1654,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
         isOpen={showLegalModal}
         onClose={() => setShowLegalModal(false)}
         initialTab={legalInitialTab}
+      />
+
+      {/* DONATION MODAL */}
+      <DonationModal
+        isOpen={showDonateModal}
+        onClose={() => setShowDonateModal(false)}
       />
 
     </div>
