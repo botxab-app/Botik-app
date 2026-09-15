@@ -142,13 +142,15 @@ class TokenMaskingFilter(logging.Filter):
         return text
 
 class DedupFilter(logging.Filter):
-    """Фильтр для удаления дублирующихся логов"""
+    """Фильтр для удаления дублирующихся логов (защищен от взаимных блокировок и рекурсии)"""
     def __init__(self, flush_interval: int = 10, max_cache: int = 200):
+        super().__init__()
         self.last_messages = {}
         self.flush_interval = flush_interval
         self.max_cache = max_cache
         self.last_flush = time_module.time()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._is_flushing = False
     
     def _normalize_message(self, msg: str) -> str:
         import re
@@ -158,6 +160,10 @@ class DedupFilter(logging.Filter):
         return normalized
     
     def _should_dedup(self, msg: str) -> bool:
+        # Никогда не фильтровать сводки самого DedupFilter
+        if msg.startswith('[DEDUP]') or '[dedup]' in msg.lower():
+            return False
+
         important_patterns = [
             'ошибка', 'error', 'critical', 'критическая',
             'заявка', 'order', 'сделка', 'trade',
@@ -173,12 +179,21 @@ class DedupFilter(logging.Filter):
     def filter(self, record):
         try:
             msg = record.getMessage()
+            with self._lock:
+                if self._is_flushing:
+                    return True
+
             if not self._should_dedup(msg):
                 self._flush_if_needed()
                 return True
             
             key = self._normalize_message(msg)
+            flush_needed = False
+            ret = True
+
             with self._lock:
+                if self._is_flushing:
+                    return True
                 now = time_module.time()
                 if key in self.last_messages:
                     entry = self.last_messages[key]
@@ -186,44 +201,67 @@ class DedupFilter(logging.Filter):
                     entry['last_msg'] = msg
                     entry['last_time'] = now
                     if len(self.last_messages) > self.max_cache or now - self.last_flush > self.flush_interval:
-                        self._flush()
-                    return False
-                
-                self.last_messages[key] = {
-                    'count': 1,
-                    'first_msg': msg,
-                    'last_msg': msg,
-                    'first_time': now,
-                    'last_time': now,
-                    'level': record.levelname
-                }
-                if len(self.last_messages) > self.max_cache:
-                    self._flush()
-                return True
+                        flush_needed = True
+                    ret = False
+                else:
+                    self.last_messages[key] = {
+                        'count': 1,
+                        'first_msg': msg,
+                        'last_msg': msg,
+                        'first_time': now,
+                        'last_time': now,
+                        'level': record.levelname
+                    }
+                    if len(self.last_messages) > self.max_cache:
+                        flush_needed = True
+                    ret = True
+
+            if flush_needed:
+                self._flush()
+
+            return ret
         except Exception:
             return True
     
     def _flush_if_needed(self):
+        flush_needed = False
         with self._lock:
-            if time_module.time() - self.last_flush > self.flush_interval:
-                self._flush()
+            if not self._is_flushing and time_module.time() - self.last_flush > self.flush_interval:
+                flush_needed = True
+        if flush_needed:
+            self._flush()
     
     def _flush(self):
-        if not self.last_messages:
-            return
-        root_logger = logging.getLogger("LongBot")
-        sorted_items = sorted(self.last_messages.items(), key=lambda x: x[1]['first_time'])
-        for key, entry in sorted_items:
-            count = entry['count']
-            if count <= 1:
-                continue
-            first_msg = entry['first_msg']
-            last_msg = entry['last_msg']
-            level = entry['level'].lower()
-            summary = f"[DEDUP] {first_msg} (повторено {count-1} раз)"
-            getattr(root_logger, level, root_logger.info)(summary)
-        self.last_messages.clear()
-        self.last_flush = time_module.time()
+        to_emit = []
+        with self._lock:
+            if self._is_flushing or not self.last_messages:
+                return
+            self._is_flushing = True
+            try:
+                sorted_items = sorted(self.last_messages.items(), key=lambda x: x[1]['first_time'])
+                for key, entry in sorted_items:
+                    count = entry['count']
+                    if count <= 1:
+                        continue
+                    first_msg = entry['first_msg']
+                    level = entry['level'].lower()
+                    summary = f"[DEDUP] {first_msg} (повторено {count-1} раз)"
+                    to_emit.append((level, summary))
+                self.last_messages.clear()
+                self.last_flush = time_module.time()
+            except Exception:
+                self.last_messages.clear()
+                self._is_flushing = False
+                return
+
+        # Логирование выполняется ВНЕ блокировки, исключая дедлоки
+        try:
+            root_logger = logging.getLogger("LongBot")
+            for level, summary in to_emit:
+                getattr(root_logger, level, root_logger.info)(summary)
+        finally:
+            with self._lock:
+                self._is_flushing = False
 
 # ====================== ЛОГИРОВАНИЕ ======================
 logger = logging.getLogger("LongBot")
