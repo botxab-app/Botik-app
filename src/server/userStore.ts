@@ -96,6 +96,30 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 const DEFAULT_USERS: StoredUser[] = [
   {
+    id: 'user-admin-1',
+    email: 'admin@botik.online',
+    name: 'Главный Администратор',
+    passwordHash: hashPassword('admin1234'),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    role: 'admin',
+    demoBalance: 500000,
+    bcsConnected: true,
+    bots: INITIAL_USER_BOTS,
+    globalRefreshToken: '',
+  },
+  {
+    id: 'user-admin-kravkin',
+    email: 'kravkin3@gmail.com',
+    name: 'Администратор (Kravkin)',
+    passwordHash: hashPassword('admin1234'),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    role: 'admin',
+    demoBalance: 500000,
+    bcsConnected: true,
+    bots: INITIAL_USER_BOTS,
+    globalRefreshToken: '',
+  },
+  {
     id: 'user-demo-1',
     email: 'trader@botik.ru',
     name: 'Александр Трейдер',
@@ -186,17 +210,34 @@ class UserStore {
       } else {
         // Auto-migration: upgrade any existing plaintext passwords in users.json to bcrypt hashes
         const users = this.getUsers();
-        let migrated = false;
+        let updated = false;
         for (const u of users) {
           if (u.passwordHash && !u.passwordHash.startsWith('$2')) {
             console.log(`[UserStore] Upgrading legacy plaintext password for ${u.email} to bcrypt...`);
             u.passwordHash = hashPassword(u.passwordHash);
-            migrated = true;
+            updated = true;
           }
         }
-        if (migrated) {
+
+        // Ensure admin accounts exist
+        const hasAdminOnline = users.some((u) => u.email.toLowerCase() === 'admin@botik.online');
+        if (!hasAdminOnline) {
+          users.unshift(DEFAULT_USERS[0]);
+          updated = true;
+        }
+
+        const kravkinUser = users.find((u) => u.email.toLowerCase() === 'kravkin3@gmail.com');
+        if (!kravkinUser) {
+          users.unshift(DEFAULT_USERS[1]);
+          updated = true;
+        } else if (kravkinUser.role !== 'admin') {
+          kravkinUser.role = 'admin';
+          updated = true;
+        }
+
+        if (updated) {
           this.saveUsers(users);
-          console.log('[UserStore] Successfully upgraded all legacy passwords to bcrypt hashes.');
+          console.log('[UserStore] Successfully verified and updated admin accounts and passwords.');
         }
       }
     } catch (e: any) {
@@ -356,13 +397,15 @@ class UserStore {
       finalPasswordHash = hashPassword(cleanPassword);
     }
 
+    const isAdminEmail = cleanEmail === 'kravkin3@gmail.com' || cleanEmail.startsWith('admin@');
+
     const newUser: StoredUser = {
       id: `user-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       email: cleanEmail,
       name: cleanName,
       passwordHash: finalPasswordHash,
       createdAt: new Date().toISOString(),
-      role: 'trader',
+      role: isAdminEmail ? 'admin' : 'trader',
       demoBalance: 100000,
       bcsConnected: false,
       emailVerified: true,
@@ -497,6 +540,56 @@ class UserStore {
   public sanitize(user: StoredUser) {
     const { passwordHash, ...safeUser } = user;
     return safeUser;
+  }
+
+  /**
+   * Admin: Get all registered users sanitized
+   */
+  public getAllUsers() {
+    return this.getUsers().map((u) => {
+      const { passwordHash, ...safe } = u;
+      const botCount = Array.isArray(u.bots) ? u.bots.length : 0;
+      return {
+        ...safe,
+        botsCount: botCount,
+        hasToken: !!(u.globalRefreshToken && u.globalRefreshToken.trim().length > 10)
+      };
+    });
+  }
+
+  /**
+   * Admin: Update user role ('trader' | 'pro' | 'admin')
+   */
+  public updateUserRole(userId: string, role: 'trader' | 'pro' | 'admin') {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === userId);
+    if (idx === -1) throw new Error('Пользователь не найден');
+    users[idx].role = role;
+    this.saveUsers(users);
+    return this.sanitize(users[idx]);
+  }
+
+  /**
+   * Admin: Update user demo balance
+   */
+  public updateUserBalance(userId: string, demoBalance: number) {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === userId);
+    if (idx === -1) throw new Error('Пользователь не найден');
+    users[idx].demoBalance = demoBalance;
+    this.saveUsers(users);
+    return this.sanitize(users[idx]);
+  }
+
+  /**
+   * Admin: Delete user account
+   */
+  public deleteUser(userId: string): boolean {
+    const users = this.getUsers();
+    const filtered = users.filter((u) => u.id !== userId);
+    if (filtered.length === users.length) return false;
+    this.saveUsers(filtered);
+    return true;
   }
 
   public updatePassword(email: string, newPassword: string): StoredUser {

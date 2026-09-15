@@ -1,0 +1,202 @@
+/**
+ * Service for interacting with Admin Control Panel API (/cp)
+ */
+
+export interface AdminOverviewData {
+  users: {
+    total: number;
+    traders: number;
+    pro: number;
+    admins: number;
+    withBcsToken: number;
+  };
+  bots: {
+    totalConfigured: number;
+    activeProcesses: number;
+  };
+  system: {
+    osType: string;
+    platform: string;
+    release: string;
+    cpuCount: number;
+    loadAvg: number[];
+    totalMemMb: number;
+    usedMemMb: number;
+    freeMemMb: number;
+    processRssMb: number;
+    processHeapMb: number;
+    uptimeSeconds: number;
+    nodeVersion: string;
+  };
+  storage: {
+    botDataMb: string;
+    logsMb: string;
+    stateMb: string;
+  };
+  timestamp: string;
+}
+
+export interface AdminFleetItem {
+  botId: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  name: string;
+  ticker: string;
+  E: number;
+  P: number;
+  Z: number;
+  C: number;
+  orderType: string;
+  isRunning: boolean;
+  pid: number | null;
+  uptimeSeconds: number;
+  startedAt: string | null;
+  lastLog: string;
+  state?: any;
+}
+
+export interface AdminUserItem {
+  id: string;
+  email: string;
+  name: string;
+  role: 'trader' | 'pro' | 'admin';
+  createdAt: string;
+  demoBalance: number;
+  bcsConnected: boolean;
+  botsCount: number;
+  hasToken: boolean;
+}
+
+class AdminApiService {
+  private baseUrl = '/api/admin';
+
+  private getHeaders(adminUserId: string): HeadersInit {
+    return {
+      'Content-Type': 'application/json',
+      'x-user-id': adminUserId,
+    };
+  }
+
+  public async getOverview(adminUserId: string): Promise<AdminOverviewData> {
+    const res = await fetch(`${this.baseUrl}/overview`, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось загрузить сводку администратора');
+    }
+    return data.data;
+  }
+
+  public async getFleet(adminUserId: string): Promise<AdminFleetItem[]> {
+    const res = await fetch(`${this.baseUrl}/fleet`, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось загрузить пул роботов');
+    }
+    return data.data;
+  }
+
+  public async stopBot(adminUserId: string, botId: string): Promise<{ success: boolean; message: string }> {
+    const res = await fetch(`${this.baseUrl}/fleet/${botId}/stop`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка остановки процесса');
+    }
+    return data;
+  }
+
+  public async startBot(adminUserId: string, botId: string): Promise<{ success: boolean; message: string }> {
+    const res = await fetch(`${this.baseUrl}/fleet/${botId}/start`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка запуска процесса');
+    }
+    return data;
+  }
+
+  public async emergencyStopAll(adminUserId: string): Promise<{ success: boolean; message: string; stoppedCount: number }> {
+    const res = await fetch(`${this.baseUrl}/fleet/emergency-stop`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка аварийной остановки процессов');
+    }
+    return data;
+  }
+
+  public async getUsers(adminUserId: string): Promise<AdminUserItem[]> {
+    const res = await fetch(`${this.baseUrl}/users`, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось загрузить список пользователей');
+    }
+    return data.data;
+  }
+
+  public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'pro' | 'admin'): Promise<AdminUserItem> {
+    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/role`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+      body: JSON.stringify({ role }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось изменить роль пользователя');
+    }
+    return data.user;
+  }
+
+  public async updateUserBalance(adminUserId: string, targetUserId: string, balance: number): Promise<AdminUserItem> {
+    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/balance`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+      body: JSON.stringify({ balance }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось обновить баланс пользователя');
+    }
+    return data.user;
+  }
+
+  public async deleteUser(adminUserId: string, targetUserId: string): Promise<void> {
+    const res = await fetch(`${this.baseUrl}/users/${targetUserId}`, {
+      method: 'DELETE',
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось удалить пользователя');
+    }
+  }
+
+  public async getLogs(adminUserId: string, botId?: string, limit = 100): Promise<any[]> {
+    const url = botId 
+      ? `${this.baseUrl}/logs?botId=${encodeURIComponent(botId)}&limit=${limit}`
+      : `${this.baseUrl}/logs?limit=${limit}`;
+    const res = await fetch(url, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось загрузить системные логи');
+    }
+    return data.data;
+  }
+}
+
+export const adminApiService = new AdminApiService();

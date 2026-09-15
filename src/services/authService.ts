@@ -4,8 +4,28 @@ import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
 const STORAGE_USERS_KEY = 'botik_registered_users';
 const STORAGE_SESSION_KEY = 'botik_current_session_user';
 
-// Pre-seeded demo users if no accounts exist
+// Pre-seeded demo & admin users
 const DEFAULT_USERS: Array<User & { passwordHash: string }> = [
+  {
+    id: 'user-admin-kravkin',
+    email: 'kravkin3@gmail.com',
+    name: 'Администратор (Kravkin)',
+    passwordHash: 'admin123',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    role: 'admin',
+    demoBalance: 500000,
+    bcsConnected: true,
+  },
+  {
+    id: 'user-admin-1',
+    email: 'admin@botik.online',
+    name: 'Главный Администратор',
+    passwordHash: 'admin123',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    role: 'admin',
+    demoBalance: 500000,
+    bcsConnected: true,
+  },
   {
     id: 'user-demo-1',
     email: 'trader@botik.ru',
@@ -58,7 +78,11 @@ export const authService = {
     try {
       const raw = localStorage.getItem(STORAGE_SESSION_KEY) || sessionStorage.getItem(STORAGE_SESSION_KEY);
       if (raw) {
-        return JSON.parse(raw);
+        const user: User = JSON.parse(raw);
+        if (user && (user.email === 'kravkin3@gmail.com' || user.email === 'admin@botik.online')) {
+          user.role = 'admin';
+        }
+        return user;
       }
     } catch (e) {
       console.error('Failed to get current user', e);

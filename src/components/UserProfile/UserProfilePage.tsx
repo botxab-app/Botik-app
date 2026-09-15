@@ -19,7 +19,8 @@ import {
   LogOut,
   Camera,
   Cpu,
-  Info
+  Info,
+  ShieldCheck
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
@@ -32,6 +33,7 @@ interface UserProfilePageProps {
   bots: BotConfig[];
   globalRefreshToken: string;
   onNavigateToToken: () => void;
+  onNavigateToCp?: () => void;
 }
 
 type ProfileTab = 'general' | 'security' | 'bcs_api' | 'subscription';
@@ -42,7 +44,8 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   onLogout,
   bots,
   globalRefreshToken,
-  onNavigateToToken
+  onNavigateToToken,
+  onNavigateToCp
 }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>('general');
 
@@ -299,8 +302,14 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 <h1 className="text-2xl font-bold text-gray-900 dark:text-white">
                   {currentUser?.name || 'Трейдер'}
                 </h1>
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
-                  {currentUser?.role === 'pro' ? 'PRO Трейдер' : 'Стандартный'}
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider border ${
+                  currentUser?.role === 'admin'
+                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                    : currentUser?.role === 'pro'
+                    ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30'
+                    : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border-gray-200 dark:border-slate-700'
+                }`}>
+                  {currentUser?.role === 'admin' ? 'Администратор' : currentUser?.role === 'pro' ? 'PRO Трейдер' : 'Стандартный'}
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-gray-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-3">
@@ -338,6 +347,17 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 </span>
               </div>
             </div>
+
+            {currentUser?.role === 'admin' && onNavigateToCp && (
+              <button
+                onClick={onNavigateToCp}
+                className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 shadow-2xs hover:bg-rose-100 dark:hover:bg-rose-900 transition-colors cursor-pointer flex items-center gap-1.5"
+                title="Перейти в панель администратора /cp"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-rose-600" />
+                <span>Панель /cp</span>
+              </button>
+            )}
 
             <button
               onClick={onLogout}

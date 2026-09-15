@@ -1,0 +1,1098 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { 
+  ShieldAlert, 
+  ShieldCheck, 
+  Users, 
+  Bot, 
+  Cpu, 
+  HardDrive, 
+  Activity, 
+  AlertTriangle, 
+  RefreshCw, 
+  Play, 
+  Square, 
+  Terminal, 
+  Search, 
+  Filter, 
+  CheckCircle2, 
+  XCircle, 
+  Database, 
+  Clock, 
+  Lock, 
+  ArrowLeft,
+  KeyRound,
+  Trash2,
+  Edit2,
+  ExternalLink,
+  ChevronRight
+} from 'lucide-react';
+import { User } from '../../types/auth';
+import { 
+  adminApiService, 
+  AdminOverviewData, 
+  AdminFleetItem, 
+  AdminUserItem 
+} from '../../services/adminApiService';
+
+interface AdminControlPanelProps {
+  currentUser: User | null;
+  onNavigateToDashboard: () => void;
+  onOpenLogsForBot?: (botId: string, ticker: string) => void;
+}
+
+type AdminTab = 'overview' | 'fleet' | 'users' | 'system';
+
+export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
+  currentUser,
+  onNavigateToDashboard,
+  onOpenLogsForBot,
+}) => {
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [loading, setLoading] = useState<boolean>(true);
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  // Data states
+  const [overview, setOverview] = useState<AdminOverviewData | null>(null);
+  const [fleet, setFleet] = useState<AdminFleetItem[]>([]);
+  const [users, setUsers] = useState<AdminUserItem[]>([]);
+  
+  // Filters & Search
+  const [fleetSearch, setFleetSearch] = useState('');
+  const [fleetFilterStatus, setFleetFilterStatus] = useState<'all' | 'running' | 'stopped'>('all');
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'trader' | 'pro' | 'admin'>('all');
+
+  // Logs modal
+  const [inspectedBotLogs, setInspectedBotLogs] = useState<{ botId: string; logs: any[] } | null>(null);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  // Balance edit modal
+  const [editingBalanceUser, setEditingBalanceUser] = useState<AdminUserItem | null>(null);
+  const [newBalanceInput, setNewBalanceInput] = useState<string>('');
+
+  const isAdmin = currentUser?.role === 'admin';
+
+  const loadData = useCallback(async (silent = false) => {
+    if (!currentUser || !isAdmin) {
+      setLoading(false);
+      return;
+    }
+
+    if (!silent) setLoading(true);
+    setError(null);
+
+    try {
+      const [overviewData, fleetData, usersData] = await Promise.all([
+        adminApiService.getOverview(currentUser.id),
+        adminApiService.getFleet(currentUser.id),
+        adminApiService.getUsers(currentUser.id)
+      ]);
+
+      setOverview(overviewData);
+      setFleet(fleetData);
+      setUsers(usersData);
+    } catch (err: any) {
+      console.error('[AdminControlPanel] Failed to load data:', err);
+      setError(err.message || 'Ошибка соединения с сервером');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [currentUser, isAdmin]);
+
+  useEffect(() => {
+    loadData();
+    // Auto-refresh every 12 seconds in admin panel
+    const interval = setInterval(() => {
+      loadData(true);
+    }, 12000);
+    return () => clearInterval(interval);
+  }, [loadData]);
+
+  const showNotification = (msg: string) => {
+    setSuccessMessage(msg);
+    setTimeout(() => setSuccessMessage(null), 4000);
+  };
+
+  // Fleet controls
+  const handleStopBot = async (botId: string) => {
+    if (!currentUser) return;
+    setActionLoading(`stop-${botId}`);
+    try {
+      await adminApiService.stopBot(currentUser.id, botId);
+      showNotification(`Процесс робота ${botId} успешно остановлен`);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка остановки процесса');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleStartBot = async (botId: string) => {
+    if (!currentUser) return;
+    setActionLoading(`start-${botId}`);
+    try {
+      await adminApiService.startBot(currentUser.id, botId);
+      showNotification(`Процесс робота ${botId} успешно запущен`);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка запуска процесса');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleEmergencyStopAll = async () => {
+    if (!currentUser) return;
+    const confirmed = window.confirm('ВНИМАНИЕ! Вы собираетесь принудительно остановить ВСЕ запущенные процессы роботов на сервере. Продолжить?');
+    if (!confirmed) return;
+
+    setActionLoading('emergency-stop');
+    try {
+      const res = await adminApiService.emergencyStopAll(currentUser.id);
+      showNotification(res.message);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка аварийной остановки');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  // User management controls
+  const handleChangeRole = async (targetUserId: string, newRole: 'trader' | 'pro' | 'admin') => {
+    if (!currentUser) return;
+    setActionLoading(`role-${targetUserId}`);
+    try {
+      await adminApiService.updateUserRole(currentUser.id, targetUserId, newRole);
+      showNotification(`Роль пользователя обновлена на ${newRole.toUpperCase()}`);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка смены роли');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleSaveBalance = async () => {
+    if (!currentUser || !editingBalanceUser) return;
+    const val = parseFloat(newBalanceInput);
+    if (isNaN(val) || val < 0) {
+      setError('Укажите корректный баланс');
+      return;
+    }
+
+    setActionLoading(`balance-${editingBalanceUser.id}`);
+    try {
+      await adminApiService.updateUserBalance(currentUser.id, editingBalanceUser.id, val);
+      showNotification(`Баланс ${editingBalanceUser.email} обновлен`);
+      setEditingBalanceUser(null);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка обновления баланса');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleDeleteUser = async (targetUserId: string, email: string) => {
+    if (!currentUser) return;
+    if (targetUserId === currentUser.id) {
+      setError('Вы не можете удалить собственный аккаунт администратора');
+      return;
+    }
+    const confirmed = window.confirm(`Вы действительно хотите удалить пользователя ${email} и все его данные?`);
+    if (!confirmed) return;
+
+    setActionLoading(`del-${targetUserId}`);
+    try {
+      await adminApiService.deleteUser(currentUser.id, targetUserId);
+      showNotification(`Пользователь ${email} удален`);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка удаления пользователя');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleInspectLogs = async (botId: string) => {
+    if (!currentUser) return;
+    setLoadingLogs(true);
+    setInspectedBotLogs({ botId, logs: [] });
+    try {
+      const logs = await adminApiService.getLogs(currentUser.id, botId, 100);
+      setInspectedBotLogs({ botId, logs });
+    } catch (err: any) {
+      setError('Не удалось получить логи: ' + err.message);
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
+
+  // --- ACCESS CONTROL CHECK ---
+  if (!currentUser) {
+    return (
+      <div className="min-h-[80vh] flex items-center justify-center px-4">
+        <div className="max-w-md w-full bg-white dark:bg-[#151923] p-8 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xl text-center">
+          <div className="w-16 h-16 bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-rose-200 dark:border-rose-900/50">
+            <Lock className="w-8 h-8" />
+          </div>
+          <h2 className="text-xl font-bold text-gray-900 dark:text-white mb-2">Панель управления /cp</h2>
+          <p className="text-sm text-gray-600 dark:text-slate-400 mb-6">
+            Для доступа к панели администратора необходимо авторизоваться под учетной записью с правами администратора.
+          </p>
+          <button
+            onClick={onNavigateToDashboard}
+            className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-medium text-sm transition-colors cursor-pointer"
+          >
+            Войти в систему
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="min-h-[80vh] flex items-center justify-center px-4">
+        <div className="max-w-lg w-full bg-white dark:bg-[#151923] p-8 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xl text-center">
+          <div className="w-16 h-16 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-amber-200 dark:border-amber-900/50">
+            <ShieldAlert className="w-8 h-8" />
+          </div>
+          <h2 className="text-xl font-bold text-gray-900 dark:text-white mb-2">Доступ ограничен (HTTP 403)</h2>
+          <p className="text-sm text-gray-600 dark:text-slate-400 mb-4">
+            Панель управления <code className="bg-gray-100 dark:bg-slate-800 px-1.5 py-0.5 rounded text-xs">/cp</code> доступна только администраторам платформы.
+          </p>
+          <div className="bg-gray-50 dark:bg-slate-900/60 p-3.5 rounded-xl border border-gray-200 dark:border-slate-800 text-left text-xs mb-6 space-y-1">
+            <div className="text-gray-500 dark:text-slate-400">Текущий пользователь: <span className="font-semibold text-gray-800 dark:text-slate-200">{currentUser.email}</span></div>
+            <div className="text-gray-500 dark:text-slate-400">Роль в системе: <span className="font-semibold text-amber-600 uppercase">{currentUser.role || 'trader'}</span></div>
+          </div>
+          <button
+            onClick={onNavigateToDashboard}
+            className="flex items-center justify-center gap-2 w-full py-2.5 px-4 bg-gray-900 hover:bg-gray-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-xl font-medium text-sm transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Вернуться на главную панель</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Filtered lists
+  const filteredFleet = fleet.filter((item) => {
+    const matchSearch = 
+      item.ticker.toLowerCase().includes(fleetSearch.toLowerCase()) ||
+      item.name.toLowerCase().includes(fleetSearch.toLowerCase()) ||
+      item.userEmail.toLowerCase().includes(fleetSearch.toLowerCase()) ||
+      item.botId.toLowerCase().includes(fleetSearch.toLowerCase());
+    
+    if (!matchSearch) return false;
+    if (fleetFilterStatus === 'running') return item.isRunning;
+    if (fleetFilterStatus === 'stopped') return !item.isRunning;
+    return true;
+  });
+
+  const filteredUsers = users.filter((u) => {
+    const matchSearch = 
+      u.email.toLowerCase().includes(userSearch.toLowerCase()) ||
+      (u.name && u.name.toLowerCase().includes(userSearch.toLowerCase()));
+    if (!matchSearch) return false;
+    if (userRoleFilter !== 'all') return u.role === userRoleFilter;
+    return true;
+  });
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+      
+      {/* TOP HEADER / BAR */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+        <div className="flex items-center gap-3">
+          <div className="w-11 h-11 bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 rounded-xl flex items-center justify-center border border-rose-200 dark:border-rose-900/60 shadow-2xs">
+            <ShieldCheck className="w-6 h-6" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-bold text-gray-900 dark:text-white">Панель управления платформой</h1>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                /cp
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400">
+              Мониторинг пула торговых процессов, аккаунтов и состояния хост-системы
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={() => loadData()}
+            disabled={loading}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-700 dark:text-slate-300 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
+            title="Обновить метрики"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Обновить</span>
+          </button>
+
+          <button
+            onClick={handleEmergencyStopAll}
+            disabled={actionLoading === 'emergency-stop' || overview?.bots.activeProcesses === 0}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 active:scale-95 rounded-xl transition-all shadow-xs disabled:opacity-50 cursor-pointer"
+            title="Принудительно остановить все запущенные боты на сервере"
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>{actionLoading === 'emergency-stop' ? 'Остановка...' : 'Kill All (Стоп всех)'}</span>
+          </button>
+
+          <button
+            onClick={onNavigateToDashboard}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span className="hidden sm:inline">В терминал</span>
+          </button>
+        </div>
+      </div>
+
+      {/* NOTIFICATIONS & ALERTS */}
+      {successMessage && (
+        <div className="flex items-center gap-2 p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 rounded-xl text-xs font-medium animate-fadeIn">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span>{successMessage}</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-center justify-between p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300 rounded-xl text-xs font-medium animate-fadeIn">
+          <div className="flex items-center gap-2">
+            <XCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button onClick={() => setError(null)} className="text-rose-600 hover:text-rose-800 text-xs underline">Закрыть</button>
+        </div>
+      )}
+
+      {/* ADMIN TABS NAVIGATION */}
+      <div className="flex items-center gap-2 border-b border-gray-200 dark:border-slate-800 pb-2 overflow-x-auto no-scrollbar">
+        <button
+          onClick={() => setActiveTab('overview')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'overview'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-900/60 shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Activity className="w-4 h-4" />
+          <span>Сводка & Метрики</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('fleet')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'fleet'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-900/60 shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Bot className="w-4 h-4" />
+          <span>Пул роботов (Fleet)</span>
+          {overview && (
+            <span className="px-1.5 py-0.2 text-xs font-bold rounded-full bg-rose-200 dark:bg-rose-900 text-rose-800 dark:text-rose-200">
+              {overview.bots.activeProcesses} / {overview.bots.totalConfigured}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('users')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'users'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-900/60 shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Пользователи</span>
+          {users.length > 0 && (
+            <span className="px-1.5 py-0.2 text-xs font-bold rounded-full bg-gray-200 dark:bg-slate-800 text-gray-700 dark:text-slate-300">
+              {users.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('system')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'system'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-900/60 shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Cpu className="w-4 h-4" />
+          <span>Система и Хост</span>
+        </button>
+      </div>
+
+      {/* TAB 1: OVERVIEW */}
+      {activeTab === 'overview' && overview && (
+        <div className="space-y-6">
+          {/* Key KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            
+            {/* Active Processes */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Активные процессы</span>
+                <div className={`p-2 rounded-xl ${overview.bots.activeProcesses > 0 ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600' : 'bg-gray-100 dark:bg-slate-800 text-gray-400'}`}>
+                  <Bot className="w-5 h-5" />
+                </div>
+              </div>
+              <div className="mt-3 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-gray-900 dark:text-white">{overview.bots.activeProcesses}</span>
+                <span className="text-xs text-gray-500 dark:text-slate-400">из {overview.bots.totalConfigured} ботов</span>
+              </div>
+              <div className="mt-2 text-[11px] text-gray-500">
+                {overview.bots.activeProcesses > 0 ? 'Python процессы запущены и опрашивают стакан' : 'Нет запущенных торговых процессов'}
+              </div>
+            </div>
+
+            {/* Total Users */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Пользователи</span>
+                <div className="p-2 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600">
+                  <Users className="w-5 h-5" />
+                </div>
+              </div>
+              <div className="mt-3 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-gray-900 dark:text-white">{overview.users.total}</span>
+                <span className="text-xs text-blue-600 font-semibold">{overview.users.pro} PRO</span>
+              </div>
+              <div className="mt-2 text-[11px] text-gray-500">
+                БКС токен подключен у: {overview.users.withBcsToken} польз.
+              </div>
+            </div>
+
+            {/* RAM Usage */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">ОЗУ Сервера (RAM)</span>
+                <div className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600">
+                  <Activity className="w-5 h-5" />
+                </div>
+              </div>
+              <div className="mt-3 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-gray-900 dark:text-white">{overview.system.usedMemMb} МБ</span>
+                <span className="text-xs text-gray-500">/ {overview.system.totalMemMb} МБ</span>
+              </div>
+              <div className="mt-2 w-full bg-gray-100 dark:bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                <div 
+                  className="bg-indigo-500 h-full rounded-full transition-all duration-500" 
+                  style={{ width: `${Math.min(100, Math.round((overview.system.usedMemMb / overview.system.totalMemMb) * 100))}%` }} 
+                />
+              </div>
+            </div>
+
+            {/* Disk & Logs Storage */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Хранилище данных</span>
+                <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600">
+                  <HardDrive className="w-5 h-5" />
+                </div>
+              </div>
+              <div className="mt-3 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-gray-900 dark:text-white">
+                  {(parseFloat(overview.storage.botDataMb) + parseFloat(overview.storage.logsMb)).toFixed(1)} МБ
+                </span>
+                <span className="text-xs text-gray-500">логи + state</span>
+              </div>
+              <div className="mt-2 text-[11px] text-gray-500">
+                Логи: {overview.storage.logsMb} МБ • Данные: {overview.storage.botDataMb} МБ
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Actions & Fleet Status Preview */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            
+            {/* Live Active Fleet Quick List */}
+            <div className="lg:col-span-2 bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs">
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h3 className="text-sm font-bold text-gray-900 dark:text-white">Активные торговые процессы сейчас</h3>
+                  <p className="text-xs text-gray-500">Процессы martingale_v3.py в операционной системе</p>
+                </div>
+                <button
+                  onClick={() => setActiveTab('fleet')}
+                  className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Весь пул</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {fleet.filter(f => f.isRunning).length === 0 ? (
+                <div className="py-10 text-center text-gray-400 text-xs">
+                  В данный момент нет запущенных процессов.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {fleet.filter(f => f.isRunning).slice(0, 5).map((b) => (
+                    <div key={b.botId} className="flex items-center justify-between p-3 bg-gray-50 dark:bg-slate-900/50 rounded-xl border border-gray-200 dark:border-slate-800 text-xs">
+                      <div className="flex items-center gap-3">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-gray-900 dark:text-white">{b.ticker}</span>
+                            <span className="text-gray-400">PID: {b.pid}</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-300">
+                              {b.userEmail}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-gray-500 truncate max-w-sm">
+                            {b.lastLog || 'Процесс активен'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleInspectLogs(b.botId)}
+                          className="px-2.5 py-1 text-xs bg-gray-200 dark:bg-slate-800 hover:bg-gray-300 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 rounded-lg cursor-pointer"
+                        >
+                          Логи
+                        </button>
+                        <button
+                          onClick={() => handleStopBot(b.botId)}
+                          disabled={actionLoading === `stop-${b.botId}`}
+                          className="px-2.5 py-1 text-xs bg-rose-100 dark:bg-rose-950/70 hover:bg-rose-200 text-rose-700 dark:text-rose-300 rounded-lg cursor-pointer"
+                        >
+                          {actionLoading === `stop-${b.botId}` ? '...' : 'Стоп'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Server Quick Info */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-white">Спецификация окружения</h3>
+              
+              <div className="space-y-3 text-xs">
+                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">ОС платформы:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.platform} ({overview.system.osType})</span>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Ядер CPU:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.cpuCount} Core</span>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Node.js:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.nodeVersion}</span>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Аптайм сервера:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">{Math.floor(overview.system.uptimeSeconds / 60)} мин</span>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Память Node RSS:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ</span>
+                </div>
+              </div>
+
+              <div className="pt-2">
+                <button
+                  onClick={() => setActiveTab('system')}
+                  className="w-full py-2 bg-gray-50 dark:bg-slate-800/70 hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-700 dark:text-slate-300 rounded-xl text-xs font-medium transition-colors cursor-pointer"
+                >
+                  Подробная телеметрия
+                </button>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: FLEET POOL */}
+      {activeTab === 'fleet' && (
+        <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+          
+          {/* Controls Bar */}
+          <div className="flex flex-col sm:flex-row gap-3 items-center justify-between">
+            <div className="relative w-full sm:w-80">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                value={fleetSearch}
+                onChange={(e) => setFleetSearch(e.target.value)}
+                placeholder="Поиск по тикеру, email, id..."
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <span className="text-xs text-gray-500 hidden sm:inline">Статус:</span>
+              <div className="flex items-center gap-1 bg-gray-100 dark:bg-slate-900 p-1 rounded-xl text-xs">
+                <button
+                  onClick={() => setFleetFilterStatus('all')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${fleetFilterStatus === 'all' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-gray-900 dark:text-white' : 'text-gray-500'}`}
+                >
+                  Все ({fleet.length})
+                </button>
+                <button
+                  onClick={() => setFleetFilterStatus('running')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${fleetFilterStatus === 'running' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-emerald-600' : 'text-gray-500'}`}
+                >
+                  Онлайн ({fleet.filter(f => f.isRunning).length})
+                </button>
+                <button
+                  onClick={() => setFleetFilterStatus('stopped')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${fleetFilterStatus === 'stopped' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-gray-600 dark:text-slate-300' : 'text-gray-500'}`}
+                >
+                  Стоп ({fleet.filter(f => !f.isRunning).length})
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Fleet Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-gray-50 dark:bg-slate-900/60 text-gray-500 uppercase tracking-wider font-semibold border-b border-gray-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-3 px-3">Статус</th>
+                  <th className="py-3 px-3">Тикер / Имя</th>
+                  <th className="py-3 px-3">Владелец</th>
+                  <th className="py-3 px-3">PID</th>
+                  <th className="py-3 px-3">Параметры</th>
+                  <th className="py-3 px-3">Аптайм</th>
+                  <th className="py-3 px-3">Последний лог</th>
+                  <th className="py-3 px-3 text-right">Управление</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
+                {filteredFleet.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-gray-400">
+                      Роботы по заданному фильтру не найдены
+                    </td>
+                  </tr>
+                ) : (
+                  filteredFleet.map((bot) => (
+                    <tr key={bot.botId} className="hover:bg-gray-50/50 dark:hover:bg-slate-900/30 transition-colors">
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {bot.isRunning ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                            Онлайн
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200 dark:border-slate-700">
+                            Остановлен
+                          </span>
+                        )}
+                      </td>
+                      
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="font-bold text-gray-900 dark:text-white">{bot.ticker}</div>
+                        <div className="text-[10px] text-gray-400 truncate max-w-[140px]">{bot.name}</div>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="font-medium text-gray-800 dark:text-slate-200">{bot.userName || 'Пользователь'}</div>
+                        <div className="text-[10px] text-gray-400">{bot.userEmail}</div>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap font-mono text-[11px]">
+                        {bot.pid ? (
+                          <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-bold">
+                            {bot.pid}
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap text-[11px]">
+                        <span className="text-gray-600 dark:text-slate-400">
+                          E:{bot.E}% • P:{bot.P}% • Z:{bot.Z} • C:{bot.C}
+                        </span>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap text-gray-500">
+                        {bot.isRunning && bot.uptimeSeconds ? `${Math.floor(bot.uptimeSeconds / 60)} мин` : '—'}
+                      </td>
+
+                      <td className="py-3 px-3 max-w-xs truncate text-[11px] text-gray-500 dark:text-slate-400" title={bot.lastLog}>
+                        {bot.lastLog || 'Логи отсутствуют'}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap text-right space-x-1.5">
+                        <button
+                          onClick={() => handleInspectLogs(bot.botId)}
+                          className="px-2.5 py-1 text-xs bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 rounded-lg cursor-pointer transition-colors"
+                          title="Просмотреть последние 100 строк логов"
+                        >
+                          Логи
+                        </button>
+
+                        {bot.isRunning ? (
+                          <button
+                            onClick={() => handleStopBot(bot.botId)}
+                            disabled={actionLoading === `stop-${bot.botId}`}
+                            className="px-2.5 py-1 text-xs bg-rose-50 dark:bg-rose-950/70 hover:bg-rose-100 dark:hover:bg-rose-900 text-rose-700 dark:text-rose-300 font-semibold rounded-lg cursor-pointer transition-colors"
+                          >
+                            {actionLoading === `stop-${bot.botId}` ? '...' : 'Стоп'}
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleStartBot(bot.botId)}
+                            disabled={actionLoading === `start-${bot.botId}`}
+                            className="px-2.5 py-1 text-xs bg-emerald-50 dark:bg-emerald-950/70 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 font-semibold rounded-lg cursor-pointer transition-colors"
+                          >
+                            {actionLoading === `start-${bot.botId}` ? '...' : 'Старт'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: USERS MANAGEMENT */}
+      {activeTab === 'users' && (
+        <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+          
+          {/* Controls Bar */}
+          <div className="flex flex-col sm:flex-row gap-3 items-center justify-between">
+            <div className="relative w-full sm:w-80">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Поиск по email или имени..."
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <span className="text-xs text-gray-500 hidden sm:inline">Роль:</span>
+              <div className="flex items-center gap-1 bg-gray-100 dark:bg-slate-900 p-1 rounded-xl text-xs">
+                <button
+                  onClick={() => setUserRoleFilter('all')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'all' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-gray-900 dark:text-white' : 'text-gray-500'}`}
+                >
+                  Все ({users.length})
+                </button>
+                <button
+                  onClick={() => setUserRoleFilter('admin')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'admin' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-rose-600' : 'text-gray-500'}`}
+                >
+                  Админы ({users.filter(u => u.role === 'admin').length})
+                </button>
+                <button
+                  onClick={() => setUserRoleFilter('pro')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'pro' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-blue-600' : 'text-gray-500'}`}
+                >
+                  PRO ({users.filter(u => u.role === 'pro').length})
+                </button>
+                <button
+                  onClick={() => setUserRoleFilter('trader')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'trader' ? 'bg-white dark:bg-slate-800 shadow-2xs font-semibold text-gray-600 dark:text-slate-300' : 'text-gray-500'}`}
+                >
+                  Трейдеры ({users.filter(u => u.role === 'trader').length})
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Users Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-gray-50 dark:bg-slate-900/60 text-gray-500 uppercase tracking-wider font-semibold border-b border-gray-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-3 px-3">Пользователь</th>
+                  <th className="py-3 px-3">Текущая роль</th>
+                  <th className="py-3 px-3">БКС Токен</th>
+                  <th className="py-3 px-3">Боты</th>
+                  <th className="py-3 px-3">Демо-баланс</th>
+                  <th className="py-3 px-3">Дата регистр.</th>
+                  <th className="py-3 px-3 text-right">Действия</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
+                {filteredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-gray-400">
+                      Пользователи не найдены
+                    </td>
+                  </tr>
+                ) : (
+                  filteredUsers.map((u) => (
+                    <tr key={u.id} className="hover:bg-gray-50/50 dark:hover:bg-slate-900/30 transition-colors">
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="font-bold text-gray-900 dark:text-white">{u.email}</div>
+                        <div className="text-[10px] text-gray-400">{u.name || 'Без имени'}</div>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={u.role}
+                            disabled={actionLoading === `role-${u.id}` || u.id === currentUser.id}
+                            onChange={(e) => handleChangeRole(u.id, e.target.value as any)}
+                            className={`text-xs font-semibold py-1 px-2 rounded-lg border focus:outline-none cursor-pointer ${
+                              u.role === 'admin'
+                                ? 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border-rose-300'
+                                : u.role === 'pro'
+                                ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-300'
+                                : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border-gray-300'
+                            }`}
+                          >
+                            <option value="trader">TRADER</option>
+                            <option value="pro">PRO</option>
+                            <option value="admin">ADMIN</option>
+                          </select>
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {u.hasToken ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
+                            <KeyRound className="w-3.5 h-3.5" />
+                            <span>Сохранен</span>
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">Не указан</span>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap font-medium text-gray-800 dark:text-slate-200">
+                        {u.botsCount} шт.
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5 font-mono">
+                          <span>{Number(u.demoBalance || 0).toLocaleString('ru-RU')} ₽</span>
+                          <button
+                            onClick={() => {
+                              setEditingBalanceUser(u);
+                              setNewBalanceInput(String(u.demoBalance || 100000));
+                            }}
+                            className="p-1 hover:bg-gray-100 dark:hover:bg-slate-800 rounded text-gray-400 hover:text-indigo-600 cursor-pointer"
+                            title="Изменить баланс"
+                          >
+                            <Edit2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap text-gray-400 text-[11px]">
+                        {new Date(u.createdAt).toLocaleDateString('ru-RU')}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap text-right space-x-1.5">
+                        {u.id !== currentUser.id && (
+                          <button
+                            onClick={() => handleDeleteUser(u.id, u.email)}
+                            disabled={actionLoading === `del-${u.id}`}
+                            className="p-1.5 text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg cursor-pointer transition-colors"
+                            title="Удалить пользователя"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: SYSTEM & HOST TELEMETRY */}
+      {activeTab === 'system' && overview && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            
+            {/* Detailed Hardware Stats */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-rose-600" />
+                <span>Нагрузка и Вычислительные мощности</span>
+              </h3>
+
+              <div className="space-y-3 text-xs">
+                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Процессор хоста:</span>
+                  <span className="font-semibold text-gray-800 dark:text-slate-200">{overview.system.cpuCount} ядер CPU</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Средняя нагрузка (1м / 5м / 15м):</span>
+                  <span className="font-mono text-gray-800 dark:text-slate-200">
+                    {overview.system.loadAvg.map(n => n.toFixed(2)).join(' , ')}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Оперативная память всего:</span>
+                  <span className="font-mono text-gray-800 dark:text-slate-200">{overview.system.totalMemMb} МБ</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Свободная память хоста:</span>
+                  <span className="font-mono text-emerald-600 font-semibold">{overview.system.freeMemMb} МБ</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-slate-800/60">
+                  <span className="text-gray-500">Занято процессом Node.js:</span>
+                  <span className="font-mono text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ (RSS)</span>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <span className="text-gray-500">Время непрерывной работы процесса:</span>
+                  <span className="font-mono text-gray-800 dark:text-slate-200">
+                    {Math.floor(overview.system.uptimeSeconds / 3600)} ч {Math.floor((overview.system.uptimeSeconds % 3600) / 60)} мин
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Storage Directories Breakdown */}
+            <div className="bg-white dark:bg-[#151923] p-5 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xs space-y-4">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                <Database className="w-4 h-4 text-amber-600" />
+                <span>Дисковое пространство рабочих каталогов</span>
+              </h3>
+
+              <div className="space-y-3 text-xs">
+                <div className="p-3 bg-gray-50 dark:bg-slate-900/50 rounded-xl border border-gray-200 dark:border-slate-800 flex justify-between items-center">
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white">Папка данных ботов (/bot_data)</div>
+                    <div className="text-[11px] text-gray-400">Изолированные рабочие директории с python-конфигами</div>
+                  </div>
+                  <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{overview.storage.botDataMb} МБ</div>
+                </div>
+
+                <div className="p-3 bg-gray-50 dark:bg-slate-900/50 rounded-xl border border-gray-200 dark:border-slate-800 flex justify-between items-center">
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white">Журналы выполнения (/logs)</div>
+                    <div className="text-[11px] text-gray-400">Файлы stdout и stderr процессов торговли</div>
+                  </div>
+                  <div className="font-mono font-bold text-amber-600">{overview.storage.logsMb} МБ</div>
+                </div>
+
+                <div className="p-3 bg-gray-50 dark:bg-slate-900/50 rounded-xl border border-gray-200 dark:border-slate-800 flex justify-between items-center">
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white">Персистентное состояние (/state)</div>
+                    <div className="text-[11px] text-gray-400">users.json, active_bots.json, verification_codes.json</div>
+                  </div>
+                  <div className="font-mono font-bold text-emerald-600">{overview.storage.stateMb} МБ</div>
+                </div>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      )}
+
+      {/* LOGS MODAL VIEWER */}
+      {inspectedBotLogs && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#151923] w-full max-w-3xl rounded-2xl border border-gray-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[85vh] overflow-hidden">
+            <div className="p-4 border-b border-gray-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Terminal className="w-5 h-5 text-rose-600" />
+                <h3 className="font-bold text-sm text-gray-900 dark:text-white">
+                  Логи процесса робота: {inspectedBotLogs.botId}
+                </h3>
+              </div>
+              <button
+                onClick={() => setInspectedBotLogs(null)}
+                className="p-1 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-lg cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-4 flex-1 overflow-y-auto font-mono text-xs bg-slate-950 text-slate-200 space-y-1">
+              {loadingLogs ? (
+                <div className="py-8 text-center text-slate-500">Загрузка логов процесса...</div>
+              ) : inspectedBotLogs.logs.length === 0 ? (
+                <div className="py-8 text-center text-slate-500">Журнал пуст или процесс еще не вывел строки в stdout.</div>
+              ) : (
+                inspectedBotLogs.logs.map((log: any, idx: number) => (
+                  <div key={idx} className="flex gap-2">
+                    <span className="text-slate-500 shrink-0 select-none">
+                      {log.timestamp ? new Date(log.timestamp).toLocaleTimeString() : `[#${idx + 1}]`}
+                    </span>
+                    <span className={log.level === 'ERROR' ? 'text-rose-400' : 'text-slate-300'}>
+                      {log.message || JSON.stringify(log)}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="p-3 border-t border-gray-200 dark:border-slate-800 flex justify-end">
+              <button
+                onClick={() => setInspectedBotLogs(null)}
+                className="px-4 py-1.5 text-xs font-medium bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 rounded-xl cursor-pointer"
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT BALANCE MODAL */}
+      {editingBalanceUser && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#151923] w-full max-w-md rounded-2xl border border-gray-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
+            <h3 className="font-bold text-sm text-gray-900 dark:text-white">
+              Изменение демо-баланса: {editingBalanceUser.email}
+            </h3>
+            <p className="text-xs text-gray-500">
+              Укажите новый баланс для виртуальной торговли (в рублях):
+            </p>
+            <input
+              type="number"
+              value={newBalanceInput}
+              onChange={(e) => setNewBalanceInput(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white focus:outline-none focus:border-rose-500"
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setEditingBalanceUser(null)}
+                className="px-4 py-2 text-xs font-medium text-gray-600 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-xl cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                onClick={handleSaveBalance}
+                disabled={actionLoading === `balance-${editingBalanceUser.id}`}
+                className="px-4 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl cursor-pointer"
+              >
+                {actionLoading === `balance-${editingBalanceUser.id}` ? 'Сохранение...' : 'Сохранить'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+};

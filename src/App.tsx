@@ -41,11 +41,17 @@ import { SupportWidget } from './components/Support/SupportWidget';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
+import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { Heart } from 'lucide-react';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp'>(() => {
+    if (typeof window !== 'undefined' && (window.location.pathname === '/cp' || window.location.pathname.startsWith('/cp'))) {
+      return 'cp';
+    }
+    return 'dashboard';
+  });
   const [isLoadedFromServer, setIsLoadedFromServer] = useState<boolean>(false);
   const [configs, setConfigs] = useState<BotConfig[]>(() => {
     const user = authService.getCurrentUser();
@@ -78,6 +84,32 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showLegalModal, setShowLegalModal] = useState<boolean>(false);
   const [showDonateModal, setShowDonateModal] = useState<boolean>(false);
+
+  // URL route synchronization (/cp <-> activeTab)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (activeTab === 'cp') {
+      if (window.location.pathname !== '/cp') {
+        window.history.pushState(null, '', '/cp');
+      }
+    } else {
+      if (window.location.pathname === '/cp') {
+        window.history.pushState(null, '', '/');
+      }
+    }
+
+    const handlePopState = () => {
+      if (window.location.pathname === '/cp' || window.location.pathname.startsWith('/cp')) {
+        setActiveTab('cp');
+      } else {
+        setActiveTab((prev) => (prev === 'cp' ? 'dashboard' : prev));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [activeTab]);
 
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
   useEffect(() => {
@@ -295,9 +327,22 @@ export default function App() {
   };
 
   // Bot Lifecycle: START (Initiates Python process on server)
-  const handleStartBot = async (configId: string) => {
-    const cfg = configs.find((c) => c.id === configId);
+  const handleStartBot = async (configOrId: string | BotConfig) => {
+    const cfg = typeof configOrId === 'string'
+      ? configs.find((c) => c.id === configOrId)
+      : configOrId;
     if (!cfg) return;
+    const configId = cfg.id;
+
+    // Ensure initial state exists before logging
+    setStates((prev) => {
+      if (prev[configId]) return prev;
+      const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
+      return {
+        ...prev,
+        [configId]: createInitialBotState(cfg, popStock?.lastPrice || 100),
+      };
+    });
 
     addLog(configId, 'action', `Отправка команды запуска Python процесса для ${cfg.name}...`);
 
@@ -546,7 +591,8 @@ export default function App() {
     setActiveTab('dashboard');
 
     if (autoStart) {
-      setTimeout(() => handleStartBot(savedConfig.id), 200);
+      handleStartBot(savedConfig);
+      setLogsBotConfig(savedConfig);
     }
   };
 
@@ -769,6 +815,20 @@ export default function App() {
             bots={configs}
             globalRefreshToken={globalRefreshToken}
             onNavigateToToken={() => setActiveTab('token')}
+            onNavigateToCp={() => setActiveTab('cp')}
+          />
+        )}
+
+        {activeTab === 'cp' && (
+          <AdminControlPanel
+            currentUser={currentUser}
+            onNavigateToDashboard={() => setActiveTab('dashboard')}
+            onOpenLogsForBot={(botId) => {
+              const cfg = configs.find(c => c.id === botId);
+              if (cfg) {
+                setLogsBotConfig(cfg);
+              }
+            }}
           />
         )}
       </main>

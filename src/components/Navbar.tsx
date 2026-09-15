@@ -11,15 +11,16 @@ import {
   ChevronRight,
   LogOut,
   User as UserIcon,
-  Sparkles
+  Sparkles,
+  ShieldCheck
 } from 'lucide-react';
 import { User } from '../types/auth';
 import { BrandLogo } from './BrandLogo';
 import { ThemeToggle } from './ThemeToggle';
 
 interface NavbarProps {
-  activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile';
-  setActiveTab: (tab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile') => void;
+  activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
+  setActiveTab: (tab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp') => void;
   activeBotsCount: number;
   totalBotsCount: number;
   hasValidToken: boolean;
@@ -249,6 +250,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <UserIcon className="w-4 h-4 text-cyan-500" />
                 <span>Кабинет</span>
               </button>
+
+              {currentUser?.role === 'admin' && (
+                <button
+                  onClick={() => setActiveTab('cp')}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                    activeTab === 'cp'
+                      ? 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 font-semibold shadow-2xs border border-rose-200 dark:border-rose-800/60'
+                      : 'text-rose-600 dark:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/40'
+                  }`}
+                  title="Панель управления /cp"
+                >
+                  <ShieldCheck className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                  <span>Админка /cp</span>
+                </button>
+              )}
             </nav>
 
             {/* Right Scroll Arrow */}
@@ -421,6 +437,19 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               Кабинет
             </button>
+            {currentUser?.role === 'admin' && (
+              <button
+                onClick={() => setActiveTab('cp')}
+                className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 flex items-center gap-1 ${
+                  activeTab === 'cp' 
+                    ? 'bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 font-semibold' 
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>/cp</span>
+              </button>
+            )}
           </div>
 
           {/* Mobile Right Arrow */}

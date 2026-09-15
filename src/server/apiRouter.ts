@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import { botProcessManager } from './botProcessManager';
 import { userStore } from './userStore';
 import { emailService } from './emailService';
@@ -1187,6 +1188,307 @@ apiRouter.get('/bcs/ping', async (req: Request, res: Response) => {
       latencyMs: Date.now() - startTime,
       error: err.message || 'Таймаут соединения с сервером БКС'
     });
+  }
+});
+
+// ==========================================
+// ADMIN CONTROL PANEL (/cp) API ROUTES
+// ==========================================
+
+// Helper: check admin permissions
+function verifyAdminAuth(req: Request, res: Response): boolean {
+  const userId = (req.headers['x-user-id'] as string) || (req.query.adminUserId as string) || req.body?.adminUserId;
+  if (!userId) {
+    res.status(401).json({ success: false, error: 'Требуется идентификатор администратора' });
+    return false;
+  }
+  const user = userStore.findById(userId) || userStore.findByEmail(userId);
+  if (!user || user.role !== 'admin') {
+    res.status(403).json({ success: false, error: 'Доступ запрещен: требуются права администратора платформы (role: admin)' });
+    return false;
+  }
+  return true;
+}
+
+// Directory size calculation helper
+function getDirSizeSync(dirPath: string): number {
+  let size = 0;
+  if (!fs.existsSync(dirPath)) return 0;
+  try {
+    const files = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const file of files) {
+      const p = path.join(dirPath, file.name);
+      if (file.isDirectory()) {
+        size += getDirSizeSync(p);
+      } else {
+        try {
+          size += fs.statSync(p).size;
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+  return size;
+}
+
+// 26. Admin Overview: Platform KPIs & Quick Telemetry
+apiRouter.get('/admin/overview', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const users = userStore.getAllUsers();
+    const fleet = botProcessManager.getAllFleetProcesses();
+    const allBotsCount = users.reduce((acc, u) => acc + (u.botsCount || 0), 0);
+
+    const memUsage = process.memoryUsage();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = totalMem - freeMem;
+
+    res.json({
+      success: true,
+      data: {
+        users: {
+          total: users.length,
+          traders: users.filter((u) => u.role === 'trader').length,
+          pro: users.filter((u) => u.role === 'pro').length,
+          admins: users.filter((u) => u.role === 'admin').length,
+          withBcsToken: users.filter((u) => u.hasToken).length,
+        },
+        bots: {
+          totalConfigured: allBotsCount,
+          activeProcesses: fleet.length,
+        },
+        system: {
+          osType: os.type(),
+          platform: os.platform(),
+          release: os.release(),
+          cpuCount: os.cpus().length,
+          loadAvg: os.loadavg(),
+          totalMemMb: Math.round(totalMem / (1024 * 1024)),
+          usedMemMb: Math.round(usedMem / (1024 * 1024)),
+          freeMemMb: Math.round(freeMem / (1024 * 1024)),
+          processRssMb: Math.round(memUsage.rss / (1024 * 1024)),
+          processHeapMb: Math.round(memUsage.heapUsed / (1024 * 1024)),
+          uptimeSeconds: Math.floor(process.uptime()),
+          nodeVersion: process.version,
+        },
+        storage: {
+          botDataMb: (getDirSizeSync(path.join(process.cwd(), 'bot_data')) / (1024 * 1024)).toFixed(2),
+          logsMb: (getDirSizeSync(path.join(process.cwd(), 'logs')) / (1024 * 1024)).toFixed(2),
+          stateMb: (getDirSizeSync(path.join(process.cwd(), 'state')) / (1024 * 1024)).toFixed(2),
+        },
+        timestamp: new Date().toISOString()
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 27. Admin Fleet: All bots across all users with process details
+apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const rawUsers = userStore.getUsers();
+    const activeFleetMap = new Map<string, any>();
+    botProcessManager.getAllFleetProcesses().forEach((item) => {
+      activeFleetMap.set(item.botId, item);
+    });
+
+    const allFleetItems: any[] = [];
+
+    for (const u of rawUsers) {
+      const bots = Array.isArray(u.bots) ? u.bots : [];
+      for (const bot of bots) {
+        const live = activeFleetMap.get(bot.id) || botProcessManager.getBotProcessStatus(bot.id, bot.ticker, bot.name);
+        const isRunning = live.isRunning || (live.pid && botProcessManager.isPidAlive(live.pid));
+
+        allFleetItems.push({
+          botId: bot.id,
+          userId: u.id,
+          userEmail: u.email,
+          userName: u.name,
+          name: bot.name || `Робот ${bot.ticker}`,
+          ticker: bot.ticker,
+          E: bot.E,
+          P: bot.P,
+          Z: bot.Z,
+          C: bot.C,
+          orderType: bot.orderType || 'market',
+          isRunning: !!isRunning,
+          pid: live.pid || null,
+          uptimeSeconds: live.uptimeSeconds || 0,
+          startedAt: live.startedAt || null,
+          lastLog: live.lastLog || '',
+          state: live.state || null
+        });
+      }
+    }
+
+    res.json({ success: true, data: allFleetItems });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 28. Admin: Stop specific bot
+apiRouter.post('/admin/fleet/:id/stop', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const botId = req.params.id;
+    const result = botProcessManager.stopBot(botId);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 29. Admin: Restart specific bot
+apiRouter.post('/admin/fleet/:id/start', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const botId = req.params.id;
+    const rawUsers = userStore.getUsers();
+    let foundBot: any = null;
+    let foundToken = '';
+
+    for (const u of rawUsers) {
+      const b = (u.bots || []).find((b: any) => b.id === botId);
+      if (b) {
+        foundBot = b;
+        foundToken = u.globalRefreshToken || '';
+        break;
+      }
+    }
+
+    if (!foundBot) {
+      return res.status(404).json({ success: false, error: 'Конфигурация робота не найдена' });
+    }
+
+    const result = botProcessManager.startBot({
+      ...foundBot,
+      token: foundToken
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 30. Admin: Emergency Stop ALL running bots
+apiRouter.post('/admin/fleet/emergency-stop', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const result = botProcessManager.stopAll();
+    res.json({
+      success: true,
+      message: `Аварийная остановка выполнена. Остановлено процессов: ${result.count}`,
+      stoppedCount: result.count
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 31. Admin: Users List
+apiRouter.get('/admin/users', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const users = userStore.getAllUsers();
+    res.json({ success: true, data: users });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 32. Admin: Update User Role
+apiRouter.post('/admin/users/:id/role', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const userId = req.params.id;
+    const { role } = req.body || {};
+    if (!['trader', 'pro', 'admin'].includes(role)) {
+      return res.status(400).json({ success: false, error: 'Недопустимая роль. Доступны: trader, pro, admin' });
+    }
+    const updated = userStore.updateUserRole(userId, role);
+    res.json({ success: true, user: updated });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// 33. Admin: Update User Balance
+apiRouter.post('/admin/users/:id/balance', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const userId = req.params.id;
+    const { balance } = req.body || {};
+    const num = Number(balance);
+    if (isNaN(num) || num < 0) {
+      return res.status(400).json({ success: false, error: 'Укажите корректный баланс' });
+    }
+    const updated = userStore.updateUserBalance(userId, num);
+    res.json({ success: true, user: updated });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// 34. Admin: Delete User
+apiRouter.delete('/admin/users/:id', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const userId = req.params.id;
+    // Also stop all bots belonging to this user
+    const user = userStore.findById(userId);
+    if (user && Array.isArray(user.bots)) {
+      for (const b of user.bots) {
+        botProcessManager.stopBot(b.id);
+      }
+    }
+
+    const deleted = userStore.deleteUser(userId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+    res.json({ success: true, message: 'Пользователь успешно удален' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 35. Admin: Get Logs for Bot or System
+apiRouter.get('/admin/logs', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const botId = req.query.botId as string;
+    const limit = Math.min(500, parseInt(req.query.limit as string || '100', 10));
+
+    if (botId) {
+      const logs = botProcessManager.getLogs(botId, limit);
+      return res.json({ success: true, data: logs });
+    }
+
+    // Return aggregated system logs from state/active_bots.json and processes
+    const activeProcesses = botProcessManager.getAllFleetProcesses();
+    res.json({
+      success: true,
+      data: {
+        activeProcesses,
+        timestamp: new Date().toISOString()
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

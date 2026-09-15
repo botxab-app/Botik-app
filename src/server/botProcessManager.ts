@@ -166,7 +166,7 @@ class BotProcessManager {
   /**
    * Проверяет живой ли процесс ОС по PID
    */
-  private isPidAlive(pid: number): boolean {
+  public isPidAlive(pid: number): boolean {
     try {
       // Отправка сигнала 0 проверяет существование процесса без его остановки
       process.kill(pid, 0);
@@ -865,6 +865,35 @@ class BotProcessManager {
         fs.writeFileSync(logPath, '', { encoding: 'utf-8', mode: 0o600 });
       } catch (_) {}
     }
+  }
+
+  public getAllFleetProcesses(): Array<{
+    botId: string;
+    pid: number;
+    startedAt: string;
+    uptimeSeconds: number;
+    ticker: string;
+    name: string;
+    lastLog: string;
+    state?: any;
+  }> {
+    const fleet: Array<any> = [];
+    for (const [botId, item] of Array.from(this.processes.entries())) {
+      if (this.isPidAlive(item.pid)) {
+        const status = this.getBotProcessStatus(botId);
+        fleet.push({
+          botId,
+          pid: item.pid,
+          startedAt: item.startedAt.toISOString(),
+          uptimeSeconds: Math.floor((Date.now() - item.startedAt.getTime()) / 1000),
+          ticker: status.ticker || (status.state as any)?.ticker || 'UNKNOWN',
+          name: status.name || (status.state as any)?.name || botId,
+          lastLog: status.lastLog || '',
+          state: status.state
+        });
+      }
+    }
+    return fleet;
   }
 
   public stopAll(): { count: number } {
