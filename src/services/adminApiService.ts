@@ -13,6 +13,8 @@ export interface AdminOverviewData {
   bots: {
     totalConfigured: number;
     activeProcesses: number;
+    totalCpuPercent?: number;
+    totalRamMb?: number;
   };
   system: {
     osType: string;
@@ -53,6 +55,8 @@ export interface AdminFleetItem {
   uptimeSeconds: number;
   startedAt: string | null;
   lastLog: string;
+  cpuPercent?: number | null;
+  memoryRssMb?: number | null;
   state?: any;
 }
 
@@ -66,6 +70,39 @@ export interface AdminUserItem {
   bcsConnected: boolean;
   botsCount: number;
   hasToken: boolean;
+}
+
+export interface BroadcastCampaignItem {
+  id: string;
+  createdAt: string;
+  audience: string;
+  subject: string;
+  messageText: string;
+  actionUrl: string | null;
+  totalRecipients: number;
+  sentCount: number;
+  failedCount: number;
+  simulated: boolean;
+  isTest: boolean;
+  testRecipient: string | null;
+}
+
+export interface SendBroadcastParams {
+  audience: 'all' | 'pro' | 'trader' | 'active_bots' | 'custom';
+  customEmails?: string[];
+  subject: string;
+  messageText: string;
+  actionUrl?: string;
+  actionText?: string;
+  testRecipient?: string;
+}
+
+export interface SendBroadcastResponse {
+  campaign: BroadcastCampaignItem;
+  recipientsCount: number;
+  sentCount: number;
+  failedCount: number;
+  results: Array<{ email: string; success: boolean; simulated?: boolean; error?: string }>;
 }
 
 class AdminApiService {
@@ -194,6 +231,30 @@ class AdminApiService {
     const data = await res.json();
     if (!data.success) {
       throw new Error(data.error || 'Не удалось загрузить системные логи');
+    }
+    return data.data;
+  }
+
+  public async getBroadcastHistory(adminUserId: string): Promise<BroadcastCampaignItem[]> {
+    const res = await fetch(`${this.baseUrl}/broadcast/history`, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось загрузить историю рассылок');
+    }
+    return data.data || [];
+  }
+
+  public async sendBroadcast(adminUserId: string, params: SendBroadcastParams): Promise<SendBroadcastResponse> {
+    const res = await fetch(`${this.baseUrl}/broadcast/send`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+      body: JSON.stringify(params),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка отправки рассылки');
     }
     return data.data;
   }

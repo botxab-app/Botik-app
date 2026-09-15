@@ -1237,6 +1237,7 @@ apiRouter.get('/admin/overview', (req: Request, res: Response) => {
   try {
     const users = userStore.getAllUsers();
     const fleet = botProcessManager.getAllFleetProcesses();
+    const fleetResourceUsage = botProcessManager.getFleetResourceUsage();
     const allBotsCount = users.reduce((acc, u) => acc + (u.botsCount || 0), 0);
 
     const memUsage = process.memoryUsage();
@@ -1257,6 +1258,8 @@ apiRouter.get('/admin/overview', (req: Request, res: Response) => {
         bots: {
           totalConfigured: allBotsCount,
           activeProcesses: fleet.length,
+          totalCpuPercent: fleetResourceUsage.totalCpuPercent,
+          totalRamMb: fleetResourceUsage.totalRamMb,
         },
         system: {
           osType: os.type(),
@@ -1304,6 +1307,10 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
         const live = activeFleetMap.get(bot.id) || botProcessManager.getBotProcessStatus(bot.id, bot.ticker, bot.name);
         const isRunning = live.isRunning || (live.pid && botProcessManager.isPidAlive(live.pid));
 
+        const resources = isRunning && live.pid
+          ? (live.cpuPercent !== undefined ? { cpuPercent: live.cpuPercent, memoryRssMb: live.memoryRssMb } : botProcessManager.getProcessResourceUsage(live.pid))
+          : { cpuPercent: null, memoryRssMb: null };
+
         allFleetItems.push({
           botId: bot.id,
           userId: u.id,
@@ -1321,6 +1328,8 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           uptimeSeconds: live.uptimeSeconds || 0,
           startedAt: live.startedAt || null,
           lastLog: live.lastLog || '',
+          cpuPercent: resources.cpuPercent,
+          memoryRssMb: resources.memoryRssMb,
           state: live.state || null
         });
       }
@@ -1491,5 +1500,208 @@ apiRouter.get('/admin/logs', (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+// Helper for broadcast campaigns history storage
+function getBroadcastHistoryPath(): string {
+  const stateDir = path.join(process.cwd(), 'state');
+  if (!fs.existsSync(stateDir)) {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  }
+  return path.join(stateDir, 'broadcast_campaigns.json');
+}
+
+function loadBroadcastHistory(): any[] {
+  try {
+    const file = getBroadcastHistoryPath();
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf-8'));
+    }
+  } catch (_) {}
+  return [];
+}
+
+function saveBroadcastCampaign(campaign: any) {
+  try {
+    const file = getBroadcastHistoryPath();
+    const history = loadBroadcastHistory();
+    history.unshift(campaign);
+    // Keep last 100 campaigns
+    fs.writeFileSync(file, JSON.stringify(history.slice(0, 100), null, 2), { encoding: 'utf-8', mode: 0o600 });
+    try { fs.chmodSync(file, 0o600); } catch (_) {}
+  } catch (err) {
+    console.error('[Broadcast] Failed to save campaign:', err);
+  }
+}
+
+// 36. Admin: Get Broadcast History
+apiRouter.get('/admin/broadcast/history', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    const history = loadBroadcastHistory();
+    res.json({ success: true, data: history });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 37. Admin: Send Broadcast Emails
+apiRouter.post('/admin/broadcast/send', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const { 
+      audience = 'all', // 'all' | 'pro' | 'trader' | 'active_bots' | 'custom'
+      customEmails = [], 
+      subject, 
+      messageText, 
+      actionUrl, 
+      actionText,
+      testRecipient
+    } = req.body || {};
+
+    if (!subject || !subject.trim()) {
+      return res.status(400).json({ success: false, error: 'Укажите тему письма' });
+    }
+    if (!messageText || !messageText.trim()) {
+      return res.status(400).json({ success: false, error: 'Текст письма не может быть пустым' });
+    }
+
+    const allUsers = userStore.getAllUsers();
+    let recipients: Array<{ email: string; name: string }> = [];
+
+    if (testRecipient) {
+      // Test sending mode to single admin email
+      recipients = [{ email: testRecipient.trim().toLowerCase(), name: 'Администратор' }];
+    } else {
+      switch (audience) {
+        case 'pro':
+          recipients = allUsers
+            .filter(u => u.role === 'pro')
+            .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          break;
+        case 'trader':
+          recipients = allUsers
+            .filter(u => u.role === 'trader')
+            .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          break;
+        case 'active_bots': {
+          const fleet = botProcessManager.getAllFleetProcesses();
+          const activeBotUserIds = new Set<string>();
+          for (const p of fleet) {
+            for (const u of allUsers) {
+              const uData = userStore.getUserData(u.id);
+              const hasBot = uData && Array.isArray(uData.bots) && uData.bots.some((b: any) => b.id === p.botId);
+              if (hasBot) activeBotUserIds.add(u.id);
+            }
+          }
+          recipients = allUsers
+            .filter(u => activeBotUserIds.has(u.id))
+            .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          break;
+        }
+        case 'custom': {
+          const emailList: string[] = Array.isArray(customEmails) ? customEmails.map((e: any) => String(e).trim().toLowerCase()) : [];
+          const targetEmails = new Set<string>(emailList);
+          recipients = allUsers
+            .filter(u => targetEmails.has(u.email.toLowerCase()))
+            .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          // Also allow arbitrary custom emails if passed
+          for (const em of Array.from(targetEmails)) {
+            if (!recipients.some(r => r.email === em)) {
+              recipients.push({ email: em, name: 'Трейдер' });
+            }
+          }
+          break;
+        }
+        case 'all':
+        default:
+          recipients = allUsers.map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          break;
+      }
+    }
+
+    // Filter valid emails & deduplicate
+    const seen = new Set<string>();
+    const uniqueRecipients = recipients.filter(r => {
+      const email = r.email.toLowerCase();
+      if (!email || !email.includes('@') || seen.has(email)) return false;
+      seen.add(email);
+      return true;
+    });
+
+    if (uniqueRecipients.length === 0) {
+      return res.status(400).json({ success: false, error: 'Не найдено ни одного получателя по заданным критериям' });
+    }
+
+    // Send emails with pacing to respect SMTP rates
+    const results: Array<{ email: string; success: boolean; simulated?: boolean; error?: string }> = [];
+    let sentCount = 0;
+    let failedCount = 0;
+
+    for (const recipient of uniqueRecipients) {
+      // Personalize message text with user variables
+      const personalizedMessage = messageText
+        .replace(/{name}/g, recipient.name)
+        .replace(/{email}/g, recipient.email);
+
+      const sendResult = await emailService.sendBroadcastEmail({
+        to: recipient.email,
+        userName: recipient.name,
+        subject: subject.trim(),
+        messageText: personalizedMessage,
+        actionUrl: actionUrl?.trim() || undefined,
+        actionText: actionText?.trim() || undefined,
+      });
+
+      if (sendResult.success && !sendResult.simulated) {
+        sentCount++;
+        results.push({ email: recipient.email, success: true });
+      } else if (sendResult.simulated) {
+        results.push({ email: recipient.email, success: true, simulated: true, error: sendResult.error });
+      } else {
+        failedCount++;
+        results.push({ email: recipient.email, success: false, error: sendResult.error || 'Ошибка доставки' });
+      }
+
+      // Small pacing delay between sends if multiple recipients
+      if (uniqueRecipients.length > 1) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    }
+
+    const campaignRecord = {
+      id: `camp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      audience,
+      subject: subject.trim(),
+      messageText: messageText.trim(),
+      actionUrl: actionUrl?.trim() || null,
+      totalRecipients: uniqueRecipients.length,
+      sentCount,
+      failedCount,
+      simulated: results.some(r => r.simulated),
+      isTest: Boolean(testRecipient),
+      testRecipient: testRecipient || null,
+    };
+
+    saveBroadcastCampaign(campaignRecord);
+
+    res.json({
+      success: true,
+      message: `Рассылка завершена. Обработано получателей: ${uniqueRecipients.length}`,
+      data: {
+        campaign: campaignRecord,
+        recipientsCount: uniqueRecipients.length,
+        sentCount,
+        failedCount,
+        results
+      }
+    });
+  } catch (err: any) {
+    console.error('[Broadcast] Error:', err);
+    res.status(500).json({ success: false, error: err.message || 'Ошибка выполнения рассылки' });
+  }
+});
+
 
 

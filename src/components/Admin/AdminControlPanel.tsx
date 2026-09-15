@@ -24,15 +24,22 @@ import {
   Trash2,
   Edit2,
   ExternalLink,
-  ChevronRight
+  ChevronRight,
+  Mail,
+  Send,
+  History,
+  Sparkles
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { 
   adminApiService, 
   AdminOverviewData, 
   AdminFleetItem, 
-  AdminUserItem 
+  AdminUserItem,
+  BroadcastCampaignItem,
+  SendBroadcastResponse
 } from '../../services/adminApiService';
+import { AdminBroadcast } from './AdminBroadcast';
 
 interface AdminControlPanelProps {
   currentUser: User | null;
@@ -40,7 +47,7 @@ interface AdminControlPanelProps {
   onOpenLogsForBot?: (botId: string, ticker: string) => void;
 }
 
-type AdminTab = 'overview' | 'fleet' | 'users' | 'system';
+type AdminTab = 'overview' | 'fleet' | 'users' | 'broadcast' | 'system';
 
 export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   currentUser,
@@ -425,6 +432,18 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('broadcast')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'broadcast'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-900/60 shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Mail className="w-4 h-4" />
+          <span>Email рассылка</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('system')}
           className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'system'
@@ -495,6 +514,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   style={{ width: `${Math.min(100, Math.round((overview.system.usedMemMb / overview.system.totalMemMb) * 100))}%` }} 
                 />
               </div>
+              <div className="mt-1.5 text-[11px] text-gray-500 flex justify-between">
+                <span>Роботами: {(overview.bots.totalRamMb || 0).toFixed(1)} МБ</span>
+                <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                  {overview.system.totalMemMb > 0 ? (((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100).toFixed(1) : 0}%
+                </span>
+              </div>
             </div>
 
             {/* Disk & Logs Storage */}
@@ -513,6 +538,103 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               </div>
               <div className="mt-2 text-[11px] text-gray-500">
                 Логи: {overview.storage.logsMb} МБ • Данные: {overview.storage.botDataMb} МБ
+              </div>
+            </div>
+          </div>
+
+          {/* Dedicated Fleet Resource Summary: Aggregated CPU & RAM */}
+          <div className="bg-gradient-to-r from-rose-50/70 via-indigo-50/30 to-slate-50/70 dark:from-rose-950/30 dark:via-indigo-950/20 dark:to-slate-900/40 p-5 rounded-2xl border border-rose-200/80 dark:border-rose-900/40 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-500 text-white shadow-2xs">
+                  <Cpu className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-gray-900 dark:text-white">
+                    Суммарные ресурсы активных роботов (Fleet Workload)
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    Реальное совокупное потребление вычислительных ресурсов процессами Python в ОС
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-700 dark:text-slate-300 shadow-2xs">
+                  <span className={`w-2 h-2 rounded-full ${overview.bots.activeProcesses > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400'}`} />
+                  {overview.bots.activeProcesses} {overview.bots.activeProcesses === 1 ? 'активный процесс' : 'активных процессов'}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+              {/* Fleet Total CPU */}
+              <div className="bg-white dark:bg-[#151923] p-4 rounded-xl border border-gray-200/80 dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-gray-600 dark:text-slate-400 flex items-center gap-1.5">
+                    <Cpu className="w-4 h-4 text-rose-500" />
+                    Суммарный CPU роботов
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-bold font-mono">
+                    {overview.bots.totalCpuPercent !== undefined ? `${overview.bots.totalCpuPercent.toFixed(1)}%` : '0.0%'}
+                  </span>
+                </div>
+                <div className="mt-3 flex items-baseline gap-2">
+                  <span className="text-3xl font-extrabold text-gray-900 dark:text-white font-mono">
+                    {overview.bots.totalCpuPercent !== undefined ? `${overview.bots.totalCpuPercent.toFixed(1)}%` : '0.0%'}
+                  </span>
+                  <span className="text-xs text-gray-500">
+                    от доступных {overview.system.cpuCount} ядер CPU
+                  </span>
+                </div>
+                <div className="mt-2 w-full bg-gray-100 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                  <div 
+                    className="bg-rose-500 h-full rounded-full transition-all duration-500"
+                    style={{ width: `${Math.min(100, Math.max(2, (overview.bots.totalCpuPercent || 0) / (overview.system.cpuCount || 1)))}%` }}
+                  />
+                </div>
+                <div className="mt-2 text-[11px] text-gray-500 flex justify-between">
+                  <span>
+                    {overview.bots.activeProcesses > 0
+                      ? `~${((overview.bots.totalCpuPercent || 0) / overview.bots.activeProcesses).toFixed(2)}% в среднем на 1 бота`
+                      : 'Все торговые роботы остановлены'}
+                  </span>
+                  <span className="text-gray-400">ядер хоста: {overview.system.cpuCount}</span>
+                </div>
+              </div>
+
+              {/* Fleet Total RAM */}
+              <div className="bg-white dark:bg-[#151923] p-4 rounded-xl border border-gray-200/80 dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-gray-600 dark:text-slate-400 flex items-center gap-1.5">
+                    <Activity className="w-4 h-4 text-indigo-500" />
+                    Суммарная RAM роботов
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold font-mono">
+                    {overview.bots.totalRamMb !== undefined ? `${overview.bots.totalRamMb.toFixed(1)} МБ` : '0.0 МБ'}
+                  </span>
+                </div>
+                <div className="mt-3 flex items-baseline gap-2">
+                  <span className="text-3xl font-extrabold text-gray-900 dark:text-white font-mono">
+                    {overview.bots.totalRamMb !== undefined ? `${overview.bots.totalRamMb.toFixed(1)} МБ` : '0.0 МБ'}
+                  </span>
+                  <span className="text-xs text-gray-500">
+                    из {overview.system.totalMemMb} МБ сервера ({overview.system.totalMemMb > 0 ? (((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100).toFixed(1) : 0}%)
+                  </span>
+                </div>
+                <div className="mt-2 w-full bg-gray-100 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                  <div 
+                    className="bg-indigo-500 h-full rounded-full transition-all duration-500"
+                    style={{ width: `${Math.min(100, Math.max(2, overview.system.totalMemMb > 0 ? ((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100 : 0))}%` }}
+                  />
+                </div>
+                <div className="mt-2 text-[11px] text-gray-500 flex justify-between">
+                  <span>
+                    {overview.bots.activeProcesses > 0
+                      ? `~${((overview.bots.totalRamMb || 0) / overview.bots.activeProcesses).toFixed(1)} МБ в среднем на 1 бота`
+                      : 'Память процессами не потребляется'}
+                  </span>
+                  <span className="text-gray-400">доля от RAM: {overview.system.totalMemMb > 0 ? (((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100).toFixed(1) : 0}%</span>
+                </div>
               </div>
             </div>
           </div>
@@ -547,9 +669,19 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       <div className="flex items-center gap-3">
                         <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-gray-900 dark:text-white">{b.ticker}</span>
                             <span className="text-gray-400">PID: {b.pid}</span>
+                            {b.cpuPercent != null && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-mono font-semibold">
+                                CPU: {b.cpuPercent.toFixed(1)}%
+                              </span>
+                            )}
+                            {b.memoryRssMb != null && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono font-semibold">
+                                RAM: {b.memoryRssMb.toFixed(1)} МБ
+                              </span>
+                            )}
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-300">
                               {b.userEmail}
                             </span>
@@ -640,6 +772,17 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             </div>
 
             <div className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-gray-100 dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 text-[11px]">
+                <span className="text-gray-500">Нагрузка активных:</span>
+                <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
+                  CPU: {fleet.reduce((acc, f) => acc + (f.isRunning && f.cpuPercent ? f.cpuPercent : 0), 0).toFixed(1)}%
+                </span>
+                <span className="text-gray-300 dark:text-slate-700">•</span>
+                <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                  RAM: {fleet.reduce((acc, f) => acc + (f.isRunning && f.memoryRssMb ? f.memoryRssMb : 0), 0).toFixed(1)} МБ
+                </span>
+              </div>
+
               <span className="text-xs text-gray-500 hidden sm:inline">Статус:</span>
               <div className="flex items-center gap-1 bg-gray-100 dark:bg-slate-900 p-1 rounded-xl text-xs">
                 <button
@@ -673,6 +816,8 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   <th className="py-3 px-3">Тикер / Имя</th>
                   <th className="py-3 px-3">Владелец</th>
                   <th className="py-3 px-3">PID</th>
+                  <th className="py-3 px-3">CPU</th>
+                  <th className="py-3 px-3">RAM</th>
                   <th className="py-3 px-3">Параметры</th>
                   <th className="py-3 px-3">Аптайм</th>
                   <th className="py-3 px-3">Последний лог</th>
@@ -682,7 +827,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
                 {filteredFleet.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-8 text-center text-gray-400">
+                    <td colSpan={10} className="py-8 text-center text-gray-400">
                       Роботы по заданному фильтру не найдены
                     </td>
                   </tr>
@@ -716,6 +861,30 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                         {bot.pid ? (
                           <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-bold">
                             {bot.pid}
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap font-mono text-[11px]">
+                        {bot.isRunning && bot.cpuPercent != null ? (
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded font-semibold ${
+                            bot.cpuPercent > 10 
+                              ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300' 
+                              : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                          }`}>
+                            {bot.cpuPercent.toFixed(1)}%
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap font-mono text-[11px]">
+                        {bot.isRunning && bot.memoryRssMb != null ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold">
+                            {bot.memoryRssMb.toFixed(1)} МБ
                           </span>
                         ) : (
                           <span className="text-gray-400">—</span>
@@ -1006,6 +1175,15 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
           </div>
         </div>
+      )}
+
+      {/* TAB: EMAIL BROADCAST */}
+      {activeTab === 'broadcast' && (
+        <AdminBroadcast
+          currentUser={currentUser}
+          users={users}
+          onRefreshUsers={() => loadData(true)}
+        />
       )}
 
       {/* LOGS MODAL VIEWER */}

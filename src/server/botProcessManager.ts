@@ -1,4 +1,4 @@
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, ChildProcess, execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
@@ -12,6 +12,8 @@ export interface BotProcessInfo {
   uptimeSeconds: number;
   lastLog: string;
   logsCount: number;
+  cpuPercent?: number;
+  memoryRssMb?: number;
   state?: {
     position_open: boolean;
     current_step: number;
@@ -867,6 +869,89 @@ class BotProcessManager {
     }
   }
 
+  /**
+   * Считывает реальное потребление CPU (%) и RAM (МБ RSS) для указанного PID
+   */
+  public getProcessResourceUsage(pid: number): { cpuPercent: number; memoryRssMb: number } {
+    try {
+      if (!pid || !this.isPidAlive(pid)) {
+        return { cpuPercent: 0, memoryRssMb: 0 };
+      }
+      const out = execSync(`ps -p ${pid} -o %cpu,rss --no-headers`, {
+        encoding: 'utf-8',
+        timeout: 1000
+      }).trim();
+
+      if (!out) {
+        return { cpuPercent: 0, memoryRssMb: 0 };
+      }
+      const parts = out.split(/\s+/).filter(Boolean);
+      const cpu = parseFloat(parts[0]) || 0;
+      const rssKb = parseFloat(parts[1]) || 0;
+      return {
+        cpuPercent: Math.round(cpu * 10) / 10,
+        memoryRssMb: Math.round((rssKb / 1024) * 10) / 10
+      };
+    } catch (_) {
+      return { cpuPercent: 0, memoryRssMb: 0 };
+    }
+  }
+
+  /**
+   * Возвращает суммарное потребление ресурсов всеми активными роботами
+   */
+  public getFleetResourceUsage(): { totalCpuPercent: number; totalRamMb: number; activeBotsCount: number } {
+    let totalCpuPercent = 0;
+    let totalRamMb = 0;
+    let activeBotsCount = 0;
+
+    const activePids = new Set<number>();
+    for (const item of this.processes.values()) {
+      if (item.pid && this.isPidAlive(item.pid)) {
+        activePids.add(item.pid);
+      }
+    }
+
+    if (activePids.size === 0) {
+      return { totalCpuPercent: 0, totalRamMb: 0, activeBotsCount: 0 };
+    }
+
+    try {
+      const pidsStr = Array.from(activePids).join(',');
+      const out = execSync(`ps -p ${pidsStr} -o pid,%cpu,rss --no-headers`, {
+        encoding: 'utf-8',
+        timeout: 1500
+      }).trim();
+
+      if (out) {
+        const lines = out.split('\n');
+        for (const line of lines) {
+          const parts = line.trim().split(/\s+/).filter(Boolean);
+          if (parts.length >= 3) {
+            const cpu = parseFloat(parts[1]) || 0;
+            const rssKb = parseFloat(parts[2]) || 0;
+            totalCpuPercent += cpu;
+            totalRamMb += rssKb / 1024;
+            activeBotsCount++;
+          }
+        }
+      }
+    } catch (_) {
+      for (const pid of activePids) {
+        const usage = this.getProcessResourceUsage(pid);
+        totalCpuPercent += usage.cpuPercent;
+        totalRamMb += usage.memoryRssMb;
+        activeBotsCount++;
+      }
+    }
+
+    return {
+      totalCpuPercent: Math.round(totalCpuPercent * 10) / 10,
+      totalRamMb: Math.round(totalRamMb * 10) / 10,
+      activeBotsCount: activePids.size
+    };
+  }
+
   public getAllFleetProcesses(): Array<{
     botId: string;
     pid: number;
@@ -875,23 +960,60 @@ class BotProcessManager {
     ticker: string;
     name: string;
     lastLog: string;
+    cpuPercent: number;
+    memoryRssMb: number;
     state?: any;
   }> {
-    const fleet: Array<any> = [];
+    const activeEntries: Array<{ botId: string; pid: number; startedAt: Date }> = [];
     for (const [botId, item] of Array.from(this.processes.entries())) {
       if (this.isPidAlive(item.pid)) {
-        const status = this.getBotProcessStatus(botId);
-        fleet.push({
-          botId,
-          pid: item.pid,
-          startedAt: item.startedAt.toISOString(),
-          uptimeSeconds: Math.floor((Date.now() - item.startedAt.getTime()) / 1000),
-          ticker: status.ticker || (status.state as any)?.ticker || 'UNKNOWN',
-          name: status.name || (status.state as any)?.name || botId,
-          lastLog: status.lastLog || '',
-          state: status.state
-        });
+        activeEntries.push({ botId, pid: item.pid, startedAt: item.startedAt });
       }
+    }
+
+    // Собираем метрики ресурсов (CPU, RSS) пачкой
+    const resourceMap = new Map<number, { cpuPercent: number; memoryRssMb: number }>();
+    if (activeEntries.length > 0) {
+      try {
+        const pidsStr = activeEntries.map(e => e.pid).join(',');
+        const out = execSync(`ps -p ${pidsStr} -o pid,%cpu,rss --no-headers`, {
+          encoding: 'utf-8',
+          timeout: 1500
+        }).trim();
+        if (out) {
+          const lines = out.split('\n');
+          for (const line of lines) {
+            const parts = line.trim().split(/\s+/).filter(Boolean);
+            if (parts.length >= 3) {
+              const pid = parseInt(parts[0], 10);
+              const cpu = parseFloat(parts[1]) || 0;
+              const rssKb = parseFloat(parts[2]) || 0;
+              resourceMap.set(pid, {
+                cpuPercent: Math.round(cpu * 10) / 10,
+                memoryRssMb: Math.round((rssKb / 1024) * 10) / 10
+              });
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    const fleet: Array<any> = [];
+    for (const entry of activeEntries) {
+      const status = this.getBotProcessStatus(entry.botId);
+      const res = resourceMap.get(entry.pid) || this.getProcessResourceUsage(entry.pid);
+      fleet.push({
+        botId: entry.botId,
+        pid: entry.pid,
+        startedAt: entry.startedAt.toISOString(),
+        uptimeSeconds: Math.floor((Date.now() - entry.startedAt.getTime()) / 1000),
+        ticker: status.ticker || (status.state as any)?.ticker || 'UNKNOWN',
+        name: status.name || (status.state as any)?.name || entry.botId,
+        lastLog: status.lastLog || '',
+        cpuPercent: res.cpuPercent,
+        memoryRssMb: res.memoryRssMb,
+        state: status.state
+      });
     }
     return fleet;
   }

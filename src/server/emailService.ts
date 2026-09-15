@@ -340,9 +340,89 @@ ${params.message}
   }
 
   /**
+   * Send custom broadcast campaign email to individual user
+   */
+  public async sendBroadcastEmail(params: {
+    to: string;
+    userName?: string;
+    subject: string;
+    messageText: string;
+    actionUrl?: string;
+    actionText?: string;
+  }): Promise<EmailSendResult> {
+    const cleanTo = params.to.trim().toLowerCase();
+    const recipientName = params.userName?.trim() || 'Трейдер';
+    const sub = params.subject?.trim() || 'Уведомление от платформы BOTIK';
+
+    // Format paragraphs into clean HTML
+    const formattedHtmlBody = params.messageText
+      .split('\n\n')
+      .map(p => `<p style="font-size: 15px; line-height: 1.6; color: #cbd5e1; margin-bottom: 16px;">${p.replace(/\n/g, '<br>').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`)
+      .join('');
+
+    let actionBtnHtml = '';
+    if (params.actionUrl) {
+      const btnText = params.actionText?.trim() || 'Перейти в личный кабинет';
+      actionBtnHtml = `
+      <div style="text-align: center; margin: 30px 0 20px;">
+        <a href="${params.actionUrl}" style="display: inline-block; background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); color: #ffffff; text-decoration: none; font-weight: 700; font-size: 15px; padding: 14px 28px; border-radius: 10px; box-shadow: 0 4px 15px rgba(2, 132, 199, 0.4);">
+          ${btnText}
+        </a>
+      </div>`;
+    }
+
+    const htmlContent = `
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${sub}</title>
+  <style>
+    body { margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc; }
+    .container { max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+    .header { padding: 32px 28px 24px; text-align: center; background: linear-gradient(180deg, rgba(6,182,212,0.18) 0%, rgba(17,30,59,0) 100%); border-bottom: 1px solid #1e3a6a; }
+    .logo-text { font-size: 26px; font-weight: 900; letter-spacing: 2px; color: #38bdf8; text-transform: uppercase; margin: 0; }
+    .subtitle { font-size: 13px; color: #94a3b8; margin-top: 6px; }
+    .content { padding: 28px 32px 36px; }
+    .greeting { font-size: 18px; font-weight: 700; color: #ffffff; margin-bottom: 18px; }
+    .footer { padding: 20px 32px; background-color: #0a1122; border-top: 1px solid #1e293b; text-align: center; font-size: 12px; color: #64748b; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="logo-text">BOTIK</div>
+      <div class="subtitle">Интеллектуальная торговая платформа и торговые роботы БКС</div>
+    </div>
+    <div class="content">
+      <div class="greeting">Здравствуйте, ${recipientName}!</div>
+      ${formattedHtmlBody}
+      ${actionBtnHtml}
+    </div>
+    <div class="footer">
+      Вы получили это письмо, поскольку зарегистрированы на платформе BOTIK.<br>
+      Служба поддержки: <a href="mailto:info@ralys.ru" style="color: #38bdf8; text-decoration: underline;">info@ralys.ru</a>
+    </div>
+  </div>
+</body>
+</html>
+`;
+
+    const textContent = `Здравствуйте, ${recipientName}!\n\n${params.messageText}\n\n${params.actionUrl ? `Ссылка: ${params.actionUrl}\n\n` : ''}Команда BOTIK (info@ralys.ru)`;
+
+    return this.sendMail({
+      to: cleanTo,
+      subject: sub,
+      text: textContent,
+      html: htmlContent,
+    });
+  }
+
+  /**
    * Core send method via configured SMTP with descriptive diagnostics
    */
-  private async sendMail(options: { to: string; subject: string; text: string; html: string; replyTo?: string }): Promise<EmailSendResult> {
+  public async sendMail(options: { to: string; subject: string; text: string; html: string; replyTo?: string }): Promise<EmailSendResult> {
     const { to, subject, text, html, replyTo } = options;
     const cfg = this.getConfig();
 
