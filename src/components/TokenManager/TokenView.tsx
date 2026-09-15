@@ -121,7 +121,7 @@ export const TokenView: React.FC<TokenViewProps> = ({ token, onSaveToken }) => {
             className="flex-1 py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer"
           >
             <Save className="w-4 h-4" />
-            <span>{isSaved ? '✅ Сохранено в long_bot_config.json' : 'Сохранить токен'}</span>
+            <span>{isSaved ? 'Сохранено' : 'Сохранить токен'}</span>
           </button>
 
           <button
