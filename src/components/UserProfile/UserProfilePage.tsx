@@ -810,7 +810,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                         ? 'Безлимитно' 
                         : currentUser?.role === 'plus' 
                         ? '5' 
-                        : '10'
+                        : '1'
                     }
                   </div>
                 </div>
@@ -842,7 +842,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                       ? 'Одновременный запуск до 5 роботов'
                       : currentUser?.role === 'pro' || currentUser?.role === 'admin'
                       ? 'Безлимитный запуск роботов'
-                      : 'Одновременный запуск до 10 роботов'}
+                      : 'Одновременный запуск 1 робота'}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">

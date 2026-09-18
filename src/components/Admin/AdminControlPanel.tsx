@@ -1040,7 +1040,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                                 : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border-gray-300 dark:border-transparent'
                             }`}
                           >
-                            <option value="trader">TRADER (до 10 ботов)</option>
+                            <option value="trader">TRADER (1 бот)</option>
                             <option value="plus">PLUS (до 5 ботов)</option>
                             <option value="pro">PRO (безлимит)</option>
                             <option value="admin">ADMIN (безлимит)</option>

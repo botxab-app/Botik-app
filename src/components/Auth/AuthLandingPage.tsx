@@ -1493,10 +1493,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       {/* ================= 8. INFO MODALS (Features / How It Works / Pricing / Download / Docs) ================= */}
       {activeModalInfo && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="relative w-full max-w-2xl rounded-3xl bg-[#0B132B] border border-white/20 p-6 sm:p-8 shadow-2xl text-left">
+          <div className={`relative w-full ${activeModalInfo === 'pricing' ? 'max-w-4xl' : 'max-w-2xl'} rounded-3xl bg-[#0B132B] border border-white/20 p-6 sm:p-8 shadow-2xl text-left max-h-[90vh] overflow-y-auto`}>
             <button
               onClick={() => setActiveModalInfo(null)}
-              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 cursor-pointer"
+              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 cursor-pointer z-10"
             >
               <X className="w-5 h-5" />
             </button>
@@ -1560,26 +1560,124 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               <div>
                 <h3 className="text-2xl font-black uppercase text-white mb-2">Тарифные планы</h3>
                 <p className="text-xs text-slate-400 mb-6">Прозрачные условия для трейдеров любого уровня</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="p-5 rounded-3xl bg-white/5 border border-white/10">
-                    <div className="text-xs font-bold text-[#00F0FF] uppercase">Базовый</div>
-                    <div className="text-2xl font-black text-white my-1">0 ₽ / мес</div>
-                    <div className="text-xs text-slate-400 mb-3">Для знакомства и симуляции</div>
-                    <ul className="text-xs space-y-1.5 text-slate-300">
-                      <li>✓ До 2 активных роботов</li>
-                      <li>✓ Демо-режим и симуляция</li>
-                      <li>✓ Базовые пресеты акций</li>
-                    </ul>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {/* 1. Базовый */}
+                  <div className="p-5 rounded-3xl bg-white/5 border border-white/10 flex flex-col justify-between">
+                    <div>
+                      <div className="text-xs font-bold text-[#00F0FF] uppercase">Базовый Трейдер</div>
+                      <div className="text-2xl font-black text-white my-1">0 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
+                      <div className="text-xs text-slate-400 mb-4">Для знакомства и симуляции</div>
+                      <ul className="text-xs space-y-2 text-slate-300">
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#00F0FF]">✓</span>
+                          <span><strong>1 активный робот</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#00F0FF]">✓</span>
+                          <span>Демо-режим и симуляция</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#00F0FF]">✓</span>
+                          <span>Базовые пресеты акций MOEX</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#00F0FF]">✓</span>
+                          <span>Подключение БКС API</span>
+                        </li>
+                      </ul>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setActiveModalInfo(null);
+                        openAuth('register');
+                      }}
+                      className="mt-6 w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold transition-all cursor-pointer"
+                    >
+                      Начать бесплатно
+                    </button>
                   </div>
-                  <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1E1B4B] to-[#0D152D] border border-[#EC4899]/50">
-                    <div className="text-xs font-bold text-[#EC4899] uppercase">PRO Трейдер</div>
-                    <div className="text-2xl font-black text-white my-1">2 490 ₽ / мес</div>
-                    <div className="text-xs text-slate-400 mb-3">Для реальной торговли</div>
-                    <ul className="text-xs space-y-1.5 text-slate-300">
-                      <li>✓ Неограниченно роботов</li>
-                      <li>✓ Прямое БКС API & TQBR</li>
-                      <li>✓ Приоритетный серверный демон</li>
-                    </ul>
+
+                  {/* 2. Трейдер Plus */}
+                  <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1E1B4B]/90 via-[#0F172A] to-[#0A0F1D] border-2 border-indigo-500/60 shadow-[0_0_25px_rgba(99,102,241,0.2)] flex flex-col justify-between relative">
+                    <div className="absolute -top-3 left-1/2 -translate-x-1/2 px-3 py-0.5 rounded-full bg-gradient-to-r from-indigo-500 to-purple-600 text-[10px] font-bold uppercase tracking-wider text-white shadow-md">
+                      Популярный выбор
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-indigo-400 uppercase">Трейдер Plus</div>
+                      <div className="text-2xl font-black text-white my-1">500 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
+                      <div className="text-xs text-slate-400 mb-4">Для торговли несколькими активами</div>
+                      <ul className="text-xs space-y-2 text-slate-300">
+                        <li className="flex items-start gap-2">
+                          <span className="text-indigo-400">✓</span>
+                          <span><strong>До 5 активных роботов</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-indigo-400">✓</span>
+                          <span>Параллельный запуск стратегий</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-indigo-400">✓</span>
+                          <span>Прямое БКС API & TQBR</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-indigo-400">✓</span>
+                          <span>Автономный серверный демон</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-indigo-400">✓</span>
+                          <span>Полный каталог пресетов</span>
+                        </li>
+                      </ul>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setActiveModalInfo(null);
+                        openAuth('register');
+                      }}
+                      className="mt-6 w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-purple-600 hover:opacity-95 text-white text-xs font-bold shadow-[0_0_15px_rgba(99,102,241,0.4)] transition-all cursor-pointer"
+                    >
+                      Выбрать Plus
+                    </button>
+                  </div>
+
+                  {/* 3. PRO Трейдер */}
+                  <div className="p-5 rounded-3xl bg-gradient-to-b from-[#2E1065]/70 via-[#1E1B4B] to-[#0D152D] border border-[#EC4899]/50 flex flex-col justify-between">
+                    <div>
+                      <div className="text-xs font-bold text-[#EC4899] uppercase">PRO Трейдер</div>
+                      <div className="text-2xl font-black text-white my-1">2 490 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
+                      <div className="text-xs text-slate-400 mb-4">Максимальная мощность без ограничений</div>
+                      <ul className="text-xs space-y-2 text-slate-300">
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#EC4899]">✓</span>
+                          <span><strong>Неограниченно роботов</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#EC4899]">✓</span>
+                          <span>Прямое БКС API & TQBR</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#EC4899]">✓</span>
+                          <span>Приоритетный серверный демон</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#EC4899]">✓</span>
+                          <span>Индивидуальные сетки и риск-контроль</span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="text-[#EC4899]">✓</span>
+                          <span>Приоритетная поддержка</span>
+                        </li>
+                      </ul>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setActiveModalInfo(null);
+                        openAuth('register');
+                      }}
+                      className="mt-6 w-full py-2.5 rounded-xl bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] hover:opacity-95 text-white text-xs font-bold shadow-[0_0_15px_rgba(236,72,153,0.4)] transition-all cursor-pointer"
+                    >
+                      Выбрать PRO
+                    </button>
                   </div>
                 </div>
               </div>

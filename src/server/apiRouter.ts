@@ -324,7 +324,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
     }
 
     if (user) {
-      let maxRunning = 10;
+      let maxRunning = 1;
       if (user.role === 'pro' || user.role === 'admin') {
         maxRunning = Infinity;
       } else if (user.role === 'plus') {
@@ -343,7 +343,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
         if (currentRunningUserBots >= maxRunning) {
           return res.status(403).json({
             success: false,
-            message: `Превышен лимит одновременного запуска роботов (${maxRunning} шт.) для тарифа «${user.role === 'plus' ? 'Plus (Расширенный)' : 'Трейдер'}». Перейдите на тариф PRO для снятия ограничений.`
+            message: `Превышен лимит одновременного запуска роботов (${maxRunning} шт.) для тарифа «${user.role === 'plus' ? 'Plus (Расширенный)' : 'Трейдер'}». Перейдите на тариф Plus (до 5 ботов) или PRO для снятия ограничений.`
           });
         }
       }
@@ -389,7 +389,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
       user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === bots[0].id)) || null;
     }
 
-    let maxRunning = 10;
+    let maxRunning = 1;
     if (user) {
       if (user.role === 'pro' || user.role === 'admin') {
         maxRunning = Infinity;

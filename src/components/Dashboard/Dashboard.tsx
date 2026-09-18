@@ -83,7 +83,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const runningPythonProcesses = (Object.values(processStatuses || {}) as BotProcessStatus[]).filter(p => p?.status === 'running').length;
 
   const userRole = currentUser?.role || 'trader';
-  const maxBotsLimit = userRole === 'pro' || userRole === 'admin' ? Infinity : userRole === 'plus' ? 5 : 10;
+  const maxBotsLimit = userRole === 'pro' || userRole === 'admin' ? Infinity : userRole === 'plus' ? 5 : 1;
   const isLimitReached = activeBots >= maxBotsLimit;
 
   const handleSyncClick = () => {
@@ -180,13 +180,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
-      {/* Plus Limit Banner */}
+      {/* Role Limit Banners */}
       {userRole === 'plus' && isLimitReached && (
         <div className="p-3.5 sm:p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-indigo-950 dark:text-indigo-200">
           <div className="flex items-center gap-2.5">
             <AlertCircle className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <div>
-              <strong>Достигнут лимит тарифа Plus (5 из 5 роботов):</strong> Одновременно могут работать не более 5 экземпляров. Чтобы запустить следующего робота, сначала остановите одного из запущенных или перейдите на тариф PRO.
+              <strong>Достигнут лимит тарифа Plus (5 из 5 роботов):</strong> Одновременно могут работать не более 5 экземпляров. Чтобы запустить следующего робота, остановите одного из запущенных или перейдите на тариф PRO.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {userRole === 'trader' && isLimitReached && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-200">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <div>
+              <strong>Достигнут лимит тарифа Трейдер (1 из 1 робота):</strong> В базовом тарифе активным может быть только 1 робот. Для одновременного запуска нескольких алгоритмов перейдите на тариф Plus (до 5 ботов) или PRO (безлимит).
             </div>
           </div>
         </div>
