@@ -147,6 +147,42 @@ export function saveConfigs(configs: BotConfig[], userId?: string): void {
   }
 }
 
+export function loadCustomPresets(userId?: string): PresetConfig[] {
+  try {
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.PRESETS, userId);
+      const rawUser = localStorage.getItem(userKey);
+      if (rawUser !== null) {
+        const parsed = JSON.parse(rawUser);
+        if (Array.isArray(parsed)) return parsed;
+      }
+      return [];
+    }
+    const raw = localStorage.getItem(STORAGE_KEYS.PRESETS);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load custom presets from storage', e);
+  }
+  return [];
+}
+
+export function saveCustomPresets(presets: PresetConfig[], userId?: string): void {
+  try {
+    const raw = JSON.stringify(presets || []);
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.PRESETS, userId);
+      localStorage.setItem(userKey, raw);
+    } else {
+      localStorage.setItem(STORAGE_KEYS.PRESETS, raw);
+    }
+  } catch (e) {
+    console.error('Failed to save custom presets to storage', e);
+  }
+}
+
 export function loadGlobalRefreshToken(userId?: string): string {
   try {
     if (userId) {

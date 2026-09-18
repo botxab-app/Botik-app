@@ -16,7 +16,9 @@ import {
   saveConfigs, 
   loadGlobalRefreshToken, 
   saveGlobalRefreshToken, 
-  createInitialBotState 
+  createInitialBotState,
+  loadCustomPresets,
+  saveCustomPresets 
 } from './services/botStorage';
 import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
@@ -24,6 +26,7 @@ import { Dashboard } from './components/Dashboard/Dashboard';
 import { StepWizard } from './components/Wizard/StepWizard';
 import { MartingaleVisualizer } from './components/Calculator/MartingaleVisualizer';
 import { PresetsView } from './components/Presets/PresetsView';
+import { SavePresetModal } from './components/Presets/SavePresetModal';
 import { KnowledgeView } from './components/KnowledgeBase/KnowledgeView';
 import { TokenView } from './components/TokenManager/TokenView';
 import { LogsDrawer } from './components/Dashboard/LogsDrawer';
@@ -84,6 +87,12 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showLegalModal, setShowLegalModal] = useState<boolean>(false);
   const [showDonateModal, setShowDonateModal] = useState<boolean>(false);
+  const [customPresets, setCustomPresets] = useState<PresetConfig[]>(() => {
+    const user = authService.getCurrentUser();
+    return loadCustomPresets(user?.id);
+  });
+  const [savePresetModalBot, setSavePresetModalBot] = useState<BotConfig | null>(null);
+  const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
 
   // URL route synchronization (/cp <-> activeTab)
   useEffect(() => {
@@ -132,6 +141,10 @@ export default function App() {
         setGlobalRefreshToken(data.globalRefreshToken);
         saveGlobalRefreshToken(data.globalRefreshToken, currentUser.id);
       }
+      if (Array.isArray(data.customPresets)) {
+        setCustomPresets(data.customPresets);
+        saveCustomPresets(data.customPresets, currentUser.id);
+      }
       setIsLoadedFromServer(true);
     });
 
@@ -167,11 +180,13 @@ export default function App() {
     if (globalRefreshToken) {
       saveGlobalRefreshToken(globalRefreshToken, userId);
     }
+    saveCustomPresets(customPresets, userId);
 
     // 2. Persist to server user database
     botApiService.saveUserData(userId, {
       bots: configs,
-      globalRefreshToken: globalRefreshToken
+      globalRefreshToken: globalRefreshToken,
+      customPresets: customPresets
     });
 
     // 3. Sync to long_bot_config.json on server for Python background runner
@@ -193,7 +208,7 @@ export default function App() {
       }))
     };
     botApiService.syncConfig(payload);
-  }, [configs, globalRefreshToken, currentUser?.id]);
+  }, [configs, globalRefreshToken, customPresets, currentUser?.id, isLoadedFromServer]);
 
   // Background polling for server system info, Python process statuses & live MOEX quotes
   useEffect(() => {
@@ -649,7 +664,7 @@ export default function App() {
     setEditingConfig({
       id: `bot-${Date.now()}`,
       name: `${preset.name} (Экземпляр)`,
-      ticker: 'SBER',
+      ticker: preset.ticker || 'SBER',
       E: preset.recommendedWallet,
       C: preset.C,
       P: preset.P,
@@ -659,6 +674,56 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     });
     setActiveTab('wizard');
+  };
+
+  // Open Save Preset Modal
+  const handleOpenSavePresetModal = (bot?: BotConfig) => {
+    setSavePresetModalBot(bot || null);
+    setShowSavePresetModal(true);
+  };
+
+  // Save Custom Preset
+  const handleSaveCustomPreset = (newPreset: PresetConfig) => {
+    setCustomPresets((prev) => {
+      const existingIdx = prev.findIndex((p) => p.id === newPreset.id);
+      let next: PresetConfig[];
+      if (existingIdx !== -1) {
+        next = [...prev];
+        next[existingIdx] = newPreset;
+      } else {
+        next = [newPreset, ...prev];
+      }
+      saveCustomPresets(next, currentUser?.id);
+      if (currentUser?.id) {
+        botApiService.saveUserData(currentUser.id, {
+          bots: configs,
+          globalRefreshToken,
+          customPresets: next
+        });
+      }
+      return next;
+    });
+    try {
+      confetti({ particleCount: 40, spread: 60, origin: { y: 0.6 } });
+    } catch (e) {
+      // ignore confetti errors
+    }
+  };
+
+  // Delete Custom Preset
+  const handleDeleteCustomPreset = (presetId: string) => {
+    setCustomPresets((prev) => {
+      const next = prev.filter((p) => p.id !== presetId);
+      saveCustomPresets(next, currentUser?.id);
+      if (currentUser?.id) {
+        botApiService.saveUserData(currentUser.id, {
+          bots: configs,
+          globalRefreshToken,
+          customPresets: next
+        });
+      }
+      return next;
+    });
   };
 
   // Save Global BCS Refresh Token
@@ -776,6 +841,7 @@ export default function App() {
               setExportModalConfig(cfg);
               setShowExportModal(true);
             }}
+            onSaveAsPreset={handleOpenSavePresetModal}
             onSimulatePriceChange={handleSimulatePriceChange}
             onSyncConfigFile={handleSyncConfigFile}
           />
@@ -814,7 +880,13 @@ export default function App() {
         )}
 
         {activeTab === 'presets' && (
-          <PresetsView onApplyPreset={handleApplyPreset} />
+          <PresetsView 
+            onApplyPreset={handleApplyPreset}
+            customPresets={customPresets}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
+            onOpenCreatePreset={() => handleOpenSavePresetModal()}
+            availableBotsCount={configs.length}
+          />
         )}
 
         {activeTab === 'knowledge' && (
@@ -880,6 +952,18 @@ export default function App() {
           }}
         />
       )}
+
+      {/* SAVE CUSTOM PRESET MODAL */}
+      <SavePresetModal
+        isOpen={showSavePresetModal}
+        onClose={() => {
+          setShowSavePresetModal(false);
+          setSavePresetModalBot(null);
+        }}
+        botConfig={savePresetModalBot}
+        availableBots={configs}
+        onSavePreset={handleSaveCustomPreset}
+      />
 
       {/* FOOTER */}
       <footer className="border-t border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0E121A] py-6 px-4 text-center text-xs text-gray-500 dark:text-slate-400 mt-8 transition-colors duration-200">

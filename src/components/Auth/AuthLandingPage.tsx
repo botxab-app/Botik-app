@@ -54,6 +54,7 @@ import { authService } from '../../services/authService';
 import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
 import { LegalModal } from '../Legal/LegalModal';
 import { DonationModal } from '../Support/DonationModal';
+import { PartnershipModal } from '../Partnership/PartnershipModal';
 import { Heart } from 'lucide-react';
 
 interface AuthLandingPageProps {
@@ -69,9 +70,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTab>('login');
   const [isDemoVideoOpen, setIsDemoVideoOpen] = useState(false);
-  const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'how_it_works' | 'pricing' | 'download' | 'docs' | null>(null);
+  const [activeModalInfo, setActiveModalInfo] = useState<'features' | 'how_it_works' | 'pricing' | 'docs' | null>(null);
   const [showLegalModal, setShowLegalModal] = useState(false);
   const [showDonateModal, setShowDonateModal] = useState(false);
+  const [showPartnershipModal, setShowPartnershipModal] = useState(false);
   const [legalInitialTab, setLegalInitialTab] = useState<'risk' | 'terms' | 'privacy'>('risk');
 
   // Form states
@@ -460,10 +462,11 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               Тарифы
             </button>
             <button 
-              onClick={() => setActiveModalInfo('download')}
+              id="header-partnership-btn"
+              onClick={() => setShowPartnershipModal(true)}
               className="hover:text-white transition-colors cursor-pointer"
             >
-              Скачать
+              Партнерство
             </button>
           </nav>
 
@@ -964,8 +967,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             <button onClick={() => setActiveModalInfo('pricing')} className="hover:text-white transition-colors cursor-pointer">
               Тарифы
             </button>
-            <button onClick={() => setActiveModalInfo('download')} className="hover:text-white transition-colors cursor-pointer">
-              Скачать
+            <button 
+              id="footer-partnership-btn"
+              onClick={() => setShowPartnershipModal(true)} 
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Партнерство
             </button>
             <button onClick={() => openAuth('login')} className="hover:text-white transition-colors cursor-pointer">
               Войти
@@ -1507,8 +1514,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                 <p className="text-xs text-slate-400 mb-6">Полный арсенал инструментов для интеллектуальной автоматизации и торговли</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
-                    <div className="font-bold text-[#00F0FF] mb-1">🤖 AI-Ассистент и Чат</div>
-                    <div className="text-slate-300">Диалоговый помощник, подбирающий оптимальные параметры и анализирующий рынок.</div>
+                    <div className="font-bold text-[#00F0FF] mb-1">🚀 Быстрый старт</div>
+                    <div className="text-slate-300">Интуитивный помощник, помогающий подбирать оптимальные параметры даже если не разбираешься.</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
                     <div className="font-bold text-[#EC4899] mb-1">⚡ Автономный демон 24/7</div>
@@ -1520,7 +1527,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   </div>
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
                     <div className="font-bold text-[#34D399] mb-1">🔒 Прямое БКС API</div>
-                    <div className="text-slate-300">Безопасная работа с акциями и фьючерсами TQBR на Московской Бирже.</div>
+                    <div className="text-slate-300">Безопасная работа со всеми доступными акциями на Московской Бирже.</div>
                   </div>
                 </div>
               </div>
@@ -1564,7 +1571,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   {/* 1. Базовый */}
                   <div className="p-5 rounded-3xl bg-white/5 border border-white/10 flex flex-col justify-between">
                     <div>
-                      <div className="text-xs font-bold text-[#00F0FF] uppercase">Базовый Трейдер</div>
+                      <div className="text-xs font-bold text-[#00F0FF] uppercase">Базовый</div>
                       <div className="text-2xl font-black text-white my-1">0 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
                       <div className="text-xs text-slate-400 mb-4">Для знакомства и симуляции</div>
                       <ul className="text-xs space-y-2 text-slate-300">
@@ -1597,13 +1604,13 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     </button>
                   </div>
 
-                  {/* 2. Трейдер Plus */}
+                  {/* 2. Plus */}
                   <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1E1B4B]/90 via-[#0F172A] to-[#0A0F1D] border-2 border-indigo-500/60 shadow-[0_0_25px_rgba(99,102,241,0.2)] flex flex-col justify-between relative">
                     <div className="absolute -top-3 left-1/2 -translate-x-1/2 px-3 py-0.5 rounded-full bg-gradient-to-r from-indigo-500 to-purple-600 text-[10px] font-bold uppercase tracking-wider text-white shadow-md">
                       Популярный выбор
                     </div>
                     <div>
-                      <div className="text-xs font-bold text-indigo-400 uppercase">Трейдер Plus</div>
+                      <div className="text-xs font-bold text-indigo-400 uppercase">Plus</div>
                       <div className="text-2xl font-black text-white my-1">500 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
                       <div className="text-xs text-slate-400 mb-4">Для торговли несколькими активами</div>
                       <ul className="text-xs space-y-2 text-slate-300">
@@ -1640,10 +1647,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     </button>
                   </div>
 
-                  {/* 3. PRO Трейдер */}
+                  {/* 3. PRO */}
                   <div className="p-5 rounded-3xl bg-gradient-to-b from-[#2E1065]/70 via-[#1E1B4B] to-[#0D152D] border border-[#EC4899]/50 flex flex-col justify-between">
                     <div>
-                      <div className="text-xs font-bold text-[#EC4899] uppercase">PRO Трейдер</div>
+                      <div className="text-xs font-bold text-[#EC4899] uppercase">PRO</div>
                       <div className="text-2xl font-black text-white my-1">2 490 ₽ <span className="text-xs font-normal text-slate-400">/ мес</span></div>
                       <div className="text-xs text-slate-400 mb-4">Максимальная мощность без ограничений</div>
                       <ul className="text-xs space-y-2 text-slate-300">
@@ -1683,37 +1690,6 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               </div>
             )}
 
-            {activeModalInfo === 'download' && (
-              <div className="text-center py-4">
-                <h3 className="text-2xl font-black uppercase text-white mb-2">Скачать BOTIK</h3>
-                <p className="text-xs text-slate-400 mb-6">Доступно для Web, macOS, Windows и мобильных устройств</p>
-                <div className="grid grid-cols-2 gap-4 text-xs">
-                  <button
-                    onClick={() => {
-                      setActiveModalInfo(null);
-                      openAuth('register');
-                    }}
-                    className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#00F0FF] flex flex-col items-center gap-2 cursor-pointer transition-all hover:scale-[1.02]"
-                  >
-                    <Globe className="w-6 h-6 text-[#00F0FF]" />
-                    <span className="font-bold text-white">Веб-версия (PWA)</span>
-                    <span className="text-[10px] text-slate-400">Открыть в браузере</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setActiveModalInfo(null);
-                      openAuth('register');
-                    }}
-                    className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-[#EC4899] flex flex-col items-center gap-2 cursor-pointer transition-all hover:scale-[1.02]"
-                  >
-                    <Smartphone className="w-6 h-6 text-[#EC4899]" />
-                    <span className="font-bold text-white">iOS & Android</span>
-                    <span className="text-[10px] text-slate-400">Установить на телефон</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
             {activeModalInfo === 'docs' && (
               <div>
                 <h3 className="text-2xl font-black uppercase text-white mb-2">Документация и API</h3>
@@ -1746,6 +1722,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
           </div>
         </div>
       )}
+
+      {/* PARTNERSHIP MODAL */}
+      <PartnershipModal
+        isOpen={showPartnershipModal}
+        onClose={() => setShowPartnershipModal(false)}
+      />
 
       {/* LEGAL & REGULATORY MODAL */}
       <LegalModal

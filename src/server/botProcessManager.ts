@@ -914,6 +914,30 @@ class BotProcessManager {
     return list.slice(-limit);
   }
 
+  /**
+   * Возвращает полное содержимое лог-файла бота с диска с маскированием чувствительных данных.
+   */
+  public getFullLogContent(botId: string): string {
+    const logPath = this.getBotLogPath(botId);
+    if (fs.existsSync(logPath)) {
+      try {
+        const content = fs.readFileSync(logPath, 'utf-8');
+        if (content.trim().length > 0) {
+          return this.sanitizeLogMessage(content);
+        }
+      } catch (err) {
+        console.error(`[BotProcessManager] Ошибка чтения полного лога для ${botId}:`, err);
+      }
+    }
+    const list = this.logs.get(botId) || [];
+    if (list.length > 0) {
+      return list
+        .map((l) => `${l.timestamp} - LongBot - ${l.level.toUpperCase()} - ${l.message}`)
+        .join('\n');
+    }
+    return '';
+  }
+
   public clearLogs(botId: string) {
     this.logs.set(botId, []);
     const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');

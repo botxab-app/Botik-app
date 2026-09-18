@@ -236,6 +236,26 @@ class AdminApiService {
     return data.data;
   }
 
+  public async downloadFullLogs(adminUserId: string, botId: string, ticker?: string): Promise<void> {
+    const url = `${this.baseUrl}/logs/download?botId=${encodeURIComponent(botId)}`;
+    const res = await fetch(url, {
+      headers: this.getHeaders(adminUserId),
+    });
+    if (!res.ok) {
+      throw new Error('Не удалось скачать файл логов');
+    }
+    const blob = await res.blob();
+    const downloadUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = downloadUrl;
+    const namePrefix = ticker ? `${ticker.toLowerCase()}_${botId}` : `bot_${botId}`;
+    link.download = `${namePrefix}_full.log`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(downloadUrl);
+  }
+
   public async getBroadcastHistory(adminUserId: string): Promise<BroadcastCampaignItem[]> {
     const res = await fetch(`${this.baseUrl}/broadcast/history`, {
       headers: this.getHeaders(adminUserId),

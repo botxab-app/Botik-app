@@ -87,6 +87,11 @@ export interface PresetConfig {
   orderType: 'market' | 'limit';
   riskLevel: 'low' | 'medium' | 'high';
   tags: string[];
+  isCustom?: boolean;
+  ticker?: string;
+  sourceBotId?: string;
+  createdAt?: string;
+  userId?: string;
 }
 
 export interface GridProjectionStep {

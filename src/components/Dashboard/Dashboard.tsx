@@ -21,6 +21,7 @@ import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
 import { ServerSystemInfo, BotProcessStatus } from '../../services/botApiService';
 import { User } from '../../types/auth';
+import { getTariffByRole } from '../../types/tariff';
 
 interface DashboardProps {
   configs: BotConfig[];
@@ -38,6 +39,7 @@ interface DashboardProps {
   onOpenLogs: (config: BotConfig) => void;
   onDelete: (id: string) => void;
   onExport: (config: BotConfig) => void;
+  onSaveAsPreset?: (config: BotConfig) => void;
   onSimulatePriceChange: (configId: string, changePct: number) => void;
   onSyncConfigFile?: () => void;
 }
@@ -58,6 +60,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onOpenLogs,
   onDelete,
   onExport,
+  onSaveAsPreset,
   onSimulatePriceChange,
   onSyncConfigFile,
 }) => {
@@ -83,7 +86,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const runningPythonProcesses = (Object.values(processStatuses || {}) as BotProcessStatus[]).filter(p => p?.status === 'running').length;
 
   const userRole = currentUser?.role || 'trader';
-  const maxBotsLimit = userRole === 'pro' || userRole === 'admin' ? Infinity : userRole === 'plus' ? 5 : 1;
+  const currentTariff = getTariffByRole(userRole);
+  const maxBotsLimit = currentTariff.maxBots === 'unlimited' ? Infinity : currentTariff.maxBots;
   const isLimitReached = activeBots >= maxBotsLimit;
 
   const handleSyncClick = () => {
@@ -307,6 +311,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onOpenLogs={onOpenLogs}
               onDelete={onDelete}
               onExport={onExport}
+              onSaveAsPreset={onSaveAsPreset}
               onSimulatePriceChange={onSimulatePriceChange}
             />
           ))}

@@ -16,7 +16,8 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   Info,
-  Cpu
+  Cpu,
+  BookmarkPlus
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
@@ -33,6 +34,7 @@ interface BotCardProps {
   onOpenLogs: (config: BotConfig) => void;
   onDelete: (id: string) => void;
   onExport?: (config: BotConfig) => void;
+  onSaveAsPreset?: (config: BotConfig) => void;
   onSimulatePriceChange?: (configId: string, changePct: number) => void;
 }
 
@@ -47,6 +49,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onOpenLogs,
   onDelete,
   onExport,
+  onSaveAsPreset,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';
   const isRunning = isServerProcessRunning || state?.status === 'running' || state?.status === 'take_profit';
@@ -274,6 +277,17 @@ export const BotCard: React.FC<BotCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {onSaveAsPreset && (
+            <button
+              type="button"
+              onClick={() => onSaveAsPreset(config)}
+              title="Сохранить настройки как шаблон"
+              className="p-2 rounded-xl text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+            >
+              <BookmarkPlus className="w-4 h-4" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onOpenEdit(config)}

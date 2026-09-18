@@ -28,7 +28,8 @@ import {
   Mail,
   Send,
   History,
-  Sparkles
+  Sparkles,
+  Download
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { 
@@ -72,8 +73,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'trader' | 'plus' | 'pro' | 'admin'>('all');
 
   // Logs modal
-  const [inspectedBotLogs, setInspectedBotLogs] = useState<{ botId: string; logs: any[] } | null>(null);
+  const [inspectedBotLogs, setInspectedBotLogs] = useState<{ botId: string; ticker?: string; logs: any[] } | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [downloadingLogs, setDownloadingLogs] = useState(false);
 
   // Balance edit modal
   const [editingBalanceUser, setEditingBalanceUser] = useState<AdminUserItem | null>(null);
@@ -169,7 +171,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   };
 
   // User management controls
-  const handleChangeRole = async (targetUserId: string, newRole: 'trader' | 'pro' | 'admin') => {
+  const handleChangeRole = async (targetUserId: string, newRole: 'trader' | 'plus' | 'pro' | 'admin') => {
     if (!currentUser) return;
     setActionLoading(`role-${targetUserId}`);
     try {
@@ -225,17 +227,31 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     }
   };
 
-  const handleInspectLogs = async (botId: string) => {
+  const handleInspectLogs = async (botId: string, ticker?: string) => {
     if (!currentUser) return;
     setLoadingLogs(true);
-    setInspectedBotLogs({ botId, logs: [] });
+    setInspectedBotLogs({ botId, ticker, logs: [] });
     try {
       const logs = await adminApiService.getLogs(currentUser.id, botId, 100);
-      setInspectedBotLogs({ botId, logs });
+      setInspectedBotLogs({ botId, ticker, logs });
     } catch (err: any) {
       setError('Не удалось получить логи: ' + err.message);
     } finally {
       setLoadingLogs(false);
+    }
+  };
+
+  const handleDownloadFullLog = async (botId: string, ticker?: string) => {
+    if (!currentUser) return;
+    setDownloadingLogs(true);
+    try {
+      await adminApiService.downloadFullLogs(currentUser.id, botId, ticker);
+      setSuccessMessage(`Полный лог робота ${ticker || botId} успешно скачан`);
+      setTimeout(() => setSuccessMessage(null), 4000);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка скачивания файла логов');
+    } finally {
+      setDownloadingLogs(false);
     }
   };
 
@@ -907,11 +923,20 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
                       <td className="py-3 px-3 whitespace-nowrap text-right space-x-1.5">
                         <button
-                          onClick={() => handleInspectLogs(bot.botId)}
+                          onClick={() => handleInspectLogs(bot.botId, bot.ticker)}
                           className="px-2.5 py-1 text-xs bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 rounded-lg cursor-pointer transition-colors"
-                          title="Просмотреть последние 100 строк логов"
+                          title="Просмотреть логи"
                         >
                           Логи
+                        </button>
+
+                        <button
+                          onClick={() => handleDownloadFullLog(bot.botId, bot.ticker)}
+                          disabled={downloadingLogs}
+                          className="p-1 text-gray-400 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 rounded-lg cursor-pointer transition-colors inline-flex items-center"
+                          title="Скачать полный файл логов (.log)"
+                        >
+                          <Download className="w-3.5 h-3.5" />
                         </button>
 
                         {bot.isRunning ? (
@@ -1040,10 +1065,10 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                                 : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border-gray-300 dark:border-transparent'
                             }`}
                           >
-                            <option value="trader">TRADER (1 бот)</option>
-                            <option value="plus">PLUS (до 5 ботов)</option>
-                            <option value="pro">PRO (безлимит)</option>
-                            <option value="admin">ADMIN (безлимит)</option>
+                            <option value="trader">Базовый — 0 ₽/мес (1 бот)</option>
+                            <option value="plus">Plus — 500 ₽/мес (до 5 ботов)</option>
+                            <option value="pro">PRO — 2 490 ₽/мес (безлимит)</option>
+                            <option value="admin">Администратор (Полный доступ)</option>
                           </select>
                         </div>
                       </td>
@@ -1199,19 +1224,42 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       {inspectedBotLogs && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-2xl border border-gray-200 dark:border-transparent shadow-2xl flex flex-col max-h-[85vh] overflow-hidden">
-            <div className="p-4 border-b border-gray-200 dark:border-transparent flex items-center justify-between">
+            <div className="p-4 border-b border-gray-200 dark:border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Terminal className="w-5 h-5 text-rose-600" />
-                <h3 className="font-bold text-sm text-gray-900 dark:text-white">
-                  Логи процесса робота: {inspectedBotLogs.botId}
-                </h3>
+                <div>
+                  <h3 className="font-bold text-sm text-gray-900 dark:text-white flex items-center gap-2">
+                    <span>Логи процесса:</span>
+                    <span className="font-mono text-indigo-600 dark:text-indigo-400">{inspectedBotLogs.botId}</span>
+                    {inspectedBotLogs.ticker && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 font-mono text-[11px] font-bold">
+                        {inspectedBotLogs.ticker}
+                      </span>
+                    )}
+                  </h3>
+                  <div className="text-[11px] text-gray-400">
+                    Показаны последние {inspectedBotLogs.logs.length} строк буфера
+                  </div>
+                </div>
               </div>
-              <button
-                onClick={() => setInspectedBotLogs(null)}
-                className="p-1 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-lg cursor-pointer"
-              >
-                ✕
-              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => handleDownloadFullLog(inspectedBotLogs.botId, inspectedBotLogs.ticker)}
+                  disabled={downloadingLogs}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 active:scale-95 rounded-xl transition-all shadow-xs disabled:opacity-50 cursor-pointer"
+                  title="Скачать весь файл журнала с сервера без ограничений строк"
+                >
+                  <Download className={`w-3.5 h-3.5 ${downloadingLogs ? 'animate-bounce' : ''}`} />
+                  <span>{downloadingLogs ? 'Скачивание...' : 'Скачать полный лог (.log)'}</span>
+                </button>
+                <button
+                  onClick={() => setInspectedBotLogs(null)}
+                  className="p-1 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-lg cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             <div className="p-4 flex-1 overflow-y-auto font-mono text-xs bg-slate-950 text-slate-200 space-y-1">
@@ -1220,26 +1268,49 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               ) : inspectedBotLogs.logs.length === 0 ? (
                 <div className="py-8 text-center text-slate-500">Журнал пуст или процесс еще не вывел строки в stdout.</div>
               ) : (
-                inspectedBotLogs.logs.map((log: any, idx: number) => (
-                  <div key={idx} className="flex gap-2">
-                    <span className="text-slate-500 shrink-0 select-none">
-                      {log.timestamp ? new Date(log.timestamp).toLocaleTimeString() : `[#${idx + 1}]`}
-                    </span>
-                    <span className={log.level === 'ERROR' ? 'text-rose-400' : 'text-slate-300'}>
-                      {log.message || JSON.stringify(log)}
-                    </span>
-                  </div>
-                ))
+                inspectedBotLogs.logs.map((log: any, idx: number) => {
+                  const displayTime = log.timestamp 
+                    ? (typeof log.timestamp === 'string' && log.timestamp.includes(':') && !log.timestamp.includes('T')
+                        ? log.timestamp
+                        : !isNaN(new Date(log.timestamp).getTime())
+                          ? new Date(log.timestamp).toLocaleTimeString('ru-RU')
+                          : log.timestamp)
+                    : `[#${idx + 1}]`;
+
+                  return (
+                    <div key={idx} className="flex gap-2">
+                      <span className="text-slate-500 shrink-0 select-none">
+                        {displayTime}
+                      </span>
+                      <span className={log.level === 'ERROR' ? 'text-rose-400' : 'text-slate-300'}>
+                        {log.message || JSON.stringify(log)}
+                      </span>
+                    </div>
+                  );
+                })
               )}
             </div>
 
-            <div className="p-3 border-t border-gray-200 dark:border-transparent flex justify-end">
-              <button
-                onClick={() => setInspectedBotLogs(null)}
-                className="px-4 py-1.5 text-xs font-medium bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 rounded-xl cursor-pointer"
-              >
-                Закрыть
-              </button>
+            <div className="p-3 border-t border-gray-200 dark:border-slate-800 flex items-center justify-between">
+              <span className="text-xs text-gray-400">
+                Полный файл логов сохраняется на сервере и скачивается напрямую с диска
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => handleDownloadFullLog(inspectedBotLogs.botId, inspectedBotLogs.ticker)}
+                  disabled={downloadingLogs}
+                  className="px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 rounded-xl cursor-pointer transition-colors inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Скачать полный лог
+                </button>
+                <button
+                  onClick={() => setInspectedBotLogs(null)}
+                  className="px-4 py-1.5 text-xs font-medium bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 rounded-xl cursor-pointer"
+                >
+                  Закрыть
+                </button>
+              </div>
             </div>
           </div>
         </div>

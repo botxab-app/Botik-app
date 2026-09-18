@@ -25,6 +25,8 @@ import {
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BotConfig } from '../../types/bot';
+import { getTariffByRole } from '../../types/tariff';
+import { ChangePlanModal } from './ChangePlanModal';
 
 interface UserProfilePageProps {
   currentUser: User | null;
@@ -63,6 +65,9 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   const [isChangingPassword, setIsChangingPassword] = useState(false);
   const [passwordSuccessMsg, setPasswordSuccessMsg] = useState<string | null>(null);
   const [passwordErrorMsg, setPasswordErrorMsg] = useState<string | null>(null);
+
+  // Change Tariff Plan modal state
+  const [isChangePlanOpen, setIsChangePlanOpen] = useState(false);
 
   // BCS Gateway Ping
   const [isCheckingPing, setIsCheckingPing] = useState(false);
@@ -765,108 +770,116 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
         )}
 
         {/* ================= TAB 4: ТАРИФ И ЛИМИТЫ ================= */}
-        {activeTab === 'subscription' && (
-          <div className="space-y-6 animate-fadeIn">
-            <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border border-cyan-100 dark:border-transparent text-xs font-medium mb-2">
-                Раздел 4: Тариф
-              </div>
-              <h2 className="text-xl font-bold text-gray-900 dark:text-white">
-                Тарифный план и лимиты
-              </h2>
-              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                Параметры вашей подписки и доступные ресурсы автоматизации
-              </p>
-            </div>
-
-            {/* Current Plan Card */}
-            <div className="p-5 rounded-2xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent space-y-4">
-              <div className="flex items-center justify-between">
+        {activeTab === 'subscription' && (() => {
+          const currentTariff = getTariffByRole(currentUser?.role);
+          return (
+            <div className="space-y-6 animate-fadeIn">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider font-bold text-cyan-600 dark:text-cyan-400">
-                    Текущий тариф
-                  </span>
-                  <h3 className="text-lg font-bold text-gray-900 dark:text-white mt-0.5">
-                    {currentUser?.role === 'admin'
-                      ? 'Администратор (Полный доступ)'
-                      : currentUser?.role === 'pro' 
-                      ? 'PRO Трейдер (Премиум)' 
-                      : currentUser?.role === 'plus'
-                      ? 'Plus — Расширенный (до 5 ботов)'
-                      : 'Стандартный тариф'}
-                  </h3>
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border border-cyan-100 dark:border-transparent text-xs font-medium mb-2">
+                    Раздел 4: Тариф
+                  </div>
+                  <h2 className="text-xl font-bold text-gray-900 dark:text-white">
+                    Тарифный план и лимиты
+                  </h2>
+                  <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
+                    Параметры вашей подписки и доступные ресурсы автоматизации
+                  </p>
                 </div>
-                <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                  Активен
-                </span>
+
+                <button
+                  id="open-change-plan-modal-top-btn"
+                  onClick={() => setIsChangePlanOpen(true)}
+                  className="px-4 py-2.5 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-2 self-start sm:self-auto cursor-pointer"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Сменить тариф</span>
+                </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-gray-200 dark:border-slate-700/60 text-xs">
-                <div>
-                  <div className="text-gray-500 dark:text-slate-400 text-[11px]">Активных роботов:</div>
-                  <div className="text-base font-bold text-gray-900 dark:text-white mt-0.5">
-                    {activeBotsCount} / {
-                      currentUser?.role === 'admin' || currentUser?.role === 'pro' 
-                        ? 'Безлимитно' 
-                        : currentUser?.role === 'plus' 
-                        ? '5' 
-                        : '1'
-                    }
+              {/* Current Plan Card */}
+              <div className="p-5 rounded-2xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-cyan-600 dark:text-cyan-400">
+                        Текущий тариф
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border border-cyan-500/20 font-mono">
+                        {currentTariff.priceLabel}
+                      </span>
+                    </div>
+                    <h3 className="text-lg font-bold text-gray-900 dark:text-white mt-0.5">
+                      {currentTariff.name}
+                    </h3>
+                    <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                      {currentTariff.description}
+                    </p>
                   </div>
-                </div>
-                <div>
-                  <div className="text-gray-500 dark:text-slate-400 text-[11px]">Демон 24/7:</div>
-                  <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                    Включен
-                  </div>
-                </div>
-                <div>
-                  <div className="text-gray-500 dark:text-slate-400 text-[11px]">Частота котировок MOEX:</div>
-                  <div className="text-base font-bold text-cyan-600 dark:text-cyan-400 mt-0.5">
-                    Реальное время
-                  </div>
-                </div>
-              </div>
-            </div>
 
-            {/* Plan features grid */}
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
-                Включенные возможности:
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span className="text-gray-700 dark:text-slate-300">
-                    {currentUser?.role === 'plus'
-                      ? 'Одновременный запуск до 5 роботов'
-                      : currentUser?.role === 'pro' || currentUser?.role === 'admin'
-                      ? 'Безлимитный запуск роботов'
-                      : 'Одновременный запуск 1 робота'}
-                  </span>
+                  <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0">
+                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                      Активен
+                    </span>
+                    <button
+                      id="open-change-plan-modal-card-btn"
+                      onClick={() => setIsChangePlanOpen(true)}
+                      className="px-3.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-transparent text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Zap className="w-3.5 h-3.5 text-cyan-500" />
+                      <span>Сменить тариф</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span className="text-gray-700 dark:text-slate-300">Серверный демон исполнения ордеров</span>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-gray-200 dark:border-slate-700/60 text-xs">
+                  <div>
+                    <div className="text-gray-500 dark:text-slate-400 text-[11px]">Активных роботов:</div>
+                    <div className="text-base font-bold text-gray-900 dark:text-white mt-0.5 font-mono">
+                      {activeBotsCount} / {currentTariff.maxBotsLabel}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-500 dark:text-slate-400 text-[11px]">Демон 24/7:</div>
+                    <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                      Включен
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-500 dark:text-slate-400 text-[11px]">Частота котировок MOEX:</div>
+                    <div className="text-base font-bold text-cyan-600 dark:text-cyan-400 mt-0.5">
+                      Реальное время
+                    </div>
+                  </div>
                 </div>
-                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span className="text-gray-700 dark:text-slate-300">Прямое подключение к TQBR Moex</span>
-                </div>
-                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span className="text-gray-700 dark:text-slate-300">Неограниченное число пресетов</span>
-                </div>
-                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span className="text-gray-700 dark:text-slate-300">Приоритетная почтовая поддержка</span>
+              </div>
+
+              {/* Plan features grid */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
+                  Включенные возможности:
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  {currentTariff.features.map((feature, idx) => (
+                    <div key={idx} className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
+                      <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span className="text-gray-700 dark:text-slate-300">{feature}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
       </div>
+
+      {/* Change Tariff Plan Modal */}
+      <ChangePlanModal
+        isOpen={isChangePlanOpen}
+        onClose={() => setIsChangePlanOpen(false)}
+        currentUser={currentUser}
+      />
     </div>
   );
 };

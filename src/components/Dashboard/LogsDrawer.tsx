@@ -86,17 +86,22 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
     return true;
   });
 
-  const handleDownloadLogFile = () => {
-    const content = combinedLogs
-      .map((l) => `${l.timestamp} - LongBot - ${l.level.toUpperCase()} - ${l.message}`)
-      .join('\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `long_bot_${config.ticker.toLowerCase()}.log`;
-    link.click();
-    URL.revokeObjectURL(url);
+  const handleDownloadLogFile = async () => {
+    if (!config) return;
+    const downloaded = await botApiService.downloadFullLogs(config.id, config.ticker);
+    if (!downloaded) {
+      // Резервный вариант из памяти браузера
+      const content = combinedLogs
+        .map((l) => `${l.timestamp} - LongBot - ${l.level.toUpperCase()} - ${l.message}`)
+        .join('\n');
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `long_bot_${config.ticker.toLowerCase()}.log`;
+      link.click();
+      URL.revokeObjectURL(url);
+    }
   };
 
   const handleClear = async () => {

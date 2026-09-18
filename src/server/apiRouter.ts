@@ -473,6 +473,21 @@ apiRouter.get('/bots/:id/logs', (req: Request, res: Response) => {
   }
 });
 
+// 7b. Download full log file for specific bot
+apiRouter.get('/bots/:id/logs/download', (req: Request, res: Response) => {
+  try {
+    const botId = req.params.id;
+    const content = botProcessManager.getFullLogContent(botId);
+    const filename = `bot_${botId}_full.log`;
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(content || `[${new Date().toISOString()}] Журнал выполнения робота ${botId} пуст.`);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 8. Clear logs
 apiRouter.post('/bots/:id/clear-logs', (req: Request, res: Response) => {
   try {
@@ -1582,6 +1597,27 @@ apiRouter.get('/admin/logs', (req: Request, res: Response) => {
         timestamp: new Date().toISOString()
       }
     });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 35b. Admin: Download Full Logs File for Bot
+apiRouter.get('/admin/logs/download', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const botId = (req.query.botId as string) || '';
+    if (!botId) {
+      return res.status(400).json({ success: false, error: 'Параметр botId обязателен' });
+    }
+
+    const content = botProcessManager.getFullLogContent(botId);
+    const filename = `bot_${botId}_full.log`;
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(content || `[${new Date().toISOString()}] Журнал выполнения робота ${botId} пуст.`);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

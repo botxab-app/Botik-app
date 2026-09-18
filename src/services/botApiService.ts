@@ -162,6 +162,27 @@ export const botApiService = {
     }
   },
 
+  // 7b. Download full log file for specific bot
+  async downloadFullLogs(botId: string, ticker?: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/bots/${botId}/logs/download`);
+      if (!res.ok) return false;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      const prefix = ticker ? `long_bot_${ticker.toLowerCase()}` : `bot_${botId}`;
+      link.download = `${prefix}.log`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  },
+
   // 8. Clear logs
   async clearLogs(botId: string): Promise<boolean> {
     try {
