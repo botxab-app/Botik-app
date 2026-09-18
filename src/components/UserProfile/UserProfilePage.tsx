@@ -307,9 +307,17 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                     ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
                     : currentUser?.role === 'pro'
                     ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30'
+                    : currentUser?.role === 'plus'
+                    ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30'
                     : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border-gray-200 dark:border-slate-700'
                 }`}>
-                  {currentUser?.role === 'admin' ? 'Администратор' : currentUser?.role === 'pro' ? 'PRO Трейдер' : 'Стандартный'}
+                  {currentUser?.role === 'admin' 
+                    ? 'Администратор' 
+                    : currentUser?.role === 'pro' 
+                    ? 'PRO Трейдер' 
+                    : currentUser?.role === 'plus'
+                    ? 'Plus (Расширенный)'
+                    : 'Стандартный'}
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-gray-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-3">
@@ -779,7 +787,13 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                     Текущий тариф
                   </span>
                   <h3 className="text-lg font-bold text-gray-900 dark:text-white mt-0.5">
-                    {currentUser?.role === 'pro' ? 'PRO Трейдер (Премиум)' : 'Стандартный тариф'}
+                    {currentUser?.role === 'admin'
+                      ? 'Администратор (Полный доступ)'
+                      : currentUser?.role === 'pro' 
+                      ? 'PRO Трейдер (Премиум)' 
+                      : currentUser?.role === 'plus'
+                      ? 'Plus — Расширенный (до 5 ботов)'
+                      : 'Стандартный тариф'}
                   </h3>
                 </div>
                 <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
@@ -791,7 +805,13 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 <div>
                   <div className="text-gray-500 dark:text-slate-400 text-[11px]">Активных роботов:</div>
                   <div className="text-base font-bold text-gray-900 dark:text-white mt-0.5">
-                    {activeBotsCount} / {currentUser?.role === 'pro' ? 'Безлимитно' : '10'}
+                    {activeBotsCount} / {
+                      currentUser?.role === 'admin' || currentUser?.role === 'pro' 
+                        ? 'Безлимитно' 
+                        : currentUser?.role === 'plus' 
+                        ? '5' 
+                        : '10'
+                    }
                   </div>
                 </div>
                 <div>
@@ -815,6 +835,16 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 Включенные возможности:
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
+                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                  <span className="text-gray-700 dark:text-slate-300">
+                    {currentUser?.role === 'plus'
+                      ? 'Одновременный запуск до 5 роботов'
+                      : currentUser?.role === 'pro' || currentUser?.role === 'admin'
+                      ? 'Безлимитный запуск роботов'
+                      : 'Одновременный запуск до 10 роботов'}
+                  </span>
+                </div>
                 <div className="p-3 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex items-center gap-2.5">
                   <Check className="w-4 h-4 text-emerald-500 shrink-0" />
                   <span className="text-gray-700 dark:text-slate-300">Серверный демон исполнения ордеров</span>

@@ -346,12 +346,14 @@ export default function App() {
 
     addLog(configId, 'action', `Отправка команды запуска Python процесса для ${cfg.name}...`);
 
-    // Call server API
-    const res = await botApiService.startBot(cfg, globalRefreshToken);
+    // Call server API with user ID for role limits enforcement
+    const res = await botApiService.startBot(cfg, globalRefreshToken, currentUser?.id);
     if (res.success) {
       addLog(configId, 'info', `🚀 Фоновый процесс Python запущен (PID: ${res.pid || 'active'})`);
     } else {
       addLog(configId, 'error', `Ошибка запуска Python: ${res.message}`);
+      alert(res.message || 'Не удалось запустить робота');
+      return;
     }
 
     setStates((prev) => {
@@ -428,8 +430,31 @@ export default function App() {
 
   // Batch START ALL on server
   const handleStartAll = async () => {
-    await botApiService.startAllBots(configs, globalRefreshToken);
-    configs.forEach((c) => handleStartBot(c.id));
+    const res = await botApiService.startAllBots(configs, globalRefreshToken, currentUser?.id);
+    if (!res.success) {
+      alert(res.message || 'Не удалось запустить всех роботов');
+    } else if (res.message) {
+      alert(res.message);
+    }
+
+    if (res.results && Array.isArray(res.results)) {
+      const startedIds = new Set(res.results.filter((r: any) => r.success).map((r: any) => r.id));
+      setStates((prev) => {
+        const next = { ...prev };
+        configs.forEach((c) => {
+          if (startedIds.has(c.id)) {
+            const bState = next[c.id] || createInitialBotState(c);
+            next[c.id] = {
+              ...bState,
+              status: 'running',
+              currentAction: 'Фоновый процесс Python запущен',
+              startedAt: bState.startedAt || new Date().toISOString(),
+            };
+          }
+        });
+        return next;
+      });
+    }
   };
 
   // Batch STOP ALL on server
@@ -731,6 +756,7 @@ export default function App() {
             states={states}
             serverInfo={serverInfo}
             processStatuses={processStatuses}
+            currentUser={currentUser}
             onStart={handleStartBot}
             onStop={handleStopBot}
             onPause={handlePauseBot}

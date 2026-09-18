@@ -39,7 +39,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
   const [subTab, setSubTab] = useState<'compose' | 'history'>('compose');
 
   // Campaign Compose Form
-  const [audience, setAudience] = useState<'all' | 'pro' | 'trader' | 'active_bots' | 'custom'>('all');
+  const [audience, setAudience] = useState<'all' | 'pro' | 'plus' | 'trader' | 'active_bots' | 'custom'>('all');
   const [selectedEmails, setSelectedEmails] = useState<string[]>([]);
   const [subject, setSubject] = useState<string>('');
   const [messageText, setMessageText] = useState<string>('');
@@ -132,6 +132,8 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
     switch (audience) {
       case 'pro':
         return users.filter(u => u.role === 'pro').length;
+      case 'plus':
+        return users.filter(u => u.role === 'plus').length;
       case 'trader':
         return users.filter(u => u.role === 'trader').length;
       case 'active_bots':
@@ -346,7 +348,7 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
                 <button
                   type="button"
                   onClick={() => setAudience('all')}
@@ -372,6 +374,21 @@ export const AdminBroadcast: React.FC<AdminBroadcastProps> = ({
                   Тариф PRO
                   <div className="text-[10px] text-gray-400 font-mono mt-0.5">
                     {users.filter(u => u.role === 'pro').length} чел.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAudience('plus')}
+                  className={`p-2.5 rounded-xl text-xs font-medium border text-center transition-all cursor-pointer ${
+                    audience === 'plus'
+                      ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300 font-bold'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                  }`}
+                >
+                  Тариф Plus
+                  <div className="text-[10px] text-gray-400 font-mono mt-0.5">
+                    {users.filter(u => u.role === 'plus').length} чел.
                   </div>
                 </button>
 

@@ -72,11 +72,14 @@ export const botApiService = {
   },
 
   // 3. Start a bot process in background
-  async startBot(config: BotConfig, token?: string): Promise<{ success: boolean; pid?: number; message: string }> {
+  async startBot(config: BotConfig, token?: string, userId?: string): Promise<{ success: boolean; pid?: number; message: string }> {
     try {
       const res = await fetch(`/api/bots/${config.id}/start`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          ...(userId ? { 'x-user-id': userId } : {})
+        },
         body: JSON.stringify({
           ticker: config.ticker,
           name: config.name,
@@ -85,7 +88,8 @@ export const botApiService = {
           Z: config.Z,
           C: config.C,
           orderType: config.orderType,
-          token
+          token,
+          userId
         })
       });
       return await res.json();
@@ -107,12 +111,26 @@ export const botApiService = {
   },
 
   // 5. Start all bots
-  async startAllBots(bots: BotConfig[], token?: string): Promise<{ success: boolean; message?: string }> {
+  async startAllBots(
+    bots: BotConfig[], 
+    token?: string, 
+    userId?: string
+  ): Promise<{ 
+    success: boolean; 
+    message?: string; 
+    started?: number; 
+    skipped?: number;
+    skippedDueToLimit?: number;
+    results?: Array<{ id?: string; success: boolean; pid?: number; message?: string }>;
+  }> {
     try {
       const res = await fetch('/api/bots/start-all', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bots, token })
+        headers: { 
+          'Content-Type': 'application/json',
+          ...(userId ? { 'x-user-id': userId } : {})
+        },
+        body: JSON.stringify({ bots, token, userId })
       });
       return await res.json();
     } catch (e: any) {

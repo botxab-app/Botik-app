@@ -69,7 +69,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   const [fleetSearch, setFleetSearch] = useState('');
   const [fleetFilterStatus, setFleetFilterStatus] = useState<'all' | 'running' | 'stopped'>('all');
   const [userSearch, setUserSearch] = useState('');
-  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'trader' | 'pro' | 'admin'>('all');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'trader' | 'plus' | 'pro' | 'admin'>('all');
 
   // Logs modal
   const [inspectedBotLogs, setInspectedBotLogs] = useState<{ botId: string; logs: any[] } | null>(null);
@@ -489,7 +489,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               </div>
               <div className="mt-3 flex items-baseline gap-2">
                 <span className="text-2xl font-bold text-gray-900 dark:text-white">{overview.users.total}</span>
-                <span className="text-xs text-blue-600 font-semibold">{overview.users.pro} PRO</span>
+                <span className="text-xs text-blue-600 font-semibold">{overview.users.pro} PRO • {overview.users.plus ?? 0} PLUS</span>
               </div>
               <div className="mt-2 text-[11px] text-gray-500">
                 БКС токен подключен у: {overview.users.withBcsToken} польз.
@@ -980,6 +980,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   PRO ({users.filter(u => u.role === 'pro').length})
                 </button>
                 <button
+                  onClick={() => setUserRoleFilter('plus')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'plus' ? 'bg-white dark:bg-slate-700/80 shadow-2xs font-semibold text-indigo-600 dark:text-indigo-400' : 'text-gray-500'}`}
+                >
+                  Plus ({users.filter(u => u.role === 'plus').length})
+                </button>
+                <button
                   onClick={() => setUserRoleFilter('trader')}
                   className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${userRoleFilter === 'trader' ? 'bg-white dark:bg-slate-700/80 shadow-2xs font-semibold text-gray-600 dark:text-slate-300' : 'text-gray-500'}`}
                 >
@@ -1029,12 +1035,15 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                                 ? 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-transparent'
                                 : u.role === 'pro'
                                 ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-transparent'
+                                : u.role === 'plus'
+                                ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-transparent'
                                 : 'bg-gray-50 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border-gray-300 dark:border-transparent'
                             }`}
                           >
-                            <option value="trader">TRADER</option>
-                            <option value="pro">PRO</option>
-                            <option value="admin">ADMIN</option>
+                            <option value="trader">TRADER (до 10 ботов)</option>
+                            <option value="plus">PLUS (до 5 ботов)</option>
+                            <option value="pro">PRO (безлимит)</option>
+                            <option value="admin">ADMIN (безлимит)</option>
                           </select>
                         </div>
                       </td>

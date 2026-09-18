@@ -37,6 +37,16 @@ const DEFAULT_USERS: Array<User & { passwordHash: string }> = [
     bcsConnected: true,
   },
   {
+    id: 'user-demo-plus',
+    email: 'plus@botik.ru',
+    name: 'Plus Трейдер (Расширенный)',
+    passwordHash: 'plus1234',
+    createdAt: '2026-02-10T10:00:00.000Z',
+    role: 'plus',
+    demoBalance: 200000,
+    bcsConnected: true,
+  },
+  {
     id: 'user-demo-2',
     email: 'demo@bcs.ru',
     name: 'Инвестор БКС',

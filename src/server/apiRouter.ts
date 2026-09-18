@@ -314,6 +314,41 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
   try {
     const botId = req.params.id;
     const body = req.body || {};
+    const userId = (req.headers['x-user-id'] as string) || (req.query.userId as string) || body.userId;
+
+    // Enforce role-based limits for concurrently running bots
+    let user = userId ? userStore.findByEmailOrId(userId) : null;
+    if (!user) {
+      const allUsers = userStore.getUsers();
+      user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId)) || null;
+    }
+
+    if (user) {
+      let maxRunning = 10;
+      if (user.role === 'pro' || user.role === 'admin') {
+        maxRunning = Infinity;
+      } else if (user.role === 'plus') {
+        maxRunning = 5;
+      }
+
+      if (maxRunning !== Infinity) {
+        const userBotIds = new Set(Array.isArray(user.bots) ? user.bots.map(b => b.id) : []);
+        userBotIds.add(botId);
+
+        const fleet = botProcessManager.getAllFleetProcesses();
+        const currentRunningUserBots = fleet.filter(
+          p => userBotIds.has(p.botId) && p.botId !== botId
+        ).length;
+
+        if (currentRunningUserBots >= maxRunning) {
+          return res.status(403).json({
+            success: false,
+            message: `Превышен лимит одновременного запуска роботов (${maxRunning} шт.) для тарифа «${user.role === 'plus' ? 'Plus (Расширенный)' : 'Трейдер'}». Перейдите на тариф PRO для снятия ограничений.`
+          });
+        }
+      }
+    }
+
     const result = botProcessManager.startBot({
       id: botId,
       ticker: body.ticker || 'SBER',
@@ -347,8 +382,47 @@ apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
 apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
   try {
     const bots = req.body.bots || [];
-    const results = bots.map((b: any) =>
-      botProcessManager.startBot({
+    const userId = (req.headers['x-user-id'] as string) || req.body.userId;
+    let user = userId ? userStore.findByEmailOrId(userId) : null;
+    if (!user && bots.length > 0) {
+      const allUsers = userStore.getUsers();
+      user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === bots[0].id)) || null;
+    }
+
+    let maxRunning = 10;
+    if (user) {
+      if (user.role === 'pro' || user.role === 'admin') {
+        maxRunning = Infinity;
+      } else if (user.role === 'plus') {
+        maxRunning = 5;
+      }
+    }
+
+    const fleet = botProcessManager.getAllFleetProcesses();
+    const userBotIds = new Set(user && Array.isArray(user.bots) ? user.bots.map(b => b.id) : bots.map((b: any) => b.id));
+    let runningCount = fleet.filter(p => userBotIds.has(p.botId)).length;
+
+    const results: any[] = [];
+    let skippedDueToLimit = 0;
+
+    for (const b of bots) {
+      const alreadyRunning = fleet.some(p => p.botId === b.id);
+      if (alreadyRunning) {
+        results.push({ id: b.id, success: true, message: 'Уже запущен' });
+        continue;
+      }
+
+      if (runningCount >= maxRunning) {
+        skippedDueToLimit++;
+        results.push({
+          id: b.id,
+          success: false,
+          message: `Пропущен: достигнут лимит в ${maxRunning} одновременно работающих роботов для тарифа «${user?.role === 'plus' ? 'Plus' : 'Трейдер'}»`
+        });
+        continue;
+      }
+
+      const resStart = botProcessManager.startBot({
         id: b.id,
         ticker: b.ticker,
         name: b.name,
@@ -359,9 +433,19 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         orderType: b.orderType,
         token: req.body.token || b.token,
         ignoreSchedule: b.ignoreSchedule
-      })
-    );
-    res.json({ success: true, results });
+      });
+      if (resStart.success) {
+        runningCount++;
+      }
+      results.push({ id: b.id, ...resStart });
+    }
+
+    let message = `Запущено процессов: ${results.filter(r => r.success).length}`;
+    if (skippedDueToLimit > 0) {
+      message += `. Пропущено из-за лимита тарифа (${maxRunning} шт.): ${skippedDueToLimit}`;
+    }
+
+    res.json({ success: true, results, message, skippedDueToLimit });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -1252,6 +1336,7 @@ apiRouter.get('/admin/overview', (req: Request, res: Response) => {
         users: {
           total: users.length,
           traders: users.filter((u) => u.role === 'trader').length,
+          plus: users.filter((u) => u.role === 'plus').length,
           pro: users.filter((u) => u.role === 'pro').length,
           admins: users.filter((u) => u.role === 'admin').length,
           withBcsToken: users.filter((u) => u.hasToken).length,
@@ -1423,8 +1508,8 @@ apiRouter.post('/admin/users/:id/role', (req: Request, res: Response) => {
   try {
     const userId = req.params.id;
     const { role } = req.body || {};
-    if (!['trader', 'pro', 'admin'].includes(role)) {
-      return res.status(400).json({ success: false, error: 'Недопустимая роль. Доступны: trader, pro, admin' });
+    if (!['trader', 'plus', 'pro', 'admin'].includes(role)) {
+      return res.status(400).json({ success: false, error: 'Недопустимая роль. Доступны: trader, plus, pro, admin' });
     }
     const updated = userStore.updateUserRole(userId, role);
     res.json({ success: true, user: updated });
@@ -1578,6 +1663,11 @@ apiRouter.post('/admin/broadcast/send', async (req: Request, res: Response) => {
         case 'pro':
           recipients = allUsers
             .filter(u => u.role === 'pro')
+            .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
+          break;
+        case 'plus':
+          recipients = allUsers
+            .filter(u => u.role === 'plus')
             .map(u => ({ email: u.email, name: u.name || 'Трейдер' }));
           break;
         case 'trader':

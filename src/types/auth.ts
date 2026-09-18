@@ -1,10 +1,12 @@
+export type UserRole = 'trader' | 'plus' | 'pro' | 'admin';
+
 export interface User {
   id: string;
   email: string;
   name: string;
   avatar?: string;
   createdAt: string;
-  role?: 'trader' | 'pro' | 'admin';
+  role?: UserRole;
   demoBalance?: number;
   bcsConnected?: boolean;
   emailVerified?: boolean;

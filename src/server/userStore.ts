@@ -9,7 +9,7 @@ export interface StoredUser {
   avatar?: string;
   passwordHash: string;
   createdAt: string;
-  role: 'trader' | 'pro' | 'admin';
+  role: 'trader' | 'plus' | 'pro' | 'admin';
   demoBalance: number;
   bcsConnected: boolean;
   emailVerified?: boolean;
@@ -127,6 +127,18 @@ const DEFAULT_USERS: StoredUser[] = [
     createdAt: '2026-01-15T10:00:00.000Z',
     role: 'pro',
     demoBalance: 100000,
+    bcsConnected: true,
+    bots: INITIAL_USER_BOTS,
+    globalRefreshToken: '',
+  },
+  {
+    id: 'user-demo-plus',
+    email: 'plus@botik.ru',
+    name: 'Plus Трейдер (Расширенный)',
+    passwordHash: hashPassword('plus1234'),
+    createdAt: '2026-02-10T10:00:00.000Z',
+    role: 'plus',
+    demoBalance: 200000,
     bcsConnected: true,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
@@ -558,9 +570,9 @@ class UserStore {
   }
 
   /**
-   * Admin: Update user role ('trader' | 'pro' | 'admin')
+   * Admin: Update user role ('trader' | 'plus' | 'pro' | 'admin')
    */
-  public updateUserRole(userId: string, role: 'trader' | 'pro' | 'admin') {
+  public updateUserRole(userId: string, role: 'trader' | 'plus' | 'pro' | 'admin') {
     const users = this.getUsers();
     const idx = users.findIndex((u) => u.id === userId);
     if (idx === -1) throw new Error('Пользователь не найден');

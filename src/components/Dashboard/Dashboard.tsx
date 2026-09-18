@@ -20,12 +20,14 @@ import {
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
 import { ServerSystemInfo, BotProcessStatus } from '../../services/botApiService';
+import { User } from '../../types/auth';
 
 interface DashboardProps {
   configs: BotConfig[];
   states: Record<string, BotState>;
   serverInfo: ServerSystemInfo | null;
   processStatuses: Record<string, BotProcessStatus>;
+  currentUser?: User | null;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onPause: (id: string) => void;
@@ -45,6 +47,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   states,
   serverInfo,
   processStatuses,
+  currentUser,
   onStart,
   onStop,
   onPause,
@@ -78,6 +81,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }).length;
 
   const runningPythonProcesses = (Object.values(processStatuses || {}) as BotProcessStatus[]).filter(p => p?.status === 'running').length;
+
+  const userRole = currentUser?.role || 'trader';
+  const maxBotsLimit = userRole === 'pro' || userRole === 'admin' ? Infinity : userRole === 'plus' ? 5 : 10;
+  const isLimitReached = activeBots >= maxBotsLimit;
 
   const handleSyncClick = () => {
     if (onSyncConfigFile) {
@@ -154,13 +161,36 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <Activity className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
+              {maxBotsLimit !== Infinity && (
+                <span className={`text-[10px] font-bold font-mono px-1.5 py-0.5 rounded-md ${
+                  isLimitReached 
+                    ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400' 
+                    : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
+                }`}>
+                  лимит {maxBotsLimit}
+                </span>
+              )}
+            </div>
             <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
               {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400 dark:text-slate-400">({totalCycles} тейков)</span>
             </span>
           </div>
         </div>
       </div>
+
+      {/* Plus Limit Banner */}
+      {userRole === 'plus' && isLimitReached && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-indigo-950 dark:text-indigo-200">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <div>
+              <strong>Достигнут лимит тарифа Plus (5 из 5 роботов):</strong> Одновременно могут работать не более 5 экземпляров. Чтобы запустить следующего робота, сначала остановите одного из запущенных или перейдите на тариф PRO.
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
       <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">

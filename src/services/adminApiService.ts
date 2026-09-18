@@ -6,6 +6,7 @@ export interface AdminOverviewData {
   users: {
     total: number;
     traders: number;
+    plus: number;
     pro: number;
     admins: number;
     withBcsToken: number;
@@ -64,7 +65,7 @@ export interface AdminUserItem {
   id: string;
   email: string;
   name: string;
-  role: 'trader' | 'pro' | 'admin';
+  role: 'trader' | 'plus' | 'pro' | 'admin';
   createdAt: string;
   demoBalance: number;
   bcsConnected: boolean;
@@ -88,7 +89,7 @@ export interface BroadcastCampaignItem {
 }
 
 export interface SendBroadcastParams {
-  audience: 'all' | 'pro' | 'trader' | 'active_bots' | 'custom';
+  audience: 'all' | 'pro' | 'plus' | 'trader' | 'active_bots' | 'custom';
   customEmails?: string[];
   subject: string;
   messageText: string;
@@ -184,7 +185,7 @@ class AdminApiService {
     return data.data;
   }
 
-  public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'pro' | 'admin'): Promise<AdminUserItem> {
+  public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'plus' | 'pro' | 'admin'): Promise<AdminUserItem> {
     const res = await fetch(`${this.baseUrl}/users/${targetUserId}/role`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
