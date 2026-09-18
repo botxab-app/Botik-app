@@ -65,7 +65,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <span>Шаблоны торговых стратегий</span>
           </h1>
           <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-            Готовые профили риска Martingale v3 и ваши сохраненные пользовательские сетапы
+            Готовые профили риска Антимартингейл и ваши сохраненные пользовательские сетапы
           </p>
         </div>
 

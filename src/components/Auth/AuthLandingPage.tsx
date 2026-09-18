@@ -1128,18 +1128,6 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     Зарегистрироваться
                   </button>
                 </div>
-
-                {/* Quick Demo Access Button */}
-                <div className="pt-3 border-t border-white/10 text-center">
-                  <button
-                    type="button"
-                    onClick={handleQuickDemoAccess}
-                    className="w-full py-2.5 rounded-xl text-xs font-semibold text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 transition-colors flex items-center justify-center gap-2"
-                  >
-                    <Play className="w-3.5 h-3.5 text-[#00F0FF]" />
-                    <span>Быстрый вход в Демо-режим</span>
-                  </button>
-                </div>
               </form>
             )}
 

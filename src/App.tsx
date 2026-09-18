@@ -632,7 +632,6 @@ export default function App() {
 
     if (autoStart) {
       handleStartBot(savedConfig);
-      setLogsBotConfig(savedConfig);
     }
   };
 
