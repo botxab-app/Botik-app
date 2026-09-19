@@ -13,9 +13,11 @@ import {
   Bot,
   AlertCircle,
   Cpu,
-  Terminal,
+  Terminal, 
   RefreshCw,
-  CheckCircle2
+  CheckCircle2,
+  KeyRound,
+  ArrowRight
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
@@ -29,6 +31,8 @@ interface DashboardProps {
   serverInfo: ServerSystemInfo | null;
   processStatuses: Record<string, BotProcessStatus>;
   currentUser?: User | null;
+  hasValidToken?: boolean;
+  onNavigateToToken?: () => void;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onPause: (id: string) => void;
@@ -50,6 +54,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   serverInfo,
   processStatuses,
   currentUser,
+  hasValidToken,
+  onNavigateToToken,
   onStart,
   onStop,
   onPause,
@@ -207,6 +213,35 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
+      {/* Simulation / No Token Banner */}
+      {!hasValidToken && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 via-amber-500/5 to-transparent border border-amber-300/80 dark:border-amber-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-200">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <KeyRound className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="font-bold text-gray-900 dark:text-white text-xs sm:text-sm">
+                Роботы работают в режиме симуляции (демо)
+              </div>
+              <p className="text-gray-600 dark:text-slate-300 mt-0.5 text-[11px] sm:text-xs">
+                Refresh Token БКС не подключен. Запущенные алгоритмы тренируются на реальных котировках MOEX без риска деньгами.
+              </p>
+            </div>
+          </div>
+          {onNavigateToToken && (
+            <button
+              type="button"
+              onClick={onNavigateToToken}
+              className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+            >
+              <span>Подключить токен БКС</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
       <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">
         
@@ -304,6 +339,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               config={config}
               state={states[config.id]}
               processInfo={processStatuses[config.id]}
+              hasValidToken={hasValidToken}
               onStart={onStart}
               onStop={onStop}
               onPause={onPause}

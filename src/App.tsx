@@ -43,6 +43,7 @@ import { BrandLogo } from './components/BrandLogo';
 import { SupportWidget } from './components/Support/SupportWidget';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
+import { SimulationWarningModal } from './components/Modals/SimulationWarningModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { Heart } from 'lucide-react';
@@ -87,6 +88,10 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showLegalModal, setShowLegalModal] = useState<boolean>(false);
   const [showDonateModal, setShowDonateModal] = useState<boolean>(false);
+  const [simulationWarningTarget, setSimulationWarningTarget] = useState<{
+    config?: BotConfig;
+    isAll?: boolean;
+  } | null>(null);
   const [customPresets, setCustomPresets] = useState<PresetConfig[]>(() => {
     const user = authService.getCurrentUser();
     return loadCustomPresets(user?.id);
@@ -342,11 +347,7 @@ export default function App() {
   };
 
   // Bot Lifecycle: START (Initiates Python process on server)
-  const handleStartBot = async (configOrId: string | BotConfig) => {
-    const cfg = typeof configOrId === 'string'
-      ? configs.find((c) => c.id === configOrId)
-      : configOrId;
-    if (!cfg) return;
+  const executeStartBot = async (cfg: BotConfig) => {
     const configId = cfg.id;
 
     // Ensure initial state exists before logging
@@ -405,6 +406,25 @@ export default function App() {
     });
   };
 
+  const handleStartBot = async (configOrId: string | BotConfig, skipTokenCheck = false) => {
+    const cfg = typeof configOrId === 'string'
+      ? configs.find((c) => c.id === configOrId)
+      : configOrId;
+    if (!cfg) return;
+
+    const hasToken = Boolean(
+      (cfg.refreshToken && cfg.refreshToken.trim().length > 20) ||
+      (globalRefreshToken && globalRefreshToken.trim().length > 20)
+    );
+
+    if (!hasToken && !skipTokenCheck) {
+      setSimulationWarningTarget({ config: cfg });
+      return;
+    }
+
+    await executeStartBot(cfg);
+  };
+
   // Bot Lifecycle: STOP (Sends SIGTERM to Python process)
   const handleStopBot = async (configId: string) => {
     const cfg = configs.find((c) => c.id === configId);
@@ -444,7 +464,7 @@ export default function App() {
   };
 
   // Batch START ALL on server
-  const handleStartAll = async () => {
+  const executeStartAll = async () => {
     const res = await botApiService.startAllBots(configs, globalRefreshToken, currentUser?.id);
     if (!res.success) {
       alert(res.message || 'Не удалось запустить всех роботов');
@@ -470,6 +490,15 @@ export default function App() {
         return next;
       });
     }
+  };
+
+  const handleStartAll = async (skipTokenCheck = false) => {
+    const hasToken = Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20);
+    if (!hasToken && !skipTokenCheck && configs.length > 0) {
+      setSimulationWarningTarget({ isAll: true });
+      return;
+    }
+    await executeStartAll();
   };
 
   // Batch STOP ALL on server
@@ -821,6 +850,8 @@ export default function App() {
             serverInfo={serverInfo}
             processStatuses={processStatuses}
             currentUser={currentUser}
+            hasValidToken={Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20)}
+            onNavigateToToken={() => setActiveTab('token')}
             onStart={handleStartBot}
             onStop={handleStopBot}
             onPause={handlePauseBot}
@@ -855,6 +886,8 @@ export default function App() {
               setActiveTab('dashboard');
             }}
             globalRefreshToken={globalRefreshToken}
+            onSaveToken={handleSaveGlobalToken}
+            onNavigateToToken={() => setActiveTab('token')}
           />
         )}
 
@@ -1011,6 +1044,27 @@ export default function App() {
       <DonationModal
         isOpen={showDonateModal}
         onClose={() => setShowDonateModal(false)}
+      />
+
+      {/* SIMULATION MODE WARNING MODAL */}
+      <SimulationWarningModal
+        isOpen={Boolean(simulationWarningTarget)}
+        onClose={() => setSimulationWarningTarget(null)}
+        botName={simulationWarningTarget?.config?.name}
+        isAll={simulationWarningTarget?.isAll}
+        onConfirmSimulation={() => {
+          const target = simulationWarningTarget;
+          setSimulationWarningTarget(null);
+          if (target?.isAll) {
+            handleStartAll(true);
+          } else if (target?.config) {
+            handleStartBot(target.config, true);
+          }
+        }}
+        onNavigateToToken={() => {
+          setSimulationWarningTarget(null);
+          setActiveTab('token');
+        }}
       />
 
     </div>

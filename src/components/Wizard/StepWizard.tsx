@@ -19,7 +19,11 @@ import {
   Sliders,
   DollarSign,
   Loader2,
-  Search
+  Search,
+  KeyRound,
+  AlertTriangle,
+  CheckCircle2,
+  Cpu
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult } from '../../types/bot';
@@ -32,6 +36,8 @@ interface StepWizardProps {
   onSave: (config: BotConfig, autoStart: boolean) => void;
   onCancel: () => void;
   globalRefreshToken: string;
+  onSaveToken?: (token: string) => void;
+  onNavigateToToken?: () => void;
 }
 
 export const StepWizard: React.FC<StepWizardProps> = ({
@@ -39,6 +45,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   onSave,
   onCancel,
   globalRefreshToken,
+  onSaveToken,
+  onNavigateToToken,
 }) => {
   const [currentStep, setCurrentStep] = useState<number>(1);
   
@@ -106,6 +114,31 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   );
   const [color, setColor] = useState<string>(initialConfig?.color || '#10b981');
   const [notes, setNotes] = useState<string>(initialConfig?.notes || '');
+
+  // Trading Mode state (Live Broker BCS vs Demo Simulation)
+  const hasGlobalToken = Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20);
+  const [tradingMode, setTradingMode] = useState<'live' | 'simulation'>(() => {
+    return hasGlobalToken ? 'live' : 'simulation';
+  });
+  const [inlineTokenInput, setInlineTokenInput] = useState<string>('');
+  const [inlineTokenSaved, setInlineTokenSaved] = useState<boolean>(false);
+  const [tradingModeError, setTradingModeError] = useState<string | null>(null);
+
+  const hasToken = hasGlobalToken || inlineTokenSaved || Boolean(inlineTokenInput.trim().length > 20);
+
+  const handleSaveInlineToken = () => {
+    const trimmed = inlineTokenInput.trim();
+    if (trimmed.length < 20) {
+      setTradingModeError('Токен слишком короткий. Проверьте правильность скопированного Refresh Token из БКС.');
+      return;
+    }
+    if (onSaveToken) {
+      onSaveToken(trimmed);
+    }
+    setInlineTokenSaved(true);
+    setTradingMode('live');
+    setTradingModeError(null);
+  };
 
   const updateE = (newE: number) => {
     setE(newE);
@@ -215,6 +248,20 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   };
 
   const handleFinish = (autoStart: boolean) => {
+    const currentEffectiveToken = (inlineTokenInput.trim() || globalRefreshToken || initialConfig?.refreshToken || '').trim();
+    const tokenIsValid = Boolean(currentEffectiveToken && currentEffectiveToken.length > 20);
+
+    // If user chose Real Live trading and clicks Start Now, but no token is provided:
+    if (autoStart && tradingMode === 'live' && !tokenIsValid) {
+      setTradingModeError('Для запуска на реальном счете сначала сохраните Refresh Token БКС или переключитесь на «Тест / Демо-симуляция».');
+      return;
+    }
+
+    // Auto-save inline token if entered but user didn't click save button yet
+    if (tradingMode === 'live' && inlineTokenInput.trim().length > 20 && onSaveToken) {
+      onSaveToken(inlineTokenInput.trim());
+    }
+
     confetti({
       particleCount: 80,
       spread: 70,
@@ -230,9 +277,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
-      refreshToken: initialConfig?.refreshToken || globalRefreshToken || '',
+      refreshToken: tradingMode === 'live' ? currentEffectiveToken : '',
       color,
-      notes,
+      notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : 'Режим: БКС Live'),
       createdAt: initialConfig?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       autoRestart: true
@@ -954,6 +1001,158 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             </div>
 
+            {/* TRADING MODE (LIVE BCS VS DEMO SIMULATION) */}
+            <div className="space-y-3">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+                Режим торговли:
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Real Broker Mode */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTradingMode('live');
+                    setTradingModeError(null);
+                  }}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    tradingMode === 'live'
+                      ? 'bg-amber-50/80 dark:bg-amber-950/60 border-amber-500 dark:border-amber-500 shadow-2xs ring-1 ring-amber-500/30'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-gray-900 dark:text-white text-base flex items-center gap-2">
+                      <Zap className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                      <span>Реальный счёт (БКС Live)</span>
+                    </span>
+                    {tradingMode === 'live' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-600 text-white">
+                        Выбрано
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-2">
+                    Робот отправляет реальные биржевые заявки в стакан MOEX TQBR через личный брокерский счёт БКС.
+                  </p>
+                  <div className="mt-3 pt-2.5 border-t border-amber-200/60 dark:border-amber-900/40">
+                    {hasToken ? (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Токен БКС подключен</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>Требуется токен БКС</span>
+                      </span>
+                    )}
+                  </div>
+                </button>
+
+                {/* Simulation Mode */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTradingMode('simulation');
+                    setTradingModeError(null);
+                  }}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    tradingMode === 'simulation'
+                      ? 'bg-sky-50/80 dark:bg-sky-950/60 border-sky-500 dark:border-sky-500 shadow-2xs ring-1 ring-sky-500/30'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-gray-900 dark:text-white text-base flex items-center gap-2">
+                      <Cpu className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                      <span>Тест / Демо-симуляция</span>
+                    </span>
+                    {tradingMode === 'simulation' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-600 text-white">
+                        Выбрано
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-2">
+                    Безопасная проверка алгоритма на реальных котировках MOEX без риска деньгами (виртуальный баланс).
+                  </p>
+                  <div className="mt-3 pt-2.5 border-t border-sky-200/60 dark:border-sky-900/40">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Токен не требуется</span>
+                    </span>
+                  </div>
+                </button>
+              </div>
+
+              {/* Inline token entry if user wants real mode but token is missing */}
+              {tradingMode === 'live' && !hasToken && (
+                <div className="p-4 rounded-2xl bg-amber-50/90 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <KeyRound className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold text-xs text-amber-900 dark:text-amber-200">
+                        Для реальной торговли укажите Refresh Token БКС
+                      </div>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                        Без токена робот не сможет отправлять заявки брокеру и запустится в режиме симулятора. Введите токен ниже:
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="password"
+                      placeholder="Вставьте Refresh токен из личного кабинета БКС..."
+                      value={inlineTokenInput}
+                      onChange={(e) => {
+                        setInlineTokenInput(e.target.value);
+                        setTradingModeError(null);
+                      }}
+                      className="flex-1 px-3 py-2 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-xl text-xs font-mono text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveInlineToken}
+                      disabled={!inlineTokenInput.trim()}
+                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Сохранить токен</span>
+                    </button>
+                  </div>
+
+                  {inlineTokenSaved && (
+                    <div className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Токен успешно сохранён! Теперь робот готов к реальной торговле.</span>
+                    </div>
+                  )}
+
+                  {onNavigateToToken && (
+                    <div className="text-[11px] text-amber-800/80 dark:text-amber-400/80 pt-1">
+                      Нет токена под рукой?{' '}
+                      <button
+                        type="button"
+                        onClick={onNavigateToToken}
+                        className="underline font-semibold hover:text-amber-950 dark:hover:text-amber-200 cursor-pointer"
+                      >
+                        Перейти в раздел «Токен БКС»
+                      </button>{' '}
+                      или переключитесь на «Демо-симуляцию» выше.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tradingModeError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{tradingModeError}</span>
+                </div>
+              )}
+            </div>
+
             {/* Summary Box */}
             <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
               <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Антимартингейл:</div>
@@ -982,10 +1181,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <button
                 type="button"
                 onClick={() => handleFinish(true)}
-                className="flex-1 py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer"
+                className={`flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${
+                  tradingMode === 'live'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
               >
-                <Play className="w-4 h-4 fill-current" />
-                <span>Запустить робота сейчас</span>
+                {tradingMode === 'live' ? (
+                  <>
+                    <Zap className="w-4 h-4 fill-current" />
+                    <span>Запустить на реальном счёте (БКС Live)</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Запустить в режиме симуляции</span>
+                  </>
+                )}
               </button>
 
               <button
