@@ -28,6 +28,16 @@ import struct
 import socket
 import base64
 
+# ====================== ОБЩИЙ SSL КОНТЕКСТ ======================
+# Предотвращает фрагментацию кучи и рост RAM при повторной инициализации контекстов OpenSSL
+_SHARED_SSL_CONTEXT = None
+
+def get_shared_ssl_context():
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        _SHARED_SSL_CONTEXT = ssl.create_default_context()
+    return _SHARED_SSL_CONTEXT
+
 # ====================== ИСПРАВЛЕНИЕ КОДИРОВКИ ======================
 if sys.platform == 'win32':
     try:
@@ -456,7 +466,7 @@ class BcsApiClient:
                     'Content-Type': 'application/x-www-form-urlencoded',
                     'User-Agent': 'Botik-Martingale/3.0'
                 })
-                ctx = ssl.create_default_context()
+                ctx = get_shared_ssl_context()
                 with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     res = json.loads(resp.read().decode('utf-8'))
                     self.access_token = res.get('access_token')
@@ -488,7 +498,7 @@ class BcsApiClient:
         if not self.refresh_access_token() or not self.access_token:
             return None
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             payload = {"tickers": [ticker]}
             body = json.dumps(payload).encode('utf-8')
             req = urllib.request.Request(self.INSTRUMENTS_URL, data=body, headers={
@@ -531,7 +541,7 @@ class BcsApiClient:
             return None
         url = f"{self.SCHEDULE_URL}?classCode={urllib.parse.quote(class_code)}&ticker={urllib.parse.quote(ticker)}"
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             req = urllib.request.Request(url, headers={
                 'Authorization': f'Bearer {self.access_token}',
                 'Accept': 'application/json',
@@ -549,7 +559,7 @@ class BcsApiClient:
             return None
         url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             req = urllib.request.Request(url, headers={
                 'Authorization': f'Bearer {self.access_token}',
                 'Accept': 'application/json',
@@ -583,7 +593,7 @@ class BcsApiClient:
             return None, None
         url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             req = urllib.request.Request(url, headers={
                 'Authorization': f'Bearer {self.access_token}',
                 'Accept': 'application/json',
@@ -625,7 +635,7 @@ class BcsApiClient:
             return None
         url = self.ORDER_STATUS_URL.format(client_order_id)
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             req = urllib.request.Request(url, headers={
                 'Authorization': f'Bearer {self.access_token}',
                 'Accept': 'application/json',
@@ -780,7 +790,7 @@ class BcsApiClient:
         }
 
         try:
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             body = json.dumps(payload).encode('utf-8')
             req = urllib.request.Request(self.OPERATIONS_URL, data=body, headers={
                 'Authorization': f'Bearer {self.access_token}',
@@ -1001,7 +1011,7 @@ class BcsMarketDataWsClient:
             try:
                 raw_sock = socket.create_connection((self.WS_HOST, self.WS_PORT), timeout=8.0)
                 raw_sock.settimeout(2.0)
-                ctx = ssl.create_default_context()
+                ctx = get_shared_ssl_context()
                 sock = ctx.wrap_socket(raw_sock, server_hostname=self.WS_HOST)
                 self._sock = sock
 
@@ -1178,6 +1188,8 @@ class LongBot:
         self.free_cash = None
 
         self._last_schedule_log_time = 0.0
+        self._last_saved_market_status = None
+        self._last_offhours_save_time = 0.0
         self.ignore_schedule = bool(config.get('ignoreSchedule', False))
         self._schedule_cache = None
         self._schedule_cache_time = 0.0
@@ -1526,7 +1538,7 @@ class LongBot:
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json?iss.meta=off&iss.only=securities"
             req = urllib.request.Request(url, headers={'User-Agent': 'Botik/3.0'})
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
                 data = json.loads(r.read().decode('utf-8'))
                 securities = data.get('securities', {})
@@ -1547,7 +1559,7 @@ class LongBot:
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json?iss.meta=off"
             req = urllib.request.Request(url, headers={'User-Agent': 'Botik/3.0'})
-            ctx = ssl.create_default_context()
+            ctx = get_shared_ssl_context()
             with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
                 data = json.loads(r.read().decode('utf-8'))
                 md = data.get('marketdata', {})
@@ -2153,7 +2165,11 @@ class LongBot:
         except Exception:
             pass
 
-    def run_tick(self):
+    def run_tick(self) -> float:
+        """
+        Выполняет одну итерацию алгоритма и возвращает рекомендуемое время сна (в секундах)
+        до следующей итерации для энергосберегающего режима в нерабочее время биржи.
+        """
         # Если Preflight еще не пройден — блокируем любые сделки и пробуем перепроверить брокера
         if self.bcs_client and not self.paper_mode and not getattr(self, 'preflight_passed', False):
             now = time_module.time()
@@ -2162,14 +2178,9 @@ class LongBot:
                 self.run_preflight(max_retries=2, retry_delay=1.0)
             if not getattr(self, 'preflight_passed', False):
                 self.save_state()
-                return
+                return 10.0
 
-        # Приоритет: WebSocket БКС (если уже открыта позиция и соединение активно), fallback: MOEX ISS
-        price = self.get_current_price()
-        if not price or price <= 0:
-            return
-
-        # Проверка часов работы биржи
+        # 1. Проверка часов работы биржи ПЕРЕД любыми сетевыми запросами цены
         is_market_open, schedule_reason = self.check_schedule()
         self._last_schedule_reason = schedule_reason
         if not is_market_open:
@@ -2182,12 +2193,26 @@ class LongBot:
                     logger.info(f"⏸️ [{self.name}] {schedule_reason}")
                 else:
                     logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты ({schedule_reason}). Ожидание открытия биржи...")
-            self.save_state()
-            return
+
+            # Умное сохранение: пишем на диск только при смене статуса или не чаще 1 раза в 5 минут
+            last_saved_status = getattr(self, '_last_saved_market_status', None)
+            last_save_time = getattr(self, '_last_offhours_save_time', 0.0)
+            if last_saved_status != schedule_reason or (now - last_save_time > 300.0):
+                self._last_saved_market_status = schedule_reason
+                self._last_offhours_save_time = now
+                self.save_state()
+
+            # Адаптивный интервал сна: 15 сек при аукционе, 60 сек в нерабочее время / выходной / техперерыв
+            return 15.0 if is_auction else 60.0
+
+        # 2. Только если рынок открыт — опрашиваем актуальную цену (WebSocket БКС -> fallback MOEX ISS)
+        price = self.get_current_price()
+        if not price or price <= 0:
+            return 3.0
 
         if not self.position_open:
             self.execute_start_trade(price)
-            return
+            return 3.0
 
         tp_price = self.average_price * (1 + self.Z / 100.0)
         drop_price = self.last_trade_price * (1 - self.P / 100.0)
@@ -2198,13 +2223,16 @@ class LongBot:
             self.execute_averaging_trade(price)
         else:
             self.save_state()
+        return 3.0
 
     def run_loop(self, poll_interval: float = 3.0):
         logger.info(f"[{self.name}] Запущен фоновый процесс (PID: {os.getpid()}). Ожидание рыночных тиков...")
         try:
             while self.is_running:
-                self.run_tick()
-                time_module.sleep(poll_interval)
+                sleep_time = self.run_tick()
+                if sleep_time is None or not isinstance(sleep_time, (int, float)):
+                    sleep_time = poll_interval
+                time_module.sleep(sleep_time)
         except KeyboardInterrupt:
             logger.info(f"[{self.name}] Получен сигнал остановки (SIGINT)")
         finally:
