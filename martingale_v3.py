@@ -724,7 +724,8 @@ class BcsApiClient:
         order_type: str,
         quantity_shares: int,
         price: float,
-        scale: Optional[int] = None
+        scale: Optional[int] = None,
+        client_order_id: Optional[str] = None
     ) -> Tuple[bool, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """
         Отправляет торговый ордер в стакан БКС и отслеживает фактическое исполнение:
@@ -733,12 +734,13 @@ class BcsApiClient:
         quantity_shares: количество акций (штук).
         class_code: режим торгов — ВСЕГДА TQBR.
         scale: точность знаков после запятой (если не указана, определяется автоматически по значению цены).
+        client_order_id: опциональный UUID для обеспечения строгой идемпотентности при повторах.
         Возвращает: (успех, order_id_или_client_order_id, текст_ошибки, информация_об_исполнении)
         """
         if not self.refresh_access_token() or not self.access_token:
-            return False, None, "Не удалось получить действующий access_token БКС", None
+            return False, client_order_id, "Не удалось получить действующий access_token БКС", None
 
-        client_order_id = str(uuid.uuid4())
+        client_order_id = client_order_id or str(uuid.uuid4())
         side_code = "1" if str(side).upper() in ['BUY', '1', 'B', 'LONG', 'ПОКУПКА'] else "2"
         side_name = "ПОКУПКИ" if side_code == "1" else "ПРОДАЖИ"
         # В BCS API: 1 = Market, 2 = Limit
@@ -855,7 +857,7 @@ class BcsApiClient:
             detail = extract_http_error_detail(err_raw)
             err_msg = f"HTTP {e.code}: {detail}"
             logger.error(f"❌ [BCS TRADE API] Ошибка выставления заявки: {err_msg}")
-            return False, None, err_msg, None
+            return False, client_order_id, err_msg, None
         except Exception as e:
             is_timeout = "timed out" in str(e).lower() or "timeout" in str(e).lower()
             if is_timeout:
@@ -891,7 +893,7 @@ class BcsApiClient:
                         )
                         return True, exec_id, None, recovery_info
             logger.error(f"❌ [BCS TRADE API] Ошибка отправки заявки: {e}")
-            return False, None, str(e), None
+            return False, client_order_id, str(e), None
 
 
 # ====================== WEBSOCKET КЛИЕНТ КОТИРОВОК БКС (M1 СВЕЧИ) ======================
@@ -1162,6 +1164,9 @@ class LongBot:
         self.last_order_id = ""
         self.next_order_retry_time = 0.0
         self._last_low_balance_warn = 0.0
+        self.pending_averaging_client_order_id: Optional[str] = None
+        self.pending_start_client_order_id: Optional[str] = None
+        self.network_error_count: int = 0
 
         self.is_running = True
         self.cached_price = 0.0
@@ -1286,6 +1291,7 @@ class LongBot:
                 self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
                 self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
                 self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
+                self.pending_averaging_client_order_id = saved.get('pending_averaging_client_order_id')
                 logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽ (из {state_file})")
             elif 'total_realized_profit' in saved:
                 self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
@@ -1634,6 +1640,81 @@ class LongBot:
         lots = max(1, round(target / one_lot_cost))
         return lots * one_lot_cost
 
+    def _check_cash_available(self, required_cost: float, operation_name: str = "усреднения") -> bool:
+        """
+        Строгая проверка наличия средств T365 перед отправкой торгового приказа.
+        Предотвращает отправку ордеров при нехватке денег или при сбоях сервиса баланса БКС.
+        """
+        if not self.bcs_client or self.paper_mode:
+            return True
+
+        now = time_module.time()
+        live_balance = self.bcs_client.get_account_balance()
+
+        if live_balance is not None:
+            self.free_cash = live_balance
+            if live_balance < required_cost:
+                self.next_order_retry_time = now + 60.0
+                if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
+                    self._last_low_balance_warn = now
+                    logger.warning(
+                        f"⚠️ [{self.name}] Недостаточно средств БКС для {operation_name}: "
+                        f"доступно {live_balance:,.2f} ₽ (T365), нужно {required_cost:,.2f} ₽. Докупка отложена."
+                    )
+                self.save_state()
+                return False
+            return True
+
+        # Если шлюз баланса БКС ответил ошибкой или таймаутом:
+        # Проверяем последний подтверждённый кэшированный баланс
+        if self.free_cash is not None and self.free_cash < required_cost:
+            self.next_order_retry_time = now + 60.0
+            if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
+                self._last_low_balance_warn = now
+                logger.warning(
+                    f"⚠️ [{self.name}] Недостаточно средств БКС для {operation_name} (по кэшу T365): "
+                    f"доступно {self.free_cash:,.2f} ₽, нужно {required_cost:,.2f} ₽. Докупка отложена."
+                )
+            self.save_state()
+            return False
+
+        # Если баланс совсем неизвестен из-за сетевого сбоя шлюза:
+        self.next_order_retry_time = now + 30.0
+        if now - getattr(self, '_last_balance_err_warn', 0.0) > 60.0:
+            self._last_balance_err_warn = now
+            logger.warning(
+                f"⏳ [{self.name}] Сервис баланса БКС временно не отвечает (таймаут шлюза). "
+                f"Отправка заявки {operation_name} отложена на 30 сек в целях безопасности счета."
+            )
+        return False
+
+    def _handle_network_failure(self, err_msg: str, operation: str = "торговая операция"):
+        """
+        Экспоненциальная задержка (Exponential Backoff) и Circuit Breaker при сбоях шлюза БКС.
+        Предотвращает флуд запросами и блокировку API со стороны брокера.
+        """
+        now = time_module.time()
+        self.network_error_count += 1
+        # 1-я ошибка: 15с, 2-я: 30с, 3-я: 60с, 4-я: 120с, 5+: 300с (5 минут)
+        delay = min(300.0, 15.0 * (2 ** min(self.network_error_count - 1, 4)))
+        self.next_order_retry_time = now + delay
+
+        if self.network_error_count >= 5:
+            logger.error(
+                f"🛑 [{self.name}] [CIRCUIT BREAKER] Шлюз БКС не отвечает уже {self.network_error_count} раз подряд ({err_msg}). "
+                f"Активирована защитная пауза на {int(delay // 60)} мин во избежание спама и блокировки аккаунта."
+            )
+        else:
+            logger.warning(
+                f"⏱️ [{self.name}] Сбой шлюза БКС ({err_msg}). "
+                f"Попытка #{self.network_error_count}. Повтор через {int(delay)} сек..."
+            )
+        self.save_state()
+
+    def _reset_network_failure(self):
+        """Сброс счетчика сетевых ошибок при успешном ответе шлюза"""
+        self.network_error_count = 0
+
     def execute_start_trade(self, price: float):
         """Открытие стартовой позиции (Шаг 0)"""
         now = time_module.time()
@@ -1656,6 +1737,8 @@ class LongBot:
                 self.current_invested = self.current_quantity * self.average_price
                 self.last_trade_price = self.average_price
                 self.last_trade_quantity = self.current_quantity
+                self.pending_start_client_order_id = None
+                self._reset_network_failure()
                 self.save_state()
                 if self.bcs_client and not self.paper_mode:
                     self.start_bcs_websocket()
@@ -1667,13 +1750,11 @@ class LongBot:
         cost = qty * price
 
         # Проверка реального баланса T365 на счете БКС
-        if self.bcs_client and not self.paper_mode:
-            free_cash = self.bcs_client.get_account_balance()
-            if free_cash is not None and free_cash < cost:
-                self.next_order_retry_time = now + 60.0
-                logger.warning(f"⚠️ [{self.name}] Недостаточно средств на счете БКС: доступно {free_cash:,.2f} ₽ (T365), требуется {cost:,.2f} ₽ на {lots} лот ({qty} шт.). Ожидание пополнения счета...")
-                self.save_state()
-                return
+        if not self._check_cash_available(cost, operation_name=f"старта ({lots} лот, {qty} шт.)"):
+            return
+
+        cid = self.pending_start_client_order_id or str(uuid.uuid4())
+        self.pending_start_client_order_id = cid
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
@@ -1684,13 +1765,23 @@ class LongBot:
                 order_type=self.order_type,
                 quantity_shares=qty,
                 price=price,
-                scale=self.scale
+                scale=self.scale,
+                client_order_id=cid
             )
             if not ok:
-                self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
-                logger.warning(f"⏳ [{self.name}] Старт отложен: БКС отклонил заявку ({err}). Повторная попытка через 45 сек...")
+                is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                if is_timeout:
+                    self._handle_network_failure(str(err), operation="старт цикла")
+                else:
+                    self.pending_start_client_order_id = None
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
+                    logger.warning(f"⏳ [{self.name}] Старт отложен: БКС отклонил заявку ({err}). Повторная попытка через 45 сек...")
                 self.save_state()
                 return
+
+            self.pending_start_client_order_id = None
+            self._reset_network_failure()
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
 
@@ -1741,6 +1832,10 @@ class LongBot:
 
     def execute_averaging_trade(self, price: float):
         """Шаг усреднения сетки Мартингейла (точная логика martingale_v3.py)"""
+        now = time_module.time()
+        if now < self.next_order_retry_time:
+            return
+
         last_cost = self.last_trade_quantity * self.last_trade_price
         if last_cost <= 0:
             last_cost = self.current_invested if self.current_invested > 0 else (self.current_quantity * self.average_price)
@@ -1771,15 +1866,36 @@ class LongBot:
         buy_qty = lots * self.lot_size
         buy_cost = buy_qty * price
 
-        # Проверка баланса T365 на счете БКС
-        if self.bcs_client and not self.paper_mode:
-            free_cash = self.bcs_client.get_account_balance()
-            if free_cash is not None and free_cash < buy_cost:
-                now = time_module.time()
-                if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
-                    self._last_low_balance_warn = now
-                    logger.warning(f"⚠️ [{self.name}] Недостаточно средств БКС для усреднения: доступно {free_cash:,.2f} ₽ (T365), нужно {buy_cost:,.2f} ₽. Докупка отложена.")
-                return
+        # Строгая проверка баланса T365 на счете БКС
+        if not self._check_cash_available(buy_cost, operation_name=f"усреднения (Шаг #{self.current_step + 1})"):
+            return
+
+        # Идемпотентность: сохраняем и переиспользуем client_order_id при повторах
+        cid = getattr(self, 'pending_averaging_client_order_id', None)
+        if not cid:
+            cid = str(uuid.uuid4())
+            self.pending_averaging_client_order_id = cid
+        else:
+            # Если был таймаут, сначала проверяем, не исполнился ли уже этот ордер на бирже
+            if self.bcs_client and not self.paper_mode:
+                existing_status = self.bcs_client.get_order_status(cid)
+                if existing_status:
+                    st_code = existing_status.get("status_code", -1)
+                    if st_code in self.bcs_client.TERMINAL_OK or (existing_status.get("executedQuantity", 0.0) >= buy_qty and buy_qty > 0):
+                        logger.info(f"✅ [{self.name}] [IDEMPOTENCY RECOVERY] Ранее отправленный ордер усреднения {cid} уже исполнен биржей!")
+                        self.pending_averaging_client_order_id = None
+                        self._reset_network_failure()
+                        exec_qty = int(existing_status.get("executedQuantity", buy_qty))
+                        exec_avg = existing_status.get("averagePrice", price) or price
+                        buy_qty = exec_qty
+                        price = exec_avg
+                        buy_cost = buy_qty * price
+                        self._finalize_averaging_position(buy_qty, lots, price, buy_cost, existing_status.get("orderId") or cid)
+                        return
+                    elif st_code in self.bcs_client.TERMINAL_FAILED:
+                        self.pending_averaging_client_order_id = None
+                        cid = str(uuid.uuid4())
+                        self.pending_averaging_client_order_id = cid
 
         order_info = ""
         if self.bcs_client and not self.paper_mode:
@@ -1790,11 +1906,23 @@ class LongBot:
                 order_type=self.order_type,
                 quantity_shares=buy_qty,
                 price=price,
-                scale=self.scale
+                scale=self.scale,
+                client_order_id=cid
             )
             if not ok:
-                logger.warning(f"⏳ [{self.name}] Усреднение отложено: БКС отклонил заявку ({err}).")
+                is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                if is_timeout:
+                    self._handle_network_failure(str(err), operation="усреднение")
+                else:
+                    self.pending_averaging_client_order_id = None
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 45.0
+                    logger.warning(f"⏳ [{self.name}] Усреднение отложено: БКС отклонил заявку ({err}).")
+                self.save_state()
                 return
+
+            self.pending_averaging_client_order_id = None
+            self._reset_network_failure()
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Стакан: Заявка #{order_id}]"
 
@@ -1819,17 +1947,37 @@ class LongBot:
                     price = exec_avg
                 buy_cost = buy_qty * price
 
-        # Рассчитываем новую позицию строго математически: предыдущая позиция + исполненная заявка усреднения
+        self._finalize_averaging_position(buy_qty, lots, price, buy_cost, order_info)
+
+    def _finalize_averaging_position(self, buy_qty: int, lots: int, price: float, buy_cost: float, order_info_or_id: str):
+        """Фиксация шага усреднения, расчет новой средней цены и сверка с портфелем БКС"""
+        order_info = order_info_or_id if str(order_info_or_id).startswith(" | [") else f" | [Ордер #{order_info_or_id}]"
+
+        # Рассчитываем новую позицию: предыдущая позиция + исполненная заявка усреднения
         new_total_invested = self.current_invested + buy_cost
         new_total_qty = self.current_quantity + buy_qty
         new_avg_price = new_total_invested / new_total_qty if new_total_qty > 0 else price
 
         self.current_step += 1
-        self.current_quantity = new_total_qty
-        self.average_price = new_avg_price
-        self.current_invested = new_total_invested
         self.last_trade_price = price
         self.last_trade_quantity = buy_qty
+
+        # Если LIVE-режим, запрашиваем подтвержденную позицию у БКС
+        if self.bcs_client and not self.paper_mode:
+            time_module.sleep(0.5)
+            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            if real_qty is not None and real_qty > 0:
+                self.current_quantity = int(real_qty)
+                self.average_price = real_avg if real_avg and real_avg > 0 else new_avg_price
+                self.current_invested = self.current_quantity * self.average_price
+            else:
+                self.current_quantity = new_total_qty
+                self.average_price = new_avg_price
+                self.current_invested = new_total_invested
+        else:
+            self.current_quantity = new_total_qty
+            self.average_price = new_avg_price
+            self.current_invested = new_total_invested
 
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
@@ -1837,6 +1985,10 @@ class LongBot:
 
     def execute_take_profit(self, price: float):
         """Фиксация прибыли и закрытие цикла"""
+        now = time_module.time()
+        if now < self.next_order_retry_time:
+            return
+
         qty_to_sell = int(self.current_quantity)
         lots_to_sell = max(1, qty_to_sell // self.lot_size)
         sell_sum = qty_to_sell * price
@@ -1875,8 +2027,16 @@ class LongBot:
                 scale=self.scale
             )
             if not ok:
-                logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: БКС отклонил заявку ({err}).")
+                is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                if is_timeout:
+                    self._handle_network_failure(str(err), operation="тейк-профит")
+                else:
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 15.0
+                    logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: БКС отклонил заявку ({err}).")
                 return
+
+            self._reset_network_failure()
             self.last_order_id = str(order_id)
             order_info = f" | [БКС Продажа: Заявка #{order_id}]"
 
@@ -1961,6 +2121,8 @@ class LongBot:
                 "bcs_ws_connected": bool(getattr(self, 'bcs_ws_client', None) and self.bcs_ws_client.is_connected),
                 "scale": scale_val,
                 "last_order_id": self.last_order_id,
+                "pending_averaging_client_order_id": getattr(self, 'pending_averaging_client_order_id', None),
+                "network_error_count": getattr(self, 'network_error_count', 0),
                 "is_live_broker": bool(self.bcs_client and not self.paper_mode),
                 "market_status": getattr(self, '_last_schedule_reason', ""),
                 "preflight_passed": getattr(self, 'preflight_passed', True),
