@@ -29,7 +29,8 @@ import {
   Send,
   History,
   Sparkles,
-  Download
+  Download,
+  TrendingUp
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { 
@@ -41,6 +42,7 @@ import {
   SendBroadcastResponse
 } from '../../services/adminApiService';
 import { AdminBroadcast } from './AdminBroadcast';
+import { AdminAnalyticsView } from './AdminAnalyticsView';
 
 interface AdminControlPanelProps {
   currentUser: User | null;
@@ -48,7 +50,7 @@ interface AdminControlPanelProps {
   onOpenLogsForBot?: (botId: string, ticker: string) => void;
 }
 
-type AdminTab = 'overview' | 'fleet' | 'users' | 'broadcast' | 'system';
+type AdminTab = 'overview' | 'fleet' | 'users' | 'broadcast' | 'analytics' | 'system';
 
 export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   currentUser,
@@ -460,6 +462,21 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('analytics')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'analytics'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <TrendingUp className="w-4 h-4" />
+          <span>Аналитика посещений</span>
+          <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent">
+            Live
+          </span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('system')}
           className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'system'
@@ -479,7 +496,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             
             {/* Active Processes */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Активные процессы</span>
                 <div className={`p-2 rounded-xl ${overview.bots.activeProcesses > 0 ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600' : 'bg-gray-100 dark:bg-slate-800 text-gray-400'}`}>
@@ -496,7 +513,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             </div>
 
             {/* Total Users */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Пользователи</span>
                 <div className="p-2 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600">
@@ -513,7 +530,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             </div>
 
             {/* RAM Usage */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">ОЗУ Сервера (RAM)</span>
                 <div className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600">
@@ -530,7 +547,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   style={{ width: `${Math.min(100, Math.round((overview.system.usedMemMb / overview.system.totalMemMb) * 100))}%` }} 
                 />
               </div>
-              <div className="mt-1.5 text-[11px] text-gray-500 flex justify-between">
+              <div className="mt-1.5 text-[11px] text-gray-500 flex flex-wrap justify-between gap-1">
                 <span>Роботами: {(overview.bots.totalRamMb || 0).toFixed(1)} МБ</span>
                 <span className="font-semibold text-indigo-600 dark:text-indigo-400">
                   {overview.system.totalMemMb > 0 ? (((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100).toFixed(1) : 0}%
@@ -539,7 +556,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             </div>
 
             {/* Disk & Logs Storage */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-gray-500 dark:text-slate-400">Хранилище данных</span>
                 <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600">
@@ -559,10 +576,10 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           </div>
 
           {/* Dedicated Fleet Resource Summary: Aggregated CPU & RAM */}
-          <div className="bg-gradient-to-r from-rose-50/70 via-indigo-50/30 to-slate-50/70 dark:from-rose-950/30 dark:via-indigo-950/20 dark:to-slate-900/40 p-5 rounded-2xl border border-rose-200/80 dark:border-transparent shadow-xs">
+          <div className="bg-gradient-to-r from-rose-50/70 via-indigo-50/30 to-slate-50/70 dark:from-rose-950/30 dark:via-indigo-950/20 dark:to-slate-900/40 p-4 sm:p-5 rounded-2xl border border-rose-200/80 dark:border-transparent shadow-xs">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-rose-500 text-white shadow-2xs">
+                <div className="p-2 rounded-xl bg-rose-500 text-white shadow-2xs shrink-0">
                   <Cpu className="w-5 h-5" />
                 </div>
                 <div>
@@ -574,7 +591,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-700 dark:text-slate-300 shadow-2xs">
                   <span className={`w-2 h-2 rounded-full ${overview.bots.activeProcesses > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400'}`} />
                   {overview.bots.activeProcesses} {overview.bots.activeProcesses === 1 ? 'активный процесс' : 'активных процессов'}
@@ -608,7 +625,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                     style={{ width: `${Math.min(100, Math.max(2, (overview.bots.totalCpuPercent || 0) / (overview.system.cpuCount || 1)))}%` }}
                   />
                 </div>
-                <div className="mt-2 text-[11px] text-gray-500 flex justify-between">
+                <div className="mt-2 text-[11px] text-gray-500 flex flex-wrap justify-between gap-1">
                   <span>
                     {overview.bots.activeProcesses > 0
                       ? `~${((overview.bots.totalCpuPercent || 0) / overview.bots.activeProcesses).toFixed(2)}% в среднем на 1 бота`
@@ -643,7 +660,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                     style={{ width: `${Math.min(100, Math.max(2, overview.system.totalMemMb > 0 ? ((overview.bots.totalRamMb || 0) / overview.system.totalMemMb) * 100 : 0))}%` }}
                   />
                 </div>
-                <div className="mt-2 text-[11px] text-gray-500 flex justify-between">
+                <div className="mt-2 text-[11px] text-gray-500 flex flex-wrap justify-between gap-1">
                   <span>
                     {overview.bots.activeProcesses > 0
                       ? `~${((overview.bots.totalRamMb || 0) / overview.bots.activeProcesses).toFixed(1)} МБ в среднем на 1 бота`
@@ -659,15 +676,15 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             
             {/* Live Active Fleet Quick List */}
-            <div className="lg:col-span-2 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
-              <div className="flex items-center justify-between mb-4">
+            <div className="lg:col-span-2 bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+              <div className="flex items-start sm:items-center justify-between gap-2 mb-4">
                 <div>
                   <h3 className="text-sm font-bold text-gray-900 dark:text-white">Активные торговые процессы сейчас</h3>
                   <p className="text-xs text-gray-500">Процессы martingale_v3.py в операционной системе</p>
                 </div>
                 <button
                   onClick={() => setActiveTab('fleet')}
-                  className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 cursor-pointer"
+                  className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 cursor-pointer shrink-0 ml-2"
                 >
                   <span>Весь пул</span>
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -681,44 +698,44 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               ) : (
                 <div className="space-y-2.5">
                   {fleet.filter(f => f.isRunning).slice(0, 5).map((b) => (
-                    <div key={b.botId} className="flex items-center justify-between p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent text-xs">
-                      <div className="flex items-center gap-3">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-bold text-gray-900 dark:text-white">{b.ticker}</span>
-                            <span className="text-gray-400">PID: {b.pid}</span>
+                    <div key={b.botId} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent text-xs">
+                      <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0 mt-1 sm:mt-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                            <span className="font-bold text-gray-900 dark:text-white shrink-0">{b.ticker}</span>
+                            <span className="text-gray-400 shrink-0">PID: {b.pid}</span>
                             {b.cpuPercent != null && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-mono font-semibold">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-mono font-semibold shrink-0">
                                 CPU: {b.cpuPercent.toFixed(1)}%
                               </span>
                             )}
                             {b.memoryRssMb != null && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono font-semibold">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono font-semibold shrink-0">
                                 RAM: {b.memoryRssMb.toFixed(1)} МБ
                               </span>
                             )}
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-300">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-300 truncate max-w-[130px] sm:max-w-[200px]" title={b.userEmail}>
                               {b.userEmail}
                             </span>
                           </div>
-                          <div className="text-[11px] text-gray-500 truncate max-w-sm">
+                          <div className="text-[11px] text-gray-500 dark:text-slate-400 truncate mt-1" title={b.lastLog || 'Процесс активен'}>
                             {b.lastLog || 'Процесс активен'}
                           </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
                         <button
                           onClick={() => handleInspectLogs(b.botId)}
-                          className="px-2.5 py-1 text-xs bg-gray-200 dark:bg-slate-800 hover:bg-gray-300 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 rounded-lg cursor-pointer"
+                          className="px-2.5 py-1 text-xs bg-gray-200 dark:bg-slate-800 hover:bg-gray-300 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 rounded-lg cursor-pointer transition-colors"
                         >
                           Логи
                         </button>
                         <button
                           onClick={() => handleStopBot(b.botId)}
                           disabled={actionLoading === `stop-${b.botId}`}
-                          className="px-2.5 py-1 text-xs bg-rose-100 dark:bg-rose-950/70 hover:bg-rose-200 text-rose-700 dark:text-rose-300 rounded-lg cursor-pointer"
+                          className="px-2.5 py-1 text-xs bg-rose-100 dark:bg-rose-950/70 hover:bg-rose-200 text-rose-700 dark:text-rose-300 rounded-lg cursor-pointer transition-colors"
                         >
                           {actionLoading === `stop-${b.botId}` ? '...' : 'Стоп'}
                         </button>
@@ -730,28 +747,30 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             </div>
 
             {/* Server Quick Info */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
               <h3 className="text-sm font-bold text-gray-900 dark:text-white">Спецификация окружения</h3>
               
               <div className="space-y-3 text-xs">
-                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">ОС платформы:</span>
-                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.platform} ({overview.system.osType})</span>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">ОС платформы:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200 text-right truncate max-w-[60%] sm:max-w-[70%]" title={`${overview.system.platform} (${overview.system.osType})`}>
+                    {overview.system.platform} ({overview.system.osType})
+                  </span>
                 </div>
-                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Ядер CPU:</span>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">Ядер CPU:</span>
                   <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.cpuCount} Core</span>
                 </div>
-                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Node.js:</span>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">Node.js:</span>
                   <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.nodeVersion}</span>
                 </div>
-                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Аптайм сервера:</span>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">Аптайм сервера:</span>
                   <span className="font-medium text-gray-800 dark:text-slate-200">{Math.floor(overview.system.uptimeSeconds / 60)} мин</span>
                 </div>
-                <div className="flex justify-between py-1 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Память Node RSS:</span>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">Память Node RSS:</span>
                   <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ</span>
                 </div>
               </div>
@@ -1029,6 +1048,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   <th className="py-3 px-3">Текущая роль</th>
                   <th className="py-3 px-3">БКС Токен</th>
                   <th className="py-3 px-3">Боты</th>
+                  <th className="py-3 px-3">PnL</th>
                   <th className="py-3 px-3">Демо-баланс</th>
                   <th className="py-3 px-3">Дата регистр.</th>
                   <th className="py-3 px-3 text-right">Действия</th>
@@ -1037,7 +1057,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               <tbody className="divide-y divide-gray-100 dark:divide-slate-800/50">
                 {filteredUsers.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-gray-400">
+                    <td colSpan={8} className="py-8 text-center text-gray-400">
                       Пользователи не найдены
                     </td>
                   </tr>
@@ -1086,6 +1106,32 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
                       <td className="py-3 px-3 whitespace-nowrap font-medium text-gray-800 dark:text-slate-200">
                         {u.botsCount} шт.
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap font-mono">
+                        {typeof u.totalPnlRub === 'number' ? (
+                          <div className="flex flex-col">
+                            <span
+                              className={`font-bold text-xs ${
+                                u.totalPnlRub > 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : u.totalPnlRub < 0
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-gray-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {u.totalPnlRub > 0 ? '+' : ''}
+                              {u.totalPnlRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽
+                            </span>
+                            {u.unrealizedPnlRub && Math.abs(u.unrealizedPnlRub) >= 0.01 ? (
+                              <span className="text-[10px] text-gray-400 dark:text-slate-400">
+                                плав.: {u.unrealizedPnlRub > 0 ? '+' : ''}{u.unrealizedPnlRub.toFixed(1)} ₽
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400 font-mono text-xs">0,00 ₽</span>
+                        )}
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
@@ -1218,6 +1264,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           users={users}
           onRefreshUsers={() => loadData(true)}
         />
+      )}
+
+      {/* TAB: VISITOR ANALYTICS */}
+      {activeTab === 'analytics' && currentUser && (
+        <AdminAnalyticsView adminUserId={currentUser.id} />
       )}
 
       {/* LOGS MODAL VIEWER */}

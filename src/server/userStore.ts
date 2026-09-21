@@ -561,10 +561,64 @@ class UserStore {
     return this.getUsers().map((u) => {
       const { passwordHash, ...safe } = u;
       const botCount = Array.isArray(u.bots) ? u.bots.length : 0;
+
+      let totalRealizedProfit = 0;
+      let totalUnrealizedProfit = 0;
+
+      if (Array.isArray(u.bots)) {
+        for (const b of u.bots) {
+          if (!b || !b.id) continue;
+          let state: any = null;
+          const workdirState = path.join(process.cwd(), 'bot_data', b.id, 'state.json');
+          const legacyState = path.join(process.cwd(), 'state', `bot_${b.id}_state.json`);
+
+          const statePath = fs.existsSync(workdirState)
+            ? workdirState
+            : fs.existsSync(legacyState)
+            ? legacyState
+            : null;
+
+          if (statePath) {
+            try {
+              state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+            } catch (_) {}
+          } else if (b.state) {
+            state = b.state;
+          }
+
+          if (state) {
+            const realized =
+              typeof state.total_realized_profit === 'number'
+                ? state.total_realized_profit
+                : typeof state.totalPnlRub === 'number'
+                ? state.totalPnlRub
+                : 0;
+            totalRealizedProfit += realized;
+
+            if (
+              state.position_open &&
+              state.current_quantity > 0 &&
+              state.last_price > 0 &&
+              state.average_price > 0
+            ) {
+              const unrealized = (state.last_price - state.average_price) * state.current_quantity;
+              totalUnrealizedProfit += unrealized;
+            }
+          }
+        }
+      }
+
+      const totalPnlRub = Math.round((totalRealizedProfit + totalUnrealizedProfit) * 100) / 100;
+      const realizedPnlRub = Math.round(totalRealizedProfit * 100) / 100;
+      const unrealizedPnlRub = Math.round(totalUnrealizedProfit * 100) / 100;
+
       return {
         ...safe,
         botsCount: botCount,
-        hasToken: !!(u.globalRefreshToken && u.globalRefreshToken.trim().length > 10)
+        hasToken: !!(u.globalRefreshToken && u.globalRefreshToken.trim().length > 10),
+        totalPnlRub,
+        realizedPnlRub,
+        unrealizedPnlRub
       };
     });
   }

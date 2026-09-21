@@ -71,6 +71,9 @@ export interface AdminUserItem {
   bcsConnected: boolean;
   botsCount: number;
   hasToken: boolean;
+  totalPnlRub?: number;
+  realizedPnlRub?: number;
+  unrealizedPnlRub?: number;
 }
 
 export interface BroadcastCampaignItem {
@@ -104,6 +107,67 @@ export interface SendBroadcastResponse {
   sentCount: number;
   failedCount: number;
   results: Array<{ email: string; success: boolean; simulated?: boolean; error?: string }>;
+}
+
+export interface AnalyticsTimelinePoint {
+  date: string;
+  dayLabel: string;
+  uniques: number;
+  pageviews: number;
+}
+
+export interface AnalyticsHourlyPoint {
+  hour: number;
+  hourLabel: string;
+  views: number;
+}
+
+export interface AnalyticsRecentVisit {
+  id: string;
+  timestamp: string;
+  path: string;
+  device: 'desktop' | 'mobile' | 'tablet' | 'bot';
+  browser: string;
+  os: string;
+  referrer: string;
+  isUnique: boolean;
+}
+
+export interface AdminAnalyticsData {
+  today: {
+    pageviews: number;
+    uniques: number;
+    uniquesChangePct: number;
+    pageviewsChangePct: number;
+  };
+  yesterday: {
+    pageviews: number;
+    uniques: number;
+  };
+  period7d: {
+    pageviews: number;
+    uniques: number;
+  };
+  period30d: {
+    pageviews: number;
+    uniques: number;
+  };
+  timeline: AnalyticsTimelinePoint[];
+  hourlyToday: AnalyticsHourlyPoint[];
+  devices: {
+    desktop: number;
+    mobile: number;
+    tablet: number;
+    total: number;
+    desktopPct: number;
+    mobilePct: number;
+    tabletPct: number;
+  };
+  topBrowsers: Array<{ name: string; count: number; pct: number }>;
+  topPaths: Array<{ path: string; label: string; views: number; pct: number }>;
+  topReferrers: Array<{ source: string; visits: number; pct: number }>;
+  recentVisits: AnalyticsRecentVisit[];
+  lastUpdated: string;
 }
 
 class AdminApiService {
@@ -278,6 +342,41 @@ class AdminApiService {
       throw new Error(data.error || 'Ошибка отправки рассылки');
     }
     return data.data;
+  }
+
+  public async getAnalytics(adminUserId: string, range: '7d' | '14d' | '30d' = '14d'): Promise<AdminAnalyticsData> {
+    const res = await fetch(`${this.baseUrl}/analytics?range=${range}`, {
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось получить данные аналитики');
+    }
+    return data.data;
+  }
+
+  public async resetAnalytics(adminUserId: string): Promise<AdminAnalyticsData> {
+    const res = await fetch(`${this.baseUrl}/analytics/reset`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось сбросить аналитику');
+    }
+    return data.data;
+  }
+
+  public async trackPageView(path: string = typeof window !== 'undefined' ? window.location.pathname : '/', referrer: string = typeof document !== 'undefined' ? document.referrer : ''): Promise<void> {
+    try {
+      await fetch('/api/analytics/track', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, referrer }),
+      });
+    } catch (_) {
+      // Non-blocking background analytics beacon
+    }
   }
 }
 

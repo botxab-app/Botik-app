@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/apiRouter.js';
+import { analyticsStore } from './src/server/analyticsStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +22,22 @@ app.use(express.static(distPath));
 
 // SPA fallback to index.html
 app.get('*', (req, res) => {
+  try {
+    const rawIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      (req.headers['x-real-ip'] as string) ||
+      req.socket.remoteAddress ||
+      '';
+    const userAgent = req.headers['user-agent'] || '';
+    const referrer = (req.headers['referer'] as string) || '';
+    analyticsStore.recordHit({
+      ip: rawIp,
+      userAgent,
+      path: req.path,
+      referrer
+    });
+  } catch (_) {}
+
   res.sendFile(path.join(distPath, 'index.html'));
 });
 

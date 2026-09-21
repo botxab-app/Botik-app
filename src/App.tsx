@@ -36,6 +36,7 @@ import {
   ServerSystemInfo, 
   BotProcessStatus 
 } from './services/botApiService';
+import { adminApiService } from './services/adminApiService';
 import { User } from './types/auth';
 import { authService } from './services/authService';
 import { AuthLandingPage } from './components/Auth/AuthLandingPage';
@@ -124,6 +125,12 @@ export default function App() {
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
+  }, [activeTab]);
+
+  // Non-blocking visitor analytics beacon on tab or page change
+  useEffect(() => {
+    const currentPath = activeTab === 'dashboard' ? '/' : `/${activeTab}`;
+    adminApiService.trackPageView(currentPath, document.referrer);
   }, [activeTab]);
 
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database

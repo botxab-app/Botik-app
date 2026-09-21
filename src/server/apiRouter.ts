@@ -5,6 +5,7 @@ import os from 'os';
 import { botProcessManager } from './botProcessManager';
 import { userStore } from './userStore';
 import { emailService } from './emailService';
+import { analyticsStore } from './analyticsStore';
 
 export const apiRouter = express.Router();
 
@@ -1830,5 +1831,58 @@ apiRouter.post('/admin/broadcast/send', async (req: Request, res: Response) => {
   }
 });
 
+// 32. Visitor Analytics: Public beacon tracking endpoint
+apiRouter.post('/analytics/track', (req: Request, res: Response) => {
+  try {
+    const rawIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      (req.headers['x-real-ip'] as string) ||
+      req.socket.remoteAddress ||
+      '';
+    const userAgent = req.headers['user-agent'] || '';
+    const { path: visitPath, referrer } = req.body || {};
 
+    const result = analyticsStore.recordHit({
+      ip: rawIp,
+      userAgent,
+      path: typeof visitPath === 'string' ? visitPath : '/',
+      referrer: typeof referrer === 'string' ? referrer : '',
+    });
 
+    res.json({ success: true, isUnique: result.isUnique });
+  } catch (err: any) {
+    // Non-blocking for analytics
+    res.json({ success: false, error: err.message });
+  }
+});
+
+// 33. Visitor Analytics: Admin summary & telemetry metrics
+apiRouter.get('/admin/analytics', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const rangeParam = req.query.range as string;
+    let days = 14;
+    if (rangeParam === '7d') days = 7;
+    else if (rangeParam === '30d') days = 30;
+    else if (rangeParam === '14d') days = 14;
+
+    const summary = analyticsStore.getSummary(days);
+    res.json({ success: true, data: summary });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки аналитики' });
+  }
+});
+
+// 34. Visitor Analytics: Reset stats (admin only)
+apiRouter.post('/admin/analytics/reset', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    analyticsStore.resetData();
+    const summary = analyticsStore.getSummary(14);
+    res.json({ success: true, message: 'Статистика посещаемости сброшена и пересчитана', data: summary });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
