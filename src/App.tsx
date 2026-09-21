@@ -46,6 +46,7 @@ import { DonationModal } from './components/Support/DonationModal';
 import { SimulationWarningModal } from './components/Modals/SimulationWarningModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
+import { LiveBotCounter } from './components/Footer/LiveBotCounter';
 import { Heart } from 'lucide-react';
 
 export default function App() {
@@ -1003,12 +1004,17 @@ export default function App() {
 
       {/* FOOTER */}
       <footer className="border-t border-gray-200 dark:border-slate-800 bg-white dark:bg-[#0E121A] py-6 px-4 text-center text-xs text-gray-500 dark:text-slate-400 mt-8 transition-colors duration-200">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2 sm:gap-3 text-center sm:text-left">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
+          <div className="flex flex-col sm:flex-row items-center justify-center md:justify-start gap-2 sm:gap-3 text-center sm:text-left">
             <BrandLogo size="sm" variant="auto" />
             <span className="text-gray-500 dark:text-slate-400">Платформа умной автоматизации и алготрейдинга</span>
           </div>
-          <div className="text-gray-400 dark:text-slate-400 flex flex-wrap items-center justify-center gap-2.5">
+
+          <div className="flex items-center justify-center">
+            <LiveBotCounter minBots={100} maxBots={500} />
+          </div>
+
+          <div className="text-gray-400 dark:text-slate-400 flex flex-wrap items-center justify-center md:justify-end gap-2.5">
             <span>© 2026 BOTIK Inc.</span>
             <span>•</span>
             <button
