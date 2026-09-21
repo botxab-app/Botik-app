@@ -422,6 +422,177 @@ def extract_http_error_detail(err_text: str) -> str:
     return err_text.strip()[:300]
 
 
+# ====================== BCS PORTFOLIO NORMALIZER ======================
+def to_number(value: Any) -> float:
+    """Приводит значение к float. Корректно обрабатывает None, пустые строки и словари {'value': ...}."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, dict):
+        return to_number(value.get("value"))
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def first_present(item: dict, fields: tuple) -> str:
+    """Возвращает первое непустое строковое значение среди списка возможных полей."""
+    for field in fields:
+        value = item.get(field)
+        if value not in (None, ""):
+            return str(value)
+    return ""
+
+
+def get_instrument_identifier(item: dict) -> str:
+    """Извлекает тикер/идентификатор инструмента с учетом разных форматов ответа БКС."""
+    return first_present(
+        item, ("ticker", "symbol", "instrument", "figi", "security", "id")
+    ).strip().upper()
+
+
+def get_currency_code(item: dict) -> str:
+    """Извлекает код валюты."""
+    return first_present(
+        item, ("currency", "currencyCode", "tradingCurrency")
+    ).strip().upper()
+
+
+def get_account_id(item: dict) -> str:
+    """Извлекает идентификатор счета/субсчета."""
+    return first_present(
+        item, ("account", "agreementId", "subAccountId")
+    ).strip()
+
+
+def get_term_mode(item: dict) -> str:
+    """Извлекает срок расчётов (T0, T1, T2, T365)."""
+    value = item.get("term")
+    if value not in (None, ""):
+        return str(value)
+    q = item.get("quantity")
+    if isinstance(q, dict):
+        t = q.get("type")
+        if t not in (None, ""):
+            return str(t)
+    t = item.get("type")
+    if t in ("T0", "T1", "T2", "T365"):
+        return str(t)
+    return ""
+
+
+def normalize_bcs_portfolio(data: list) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """
+    Нормализует сырой массив портфеля БКС (REST или WebSocket):
+    1. Устраняет дубликаты записей по составным ключам.
+    2. Агрегирует денежные остатки (разделяя quantity и locked по срокам расчетов term).
+    3. Агрегирует позиции ценных бумаг (суммирует quantity и locked, рассчитывает средневзвешенную balancePrice).
+    4. Предотвращает ошибки ложного отсутствия средств и неполного считывания объёма позиции.
+    """
+    balance_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    position_map: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+    skipped = 0
+
+    if not isinstance(data, list):
+        return [], [], 0
+
+    for item in data:
+        if not isinstance(item, dict):
+            skipped += 1
+            continue
+
+        item_type = str(item.get("type") or "")
+        upper_type = str(item.get("upperType") or "")
+        currency = get_currency_code(item)
+        account = get_account_id(item)
+        quantity = to_number(item.get("quantity"))
+        locked = to_number(item.get("locked"))
+        term = get_term_mode(item)
+
+        # 1. Денежный лимит
+        if item_type == "moneyLimit":
+            key = (currency or "RUB", account, term)
+            if key not in balance_map:
+                balance_map[key] = {
+                    "currency": currency or "RUB",
+                    "quantity": 0.0,
+                    "locked": 0.0,
+                    "account": account or "",
+                    "term": term or "T0",
+                    "exchange": str(item.get("exchange") or ""),
+                    "averagePrice": to_number(item.get("averagePrice")),
+                }
+            balance_map[key]["quantity"] += quantity
+            balance_map[key]["locked"] += locked
+            continue
+
+        # 2. Позиция ценных бумаг
+        instrument = get_instrument_identifier(item)
+        if not instrument and item_type not in ('depoLimit', 'security') and upper_type != 'security':
+            skipped += 1
+            continue
+        if not instrument:
+            skipped += 1
+            continue
+
+        # Ключ дедупликации: тип записи, инструмент, валюта, счёт, срок расчётов (term)
+        key = (item_type or "security", instrument, currency, account, term or "T0")
+
+        if key not in position_map:
+            position_map[key] = {
+                "type": item_type or "security",
+                "upperType": upper_type or "security",
+                "instrument": instrument,
+                "displayName": first_present(item, ("displayName", "shortName", "name", "ticker", "symbol")),
+                "quantity": 0.0,
+                "locked": 0.0,
+                "currency": currency or "RUB",
+                "account": account or "",
+                "exchange": str(item.get("exchange") or ""),
+                "term": term or "T0",
+                "balancePrice": to_number(item.get("balancePrice")),
+                "currentPrice": to_number(item.get("currentPrice")),
+                "balanceValue": to_number(item.get("balanceValue")),
+                "currentValue": to_number(item.get("currentValue")),
+                "currentValueRub": to_number(item.get("currentValueRub")),
+                "unrealizedPL": to_number(item.get("unrealizedPL")),
+                "unrealizedPercentPL": to_number(item.get("unrealizedPercentPL")),
+                "dailyPL": to_number(item.get("dailyPL")),
+                "dailyPercentPL": to_number(item.get("dailyPercentPL")),
+                "portfolioShare": to_number(item.get("portfolioShare")),
+                "_cost_sum": 0.0,
+            }
+
+        row = position_map[key]
+        item_bal_price = to_number(item.get("balancePrice"))
+        if item_bal_price > 0 and quantity > 0:
+            row["_cost_sum"] += quantity * item_bal_price
+
+        row["quantity"] += quantity
+        row["locked"] += locked
+
+        # Обновляем рыночные и оценочные показатели последними ненулевыми значениями
+        for field in (
+            "currentPrice", "balanceValue", "currentValue", "currentValueRub",
+            "unrealizedPL", "unrealizedPercentPL", "dailyPL", "dailyPercentPL",
+            "portfolioShare"
+        ):
+            val = item.get(field)
+            if val not in (None, ""):
+                row[field] = to_number(val)
+
+    # Расчет средневзвешенной цены баланса для агрегированных строк
+    for row in position_map.values():
+        if row["_cost_sum"] > 0 and row["quantity"] > 0:
+            row["balancePrice"] = row["_cost_sum"] / row["quantity"]
+        if "_cost_sum" in row:
+            del row["_cost_sum"]
+
+    balances = list(balance_map.values())
+    positions = list(position_map.values())
+    return balances, positions, skipped
+
+
 # ====================== BCS TRADE API CLIENT ======================
 class BcsApiClient:
     """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
@@ -450,6 +621,10 @@ class BcsApiClient:
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0
         self._lock = threading.Lock()
+        self._portfolio_lock = threading.Lock()
+        self._portfolio_cache: Optional[List[Dict[str, Any]]] = None
+        self._portfolio_cache_time: float = 0.0
+        self.portfolio_ws_client: Optional[Any] = None
 
     def refresh_access_token(self) -> bool:
         with self._lock:
@@ -553,10 +728,29 @@ class BcsApiClient:
             logger.debug(f"[BCS API] Ошибка получения расписания торгов {ticker}: {e}")
             return None
 
-    def get_account_balance(self) -> Optional[float]:
-        """Получает доступный остаток свободных рублей (T365) из БКС портфеля"""
+    def update_portfolio_from_raw(self, data: list):
+        """Потокобезопасное обновление кэша портфеля из WebSocket или REST"""
+        if isinstance(data, list):
+            with self._portfolio_lock:
+                self._portfolio_cache = data
+                self._portfolio_cache_time = time_module.time()
+
+    def get_portfolio_raw(self, max_cache_age: float = 2.0, force_refresh: bool = False) -> Optional[List[Dict[str, Any]]]:
+        """
+        Возвращает сырой массив портфеля.
+        Если кэш свежее max_cache_age (например, получен по WebSocket push или недавним GET),
+        возвращает его мгновенно без повторного обращения к сети.
+        """
+        if not force_refresh:
+            with self._portfolio_lock:
+                now = time_module.time()
+                if self._portfolio_cache is not None and (now - self._portfolio_cache_time) < max_cache_age:
+                    return self._portfolio_cache
+
         if not self.refresh_access_token() or not self.access_token:
-            return None
+            with self._portfolio_lock:
+                return self._portfolio_cache
+
         url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
         try:
             ctx = get_shared_ssl_context()
@@ -568,63 +762,176 @@ class BcsApiClient:
             with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 if isinstance(data, list):
-                    # Строгий приоритет: T365 -> T0 -> любой RUB
-                    for item in data:
-                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB' and item.get('term') == 'T365':
-                            return float(item.get('quantity', 0.0))
-                    for item in data:
-                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB' and item.get('term') == 'T0':
-                            return float(item.get('quantity', 0.0))
-                    for item in data:
-                        if item.get('type') == 'moneyLimit' and item.get('currency') == 'RUB':
-                            return float(item.get('quantity', 0.0))
-                return 0.0
+                    with self._portfolio_lock:
+                        self._portfolio_cache = data
+                        self._portfolio_cache_time = time_module.time()
+                    return data
+                return None
         except Exception as e:
-            logger.debug(f"[BCS API] Ошибка получения баланса T365: {e}")
+            logger.debug(f"[BCS API] Ошибка получения сырого портфеля: {e}")
+            with self._portfolio_lock:
+                return self._portfolio_cache
+
+    def get_account_balance(self, force_refresh: bool = False) -> Optional[float]:
+        """
+        Получает фактически доступный остаток свободных рублей (с дедупликацией и вычетом заблокированных сумм locked).
+        Приоритет терминов расчётов: T365 -> T0 -> любой доступный RUB.
+        """
+        data = self.get_portfolio_raw(max_cache_age=2.0, force_refresh=force_refresh)
+        if data is None:
             return None
 
-    def get_portfolio_position(self, ticker: str) -> Tuple[Optional[float], Optional[float]]:
+        balances, _, _ = normalize_bcs_portfolio(data)
+
+        # 1. Приоритет T365 (плановый клиринговый остаток с учётом сделок Т+1)
+        t365_items = [b for b in balances if b["currency"] == "RUB" and b["term"] == "T365"]
+        if t365_items:
+            free_t365 = sum(max(0.0, b["quantity"] - b["locked"]) for b in t365_items)
+            return free_t365
+
+        # 2. Приоритет T0 (завершенные расчеты на текущий момент)
+        t0_items = [b for b in balances if b["currency"] == "RUB" and b["term"] == "T0"]
+        if t0_items:
+            free_t0 = sum(max(0.0, b["quantity"] - b["locked"]) for b in t0_items)
+            return free_t0
+
+        # 3. Любой найденный рублевый лимит
+        rub_items = [b for b in balances if b["currency"] == "RUB"]
+        if rub_items:
+            return sum(max(0.0, b["quantity"] - b["locked"]) for b in rub_items)
+
+        return 0.0
+
+    def get_portfolio_position(self, ticker: str, force_refresh: bool = False) -> Tuple[Optional[float], Optional[float]]:
         """
-        Получает текущую позицию и среднюю цену из реального портфеля БКС.
-        Приоритет терминов расчётов MOEX: T365 -> T2 -> T1 -> T0,
-        чтобы учитывать незавершённые клиринговые поставки (режим Т+1).
+        Получает текущую позицию и среднюю цену из реального портфеля БКС
+        с полной нормализацией, дедупликацией и учетом клиринга Т+1.
+        Возвращает: (total_quantity, average_balance_price)
         """
-        if not self.refresh_access_token() or not self.access_token:
+        data = self.get_portfolio_raw(max_cache_age=2.0, force_refresh=force_refresh)
+        if data is None:
             return None, None
-        url = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
+
+        _, positions, _ = normalize_bcs_portfolio(data)
+
+        clean_ticker = ticker.strip().upper()
+        # Поиск совпадений тикера (поддерживаются форматы 'SBER', 'SBER@TQBR', 'SBER:TQBR' и т.д.)
+        matching = []
+        for p in positions:
+            inst = p["instrument"].upper()
+            if (inst == clean_ticker or
+                inst.startswith(clean_ticker + "@") or
+                inst.startswith(clean_ticker + ":") or
+                inst.split("@")[0] == clean_ticker or
+                inst.split(":")[0] == clean_ticker):
+                matching.append(p)
+
+        if not matching:
+            return 0.0, 0.0
+
+        # Приоритет терминов расчёта: T365 (плановый клиринг Т+1) -> T2 -> T1 -> T0
+        term_priority = ['T365', 'T2', 'T1', 'T0']
+
+        # Ищем записи с наивысшим приоритетом термина
+        best_term = None
+        for term in term_priority:
+            if any(p["term"] == term for p in matching):
+                best_term = term
+                break
+
+        if best_term:
+            target_positions = [p for p in matching if p["term"] == best_term]
+        else:
+            target_positions = matching
+
+        # Суммируем количество по выбранному сроку (дедупликация и объединение субсчетов)
+        total_qty = sum(p["quantity"] for p in target_positions)
+
+        # Рассчитываем средневзвешенную цену баланса
+        cost_sum = sum(p["quantity"] * p["balancePrice"] for p in target_positions if p["balancePrice"] > 0)
+        qty_with_price = sum(p["quantity"] for p in target_positions if p["balancePrice"] > 0)
+
+        avg_price = (cost_sum / qty_with_price) if qty_with_price > 0 else 0.0
+
+        # Если средняя цена не рассчитана, берём первую ненулевую balancePrice или currentPrice
+        if avg_price <= 0:
+            for p in target_positions:
+                if p["balancePrice"] > 0:
+                    avg_price = p["balancePrice"]
+                    break
+                if p["currentPrice"] > 0:
+                    avg_price = p["currentPrice"]
+                    break
+
+        return total_qty, avg_price
+
+    def get_portfolio_details(self, ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+        """
+        Возвращает развёрнутую информацию о позиции по инструменту:
+        quantity, locked, available, balancePrice, currentPrice, unrealizedPL, dailyPL, term.
+        """
+        data = self.get_portfolio_raw(max_cache_age=2.0, force_refresh=force_refresh)
+        if data is None:
+            return None
+
+        _, positions, _ = normalize_bcs_portfolio(data)
+        clean_ticker = ticker.strip().upper()
+        matching = [
+            p for p in positions
+            if (p["instrument"].upper() == clean_ticker or
+                p["instrument"].upper().split("@")[0] == clean_ticker or
+                p["instrument"].upper().split(":")[0] == clean_ticker)
+        ]
+        if not matching:
+            return None
+
+        term_priority = ['T365', 'T2', 'T1', 'T0']
+        best_term = None
+        for term in term_priority:
+            if any(p["term"] == term for p in matching):
+                best_term = term
+                break
+
+        target = [p for p in matching if p["term"] == best_term] if best_term else matching
+        total_qty = sum(p["quantity"] for p in target)
+        total_locked = sum(p["locked"] for p in target)
+        cost_sum = sum(p["quantity"] * p["balancePrice"] for p in target if p["balancePrice"] > 0)
+        qty_with_price = sum(p["quantity"] for p in target if p["balancePrice"] > 0)
+        avg_price = (cost_sum / qty_with_price) if qty_with_price > 0 else 0.0
+
+        first_row = target[0] if target else {}
+        return {
+            "instrument": clean_ticker,
+            "quantity": total_qty,
+            "locked": total_locked,
+            "available": max(0.0, total_qty - total_locked),
+            "balancePrice": avg_price or first_row.get("balancePrice", 0.0),
+            "currentPrice": first_row.get("currentPrice", 0.0),
+            "unrealizedPL": sum(p.get("unrealizedPL", 0.0) for p in target),
+            "dailyPL": sum(p.get("dailyPL", 0.0) for p in target),
+            "term": best_term or "T0",
+        }
+
+    def start_portfolio_websocket(self):
+        """Запуск фонового WebSocket-клиента для синхронизации портфеля БКС в реальном времени"""
+        if self.portfolio_ws_client and self.portfolio_ws_client.is_running:
+            return
         try:
-            ctx = get_shared_ssl_context()
-            req = urllib.request.Request(url, headers={
-                'Authorization': f'Bearer {self.access_token}',
-                'Accept': 'application/json',
-                'User-Agent': 'Botik-Martingale/3.0'
-            })
-            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-                if isinstance(data, list):
-                    term_priority = ['T365', 'T2', 'T1', 'T0']
-                    best_qty = None
-                    best_avg = None
-                    best_priority = 99
-
-                    for item in data:
-                        if item.get('ticker') == ticker:
-                            item_type = item.get('type')
-                            if item_type in ('depoLimit', 'security'):
-                                term = item.get('term', 'T0')
-                                priority = term_priority.index(term) if term in term_priority else 50
-                                if priority < best_priority:
-                                    best_priority = priority
-                                    best_qty = float(item.get('quantity', 0.0))
-                                    best_avg = float(item.get('balancePrice', 0.0))
-
-                    if best_qty is not None:
-                        return best_qty, best_avg
-
-                return 0.0, 0.0
+            self.portfolio_ws_client = BcsPortfolioWsClient(
+                token_provider=self,
+                on_portfolio_update=self.update_portfolio_from_raw
+            )
+            self.portfolio_ws_client.start()
         except Exception as e:
-            logger.debug(f"[BCS API] Ошибка получения портфеля: {e}")
-            return None, None
+            logger.debug(f"[BCS API] Не удалось инициализировать WebSocket портфеля: {e}")
+
+    def stop(self):
+        """Остановка фоновых потоков и соединений клиента"""
+        if self.portfolio_ws_client:
+            try:
+                self.portfolio_ws_client.stop()
+            except Exception:
+                pass
 
     def get_order_status(self, client_order_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -1127,6 +1434,207 @@ class BcsMarketDataWsClient:
                 reconnect_delay = min(15.0, reconnect_delay * 1.5)
 
 
+# ====================== WEBSOCKET КЛИЕНТ ПОРТФЕЛЯ БКС (PUSH-СИНХРОНИЗАЦИЯ) ======================
+class BcsPortfolioWsClient:
+    """
+    Автономный WebSocket-клиент портфеля БКС (trade-api-bff-portfolio).
+    Подключается по wss://ws.broker.ru/trade-api-bff-portfolio/api/v1/portfolio/ws
+    Принимает обновления портфеля (positions + moneyLimit) в реальном времени.
+    Обновляет кэш без блокирующих HTTP-запросов и предупреждает рассинхронизацию.
+    Работает в фоновом демоническом потоке (daemon thread) без сторонних зависимостей.
+    """
+    WS_HOST = "ws.broker.ru"
+    WS_PORT = 443
+    WS_PATH = "/trade-api-bff-portfolio/api/v1/portfolio/ws"
+
+    def __init__(self, token_provider, on_portfolio_update=None):
+        self.token_provider = token_provider
+        self.on_portfolio_update = on_portfolio_update
+        self.is_running = False
+        self.is_connected = False
+        self.last_update_time: float = 0.0
+        self.thread: Optional[threading.Thread] = None
+        self._sock = None
+
+    def start(self):
+        if self.is_running:
+            return
+        self.is_running = True
+        self.thread = threading.Thread(target=self._run_loop, name="BcsWs-Portfolio", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.is_running = False
+        self.is_connected = False
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+        b0 = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        mask = os.urandom(4)
+        if length <= 125:
+            hdr = bytes([b0, 0x80 | length]) + mask
+        elif length <= 65535:
+            hdr = bytes([b0, 0x80 | 126]) + struct.pack('!H', length) + mask
+        else:
+            hdr = bytes([b0, 0x80 | 127]) + struct.pack('!Q', length) + mask
+        masked = bytearray(length)
+        for i in range(length):
+            masked[i] = payload[i] ^ mask[i % 4]
+        return hdr + bytes(masked)
+
+    def _read_bytes(self, sock, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            if not self.is_running:
+                raise ConnectionResetError("Клиент остановлен")
+            try:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionResetError("Удаленный сервер закрыл сокет")
+                buf.extend(chunk)
+            except socket.timeout:
+                continue
+        return bytes(buf)
+
+    def _read_frame(self, sock) -> Tuple[int, bytes]:
+        b0_b1 = self._read_bytes(sock, 2)
+        b0, b1 = b0_b1[0], b0_b1[1]
+        opcode = b0 & 0x0F
+        is_masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            len_bytes = self._read_bytes(sock, 2)
+            length = struct.unpack('!H', len_bytes)[0]
+        elif length == 127:
+            len_bytes = self._read_bytes(sock, 8)
+            length = struct.unpack('!Q', len_bytes)[0]
+
+        mask = None
+        if is_masked:
+            mask = self._read_bytes(sock, 4)
+
+        payload = self._read_bytes(sock, length) if length > 0 else b''
+        if is_masked and mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _run_loop(self):
+        reconnect_delay = 3.0
+        while self.is_running:
+            token = None
+            if hasattr(self.token_provider, 'get_valid_token'):
+                token = self.token_provider.get_valid_token()
+            elif hasattr(self.token_provider, 'access_token'):
+                if hasattr(self.token_provider, 'refresh_access_token'):
+                    self.token_provider.refresh_access_token()
+                token = self.token_provider.access_token
+
+            if not token:
+                time_module.sleep(reconnect_delay)
+                continue
+
+            sock = None
+            try:
+                raw_sock = socket.create_connection((self.WS_HOST, self.WS_PORT), timeout=8.0)
+                raw_sock.settimeout(2.0)
+                ctx = get_shared_ssl_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=self.WS_HOST)
+                self._sock = sock
+
+                key = base64.b64encode(os.urandom(16)).decode('ascii')
+                handshake_req = (
+                    f"GET {self.WS_PATH} HTTP/1.1\r\n"
+                    f"Host: {self.WS_HOST}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    "Origin: https://trade-api.bcs.ru\r\n"
+                    "User-Agent: Botik-Martingale/3.0\r\n\r\n"
+                )
+                sock.sendall(handshake_req.encode('utf-8'))
+
+                resp_buf = bytearray()
+                while b'\r\n\r\n' not in resp_buf:
+                    if not self.is_running:
+                        break
+                    try:
+                        chunk = sock.recv(512)
+                        if not chunk:
+                            break
+                        resp_buf.extend(chunk)
+                    except socket.timeout:
+                        continue
+
+                if b' 101 ' not in resp_buf:
+                    time_module.sleep(reconnect_delay)
+                    reconnect_delay = min(15.0, reconnect_delay * 1.5)
+                    continue
+
+                self.is_connected = True
+                reconnect_delay = 3.0
+                logger.info("🟢 [BCS WS] WebSocket портфеля БКС успешно подключен (push-синхронизация).")
+
+                last_ping = time_module.time()
+
+                while self.is_running:
+                    now = time_module.time()
+                    if now - last_ping > 25.0:
+                        try:
+                            sock.sendall(self._encode_frame(b'', opcode=0x9))
+                            last_ping = now
+                        except Exception:
+                            break
+
+                    try:
+                        opcode, payload = self._read_frame(sock)
+                    except socket.timeout:
+                        continue
+                    except Exception:
+                        break
+
+                    if opcode == 0x8:  # Close
+                        break
+                    elif opcode == 0x9:  # Ping
+                        try:
+                            sock.sendall(self._encode_frame(payload, opcode=0xA))
+                        except Exception:
+                            break
+                    elif opcode == 0xA:  # Pong
+                        continue
+                    elif opcode == 0x1:  # Text frame (JSON)
+                        try:
+                            data = json.loads(payload.decode('utf-8', errors='ignore'))
+                            if isinstance(data, list):
+                                self.last_update_time = time_module.time()
+                                if self.on_portfolio_update:
+                                    self.on_portfolio_update(data)
+                        except Exception:
+                            pass
+
+            except Exception as e:
+                logger.debug(f"[BCS WS] Соединение WebSocket портфеля разорвано: {e}")
+            finally:
+                self.is_connected = False
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                self._sock = None
+
+            if self.is_running:
+                time_module.sleep(reconnect_delay)
+                reconnect_delay = min(15.0, reconnect_delay * 1.5)
+
+
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
 class LongBot:
     def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None):
@@ -1204,9 +1712,11 @@ class LongBot:
             auth_ok = self.bcs_client.refresh_access_token()
             if auth_ok:
                 logger.info(f"🟢 [{self.name}] ПРЯМАЯ ОТПРАВКА ОРДЕРОВ В СТАКАН БКС АКТИВИРОВАНА (LIVE REST /v1/orders)")
+                # Запуск фонового WebSocket push-синхронизатора портфеля
+                self.bcs_client.start_portfolio_websocket()
                 
-                # Получаем и логируем доступный баланс T365 (рубли)
-                self.free_cash = self.bcs_client.get_account_balance()
+                # Получаем и логируем доступный баланс T365 (рубли за вычетом заблокированных сумм)
+                self.free_cash = self.bcs_client.get_account_balance(force_refresh=True)
                 if self.free_cash is not None:
                     logger.info(f"💰 [{self.name}] Баланс T365 БКС: {self.free_cash:,.2f} ₽")
             else:
@@ -2243,6 +2753,11 @@ class LongBot:
         if getattr(self, 'bcs_ws_client', None):
             try:
                 self.bcs_ws_client.stop()
+            except Exception:
+                pass
+        if getattr(self, 'bcs_client', None):
+            try:
+                self.bcs_client.stop()
             except Exception:
                 pass
         self._release_pid_lock()
