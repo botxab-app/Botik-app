@@ -28,6 +28,7 @@ interface BotCardProps {
   state?: BotState;
   processInfo?: BotProcessStatus;
   hasValidToken?: boolean;
+  isAdmin?: boolean;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onPause: (id: string) => void;
@@ -44,6 +45,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   state,
   processInfo,
   hasValidToken,
+  isAdmin,
   onStart,
   onStop,
   onPause,
@@ -276,14 +278,16 @@ export const BotCard: React.FC<BotCardProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => onOpenLogs(config)}
-            title="Открыть логи терминала"
-            className="p-2 rounded-xl text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
-          >
-            <Terminal className="w-4 h-4" />
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => onOpenLogs(config)}
+              title="Открыть логи терминала"
+              className="p-2 rounded-xl text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+            >
+              <Terminal className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">

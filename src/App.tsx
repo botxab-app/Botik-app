@@ -865,7 +865,11 @@ export default function App() {
               setEditingConfig(cfg);
               setActiveTab('wizard');
             }}
-            onOpenLogs={(cfg) => setLogsBotConfig(cfg)}
+            onOpenLogs={(cfg) => {
+              if (currentUser?.role === 'admin') {
+                setLogsBotConfig(cfg);
+              }
+            }}
             onDelete={handleDeleteConfig}
             onExport={(cfg) => {
               setExportModalConfig(cfg);
@@ -964,7 +968,7 @@ export default function App() {
       </main>
 
       {/* LOGS TERMINAL DRAWER */}
-      {logsBotConfig && (
+      {logsBotConfig && currentUser?.role === 'admin' && (
         <LogsDrawer
           config={logsBotConfig}
           logs={states[logsBotConfig.id]?.logs || []}

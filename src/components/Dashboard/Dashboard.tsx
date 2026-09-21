@@ -340,6 +340,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               state={states[config.id]}
               processInfo={processStatuses[config.id]}
               hasValidToken={hasValidToken}
+              isAdmin={currentUser?.role === 'admin'}
               onStart={onStart}
               onStop={onStop}
               onPause={onPause}
