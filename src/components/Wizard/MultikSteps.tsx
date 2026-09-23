@@ -1,0 +1,629 @@
+import React from 'react';
+import { 
+  TrendingUp, 
+  TrendingDown, 
+  Layers, 
+  Sliders, 
+  Activity, 
+  ShieldAlert, 
+  BarChart2, 
+  Check, 
+  Cpu, 
+  Info,
+  Clock,
+  ArrowUpDown,
+  Zap
+} from 'lucide-react';
+
+interface MultikStepProps {
+  tradeMode: 'long' | 'short' | 'both';
+  setTradeMode: (mode: 'long' | 'short' | 'both') => void;
+  timeframe: string;
+  setTimeframe: (tf: string) => void;
+  orderType: 'market' | 'limit';
+  setOrderType: (ot: 'market' | 'limit') => void;
+  
+  strategies: string[];
+  setStrategies: React.Dispatch<React.SetStateAction<string[]>>;
+  fastPeriod: number;
+  setFastPeriod: (v: number) => void;
+  slowPeriod: number;
+  setSlowPeriod: (v: number) => void;
+  maStrategy: 'cross' | 'divergence' | 'divergence_v2_price';
+  setMaStrategy: (v: 'cross' | 'divergence' | 'divergence_v2_price') => void;
+  divergenceEntryDistance: number;
+  setDivergenceEntryDistance: (v: number) => void;
+  
+  useMacd: boolean;
+  setUseMacd: (v: boolean) => void;
+  macdFast: number;
+  setMacdFast: (v: number) => void;
+  macdSlow: number;
+  setMacdSlow: (v: number) => void;
+  macdSignal: number;
+  setMacdSignal: (v: number) => void;
+  
+  useRsi: boolean;
+  setUseRsi: (v: boolean) => void;
+  rsiPeriod: number;
+  setRsiPeriod: (v: number) => void;
+  rsiOverbought: number;
+  setRsiOverbought: (v: number) => void;
+  rsiOversold: number;
+  setRsiOversold: (v: number) => void;
+  
+  signalCombineMode: 'any' | 'all' | 'majority' | 'weighted';
+  setSignalCombineMode: (v: 'any' | 'all' | 'majority' | 'weighted') => void;
+  maxPositionPercent: number;
+  setMaxPositionPercent: (v: number) => void;
+  dailyLossLimit: number;
+  setDailyLossLimit: (v: number) => void;
+  openTestPosition: boolean;
+  setOpenTestPosition: (v: boolean) => void;
+}
+
+export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode' | 'setTradeMode' | 'timeframe' | 'setTimeframe' | 'orderType' | 'setOrderType'>> = ({
+  tradeMode,
+  setTradeMode,
+  timeframe,
+  setTimeframe,
+  orderType,
+  setOrderType
+}) => {
+  const timeframes = [
+    { id: 'M1', label: '1 мин (M1)', desc: 'Скальпинг, очень частые сигналы' },
+    { id: 'M5', label: '5 мин (M5)', desc: 'Оптимально для внутридневной торговли' },
+    { id: 'M15', label: '15 мин (M15)', desc: 'Умеренная частота, меньше ложных шумов' },
+    { id: 'M30', label: '30 мин (M30)', desc: 'Среднесрочные внутридневные тренды' },
+    { id: 'H1', label: '1 час (H1)', desc: 'Надежные трендовые сигналы' },
+    { id: 'D', label: '1 день (D)', desc: 'Позиционная торговля (swing)' },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
+          Шаг 2 из 5 (Multik)
+        </div>
+        <h2 className="text-xl font-bold text-gray-900 dark:text-white">Режим торговли и таймфрейм свечей</h2>
+        <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
+          Настройте направление сделок, рабочий интервал для расчета индикаторов и тип биржевых заявок.
+        </p>
+      </div>
+
+      {/* Trade Mode Selection */}
+      <div className="space-y-2">
+        <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+          Направление торговли (Trade Mode)
+        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <button
+            type="button"
+            onClick={() => setTradeMode('long')}
+            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+              tradeMode === 'long'
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 text-emerald-900 dark:text-emerald-200 shadow-xs'
+                : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:border-gray-300 dark:hover:border-slate-600'
+            }`}
+          >
+            <div className="flex items-center gap-2 mb-1.5">
+              <TrendingUp className="w-5 h-5 text-emerald-600" />
+              <span className="font-bold text-sm text-gray-900 dark:text-white">Только LONG</span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400">
+              Покупка акций на откатах и закрытие в прибыль. Без открытия коротких позиций.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTradeMode('short')}
+            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+              tradeMode === 'short'
+                ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-500 text-rose-900 dark:text-rose-200 shadow-xs'
+                : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:border-gray-300 dark:hover:border-slate-600'
+            }`}
+          >
+            <div className="flex items-center gap-2 mb-1.5">
+              <TrendingDown className="w-5 h-5 text-rose-600" />
+              <span className="font-bold text-sm text-gray-900 dark:text-white">Только SHORT</span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400">
+              Продажа акций без покрытия (шорт) на локальных вершинах с откупом дешевле.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTradeMode('both')}
+            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+              tradeMode === 'both'
+                ? 'bg-purple-50 dark:bg-purple-950/50 border-purple-500 text-purple-900 dark:text-purple-200 shadow-xs'
+                : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:border-gray-300 dark:hover:border-slate-600'
+            }`}
+          >
+            <div className="flex items-center gap-2 mb-1.5">
+              <ArrowUpDown className="w-5 h-5 text-purple-600" />
+              <span className="font-bold text-sm text-gray-900 dark:text-white">Оба направления (BOTH)</span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400">
+              Полный реверсивный цикл: переворот из лонга в шорт и обратно по сигналам.
+            </p>
+          </button>
+        </div>
+      </div>
+
+      {/* Timeframe */}
+      <div className="space-y-2">
+        <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 flex items-center gap-1.5">
+          <Clock className="w-4 h-4 text-purple-600" />
+          Рабочий таймфрейм свечей (Live WebSocket)
+        </label>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          {timeframes.map((tf) => {
+            const isSel = timeframe === tf.id;
+            return (
+              <button
+                key={tf.id}
+                type="button"
+                onClick={() => setTimeframe(tf.id)}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  isSel
+                    ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-950 dark:text-purple-200'
+                    : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <div className="font-bold text-sm text-gray-900 dark:text-white">{tf.label}</div>
+                <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">{tf.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Order Type */}
+      <div className="space-y-2">
+        <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+          Тип биржевых заявок
+        </label>
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => setOrderType('market')}
+            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+              orderType === 'market'
+                ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-900 dark:text-indigo-200'
+                : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700'
+            }`}
+          >
+            <span className="font-bold text-sm text-gray-900 dark:text-white block">Рыночные (Market)</span>
+            <span className="text-xs text-gray-500 dark:text-slate-400">Мгновенное 100% исполнение по лучшей встречной цене стакана</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setOrderType('limit')}
+            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+              orderType === 'limit'
+                ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-900 dark:text-indigo-200'
+                : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700'
+            }`}
+          >
+            <span className="font-bold text-sm text-gray-900 dark:text-white block">Лимитные (Limit)</span>
+            <span className="text-xs text-gray-500 dark:text-slate-400">Контроль цены входа без проскальзывания с шагом цены инструмента</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const MultikStep3Indicators: React.FC<Pick<MultikStepProps, 
+  'strategies' | 'setStrategies' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
+  'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' |
+  'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' |
+  'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
+  strategies,
+  setStrategies,
+  fastPeriod,
+  setFastPeriod,
+  slowPeriod,
+  setSlowPeriod,
+  maStrategy,
+  setMaStrategy,
+  divergenceEntryDistance,
+  setDivergenceEntryDistance,
+  useMacd,
+  setUseMacd,
+  macdFast,
+  setMacdFast,
+  macdSlow,
+  setMacdSlow,
+  macdSignal,
+  setMacdSignal,
+  useRsi,
+  setUseRsi,
+  rsiPeriod,
+  setRsiPeriod,
+  rsiOverbought,
+  setRsiOverbought,
+  rsiOversold,
+  setRsiOversold,
+}) => {
+  const toggleStrategy = (name: string) => {
+    setStrategies((prev) => 
+      prev.includes(name) ? prev.filter((s) => s !== name) : [...prev, name]
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
+          Шаг 3 из 5 (Multik)
+        </div>
+        <h2 className="text-xl font-bold text-gray-900 dark:text-white">Индикаторы и стратегии входа</h2>
+        <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
+          Выберите математические модели анализа свечей: скользящие средние MA, MACD и осциллятор RSI.
+        </p>
+      </div>
+
+      {/* 1. MOVING AVERAGES (MA) */}
+      <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sliders className="w-5 h-5 text-indigo-600" />
+            <h3 className="font-bold text-base text-gray-900 dark:text-white">Скользящие средние (MA)</h3>
+          </div>
+          <span className="text-xs px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold">
+            Базовый индикатор
+          </span>
+        </div>
+
+        {/* MA Strategy Mode */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setMaStrategy('cross');
+              if (!strategies.includes('ma_cross')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_cross']);
+            }}
+            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+              maStrategy === 'cross'
+                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+            }`}
+          >
+            <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Cross</span>
+            <span className="text-[11px] text-gray-500 dark:text-slate-400">Пересечение быстрой и медленной MA</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMaStrategy('divergence');
+              if (!strategies.includes('ma_divergence')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence']);
+            }}
+            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+              maStrategy === 'divergence'
+                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+            }`}
+          >
+            <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Divergence</span>
+            <span className="text-[11px] text-gray-500 dark:text-slate-400">Расхождение спреда средних в %</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMaStrategy('divergence_v2_price');
+              if (!strategies.includes('ma_divergence_v2_price')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence_v2_price']);
+            }}
+            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+              maStrategy === 'divergence_v2_price'
+                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+            }`}
+          >
+            <span className="font-bold text-xs block text-gray-900 dark:text-white">Divergence V2 (Рубли)</span>
+            <span className="text-[11px] text-gray-500 dark:text-slate-400">Вход по расстоянию спреда в рублях</span>
+          </button>
+        </div>
+
+        {/* Periods */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Быстрая MA (период):</label>
+            <input
+              type="number"
+              min={2}
+              max={100}
+              value={fastPeriod}
+              onChange={(e) => setFastPeriod(Math.max(2, parseInt(e.target.value) || 2))}
+              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Медленная MA (период):</label>
+            <input
+              type="number"
+              min={3}
+              max={300}
+              value={slowPeriod}
+              onChange={(e) => setSlowPeriod(Math.max(3, parseInt(e.target.value) || 3))}
+              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+            />
+          </div>
+          {maStrategy === 'divergence_v2_price' && (
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Дистанция входа (₽):</label>
+              <input
+                type="number"
+                step="0.001"
+                min={0.0001}
+                value={divergenceEntryDistance}
+                onChange={(e) => setDivergenceEntryDistance(Math.max(0.0001, parseFloat(e.target.value) || 0.01))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 2. MACD */}
+      <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <BarChart2 className="w-5 h-5 text-purple-600" />
+            <div>
+              <h3 className="font-bold text-base text-gray-900 dark:text-white">Индикатор MACD</h3>
+              <p className="text-xs text-gray-500 dark:text-slate-400">Схождение/расхождение скользящих средних</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useMacd;
+              setUseMacd(next);
+              if (next && !strategies.includes('macd')) setStrategies(prev => [...prev, 'macd']);
+              if (!next) setStrategies(prev => prev.filter(s => !s.includes('macd')));
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+              useMacd
+                ? 'bg-purple-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useMacd ? '✓ Включен' : '+ Включить MACD'}
+          </button>
+        </div>
+
+        {useMacd && (
+          <div className="grid grid-cols-3 gap-3 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Fast EMA:</label>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={macdFast}
+                onChange={(e) => setMacdFast(Math.max(2, parseInt(e.target.value) || 12))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Slow EMA:</label>
+              <input
+                type="number"
+                min={5}
+                max={100}
+                value={macdSlow}
+                onChange={(e) => setMacdSlow(Math.max(5, parseInt(e.target.value) || 26))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Signal EMA:</label>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={macdSignal}
+                onChange={(e) => setMacdSignal(Math.max(2, parseInt(e.target.value) || 9))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3. RSI */}
+      <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Activity className="w-5 h-5 text-emerald-600" />
+            <div>
+              <h3 className="font-bold text-base text-gray-900 dark:text-white">Осциллятор RSI</h3>
+              <p className="text-xs text-gray-500 dark:text-slate-400">Индекс относительной силы (зоны перекупленности и перепроданности)</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useRsi;
+              setUseRsi(next);
+              if (next && !strategies.includes('rsi')) setStrategies(prev => [...prev, 'rsi']);
+              if (!next) setStrategies(prev => prev.filter(s => !s.includes('rsi')));
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+              useRsi
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useRsi ? '✓ Включен' : '+ Включить RSI'}
+          </button>
+        </div>
+
+        {useRsi && (
+          <div className="grid grid-cols-3 gap-3 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Период RSI:</label>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={rsiPeriod}
+                onChange={(e) => setRsiPeriod(Math.max(2, parseInt(e.target.value) || 14))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Перекупленность:</label>
+              <input
+                type="number"
+                min={50}
+                max={95}
+                value={rsiOverbought}
+                onChange={(e) => setRsiOverbought(Math.min(95, Math.max(50, parseInt(e.target.value) || 70)))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Перепроданность:</label>
+              <input
+                type="number"
+                min={5}
+                max={50}
+                value={rsiOversold}
+                onChange={(e) => setRsiOversold(Math.min(50, Math.max(5, parseInt(e.target.value) || 30)))}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
+  'signalCombineMode' | 'setSignalCombineMode' | 'maxPositionPercent' | 'setMaxPositionPercent' |
+  'dailyLossLimit' | 'setDailyLossLimit' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  signalCombineMode,
+  setSignalCombineMode,
+  maxPositionPercent,
+  setMaxPositionPercent,
+  dailyLossLimit,
+  setDailyLossLimit,
+  openTestPosition,
+  setOpenTestPosition,
+}) => {
+  const modes = [
+    { id: 'any', label: 'ANY (Любой сигнал)', desc: 'Достаточно сигнала от любого одного индикатора (самый чувствительный)' },
+    { id: 'all', label: 'ALL (Все индикаторы)', desc: 'Все включенные индикаторы должны совпасть одновременно (строгий фильтр)' },
+    { id: 'majority', label: 'MAJORITY (Большинство)', desc: 'Большинство индикаторов голосуют за вход' },
+    { id: 'weighted', label: 'WEIGHTED (Взвешенный)', desc: 'Сумма весов активных стратегий превышает порог уверенности' },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
+          Шаг 4 из 5 (Multik)
+        </div>
+        <h2 className="text-xl font-bold text-gray-900 dark:text-white">Комбинация сигналов и риск-менеджмент</h2>
+        <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
+          Задайте логику голосования между стратегиями и ограничения по размеру позиции.
+        </p>
+      </div>
+
+      {/* Signal combiner mode */}
+      <div className="space-y-2">
+        <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+          Логика объединения сигналов (Signal Combiner)
+        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {modes.map((m) => {
+            const isSel = signalCombineMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setSignalCombineMode(m.id as any)}
+                className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                  isSel
+                    ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-950 dark:text-purple-200'
+                    : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <div className="font-bold text-sm text-gray-900 dark:text-white">{m.label}</div>
+                <div className="text-xs text-gray-500 dark:text-slate-400 mt-1">{m.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Position size & Daily Loss Limit */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
+          <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
+            Макс. размер позиции (% от баланса)
+          </label>
+          <div className="flex items-center gap-3">
+            <input
+              type="range"
+              min={5}
+              max={100}
+              step={5}
+              value={maxPositionPercent}
+              onChange={(e) => setMaxPositionPercent(Number(e.target.value))}
+              className="flex-1 accent-purple-600"
+            />
+            <span className="font-mono font-bold text-base text-purple-600 dark:text-purple-400 w-12 text-right">
+              {maxPositionPercent}%
+            </span>
+          </div>
+          <p className="text-[11px] text-gray-400 dark:text-slate-500">
+            Доля свободного депозита, выделяемая на одну открытую сделку.
+          </p>
+        </div>
+
+        <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
+          <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
+            Дневной лимит убытка (₽)
+          </label>
+          <input
+            type="number"
+            min={0}
+            step={500}
+            value={dailyLossLimit}
+            onChange={(e) => setDailyLossLimit(Math.max(0, parseInt(e.target.value) || 0))}
+            placeholder="0 = без лимита"
+            className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+          />
+          <p className="text-[11px] text-gray-400 dark:text-slate-500">
+            При достижении убытка за день робот замораживает торговлю до следующих суток.
+          </p>
+        </div>
+      </div>
+
+      {/* Test position */}
+      <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 flex items-center justify-between">
+        <div>
+          <div className="font-bold text-sm text-gray-900 dark:text-white">Тестовая позиция при старте</div>
+          <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+            Открыть минимальный лот сразу при запуске бота для моментальной проверки связи
+          </p>
+        </div>
+        <input
+          type="checkbox"
+          checked={openTestPosition}
+          onChange={(e) => setOpenTestPosition(e.target.checked)}
+          className="w-5 h-5 accent-purple-600 rounded cursor-pointer"
+        />
+      </div>
+    </div>
+  );
+};

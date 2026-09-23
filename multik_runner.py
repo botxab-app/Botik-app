@@ -1,0 +1,127 @@
+# -*- coding: utf-8 -*-
+"""
+Multik Bot CLI Runner
+Запускает бота 'Multik' (MABot) в качестве фонового процесса, сохраняя состояние в workdir/state.json.
+"""
+
+import sys
+import os
+import argparse
+import json
+import signal
+
+# Add current directory to path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from trading_bot.ma_bot import MABot
+from trading_bot.common import setup_logging, logger
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Multik Bot Runner")
+    parser.add_argument("--bot-id", required=True, help="Bot unique ID")
+    parser.add_argument("--ticker", default="SBER", help="MOEX Ticker")
+    parser.add_argument("--name", default="Multik Bot", help="Bot display name")
+    parser.add_argument("--workdir", default=".", help="Working directory for state and logs")
+    parser.add_argument("--trade-mode", default="both", choices=["long", "short", "both"], help="Trade mode")
+    parser.add_argument("--order-type", default="market", choices=["market", "limit"], help="Order type")
+    parser.add_argument("--timeframe", default="M5", help="Candle timeframe (M1, M5, M15, M30, H1, D)")
+    parser.add_argument("--strategies", default="ma_cross", help="Comma-separated strategies")
+    parser.add_argument("--signal-combine-mode", default="any", choices=["any", "all", "majority", "weighted"])
+    parser.add_argument("--fast-period", type=int, default=9)
+    parser.add_argument("--slow-period", type=int, default=21)
+    parser.add_argument("--ma-strategy", default="cross", choices=["cross", "divergence", "divergence_v2_price"])
+    parser.add_argument("--divergence-percent", type=float, default=0.5)
+    parser.add_argument("--divergence-distance", type=float, default=0.01)
+    parser.add_argument("--use-macd", action="store_true")
+    parser.add_argument("--macd-fast", type=int, default=12)
+    parser.add_argument("--macd-slow", type=int, default=26)
+    parser.add_argument("--macd-signal", type=int, default=9)
+    parser.add_argument("--use-rsi", action="store_true")
+    parser.add_argument("--rsi-period", type=int, default=14)
+    parser.add_argument("--rsi-overbought", type=int, default=70)
+    parser.add_argument("--rsi-oversold", type=int, default=30)
+    parser.add_argument("--max-pos", type=float, default=50.0)
+    parser.add_argument("--daily-loss", type=float, default=0.0)
+    parser.add_argument("--open-test-position", action="store_true")
+    parser.add_argument("--token", default="")
+
+    args = parser.parse_args()
+
+    # Determine token: CLI flag > .secrets.json > env
+    token = args.token.strip()
+    if not token:
+        secrets_path = os.path.join(args.workdir, ".secrets.json")
+        if os.path.exists(secrets_path):
+            try:
+                with open(secrets_path, "r", encoding="utf-8") as f:
+                    sec = json.load(f)
+                    token = sec.get("bcs_refresh_token") or sec.get("token") or ""
+            except Exception:
+                pass
+    if not token:
+        token = os.environ.get("BCS_TOKEN", "") or os.environ.get("REFRESH_TOKEN", "")
+
+    # Configure logging directly into workdir/bot.log
+    log_file = os.path.join(args.workdir, "bot.log")
+    setup_logging(log_file=log_file, console_enabled=True)
+    logger.info(f"Инициализация Multik Runner для {args.ticker} (ID: {args.bot_id})")
+
+    # Map timeframe string to interval minutes
+    interval_map = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
+    interval_minutes = interval_map.get(args.timeframe.upper(), 5)
+
+    strategy_list = [s.strip() for s in args.strategies.split(",") if s.strip()]
+    if not strategy_list:
+        strategy_list = ["ma_cross"]
+
+    bot = MABot(
+        refresh_token=token,
+        ticker=args.ticker,
+        fast_period=args.fast_period,
+        slow_period=args.slow_period,
+        interval_minutes=interval_minutes,
+        max_position_percent=args.max_pos,
+        trade_mode=args.trade_mode,
+        order_type=args.order_type,
+        clear_console=False,
+        open_test_position=args.open_test_position,
+        strategies=strategy_list,
+        signal_combine_mode=args.signal_combine_mode,
+        ma_strategy=args.ma_strategy,
+        divergence_percent=args.divergence_percent,
+        divergence_entry_distance=args.divergence_distance,
+        use_macd=args.use_macd or any("macd" in s for s in strategy_list),
+        macd_fast=args.macd_fast,
+        macd_slow=args.macd_slow,
+        macd_signal=args.macd_signal,
+        use_rsi=args.use_rsi or any("rsi" in s for s in strategy_list),
+        rsi_period=args.rsi_period,
+        rsi_overbought=args.rsi_overbought,
+        rsi_oversold=args.rsi_oversold,
+        use_candle_subscription=bool(token and len(token) > 20),
+        candle_timeframe=args.timeframe.upper(),
+        bot_id=args.bot_id,
+        name=args.name,
+        workdir=args.workdir
+    )
+
+    if args.daily_loss > 0:
+        bot.set_daily_loss_limit(args.daily_loss)
+
+    # Handle termination signals
+    def handle_signal(signum, frame):
+        logger.info(f"Получен сигнал {signum}, завершение работы Multik...")
+        bot.is_active = False
+        bot.save_state()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    # Run bot
+    bot.run()
+
+
+if __name__ == "__main__":
+    main()

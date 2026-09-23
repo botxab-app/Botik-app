@@ -1,0 +1,310 @@
+# trading_bot/common.py
+# Общие утилиты: логирование, замена эмодзи, настройка вывода
+
+import sys
+import io
+import os
+import logging
+from logging.handlers import RotatingFileHandler
+from builtins import isinstance
+import re
+from datetime import datetime
+
+# ====================== НАСТРОЙКА ВЫВОДА UTF-8 ======================
+if sys.platform == 'win32':
+    try:
+        if hasattr(sys.stdout, 'buffer'):
+            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+        if hasattr(sys.stderr, 'buffer'):
+            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+    except (AttributeError, ValueError, OSError):
+        try:
+            sys.stdout = io.TextIOWrapper(open(sys.stdout.fileno(), 'wb', buffering=0), 
+                                         encoding='utf-8', errors='replace')
+            sys.stderr = io.TextIOWrapper(open(sys.stderr.fileno(), 'wb', buffering=0), 
+                                         encoding='utf-8', errors='replace')
+        except:
+            pass
+
+# ====================== НАСТРОЙКА ЛОГГЕРА ======================
+
+LOG_LEVELS = {
+    'DEBUG': logging.DEBUG,
+    'INFO': logging.INFO,
+    'WARNING': logging.WARNING,
+    'ERROR': logging.ERROR,
+    'CRITICAL': logging.CRITICAL,
+}
+
+CURRENT_LOG_LEVEL = logging.WARNING
+FILE_LOG_LEVEL = logging.INFO
+
+
+class DeduplicateFilter(logging.Filter):
+    """Подавляет абсолютно одинаковые сообщения на короткий период."""
+
+    def __init__(self, cooldown_by_level=None):
+        super().__init__()
+        self.cooldown_by_level = cooldown_by_level or {
+            logging.DEBUG: 5.0,
+            logging.INFO: 3.0,
+            logging.WARNING: 10.0,
+            logging.ERROR: 15.0,
+            logging.CRITICAL: 0.0,
+        }
+        self._state = {}
+
+    @staticmethod
+    def _message_key(record: logging.LogRecord) -> tuple:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        return record.name, record.levelno, message
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        now = __import__('time').monotonic()
+        cooldown = self.cooldown_by_level.get(record.levelno, 5.0)
+
+        if cooldown <= 0:
+            return True
+
+        key = self._message_key(record)
+        previous = self._state.get(key)
+
+        if previous is None:
+            self._state[key] = [now, 0]
+            return True
+
+        last_emit, suppressed = previous
+        if now - last_emit < cooldown:
+            previous[1] = suppressed + 1
+            return False
+
+        self._state[key] = [now, 0]
+        return True
+
+
+class ConsoleLevelFilter(logging.Filter):
+    """Консоль показывает только уровень CURRENT_LOG_LEVEL и выше."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= CURRENT_LOG_LEVEL
+
+
+class FileDebugFilter(logging.Filter):
+    """Файл принимает DEBUG и выше."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.DEBUG
+
+
+# Создаём единый логгер для всего проекта.
+logger = logging.getLogger("TradingBot")
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+
+
+def _build_formatter() -> logging.Formatter:
+    return logging.Formatter(
+        fmt=(
+            '%(asctime)s.%(msecs)03d | '
+            '%(levelname)-8s | '
+            '%(name)s | '
+            '%(message)s'
+        ),
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+
+
+def _close_handlers() -> None:
+    for handler in logger.handlers[:]:
+        try:
+            handler.flush()
+            handler.close()
+        except Exception:
+            pass
+        logger.removeHandler(handler)
+
+
+def _make_file_handler(log_file: str) -> RotatingFileHandler:
+    """Создаёт подробный ротационный файл DEBUG+ без спама одинаковых строк."""
+    log_path = os.path.abspath(log_file)
+    parent = os.path.dirname(log_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    handler = RotatingFileHandler(
+        log_path,
+        maxBytes=20 * 1024 * 1024,
+        backupCount=10,
+        encoding='utf-8',
+        delay=True,
+    )
+    handler.setLevel(FILE_LOG_LEVEL)
+    handler.setFormatter(_build_formatter())
+    handler.addFilter(FileDebugFilter())
+    handler.addFilter(DeduplicateFilter())
+    return handler
+
+
+def _make_console_handler() -> logging.StreamHandler:
+    """Консоль по умолчанию показывает WARNING+; подробности остаются в файле."""
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(_build_formatter())
+    handler.addFilter(ConsoleLevelFilter())
+    handler.addFilter(DeduplicateFilter())
+    return handler
+
+
+def setup_logging(
+    level=logging.WARNING,
+    log_file="trading_bot.log",
+    console_enabled=True,
+    console_level=None,
+):
+    global CURRENT_LOG_LEVEL
+
+    if isinstance(level, str):
+        normalized = level.upper()
+        CURRENT_LOG_LEVEL = LOG_LEVELS.get(normalized, logging.WARNING)
+    elif isinstance(level, int):
+        CURRENT_LOG_LEVEL = level
+    else:
+        CURRENT_LOG_LEVEL = logging.WARNING
+
+    if console_level is not None:
+        if isinstance(console_level, str):
+            CURRENT_LOG_LEVEL = LOG_LEVELS.get(
+                console_level.upper(), CURRENT_LOG_LEVEL
+            )
+        elif isinstance(console_level, int):
+            CURRENT_LOG_LEVEL = console_level
+
+    _close_handlers()
+    logger.setLevel(logging.DEBUG)
+
+    global FILE_LOG_LEVEL
+    FILE_LOG_LEVEL = logging.DEBUG if os.getenv('TRADING_BOT_FILE_DEBUG', '').strip() == '1' else logging.INFO
+    file_handler = _make_file_handler(log_file)
+    logger.addHandler(file_handler)
+
+    if console_enabled:
+        logger.addHandler(_make_console_handler())
+
+    logger.info(
+        "[LOGGING] configured file=%s file_level=INFO/DEBUG console=%s console_level=%s",
+        os.path.abspath(log_file),
+        console_enabled,
+        logging.getLevelName(CURRENT_LOG_LEVEL),
+    )
+
+
+def set_log_level(level: str):
+    global CURRENT_LOG_LEVEL
+
+    if not isinstance(level, str):
+        logger.warning("[LOGGING] Invalid level type: %r", type(level).__name__)
+        return
+
+    normalized = level.upper()
+    if normalized not in LOG_LEVELS:
+        logger.warning("[LOGGING] Unknown level=%s; current=%s", normalized, logging.getLevelName(CURRENT_LOG_LEVEL))
+        return
+
+    CURRENT_LOG_LEVEL = LOG_LEVELS[normalized]
+    logger.info(
+        "[LOGGING] console_level=%s; file_level=INFO/DEBUG",
+        normalized,
+    )
+
+
+def set_log_to_file_only():
+    """Оставляет подробный файл и отключает консоль."""
+    for handler in logger.handlers[:]:
+        if isinstance(handler, logging.StreamHandler) and not isinstance(handler, RotatingFileHandler):
+            try:
+                handler.flush()
+                handler.close()
+            except Exception:
+                pass
+            logger.removeHandler(handler)
+    logger.info("[LOGGING] console disabled; file logging remains DEBUG+")
+
+
+def get_logger(name=None):
+    if name:
+        return logger.getChild(name)
+    return logger
+
+
+# Настройка по умолчанию для импорта модулей
+setup_logging(
+    level=logging.WARNING,
+    log_file="trading_bot.log",
+    console_enabled=True,
+)
+
+# ====================== КАРТА ЗАМЕНЫ ЭМОДЗИ ======================
+EMOJI_MAP = {
+    '📊': '[STAT]',
+    '🔍': '[SCAN]', 
+    '🔄': '[SYNC]',
+    '⏳': '[WAIT]',
+    '📌': '[MODE]',
+    '⏸️': '[PAUSE]',
+    '📈': '[UP]',
+    '📉': '[DOWN]',
+    '💰': '[MONEY]',
+    '⛔': '[STOP]',
+    '🟢': '[BUY]',
+    '🔴': '[SELL]',
+    '⚪': '[HOLD]',
+    '🟡': '[WARN]',
+    '📭': '[EMPTY]',
+    '🎯': '[TARGET]',
+    '💤': '[SLEEP]',
+    '⚠️': '[WARN]',
+    '✅': '[OK]',
+    '❌': '[ERR]',
+    '🔎': '[FIND]',
+    '⏭️': '[SKIP]',
+    '📋': '[INFO]',
+    '📝': '[EDIT]',
+    '🔼': '[UP]',
+    '🔽': '[DOWN]',
+    '▶️': '[PLAY]',
+    '⏹️': '[STOP]',
+    '⏺️': '[REC]',
+    '🛑': '[STOP]',
+}
+
+def clean_emoji(text: str) -> str:
+    """Заменяет эмодзи на текстовые метки."""
+    if not isinstance(text, str):
+        return str(text)
+    for emoji, replacement in EMOJI_MAP.items():
+        if isinstance(replacement, list):
+            replacement = replacement[0] if replacement else ''
+        if emoji in text:
+            text = text.replace(emoji, str(replacement))
+    return text
+
+def remove_all_emoji(text: str) -> str:
+    """Полностью удаляет все эмодзи из текста."""
+    if not isinstance(text, str):
+        return str(text)
+    emoji_pattern = re.compile(
+        "["
+        u"\U0001F600-\U0001F64F"
+        u"\U0001F300-\U0001F5FF"
+        u"\U0001F680-\U0001F6FF"
+        u"\U0001F1E0-\U0001F1FF"
+        u"\U00002702-\U000027B0"
+        u"\U000024C2-\U0001F251"
+        u"\U00002600-\U000026FF"
+        u"\U000025A0-\U000025FF"
+        "]+", flags=re.UNICODE
+    )
+    return emoji_pattern.sub('', text)

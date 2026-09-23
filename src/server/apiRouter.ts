@@ -352,6 +352,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
 
     const result = botProcessManager.startBot({
       id: botId,
+      ...body,
       ticker: body.ticker || 'SBER',
       name: body.name || `Робот ${body.ticker || 'SBER'}`,
       E: body.E,

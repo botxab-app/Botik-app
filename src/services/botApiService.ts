@@ -20,6 +20,7 @@ export interface BotProcessStatus {
   lastLog: string;
   logsCount: number;
   state?: {
+    bot_type?: 'antigeil' | 'multik';
     position_open: boolean;
     current_step: number;
     current_quantity: number;
@@ -33,6 +34,7 @@ export interface BotProcessStatus {
     last_price: number;
     scale?: number;
     updated_at: string;
+    multik_state?: any;
   };
 }
 
@@ -81,13 +83,7 @@ export const botApiService = {
           ...(userId ? { 'x-user-id': userId } : {})
         },
         body: JSON.stringify({
-          ticker: config.ticker,
-          name: config.name,
-          E: config.E,
-          P: config.P,
-          Z: config.Z,
-          C: config.C,
-          orderType: config.orderType,
+          ...config,
           token,
           userId
         })

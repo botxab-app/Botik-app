@@ -30,6 +30,11 @@ import { BotConfig, MoexSecurity, SimulationResult } from '../../types/bot';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { 
+  MultikStep2ModeTimeframe, 
+  MultikStep3Indicators, 
+  MultikStep4SignalsRisk 
+} from './MultikSteps';
 
 interface StepWizardProps {
   initialConfig?: Partial<BotConfig>;
@@ -48,8 +53,80 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   onSaveToken,
   onNavigateToToken,
 }) => {
-  const [currentStep, setCurrentStep] = useState<number>(1);
+  // Bot type: 'antigeil' (default) vs 'multik'
+  const [botType, setBotType] = useState<'antigeil' | 'multik'>(
+    initialConfig?.botType || 'antigeil'
+  );
+  const [hasChosenBotType, setHasChosenBotType] = useState<boolean>(
+    Boolean(initialConfig?.id || initialConfig?.botType)
+  );
+
+  const [currentStep, setCurrentStep] = useState<number>(() => {
+    return (initialConfig?.id || initialConfig?.botType) ? 1 : 0;
+  });
   
+  // Multik Specific States
+  const [tradeMode, setTradeMode] = useState<'long' | 'short' | 'both'>(
+    initialConfig?.tradeMode || 'both'
+  );
+  const [timeframe, setTimeframe] = useState<string>(
+    initialConfig?.timeframe || 'M5'
+  );
+  const [strategies, setStrategies] = useState<string[]>(
+    initialConfig?.strategies || ['ma_cross']
+  );
+  const [signalCombineMode, setSignalCombineMode] = useState<'any' | 'all' | 'majority' | 'weighted'>(
+    initialConfig?.signalCombineMode || 'any'
+  );
+  const [fastPeriod, setFastPeriod] = useState<number>(
+    initialConfig?.fastPeriod || 9
+  );
+  const [slowPeriod, setSlowPeriod] = useState<number>(
+    initialConfig?.slowPeriod || 21
+  );
+  const [maStrategy, setMaStrategy] = useState<'cross' | 'divergence' | 'divergence_v2_price'>(
+    initialConfig?.maStrategy || 'cross'
+  );
+  const [divergencePercent, setDivergencePercent] = useState<number>(
+    initialConfig?.divergencePercent || 0.5
+  );
+  const [divergenceEntryDistance, setDivergenceEntryDistance] = useState<number>(
+    initialConfig?.divergenceEntryDistance || 0.01
+  );
+  const [useMacd, setUseMacd] = useState<boolean>(
+    initialConfig?.useMacd ?? false
+  );
+  const [macdFast, setMacdFast] = useState<number>(
+    initialConfig?.macdFast || 12
+  );
+  const [macdSlow, setMacdSlow] = useState<number>(
+    initialConfig?.macdSlow || 26
+  );
+  const [macdSignal, setMacdSignal] = useState<number>(
+    initialConfig?.macdSignal || 9
+  );
+  const [useRsi, setUseRsi] = useState<boolean>(
+    initialConfig?.useRsi ?? false
+  );
+  const [rsiPeriod, setRsiPeriod] = useState<number>(
+    initialConfig?.rsiPeriod || 14
+  );
+  const [rsiOverbought, setRsiOverbought] = useState<number>(
+    initialConfig?.rsiOverbought || 70
+  );
+  const [rsiOversold, setRsiOversold] = useState<number>(
+    initialConfig?.rsiOversold || 30
+  );
+  const [maxPositionPercent, setMaxPositionPercent] = useState<number>(
+    initialConfig?.maxPositionPercent || 50
+  );
+  const [dailyLossLimit, setDailyLossLimit] = useState<number>(
+    initialConfig?.dailyLossLimit || 0
+  );
+  const [openTestPosition, setOpenTestPosition] = useState<boolean>(
+    initialConfig?.openTestPosition ?? false
+  );
+
   // Form state
   const [ticker, setTicker] = useState<string>(initialConfig?.ticker || 'SBER');
   const [customTickerInput, setCustomTickerInput] = useState<string>('');
@@ -270,8 +347,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
     const newConfig: BotConfig = {
       id: initialConfig?.id || `bot-${Date.now()}`,
-      name: name.trim() || `Робот ${ticker}`,
+      name: name.trim() || `Робот ${ticker} ${botType === 'multik' ? '(Multik)' : ''}`,
       ticker,
+      botType,
       E,
       C,
       P,
@@ -282,13 +360,41 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : 'Режим: БКС Live'),
       createdAt: initialConfig?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      autoRestart: true
+      autoRestart: true,
+      ...(botType === 'multik' ? {
+        tradeMode,
+        timeframe: timeframe as any,
+        strategies,
+        signalCombineMode,
+        fastPeriod,
+        slowPeriod,
+        maStrategy,
+        divergencePercent,
+        divergenceEntryDistance,
+        useMacd,
+        macdFast,
+        macdSlow,
+        macdSignal,
+        useRsi,
+        rsiPeriod,
+        rsiOverbought,
+        rsiOversold,
+        maxPositionPercent,
+        dailyLossLimit,
+        openTestPosition
+      } : {})
     };
 
     onSave(newConfig, autoStart);
   };
 
-  const stepTitles = [
+  const stepTitles = botType === 'multik' ? [
+    { num: 1, title: 'Акция', desc: 'Выбор тикера' },
+    { num: 2, title: 'Режим & ТФ', desc: 'Long/Short/Both' },
+    { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI' },
+    { num: 4, title: 'Сигналы & Риск', desc: 'Комбинация и лимиты' },
+    { num: 5, title: 'Готово', desc: 'Запуск экземпляра' }
+  ] : [
     { num: 1, title: 'Акция', desc: 'Выбор тикера' },
     { num: 2, title: 'Кошелек', desc: 'Бюджет E' },
     { num: 3, title: 'Лесенка', desc: 'Шаги P и C' },
@@ -303,12 +409,39 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       <div className="mb-8">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
-              <Sparkles className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-              <span>Пошаговый конфигуратор робота</span>
-            </h1>
-            <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-              Настройте параметры оригинального робота Антимартингейл без написания кода
+            <div className="flex items-center gap-2 mb-1">
+              <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+                <Sparkles className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
+                <span>Мастер настройки робота</span>
+              </h1>
+              {hasChosenBotType && (
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                  botType === 'multik'
+                    ? 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                    : 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
+                }`}>
+                  {botType === 'multik' ? 'Multik (MA/MACD/RSI)' : 'Antigeil (Мартингейл)'}
+                </span>
+              )}
+            </div>
+            <p className="text-sm text-gray-500 dark:text-slate-400">
+              {currentStep === 0
+                ? 'Выберите торговую архитектуру для создания нового робота'
+                : botType === 'multik'
+                ? 'Настройка мультистратегического алгоритма на базе MA, MACD и RSI'
+                : 'Настройте параметры оригинального робота Антимартингейл без написания кода'}
+              {!initialConfig && currentStep > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasChosenBotType(false);
+                    setCurrentStep(0);
+                  }}
+                  className="ml-2 text-indigo-600 dark:text-indigo-400 hover:underline font-semibold"
+                >
+                  (Сменить тип)
+                </button>
+              )}
             </p>
           </div>
           <button
@@ -319,50 +452,167 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </button>
         </div>
 
-        {/* STEPPER BAR */}
-        <div className="grid grid-cols-5 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs transition-colors">
-          {stepTitles.map((step) => {
-            const isActive = currentStep === step.num;
-            const isDone = currentStep > step.num;
-            return (
-              <button
-                key={step.num}
-                onClick={() => setCurrentStep(step.num)}
-                className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
-                  isActive
-                    ? 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-transparent text-indigo-900 dark:text-indigo-200'
-                    : isDone
-                    ? 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
-                    : 'text-gray-400 dark:text-slate-500 hover:text-gray-600 dark:hover:text-slate-300'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <div
-                    className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
-                      isActive
-                        ? 'bg-indigo-600 text-white shadow-xs'
-                        : isDone
-                        ? 'bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700'
-                        : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
-                    }`}
-                  >
-                    {isDone ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : step.num}
+        {/* STEPPER BAR (Only when robot type chosen) */}
+        {currentStep > 0 && (
+          <div className="grid grid-cols-5 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs transition-colors">
+            {stepTitles.map((step) => {
+              const isActive = currentStep === step.num;
+              const isDone = currentStep > step.num;
+              return (
+                <button
+                  key={step.num}
+                  onClick={() => setCurrentStep(step.num)}
+                  className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
+                    isActive
+                      ? botType === 'multik'
+                        ? 'bg-purple-50 dark:bg-purple-950/70 border border-purple-200 dark:border-transparent text-purple-900 dark:text-purple-200'
+                        : 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-transparent text-indigo-900 dark:text-indigo-200'
+                      : isDone
+                      ? 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
+                      : 'text-gray-400 dark:text-slate-500 hover:text-gray-600 dark:hover:text-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <div
+                      className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                        isActive
+                          ? botType === 'multik' ? 'bg-purple-600 text-white shadow-xs' : 'bg-indigo-600 text-white shadow-xs'
+                          : isDone
+                          ? 'bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700'
+                          : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {isDone ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : step.num}
+                    </div>
+                    <span className="hidden sm:inline font-semibold text-xs truncate">
+                      {step.title}
+                    </span>
                   </div>
-                  <span className="hidden sm:inline font-semibold text-xs truncate">
-                    {step.title}
+                  <span className="hidden sm:inline text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 truncate pl-8">
+                    {step.desc}
                   </span>
-                </div>
-                <span className="hidden sm:inline text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 truncate pl-8">
-                  {step.desc}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* STEP CONTAINER */}
       <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
+        
+        {/* STEP 0: CHOOSE ROBOT TYPE */}
+        {currentStep === 0 && (
+          <div className="space-y-6 py-2">
+            <div className="text-center max-w-xl mx-auto mb-8">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-semibold mb-3">
+                Выбор алгоритма
+              </div>
+              <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Выберите тип торгового робота</h2>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-2">
+                Каждый робот использует уникальную торговую стратегию под разные рыночные условия.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto">
+              {/* Option 1: Antigeil */}
+              <div 
+                onClick={() => {
+                  setBotType('antigeil');
+                  setHasChosenBotType(true);
+                  setCurrentStep(1);
+                }}
+                className="p-6 rounded-3xl bg-white dark:bg-slate-800/80 border-2 border-indigo-200 dark:border-slate-700 hover:border-indigo-600 dark:hover:border-indigo-500 hover:shadow-lg transition-all cursor-pointer flex flex-col justify-between group"
+              >
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950 flex items-center justify-center text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform">
+                      <Layers className="w-6 h-6" />
+                    </div>
+                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300">
+                      Сетка & Мартингейл
+                    </span>
+                  </div>
+                  <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                    Робот "Antigeil"
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed mb-4">
+                    Классический сеточный робот с усреднением цены при откатах (коэффициент C, шаг просадки P%) и гарантированной фиксацией прибыли Take-Profit (Z%).
+                  </p>
+                  <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-6">
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>Пошаговый расчет сетки и безопасного бюджета E</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>Калькулятор максимальной просадки в реальном времени</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>Авто-докупка лотов и автоматический выход в плюс</span>
+                    </li>
+                  </ul>
+                </div>
+                <button 
+                  type="button"
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm flex items-center justify-center gap-2 group-hover:shadow-md transition-all cursor-pointer"
+                >
+                  <span>Настроить Antigeil</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Option 2: Multik */}
+              <div 
+                onClick={() => {
+                  setBotType('multik');
+                  setHasChosenBotType(true);
+                  setCurrentStep(1);
+                }}
+                className="p-6 rounded-3xl bg-white dark:bg-slate-800/80 border-2 border-purple-200 dark:border-slate-700 hover:border-purple-600 dark:hover:border-purple-500 hover:shadow-lg transition-all cursor-pointer flex flex-col justify-between group"
+              >
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-2xl bg-purple-50 dark:bg-purple-950 flex items-center justify-center text-purple-600 dark:text-purple-400 group-hover:scale-110 transition-transform">
+                      <Cpu className="w-6 h-6" />
+                    </div>
+                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+                      Мультистратегия
+                    </span>
+                  </div>
+                  <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2 group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors">
+                    Робот "Multik"
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed mb-4">
+                    Индикаторный робот: скользящие средние (Cross и Divergence V2 по цене в рублях), индикаторы MACD и RSI с гибким объединением сигналов.
+                  </p>
+                  <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-6">
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-purple-500 shrink-0" />
+                      <span>Режимы: только LONG, только SHORT или оба (BOTH)</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-purple-500 shrink-0" />
+                      <span>MA Cross, Divergence V2 (₽), MACD и RSI</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-purple-500 shrink-0" />
+                      <span>Комбинация сигналов (ANY, ALL, MAJORITY, WEIGHTED)</span>
+                    </li>
+                  </ul>
+                </div>
+                <button 
+                  type="button"
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-purple-600 hover:bg-purple-700 text-white shadow-sm flex items-center justify-center gap-2 group-hover:shadow-md transition-all cursor-pointer"
+                >
+                  <span>Настроить Multik</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         
         {/* STEP 1: SELECT TICKER */}
         {currentStep === 1 && (
@@ -564,8 +814,20 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 2: WALLET E */}
-        {currentStep === 2 && (
+        {/* STEP 2: MULTIK (MODE & TIMEFRAME) */}
+        {currentStep === 2 && botType === 'multik' && (
+          <MultikStep2ModeTimeframe
+            tradeMode={tradeMode}
+            setTradeMode={setTradeMode}
+            timeframe={timeframe}
+            setTimeframe={setTimeframe}
+            orderType={orderType}
+            setOrderType={setOrderType}
+          />
+        )}
+
+        {/* STEP 2: ANTIGEIL (WALLET E) */}
+        {currentStep === 2 && botType === 'antigeil' && (
           <div className="space-y-6">
             <div>
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
@@ -691,8 +953,40 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
 
+        {/* STEP 3: MULTIK (INDICATORS & STRATEGIES) */}
+        {currentStep === 3 && botType === 'multik' && (
+          <MultikStep3Indicators
+            strategies={strategies}
+            setStrategies={setStrategies}
+            fastPeriod={fastPeriod}
+            setFastPeriod={setFastPeriod}
+            slowPeriod={slowPeriod}
+            setSlowPeriod={setSlowPeriod}
+            maStrategy={maStrategy}
+            setMaStrategy={setMaStrategy}
+            divergenceEntryDistance={divergenceEntryDistance}
+            setDivergenceEntryDistance={setDivergenceEntryDistance}
+            useMacd={useMacd}
+            setUseMacd={setUseMacd}
+            macdFast={macdFast}
+            setMacdFast={setMacdFast}
+            macdSlow={macdSlow}
+            setMacdSlow={setMacdSlow}
+            macdSignal={macdSignal}
+            setMacdSignal={setMacdSignal}
+            useRsi={useRsi}
+            setUseRsi={setUseRsi}
+            rsiPeriod={rsiPeriod}
+            setRsiPeriod={setRsiPeriod}
+            rsiOverbought={rsiOverbought}
+            setRsiOverbought={setRsiOverbought}
+            rsiOversold={rsiOversold}
+            setRsiOversold={setRsiOversold}
+          />
+        )}
+
         {/* STEP 3: MARTINGALE LADDER (P & C) */}
-        {currentStep === 3 && (
+        {currentStep === 3 && botType === 'antigeil' && (
           <div className="space-y-6">
             <div>
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
@@ -809,8 +1103,22 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
 
+        {/* STEP 4: MULTIK (SIGNALS COMBINATION & RISK) */}
+        {currentStep === 4 && botType === 'multik' && (
+          <MultikStep4SignalsRisk
+            signalCombineMode={signalCombineMode}
+            setSignalCombineMode={setSignalCombineMode}
+            maxPositionPercent={maxPositionPercent}
+            setMaxPositionPercent={setMaxPositionPercent}
+            dailyLossLimit={dailyLossLimit}
+            setDailyLossLimit={setDailyLossLimit}
+            openTestPosition={openTestPosition}
+            setOpenTestPosition={setOpenTestPosition}
+          />
+        )}
+
         {/* STEP 4: TAKE PROFIT Z% */}
-        {currentStep === 4 && (
+        {currentStep === 4 && botType === 'antigeil' && (
           <div className="space-y-6">
             <div>
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
@@ -1154,27 +1462,51 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             </div>
 
             {/* Summary Box */}
-            <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
-              <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Антимартингейл:</div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
-                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
-                  <strong className="text-indigo-600 dark:text-indigo-400 text-sm">{ticker}</strong>
-                </div>
-                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Кошелек E:</span>
-                  <strong className="text-gray-900 dark:text-white text-sm">{E.toLocaleString('ru-RU')} ₽</strong>
-                </div>
-                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг P / Множитель C:</span>
-                  <strong className="text-gray-900 dark:text-white text-sm">-{P}% / {C}x</strong>
-                </div>
-                <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                  <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит Z:</span>
-                  <strong className="text-emerald-600 dark:text-emerald-400 text-sm">+{Z}%</strong>
+            {botType === 'multik' ? (
+              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
+                <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Multik:</div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
+                    <strong className="text-purple-600 dark:text-purple-400 text-sm">{ticker}</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Режим / ТФ:</span>
+                    <strong className="text-gray-900 dark:text-white text-sm">{tradeMode.toUpperCase()} ({timeframe})</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Стратегии:</span>
+                    <strong className="text-gray-900 dark:text-white text-sm">{strategies.join(', ') || 'MA Cross'}</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Макс. позиция:</span>
+                    <strong className="text-emerald-600 dark:text-emerald-400 text-sm">{maxPositionPercent}%</strong>
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
+                <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Антимартингейл:</div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
+                    <strong className="text-indigo-600 dark:text-indigo-400 text-sm">{ticker}</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Кошелек E:</span>
+                    <strong className="text-gray-900 dark:text-white text-sm">{E.toLocaleString('ru-RU')} ₽</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг P / Множитель C:</span>
+                    <strong className="text-gray-900 dark:text-white text-sm">-{P}% / {C}x</strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит Z:</span>
+                    <strong className="text-emerald-600 dark:text-emerald-400 text-sm">+{Z}%</strong>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Actions: Start now or Save */}
             <div className="pt-2 flex flex-col sm:flex-row gap-3">
@@ -1213,31 +1545,47 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         )}
 
         {/* BOTTOM NAVIGATION BUTTONS */}
-        <div className="mt-8 pt-4 border-t border-gray-100 dark:border-slate-800 flex items-center justify-between">
-          {currentStep > 1 ? (
-            <button
-              type="button"
-              onClick={() => setCurrentStep((prev) => Math.max(1, prev - 1))}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-              <span>Назад</span>
-            </button>
-          ) : (
-            <div />
-          )}
+        {currentStep > 0 && (
+          <div className="mt-8 pt-4 border-t border-gray-100 dark:border-slate-800 flex items-center justify-between">
+            {currentStep > 1 ? (
+              <button
+                type="button"
+                onClick={() => setCurrentStep((prev) => Math.max(1, prev - 1))}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Назад</span>
+              </button>
+            ) : !initialConfig ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setHasChosenBotType(false);
+                  setCurrentStep(0);
+                }}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Выбор робота</span>
+              </button>
+            ) : (
+              <div />
+            )}
 
-          {currentStep < 5 && (
-            <button
-              type="button"
-              onClick={handleNextStep}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all cursor-pointer"
-            >
-              <span>Далее</span>
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          )}
-        </div>
+            {currentStep < 5 && (
+              <button
+                type="button"
+                onClick={handleNextStep}
+                className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium text-white shadow-sm transition-all cursor-pointer ${
+                  botType === 'multik' ? 'bg-purple-600 hover:bg-purple-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
+              >
+                <span>Далее</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
 
       </div>
     </div>

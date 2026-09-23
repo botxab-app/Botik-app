@@ -1,0 +1,1420 @@
+# trading_bot/base_bot.py
+# Базовый класс для работы с API БКС: авторизация, WebSocket, заявки, баланс, позиции
+
+import json
+import sys
+import io
+import os
+import requests
+from datetime import datetime, timedelta, time, timezone
+from zoneinfo import ZoneInfo
+import time as time_module
+from typing import Dict, Optional, List, Any, Tuple, Callable
+import uuid
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING
+import ssl
+from requests.adapters import HTTPAdapter
+from urllib3.poolmanager import PoolManager
+import websocket
+import websockets
+import threading
+import asyncio
+from collections import Counter
+import traceback
+from builtins import isinstance
+from dataclasses import dataclass, asdict
+
+try:
+    from .common import logger, clean_emoji
+    from .candle_subscriber import LastCandleSubscriber
+    from .utils import is_empty_candle, check_ticker_exists
+except ImportError:
+    from common import logger, clean_emoji
+    from candle_subscriber import LastCandleSubscriber
+    from utils import is_empty_candle, check_ticker_exists
+
+
+@dataclass
+class OrderBookLevel:
+    price: float
+    quantity: int
+
+@dataclass
+class OrderBook:
+    ticker: str
+    class_code: str
+    depth: int
+    timestamp: datetime
+    bids: List[OrderBookLevel]
+    asks: List[OrderBookLevel]
+    bid_volume: int
+    ask_volume: int
+    
+    def get_spread(self) -> Optional[float]:
+        if self.bids and self.asks:
+            return self.asks[0].price - self.bids[0].price
+        return None
+    
+    def get_imbalance(self) -> int:
+        return self.bid_volume - self.ask_volume
+    
+    def get_mid_price(self) -> Optional[float]:
+        spread = self.get_spread()
+        if spread is not None and self.bids and self.asks:
+            return (self.bids[0].price + self.asks[0].price) / 2
+        return None
+
+
+class BCSBaseBot:
+    _GLOBAL_RECOVERY_LOCK = threading.Lock()
+    MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+
+    def _now_moscow(self) -> datetime:
+        return datetime.now(self.MOSCOW_TZ)
+    
+    def __init__(self, refresh_token: str, order_type: str = "market", clear_console: bool = True, candle_interval: int = 60, workdir: str = "."):
+        self.refresh_token = refresh_token
+        self.access_token: Optional[str] = None
+        self.token_expiry: Optional[datetime] = None
+        self.base_url = "https://be.broker.ru"
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=3)
+        self.session.mount('https://', retries)
+        self.workdir = workdir
+
+        class TLSAdapter(HTTPAdapter):
+            def init_poolmanager(self, *args, **kwargs):
+                context = ssl.create_default_context()
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                kwargs['ssl_context'] = context
+                return super().init_poolmanager(*args, **kwargs)
+
+        self.session.mount('https://', TLSAdapter())
+        self.get_access_token()
+
+        self.ws_orders_lock = threading.Lock()
+        self.ws = None
+        self.ws_thread = None
+        self.ws_connected = False
+        self.ws_last_pong = time_module.time()
+
+        self.orders_ws_thread = None
+        self.execution_ws_thread = None
+        self.execution_ws = None
+        self.orders_stream_connected = False
+        self.execution_stream_connected = False
+
+        self.ticker: Optional[str] = None
+        self.settle_code: Optional[str] = None
+        self.lot_size: int = 1
+        self.price_step: Optional[float] = None
+        self.minimum_step: Optional[float] = None
+        self.price_scale: Optional[int] = None
+        self.is_can_short: Optional[bool] = None
+        self.is_qualified_only: Optional[bool] = None
+        self.class_code: str = "TQBR"
+        self._position_data_unknown: bool = False
+
+        self.current_quantity: float = 0.0
+        self.current_invested: float = 0.0
+        self.average_price: float = 0.0
+        self.position_open: bool = False
+
+        self.short_quantity: float = 0.0
+        self.short_invested: float = 0.0
+        self.short_average_price: float = 0.0
+        self.short_position_open: bool = False
+
+        self.active_orders: List[str] = []
+        self.orders_confirmed: Dict[str, bool] = {}
+        self._active_order_meta: Dict[str, Dict[str, Any]] = {}
+        self._active_order_lock = threading.RLock()
+        self.last_api_error: Optional[str] = None
+        self.free_cash: Optional[float] = None
+        self.free_cash_t0: Optional[float] = None
+        self.free_cash_t365: Optional[float] = None 
+        self.total_unrealized_pl: float = 0.0 
+
+        self.last_balance_check: float = 0
+        self.cached_price: Optional[float] = None
+        self.last_price_fetch: float = 0
+        self.order_type = order_type
+        self.clear_console = clear_console
+
+        self.total_pnl_state_file = os.path.join(self.workdir, "total_pnl_state.json")
+        self.daily_loss_limit_file = os.path.join(self.workdir, "daily_loss_limit_state.json")
+
+        self.available_cash: Optional[float] = None
+        self.available_cash_t1: Optional[float] = None
+
+        self.daily_pnl_pct: float = 0.0
+        self.daily_initial_equity: Optional[float] = None
+        self._daily_date: Optional[str] = None
+        self.last_equity_update: float = 0
+
+        self.total_initial_equity: Optional[float] = None
+        self.risk_reference_equity: Optional[float] = None
+        self.risk_reference_equity_file = os.path.join(self.workdir, "position_risk_state.json")
+        self.total_pnl_pct: float = 0.0
+        self.total_pnl_abs: float = 0.0
+
+        self.daily_loss_limit: Optional[float] = None
+        self.daily_loss_exceeded: bool = False
+        self.daily_loss_date: Optional[str] = None
+        self.daily_realized_pl = 0.0
+
+        self.unrealized_pl: float = 0.0
+        self.realized_pl: float = 0.0
+        self.total_pl: float = 0.0
+
+        self.execution_history: List[Dict] = []
+        self.realized_pl_file = os.path.join(self.workdir, "realized_pl_state.json")
+
+        self._load_total_pnl_state()
+        self._load_daily_loss_state()
+        self._load_realized_pl_state()
+        self._load_risk_reference_equity()
+
+        self.cached_bid: Optional[float] = None
+        self.cached_ask: Optional[float] = None
+        self.cached_spread: Optional[float] = None
+        self.realtime_candle: Optional[Dict] = None
+        self.candle_interval = candle_interval
+    
+        self.ws_portfolio_data: Optional[Dict] = None
+        self.ws_positions: Dict[str, Dict] = {}
+        self.ws_orders: Dict[str, Dict] = {}
+
+        self.last_ws_balance_update = 0
+        self.balance_update_from_ws = False
+        self.first_balance_received = False
+        self.confirmed_balance = None
+
+        self.market_ws = None
+        self.market_ws_thread = None
+        self.market_ws_connected = False
+
+        self.last_order_book: Optional[OrderBook] = None
+        self.order_book_depth: int = 20
+        self.order_book_subscribed: bool = False
+        self.order_book_update_time: float = 0.0
+
+        self.orderbook_ws = None
+        self.orderbook_ws_thread = None
+        self.orderbook_ws_connected = False
+        self._orderbook_async_loop = None
+
+        self.candle_subscriber: Optional['LastCandleSubscriber'] = None
+        self.last_candle_callback = None
+        self._order_creation_time: Dict[str, float] = {}
+        self._bypass_loss_check: bool = False
+
+        self.current_candle: Optional[Dict] = None
+        self.candle_history: List[Dict] = []
+
+        self._recovery_busy = False
+        self._recovery_busy_lock = threading.Lock()
+        self._recovery_cooldown_until = 0.0
+        self._recovery_last_attempt_time = 0.0
+        self._rest_rate_limited_until = 0.0
+        self._rest_rate_limit_log_time = 0.0
+        self._rest_night_block_start_hour = 0.0
+        self._rest_night_block_end_hour = 6.0
+
+        self._portfolio_ws_snapshot_valid = False
+        self._portfolio_ws_snapshot_time = 0.0
+        self._portfolio_ws_last_message_time = 0.0
+        self._limits_ws_snapshot_valid = False
+        self._limits_ws_snapshot_time = 0.0
+
+        self._connection_state = {
+            'status': 'unknown',
+            'disconnect_start': 0,
+            'reconnect_attempts': 0,
+            'last_successful_ping': 0,
+            'consecutive_failures': 0,
+            'recovery_mode': False,
+            'position_frozen': False,
+            'last_position_check': 0,
+            'position_snapshot': None,
+            'last_failure_stage': None,
+            'last_failure_reason': None,
+            'last_failure_time': 0,
+            'last_success_time': 0,
+            'total_recovery_failures': 0,
+        }
+
+        self._recovery_config = {
+            'max_reconnect_attempts': 20,
+            'reconnect_delay_base': 5,
+            'reconnect_delay_max': 300,
+            'health_check_interval': 30,
+            'position_freeze_duration': 300,
+            'emergency_exit_threshold': 600,
+            'price_fallback_ttl': 120,
+            'portfolio_ws_stale_after': 30,
+            'limits_ws_stale_after': 30,
+            'rest_retry_after_429': 30,
+            'recovery_health_log_interval': 30,
+            'recovery_min_attempt_interval': 5,
+            'recovery_success_cooldown': 15,
+        }
+
+        self._recovery_cache = {
+            'last_known_price': None,
+            'last_known_position': None,
+            'last_known_balance': None,
+            'last_known_time': 0,
+            'pending_orders': [],
+            'unconfirmed_trades': [],
+            'restored': False,
+        }
+
+        self._last_consistency_check = 0
+        self._last_reopen_check = 0
+        self._sync_in_progress = False
+        self.ws_last_reconnect = 0
+
+        self._money_limits = {}
+        self._depo_limits = {}
+        self._ws_positions_by_term = {}
+        self._position_lock = threading.RLock()
+
+        self._trading_schedule_cache: Optional[Dict[str, Any]] = None
+        self._trading_schedule_cache_key: Optional[Tuple[str, str, str]] = None
+        self._trading_schedule_cache_time: float = 0.0
+        self._trading_schedule_ttl: int = 86400
+        self._trading_status_cache: Optional[Dict[str, Any]] = None
+        self._trading_status_cache_time: float = 0.0
+        self._trading_status_ttl: int = 5
+        self._market_state: str = 'UNKNOWN'
+        self._market_state_reason: str = 'Статус еще не получен'
+        self._market_state_next_change: Optional[datetime] = None
+        self._market_log_last_key = None
+        self._market_log_last_time = 0.0
+        self._balance_log_last_time = 0.0
+        self._orderbook_log_last_time = 0.0
+
+        self._processed_execution_ids = set()
+        self._processed_execution_ids_max = 1000
+
+        self.is_active = True
+        self._setup_signal_handlers()
+
+        self._start_websocket()
+        self._start_orders_websocket()
+        self._start_execution_websocket()
+        self._start_orderbook_websocket()
+
+        logger.info("BCSBaseBot инициализирован: BCS schedule/status + streams")
+
+    def _setup_signal_handlers(self):
+        import signal
+        def signal_handler(signum, frame):
+            signal_name = signal.Signals(signum).name
+            logger.info(f"📡 Получен сигнал {signal_name}, выполняем graceful shutdown...")
+            self._save_recovery_snapshot()
+            self.is_active = False
+            self._connection_state['recovery_mode'] = False
+            for order_id in self.active_orders[:]:
+                try:
+                    self.cancel_order(order_id)
+                    logger.info(f"   Отменена заявка: {order_id}")
+                except Exception:
+                    pass
+            logger.info("✅ Graceful shutdown завершён")
+    
+        try:
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
+        except Exception as e:
+            logger.warning(f"Не удалось настроить обработчики сигналов: {e}")
+
+    def _recovery_failure(self, stage: str, reason: str) -> None:
+        now = time_module.time()
+        self._connection_state['last_failure_stage'] = stage
+        self._connection_state['last_failure_reason'] = str(reason)
+        self._connection_state['last_failure_time'] = now
+        self._connection_state['total_recovery_failures'] += 1
+        elapsed = now - self._connection_state.get('disconnect_start', now)
+        logger.error(
+            f"[RECOVERY] FAIL stage={stage}; reason={reason}; elapsed={elapsed:.1f}s; "
+            f"attempt={self._connection_state.get('reconnect_attempts', 0)}/{self._recovery_config['max_reconnect_attempts']}"
+        )
+
+    def _recovery_success(self, stage: str) -> None:
+        self._connection_state['last_success_time'] = time_module.time()
+        logger.debug(f"[RECOVERY] OK stage={stage}")
+
+    def _portfolio_ws_fresh(self) -> bool:
+        if not self.ws_connected or not self._portfolio_ws_snapshot_valid:
+            return False
+        age = time_module.time() - self._portfolio_ws_snapshot_time
+        return age <= self._recovery_config['portfolio_ws_stale_after']
+
+    def _limits_ws_fresh(self) -> bool:
+        if not self._limits_ws_snapshot_valid:
+            return False
+        age = time_module.time() - self._limits_ws_snapshot_time
+        return age <= self._recovery_config['limits_ws_stale_after']
+
+    def _cached_schedule_has_open_session(self, now: Optional[datetime] = None) -> Optional[bool]:
+        schedule = getattr(self, '_trading_schedule_cache', None)
+        cache_key = getattr(self, '_trading_schedule_cache_key', None)
+        if not schedule or not isinstance(now := (now or self._now_moscow()), datetime):
+            return None
+
+        expected_key = (str(self.class_code), str(self.ticker), now.date().isoformat())
+        if cache_key != expected_key:
+            return None
+
+        for session in schedule.get('sessions', []) or []:
+            start = session.get('start')
+            end = session.get('end')
+            status = str(session.get('status') or '').upper()
+            if not isinstance(start, datetime) or not isinstance(end, datetime):
+                continue
+            if end < start:
+                end = end + timedelta(days=1)
+            if status == 'OPEN' and start <= now <= end:
+                return True
+        return False
+
+    def _is_rest_night_blocked(self, now: Optional[datetime] = None) -> bool:
+        now = now or self._now_moscow()
+        hour = now.hour + now.minute / 60.0 + now.second / 3600.0
+        return self._rest_night_block_start_hour <= hour < self._rest_night_block_end_hour
+
+    def _rest_request_allowed(self) -> bool:
+        now = self._now_moscow()
+        now_ts = time_module.time()
+        if now_ts < self._rest_rate_limited_until:
+            return False
+        cached_open = self._cached_schedule_has_open_session(now)
+        if cached_open is False:
+            return False
+        if cached_open is None and self._is_rest_night_blocked(now):
+            return False
+        return True
+
+    def _mark_rest_rate_limited(self, retry_after: Optional[float] = None, source: str = 'REST') -> None:
+        delay = max(1.0, float(retry_after or self._recovery_config['rest_retry_after_429']))
+        self._rest_rate_limited_until = max(self._rest_rate_limited_until, time_module.time() + delay)
+        now = time_module.time()
+        if now - self._rest_rate_limit_log_time >= 5:
+            self._rest_rate_limit_log_time = now
+            logger.warning(f'[REST-RATE-LIMIT] {source}: HTTP 429; REST disabled for ~{delay:.0f}s')
+
+    def _parse_retry_after(self, response) -> Optional[float]:
+        try:
+            value = response.headers.get('Retry-After')
+            if value is not None:
+                return float(value)
+        except Exception:
+            pass
+        return None
+
+    def _check_internet_connection_detailed(self) -> Tuple[bool, str]:
+        import socket
+        try:
+            addresses = socket.getaddrinfo('be.broker.ru', 443, type=socket.SOCK_STREAM)
+            ip = addresses[0][4][0] if addresses else None
+            if not ip:
+                return False, 'DNS be.broker.ru: пустой ответ'
+        except Exception as e:
+            return False, f'DNS be.broker.ru: {type(e).__name__}: {e}'
+        try:
+            with socket.create_connection(('be.broker.ru', 443), timeout=5):
+                pass
+            return True, f'TCP be.broker.ru:443 доступен ({ip})'
+        except Exception as e:
+            return False, f'TCP be.broker.ru:443 недоступен ({ip}): {type(e).__name__}: {e}'
+
+    def _log_recovery_health(self) -> None:
+        logger.debug(
+            '[RECOVERY] HEALTH '
+            f"portfolio_ws={self.ws_connected}; orders_ws={self.orders_stream_connected}; "
+            f"execution_ws={self.execution_stream_connected}; orderbook_ws={self.orderbook_ws_connected}; "
+            f"access_token={'yes' if self.access_token else 'no'}; ticker={self.ticker}; "
+            f"position={self.current_quantity}; short={self.short_quantity}; balance={self.free_cash}"
+        )
+
+    def _save_recovery_snapshot(self):
+        self._recovery_cache['last_known_price'] = self.cached_price
+        self._recovery_cache['last_known_position'] = {
+            'quantity': self.current_quantity,
+            'average_price': self.average_price,
+            'invested': self.current_invested,
+            'position_open': self.position_open
+        }
+        self._recovery_cache['last_known_balance'] = self.free_cash
+        self._recovery_cache['last_known_time'] = time_module.time()
+        self._recovery_cache['pending_orders'] = self.active_orders.copy()
+    
+        try:
+            snapshot = {
+                'timestamp': self._recovery_cache['last_known_time'],
+                'price': self._recovery_cache['last_known_price'],
+                'position': self._recovery_cache['last_known_position'],
+                'balance': self._recovery_cache['last_known_balance'],
+                'orders': self._recovery_cache['pending_orders']
+            }
+            snap_path = os.path.join(self.workdir, 'recovery_snapshot.json')
+            with open(snap_path, 'w', encoding='utf-8') as f:
+                json.dump(snapshot, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logger.debug(f"Не удалось сохранить снимок: {e}")
+
+    def _load_recovery_snapshot(self) -> bool:
+        try:
+            snap_path = os.path.join(self.workdir, 'recovery_snapshot.json')
+            if not os.path.exists(snap_path):
+                return False
+            with open(snap_path, 'r', encoding='utf-8') as f:
+                snapshot = json.load(f)
+            snapshot_time = snapshot.get('timestamp', 0)
+            if time_module.time() - snapshot_time > 3600:
+                return False
+            self.current_quantity = 0.0
+            self.average_price = 0.0
+            self.current_invested = 0.0
+            self.position_open = False
+            self.short_quantity = 0.0
+            self.short_average_price = 0.0
+            self.short_invested = 0.0
+            self.short_position_open = False
+            self.cached_price = snapshot.get('price')
+            self.free_cash = snapshot.get('balance')
+            self._recovery_cache['pending_orders'] = snapshot.get('orders', [])
+            return True
+        except Exception as e:
+            logger.error(f"Ошибка загрузки снимка: {e}")
+            return False
+
+    def _enter_recovery_mode(self, reason: str = "Сбой соединения"):
+        now = time_module.time()
+        if self._connection_state['recovery_mode']:
+            return
+        if now < self._recovery_cooldown_until:
+            return
+        logger.warning(f"⚠️ ВХОД В РЕЖИМ ВОССТАНОВЛЕНИЯ: {reason}")
+        self._save_recovery_snapshot()
+        self._connection_state['recovery_mode'] = True
+        self._connection_state['disconnect_start'] = time_module.time()
+        self._connection_state['status'] = 'disconnected'
+        self._connection_state['reconnect_attempts'] = 0
+        self._connection_state['position_frozen'] = True
+
+    def _exit_recovery_mode(self):
+        if not self._connection_state['recovery_mode']:
+            return False
+        self._connection_state['recovery_mode'] = False
+        self._connection_state['status'] = 'connected'
+        self._connection_state['position_frozen'] = False
+        self._connection_state['reconnect_attempts'] = 0
+        self._connection_state['consecutive_failures'] = 0
+        self._connection_state['last_success_time'] = time_module.time()
+        self._recovery_cooldown_until = self._connection_state['last_success_time'] + self._recovery_config['recovery_success_cooldown']
+        logger.info("✅ ВЫХОД ИЗ РЕЖИМА ВОССТАНОВЛЕНИЯ")
+        return True
+
+    def _handle_recovery(self) -> bool:
+        if not self._connection_state['recovery_mode']:
+            return True
+        if not self._GLOBAL_RECOVERY_LOCK.acquire(blocking=False):
+            return False
+        if not self._recovery_busy_lock.acquire(blocking=False):
+            self._GLOBAL_RECOVERY_LOCK.release()
+            return False
+        now = time_module.time()
+        min_interval = self._recovery_config['recovery_min_attempt_interval']
+        if now - self._recovery_last_attempt_time < min_interval:
+            self._recovery_busy_lock.release()
+            self._GLOBAL_RECOVERY_LOCK.release()
+            return False
+        self._recovery_last_attempt_time = now
+        self._recovery_busy = True
+        try:
+            elapsed = time_module.time() - self._connection_state['disconnect_start']
+            internet_ok, internet_reason = self._check_internet_connection_detailed()
+            if not internet_ok:
+                self._recovery_failure('internet', internet_reason)
+                return False
+
+            self._start_websocket()
+            self._start_orders_websocket()
+            self._start_execution_websocket()
+
+            critical_ready = (self.ws_connected and self.orders_stream_connected and self.execution_stream_connected)
+            portfolio_fresh = self._portfolio_ws_fresh()
+            if not critical_ready or not portfolio_fresh:
+                return False
+
+            if self.free_cash is not None:
+                self.available_cash = self.available_cash if self.available_cash is not None else self.free_cash
+                self._recalc_pnl_from_current_balance()
+
+            if self.ticker is not None:
+                real_qty, real_avg = self._get_reliable_position(force_rest=False)
+                if real_qty is not None:
+                    self._sync_position_from_ws(real_qty, real_avg, term=self._get_position_settle_code())
+
+            exited = self._exit_recovery_mode()
+            self._save_recovery_snapshot()
+            return True
+        finally:
+            self._recovery_busy = False
+            self._recovery_busy_lock.release()
+            self._GLOBAL_RECOVERY_LOCK.release()
+
+    def _handle_reconnect_attempt(self) -> bool:
+        if not self._connection_state['recovery_mode']:
+            return True
+        if time_module.time() < self._recovery_cooldown_until:
+            return False
+        attempts = self._connection_state['reconnect_attempts']
+        max_attempts = self._recovery_config['max_reconnect_attempts']
+        if attempts >= max_attempts:
+            logger.error("⚠️ Превышено максимальное количество попыток переподключения")
+            self.is_active = False
+            return False
+        delay = min(
+            self._recovery_config['reconnect_delay_base'] * (2 ** attempts),
+            self._recovery_config['reconnect_delay_max']
+        )
+        self._connection_state['reconnect_attempts'] += 1
+        time_module.sleep(delay)
+        return True
+
+    def _check_and_handle_connection(self) -> bool:
+        if self._connection_state['recovery_mode']:
+            if self._handle_recovery():
+                return True
+            self._handle_reconnect_attempt()
+            return False
+        if not self.ws_connected or not self.orders_stream_connected or not self.execution_stream_connected:
+            self._enter_recovery_mode("WS потоки недоступны")
+            return False
+        return True
+
+    def _get_price_safe(self, max_age: int = 30) -> Optional[float]:
+        if self.cached_price is not None:
+            age = time_module.time() - self.last_price_fetch
+            if age < max_age:
+                return self.cached_price
+        if self._rest_request_allowed():
+            price = self._get_price_rest()
+            if price:
+                self.cached_price = price
+                self.last_price_fetch = time_module.time()
+                return price
+        if self._recovery_cache['last_known_price']:
+            age = time_module.time() - self._recovery_cache['last_known_time']
+            if age < self._recovery_config['price_fallback_ttl']:
+                return self._recovery_cache['last_known_price']
+        return None
+
+    def get_access_token(self) -> bool:
+        auth_url = f"{self.base_url}/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+        for attempt in range(3):
+            try:
+                payload = {
+                    'client_id': 'trade-api-write',
+                    'refresh_token': self.refresh_token,
+                    'grant_type': 'refresh_token'
+                }
+                response = self.session.post(auth_url, data=payload, timeout=10)
+                if response.status_code == 200:
+                    data = response.json()
+                    self.access_token = data.get('access_token')
+                    expires_in = data.get('expires_in', 86400)
+                    self.token_expiry = datetime.now(timezone.utc) + timedelta(seconds=max(1, expires_in - 300))
+                    return True
+                if response.status_code in (400, 401, 403):
+                    return False
+            except Exception as e:
+                pass
+            if attempt < 2:
+                time_module.sleep(2 ** attempt)
+        return False
+
+    def ensure_valid_token(self) -> bool:
+        if self.access_token is None or self.token_expiry is None or datetime.now(timezone.utc) >= self.token_expiry:
+            return self.get_access_token()
+        return True
+
+    def start_candle_subscription(self, instruments: List[Dict[str, str]], time_frame: str = "M1", callback: Optional[Callable] = None):
+        self.last_candle_callback = callback
+        self.candle_subscriber = LastCandleSubscriber(
+            refresh_token=self.refresh_token,
+            on_candle_update=self._on_candle_update
+        )
+        self.candle_subscriber.start(instruments, time_frame)
+
+    def _on_candle_update(self, candle):
+        if self.last_candle_callback:
+            try:
+                self.last_candle_callback(candle)
+            except Exception as e:
+                logger.error(f"Ошибка в callback свечи: {e}")
+        if hasattr(self, 'realtime_candle'):
+            self.realtime_candle = candle.to_dict()
+        if hasattr(self, 'cached_price') and candle.close:
+            self.cached_price = candle.close
+            self.last_price_fetch = time_module.time()
+
+    def stop_candle_subscription(self):
+        if self.candle_subscriber:
+            self.candle_subscriber.stop()
+            self.candle_subscriber = None
+
+    def _start_orderbook_websocket(self):
+        if self.orderbook_ws_thread is not None and self.orderbook_ws_thread.is_alive():
+            return
+
+        async def orderbook_loop_async():
+            ws_url = "wss://ws.broker.ru/trade-api-market-data-connector/api/v1/market-data/ws"
+            reconnect_delay = 5
+            while self.is_active:
+                try:
+                    if not self.ensure_valid_token():
+                        await asyncio.sleep(reconnect_delay)
+                        continue
+                    access_token = self.access_token
+                    if not access_token:
+                        await asyncio.sleep(reconnect_delay)
+                        continue
+
+                    subscribe_message = {
+                        "subscribeType": 0,
+                        "dataType": 0,
+                        "depth": self.order_book_depth,
+                        "instruments": [{"ticker": self.ticker, "classCode": "TQBR"}]
+                    }
+
+                    async with websockets.connect(
+                        ws_url,
+                        additional_headers={"Authorization": f"Bearer {access_token}"},
+                        ping_interval=30,
+                        ping_timeout=10,
+                        open_timeout=10,
+                    ) as ws:
+                        self.orderbook_ws = ws
+                        self.orderbook_ws_connected = True
+                        await ws.send(json.dumps(subscribe_message))
+
+                        async for message in ws:
+                            if not self.is_active:
+                                break
+                            try:
+                                data = json.loads(message)
+                                response_type = data.get("responseType")
+                                if response_type == "OrderBookSuccess":
+                                    self.order_book_subscribed = True
+                                elif response_type == "OrderBook":
+                                    self._process_orderbook_data(data)
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    self.orderbook_ws_connected = False
+                    self.orderbook_ws = None
+
+                if self.is_active:
+                    await asyncio.sleep(reconnect_delay)
+
+        def orderbook_thread_loop():
+            loop = asyncio.new_event_loop()
+            self._orderbook_async_loop = loop
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(orderbook_loop_async())
+            except Exception:
+                pass
+            finally:
+                self._orderbook_async_loop = None
+
+        self.orderbook_ws_thread = threading.Thread(target=orderbook_thread_loop, daemon=True, name="OrderBookWS")
+        self.orderbook_ws_thread.start()
+
+    def _start_websocket(self):
+        if self.ws_thread is not None and self.ws_thread.is_alive():
+            return
+        self.ws_thread = threading.Thread(target=self._websocket_loop, daemon=True)
+        self.ws_thread.start()
+
+    def _websocket_loop(self):
+        while self.is_active:
+            try:
+                if not self.ensure_valid_token():
+                    time_module.sleep(5)
+                    continue
+                ws_url = "wss://ws.broker.ru/trade-api-bff-portfolio/api/v1/portfolio/ws"
+                headers = {'Authorization': f'Bearer {self.access_token}'}
+                self.ws = websocket.WebSocketApp(
+                    ws_url,
+                    on_open=self._on_ws_open,
+                    on_message=self._on_ws_message,
+                    on_error=self._on_ws_error,
+                    on_close=self._on_ws_close,
+                    header=headers
+                )
+                self.ws.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                logger.error(f"Portfolio WS error: {e}")
+            time_module.sleep(5)
+
+    def _start_orders_websocket(self):
+        if self.orders_ws_thread is not None and self.orders_ws_thread.is_alive():
+            return
+
+        def orders_loop():
+            while self.is_active:
+                try:
+                    if not self.ensure_valid_token():
+                        time_module.sleep(5)
+                        continue
+                    ws_url = "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/transaction/ws"
+                    headers = {'Authorization': f'Bearer {self.access_token}'}
+                    ws = websocket.WebSocketApp(
+                        ws_url,
+                        on_open=lambda w: setattr(self, 'orders_stream_connected', True),
+                        on_message=self._on_orders_message,
+                        on_error=lambda w, err: setattr(self, 'orders_stream_connected', False),
+                        on_close=lambda w, c, m: setattr(self, 'orders_stream_connected', False),
+                        header=headers
+                    )
+                    ws.run_forever(ping_interval=30, ping_timeout=10)
+                except Exception:
+                    pass
+                time_module.sleep(5)
+
+        self.orders_ws_thread = threading.Thread(target=orders_loop, daemon=True)
+        self.orders_ws_thread.start()
+
+    def _start_execution_websocket(self):
+        if self.execution_ws_thread is not None and self.execution_ws_thread.is_alive():
+            return
+
+        def execution_loop():
+            while self.is_active:
+                try:
+                    if not self.ensure_valid_token():
+                        time_module.sleep(5)
+                        continue
+                    ws_url = "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/execution/ws"
+                    headers = {'Authorization': f'Bearer {self.access_token}'}
+                    ws = websocket.WebSocketApp(
+                        ws_url,
+                        on_open=lambda w: setattr(self, 'execution_stream_connected', True),
+                        on_message=self._on_execution_message,
+                        on_error=lambda w, err: setattr(self, 'execution_stream_connected', False),
+                        on_close=lambda w, c, m: setattr(self, 'execution_stream_connected', False),
+                        header=headers,
+                    )
+                    self.execution_ws = ws
+                    ws.run_forever(ping_interval=30, ping_timeout=10)
+                except Exception:
+                    pass
+                time_module.sleep(5)
+
+        self.execution_ws_thread = threading.Thread(target=execution_loop, daemon=True, name="ExecutionWS")
+        self.execution_ws_thread.start()
+
+    def _subscribe_orderbook(self, ws):
+        if not self.ticker or ws is None or not self._orderbook_async_loop:
+            return False
+        subscribe_message = {
+            "subscribeType": 0,
+            "dataType": 0,
+            "depth": self.order_book_depth,
+            "instruments": [{"ticker": self.ticker, "classCode": "TQBR"}]
+        }
+        async def _send():
+            try:
+                await ws.send(json.dumps(subscribe_message))
+                return True
+            except Exception:
+                return False
+        try:
+            future = asyncio.run_coroutine_threadsafe(_send(), self._orderbook_async_loop)
+            future.result(timeout=5)
+            return True
+        except Exception:
+            return False
+
+    def _process_orderbook_data(self, data: Dict[str, Any]) -> None:
+        try:
+            self.last_order_book = OrderBook(
+                ticker=data['ticker'],
+                class_code=data['classCode'],
+                depth=data.get('depth', 20),
+                timestamp=datetime.fromisoformat(data['dateTime'].replace('Z', '+00:00')),
+                bids=[OrderBookLevel(**b) for b in data.get('bids', [])],
+                asks=[OrderBookLevel(**a) for a in data.get('asks', [])],
+                bid_volume=int(data.get('bidVolume', 0)),
+                ask_volume=int(data.get('askVolume', 0))
+            )
+            self.order_book_update_time = time_module.time()
+            if self.last_order_book.bids and self.last_order_book.asks:
+                self.cached_bid = self.last_order_book.bids[0].price
+                self.cached_ask = self.last_order_book.asks[0].price
+                self.cached_price = (self.cached_bid + self.cached_ask) / 2
+                self.last_price_fetch = time_module.time()
+        except Exception:
+            pass
+
+    def _on_ws_open(self, ws):
+        self.ws_connected = True
+        self.ws_last_reconnect = time_module.time()
+        self._depo_limits = {}
+        self._money_limits = {}
+        self._ws_positions_by_term = {}
+        self._portfolio_ws_snapshot_valid = False
+        self._portfolio_ws_snapshot_time = 0.0
+
+    def _on_ws_message(self, ws, message):
+        try:
+            data = json.loads(message)
+            if isinstance(data, list):
+                settle_code = self._get_position_settle_code()
+                if not settle_code:
+                    return
+                for item in data:
+                    item_type = item.get('type')
+                    term = self._normalize_settle_code(item.get('term'))
+                    if item_type == 'moneyLimit' and term == settle_code and item.get('currency') == 'RUB':
+                        self._money_limits[term] = float(item.get('quantity', 0) or 0)
+                        self.free_cash = self._money_limits[term]
+                        self.available_cash = self.free_cash
+                    elif term == settle_code:
+                        self._process_portfolio_item(item)
+                self._portfolio_ws_snapshot_valid = True
+                self._portfolio_ws_snapshot_time = time_module.time()
+        except Exception:
+            pass
+
+    def _on_orders_message(self, ws, message):
+        try:
+            data = json.loads(message)
+            client_order_id = data.get('originalClientOrderId') or data.get('clientOrderId')
+            order_data = data.get('data')
+            if not client_order_id or not isinstance(order_data, dict):
+                return
+            status_code = int(order_data.get('orderStatus', -1))
+            with self.ws_orders_lock:
+                self.ws_orders[client_order_id] = {
+                    'status_code': status_code,
+                    'executedQuantity': float(order_data.get('executedQuantity', 0) or 0),
+                    'orderQuantity': float(order_data.get('orderQuantity', 0) or 0),
+                }
+            if status_code in (2, 4, 5, 8):
+                self._remove_active_order(client_order_id)
+        except Exception:
+            pass
+
+    def _on_execution_message(self, ws, message):
+        try:
+            data = json.loads(message)
+            order_data = data.get('data')
+            if not isinstance(order_data, dict):
+                return
+            execution_id = order_data.get('executionId')
+            if execution_id:
+                with self.ws_orders_lock:
+                    if execution_id in self._processed_execution_ids:
+                        return
+                    self._processed_execution_ids.add(execution_id)
+            self._update_realized_pl_from_execution(order_data, _already_deduped=True)
+            self.update_balance()
+            self.sync_positions()
+        except Exception:
+            pass
+
+    def _on_ws_error(self, ws, error):
+        self.ws_connected = False
+
+    def _on_ws_close(self, ws, code, msg):
+        self.ws_connected = False
+
+    def _process_portfolio_item(self, item: Dict):
+        try:
+            item_type = item.get('type')
+            settle_code = self._get_position_settle_code()
+            if not settle_code:
+                return
+            if item_type not in ('security', 'depoLimit'):
+                return
+            ticker = item.get('ticker')
+            if not ticker or self._normalize_settle_code(item.get('term')) != settle_code:
+                return
+            qty = self._normalize_position_qty(item)
+            avg_price = float(item.get('averagePrice', 0) or item.get('balancePrice', 0) or 0)
+            key = f'{ticker}_{settle_code}'
+            pos_data = {
+                'ticker': ticker, 'term': settle_code, 'quantity': qty, 'average_price': avg_price,
+                'current_price': float(item.get('currentPrice', 0) or 0)
+            }
+            self._depo_limits[key] = pos_data
+            self._ws_positions_by_term[key] = pos_data
+            self.ws_positions[ticker] = pos_data.copy()
+            if ticker == self.ticker:
+                self._sync_position_from_ws(qty, avg_price, term=settle_code)
+        except Exception:
+            pass
+
+    def _get_reliable_position(self, force_rest: bool = False) -> Tuple[Optional[float], Optional[float]]:
+        if self.ticker is None:
+            return None, None
+        settle_code = self._get_position_settle_code()
+        if not settle_code:
+            return None, None
+        pos = getattr(self, '_ws_positions_by_term', {}).get(f'{self.ticker}_{settle_code}')
+        if isinstance(pos, dict):
+            return float(pos.get('quantity', 0.0)), float(pos.get('average_price', 0.0))
+        if self.position_open:
+            return self.current_quantity, self.average_price
+        if self.short_position_open:
+            return -self.short_quantity, self.short_average_price
+        return 0.0, 0.0
+
+    def sync_position_reliable(self, force_rest: bool = False) -> bool:
+        real_qty, real_avg = self._get_reliable_position(force_rest)
+        if real_qty is None:
+            return False
+        self._sync_position_from_ws(real_qty, real_avg, term=self._get_position_settle_code())
+        self._connection_state['position_frozen'] = False
+        return True
+
+    def check_position_consistency(self) -> bool:
+        real_qty, _ = self._get_reliable_position()
+        if real_qty is None:
+            return False
+        local_signed = float(self.current_quantity) if self.position_open else (-float(self.short_quantity) if self.short_position_open else 0.0)
+        return abs(real_qty - local_signed) < 0.01
+
+    def detect_position_reopen(self) -> bool:
+        return False
+
+    def _sync_position_from_ws(self, ws_qty: float, ws_avg_price: float, term: Optional[str] = None):
+        settle_code = self._get_position_settle_code()
+        if not settle_code:
+            return
+        qty = float(ws_qty or 0.0)
+        avg = float(ws_avg_price or 0.0)
+
+        with self._position_lock:
+            if qty > 0:
+                self.current_quantity = qty
+                self.position_open = True
+                self.average_price = avg if avg > 0 else (self.cached_price or 0.0)
+                self.current_invested = self.current_quantity * self.average_price
+                self.short_quantity = 0.0
+                self.short_position_open = False
+            elif qty < 0:
+                self.short_quantity = abs(qty)
+                self.short_position_open = True
+                self.short_average_price = avg if avg > 0 else (self.cached_price or 0.0)
+                self.short_invested = self.short_quantity * self.short_average_price
+                self.current_quantity = 0.0
+                self.position_open = False
+            else:
+                if not self.has_pending_orders():
+                    self.current_quantity = 0.0
+                    self.position_open = False
+                    self.short_quantity = 0.0
+                    self.short_position_open = False
+
+    def get_available_cash(self) -> float:
+        return self.available_cash or self.free_cash or 0.0
+
+    def update_balance(self) -> None:
+        new_balance = self.get_account_balance()
+        if new_balance is not None:
+            self.free_cash = new_balance
+            self.available_cash = new_balance
+
+    def sync_positions(self) -> None:
+        self.sync_position_reliable()
+
+    def get_account_balance(self) -> Optional[float]:
+        if self.free_cash is not None:
+            return self.free_cash
+        return None
+
+    def ensure_sufficient_funds(self, required_amount: float) -> bool:
+        if self.free_cash is None:
+            self.update_balance()
+        return bool(self.free_cash is not None and self.free_cash >= required_amount)
+
+    def _calculate_total_equity(self) -> float:
+        total = self.free_cash or 0.0
+        for ticker, pos in self.ws_positions.items():
+            qty = pos.get('quantity', 0)
+            price = pos.get('current_price', 0)
+            if qty > 0 and price > 0:
+                total += qty * price
+        return total
+
+    def _normalize_position_qty(self, item: Dict) -> float:
+        try:
+            qty = float(item.get('quantity', 0) or 0)
+            direction = str(item.get('direction', '') or '').upper()
+            side = str(item.get('side', '') or '').upper()
+            if qty < 0 or direction == 'SHORT' or side == 'SELL':
+                return -abs(qty)
+            return abs(qty)
+        except Exception:
+            return 0.0
+
+    def _load_realized_pl_state(self):
+        try:
+            if os.path.exists(self.realized_pl_file):
+                with open(self.realized_pl_file, 'r') as f:
+                    data = json.load(f)
+                self.realized_pl = float(data.get('realized_pl', 0.0) or 0.0)
+        except Exception:
+            self.realized_pl = 0.0
+
+    def _save_realized_pl_state(self):
+        try:
+            with open(self.realized_pl_file, 'w') as f:
+                json.dump({'realized_pl': self.realized_pl}, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_total_pnl_state(self):
+        try:
+            if os.path.exists(self.total_pnl_state_file):
+                with open(self.total_pnl_state_file, 'r') as f:
+                    data = json.load(f)
+                self.total_initial_equity = data.get('total_initial_equity')
+        except Exception:
+            self.total_initial_equity = None
+
+    def _save_total_pnl_state(self):
+        try:
+            with open(self.total_pnl_state_file, 'w') as f:
+                json.dump({'total_initial_equity': self.total_initial_equity, 'total_pnl_abs': self.total_pnl_abs}, f, indent=2)
+        except Exception:
+            pass
+
+    def _update_realized_pl_from_execution(self, order_data: Dict, _already_deduped: bool = False):
+        try:
+            side = str(order_data.get('side', '') or '')
+            quantity = float(order_data.get('lastQuantity', 0) or 0)
+            price = float(order_data.get('price', 0) or order_data.get('averagePrice', 0) or 0)
+            commission = float(order_data.get('commission', 0) or 0)
+            if quantity <= 0 or price <= 0:
+                return
+            pl = -commission
+            if side == '1' and self.short_position_open and self.short_average_price > 0:
+                pl += min(quantity, self.short_quantity) * (self.short_average_price - price)
+            elif side == '2' and self.position_open and self.average_price > 0:
+                pl += min(quantity, self.current_quantity) * (price - self.average_price)
+            self.realized_pl += pl
+            self.daily_realized_pl += pl
+            self._save_realized_pl_state()
+        except Exception:
+            pass
+
+    def _load_daily_loss_state(self):
+        try:
+            if os.path.exists(self.daily_loss_limit_file):
+                with open(self.daily_loss_limit_file, 'r') as f:
+                    d = json.load(f)
+                self.daily_loss_exceeded = d.get('daily_loss_exceeded', False)
+                self.daily_loss_date = d.get('daily_loss_date')
+                self.daily_realized_pl = d.get('daily_realized_pl', 0.0)
+        except Exception:
+            pass
+
+    def _save_daily_loss_state(self):
+        try:
+            with open(self.daily_loss_limit_file, 'w') as f:
+                json.dump({
+                    'daily_loss_exceeded': self.daily_loss_exceeded,
+                    'daily_loss_date': self.daily_loss_date,
+                    'daily_realized_pl': self.daily_realized_pl
+                }, f, indent=2)
+        except Exception:
+            pass
+
+    def check_daily_loss_limit(self) -> Tuple[bool, float]:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.daily_loss_date != today:
+            self.daily_loss_exceeded = False
+            self.daily_loss_date = today
+            self.daily_realized_pl = 0.0
+            self._save_daily_loss_state()
+
+        if self.daily_loss_limit is None or self.daily_loss_limit <= 0:
+            return False, 0.0
+
+        current_loss = abs(min(0.0, self.realized_pl))
+        if current_loss >= self.daily_loss_limit:
+            self.daily_loss_exceeded = True
+            self._save_daily_loss_state()
+            return True, current_loss
+        return False, current_loss
+
+    def set_daily_loss_limit(self, limit_rub: float):
+        self.daily_loss_limit = max(0.0, float(limit_rub))
+
+    def _recalc_pnl_from_current_balance(self):
+        total_equity = self._calculate_total_equity()
+        if self.total_initial_equity is None and total_equity > 0:
+            self.total_initial_equity = total_equity
+            self._save_total_pnl_state()
+        if self.total_initial_equity and self.total_initial_equity > 0:
+            self.total_pnl_abs = total_equity - self.total_initial_equity
+            self.total_pnl_pct = (self.total_pnl_abs / self.total_initial_equity) * 100
+
+    @staticmethod
+    def _normalize_settle_code(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "")
+        if raw.startswith("TPLUS"):
+            raw = "T" + raw[5:]
+        if raw.startswith("T") and raw[1:].isdigit():
+            return raw
+        return 'T1'
+
+    def _get_position_settle_code(self) -> Optional[str]:
+        return self._normalize_settle_code(getattr(self, "settle_code", "T1")) or 'T1'
+
+    def get_instrument_info(self, ticker: str) -> Optional[Dict]:
+        ticker = str(ticker or "").strip().upper()
+        if not ticker:
+            return None
+        if not self.ensure_valid_token():
+            return None
+        url = f"{self.base_url}/trade-api-information-service/api/v1/instruments/by-tickers"
+        try:
+            resp = self.session.post(url, headers={"Authorization": f"Bearer {self.access_token}"}, json={"tickers": [ticker]}, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else data.get("instruments", [])
+                if items:
+                    item = items[0]
+                    self.lot_size = max(1, int(item.get("lotSize") or 1))
+                    step = item.get("minimumStep") or item.get("priceStep")
+                    if step:
+                        self.minimum_step = float(step)
+                        self.price_step = float(step)
+                    self.settle_code = self._normalize_settle_code(item.get("settleCode")) or "T1"
+                    return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
+        except Exception:
+            pass
+        return None
+
+    def get_current_price(self, force_update: bool = False) -> Optional[float]:
+        if self.cached_price is not None and not force_update:
+            return self.cached_price
+        if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
+            self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
+            return self.cached_price
+        if self.candles and len(self.candles) > 0:
+            return float(self.candles[-1]['close'])
+        return self._get_price_rest()
+
+    def _get_price_rest(self) -> Optional[float]:
+        if not self.ensure_valid_token() or not self.ticker:
+            return None
+        try:
+            url = f"{self.base_url}/trade-api-market-data-connector/api/v1/orderbook"
+            resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params={'classCode': self.class_code, 'ticker': self.ticker, 'depth': 1}, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                bids = data.get('bids', [])
+                asks = data.get('asks', [])
+                if bids and asks:
+                    p = (float(bids[0][0]) + float(asks[0][0])) / 2
+                    self.cached_price = p
+                    return p
+        except Exception:
+            pass
+        return None
+
+    def get_candles(self, ticker: Optional[str], interval_minutes: int, count: int) -> Optional[List[Dict]]:
+        if not ticker or not self.ensure_valid_token():
+            return None
+        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+        tf = interval_map.get(interval_minutes, "M5")
+        end_date = datetime.now(timezone.utc)
+        start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
+        try:
+            url = f"{self.base_url}/trade-api-market-data-connector/api/v1/candles-chart"
+            params = {
+                'classCode': self.class_code, 'ticker': ticker,
+                'startDate': start_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                'endDate': end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                'timeFrame': tf
+            }
+            resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
+            if resp.status_code == 200:
+                bars = resp.json().get('bars', [])
+                return [{
+                    'time': b.get('time'), 'open': float(b.get('open', 0)),
+                    'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
+                    'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
+                } for b in bars if not is_empty_candle(b)]
+        except Exception as e:
+            logger.error(f"Candles error: {e}")
+        return None
+
+    def adjust_quantity_to_lot(self, quantity: int) -> int:
+        quantity = max(1, int(quantity or 1))
+        lot_size = max(1, int(self.lot_size or 1))
+        lots = max(1, quantity // lot_size)
+        return lots * lot_size
+
+    def adjust_price_to_step(self, price: float, side: Optional[str] = None) -> float:
+        step = self.minimum_step or self.price_step or 0.01
+        step_dec = Decimal(str(step))
+        val_dec = Decimal(str(price))
+        ticks = (val_dec / step_dec).to_integral_value()
+        return float(ticks * step_dec)
+
+    def _register_active_order(self, client_order_id: str) -> None:
+        if client_order_id not in self.active_orders:
+            self.active_orders.append(client_order_id)
+        self._order_creation_time[client_order_id] = time_module.time()
+
+    def _remove_active_order(self, client_order_id: str) -> None:
+        if client_order_id in self.active_orders:
+            self.active_orders.remove(client_order_id)
+        self._active_order_meta.pop(client_order_id, None)
+
+    def has_pending_orders(self) -> bool:
+        return bool(self.active_orders)
+
+    def can_open_new_position(self) -> bool:
+        if self._connection_state.get('recovery_mode') or self._connection_state.get('position_frozen'):
+            return False
+        return not self.has_pending_orders()
+
+    def _load_risk_reference_equity(self) -> None:
+        try:
+            if os.path.exists(self.risk_reference_equity_file):
+                with open(self.risk_reference_equity_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                val = data.get('risk_reference_equity')
+                if val and float(val) > 0:
+                    self.risk_reference_equity = float(val)
+        except Exception:
+            pass
+
+    def _save_risk_reference_equity(self) -> None:
+        try:
+            if self.risk_reference_equity is not None:
+                with open(self.risk_reference_equity_file, 'w', encoding='utf-8') as f:
+                    json.dump({'risk_reference_equity': self.risk_reference_equity}, f, indent=2)
+        except Exception:
+            pass
+
+    def get_position_risk_base(self) -> Optional[float]:
+        if self.risk_reference_equity and self.risk_reference_equity > 0:
+            return self.risk_reference_equity
+        eq = self._calculate_total_equity()
+        if eq > 0:
+            self.risk_reference_equity = eq
+            self._save_risk_reference_equity()
+            return eq
+        return None
+
+    def place_market_order(self, side: str, quantity: int) -> Optional[str]:
+        return self._send_order_request(side, quantity, "1")
+
+    def place_limit_order(self, side: str, quantity: int, price: float) -> Optional[str]:
+        return self._send_order_request(side, quantity, "2", price)
+
+    def _send_order_request(self, side: str, quantity: int, order_type: str, price: Optional[float] = None) -> Optional[str]:
+        if not self.ensure_valid_token() or not self.ticker:
+            return None
+        qty = self.adjust_quantity_to_lot(quantity)
+        client_order_id = str(uuid.uuid4())
+        payload = {
+            "clientOrderId": client_order_id,
+            "ticker": self.ticker,
+            "side": "1" if side.lower() == 'buy' else "2",
+            "orderQuantity": qty,
+            "orderType": order_type,
+            "timeInForce": "1",
+            "classCode": self.class_code or "TQBR",
+        }
+        if order_type == "2" and price is not None:
+            payload["price"] = self.adjust_price_to_step(price, side)
+
+        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders"
+        try:
+            resp = self.session.post(url, json=payload, headers={"Authorization": f"Bearer {self.access_token}"}, timeout=15)
+            if resp.status_code == 200:
+                self._register_active_order(client_order_id)
+                return client_order_id
+        except Exception as e:
+            logger.error(f"Send order error: {e}")
+        return None
+
+    def cancel_order(self, client_order_id: str) -> bool:
+        if not client_order_id or not self.ensure_valid_token():
+            return False
+        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders/{client_order_id}/cancel"
+        try:
+            resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers={"Authorization": f"Bearer {self.access_token}"}, timeout=10)
+            if resp.status_code in (200, 403):
+                self._remove_active_order(client_order_id)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:
+        if self.order_type == "limit":
+            p = limit_price or self.get_current_price()
+            if not p or p <= 0:
+                return False
+            order_id = self.place_limit_order(side, quantity, p)
+        else:
+            order_id = self.place_market_order(side, quantity)
+        if not order_id:
+            return False
+        self.sync_positions()
+        self.update_balance()
+        return True
+
+    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+        return True, "Trading session available"
+
+    def get_trading_session_status(self) -> Dict[str, Any]:
+        return {
+            'status': 'OPEN',
+            'current_session': 'MAIN',
+            'next_change': None,
+            'has_order_book': bool(self.last_order_book),
+            'order_book_depth': 20
+        }
+
+    def close_long(self) -> bool:
+        if self.current_quantity > 0:
+            self.execute_trade('sell', int(self.current_quantity), is_short=False, is_closing=True)
+            self.current_quantity = 0.0
+            self.position_open = False
+            return True
+        return True
+
+    def close_short(self) -> bool:
+        if self.short_quantity > 0:
+            self.execute_trade('buy', int(self.short_quantity), is_short=False, is_closing=True)
+            self.short_quantity = 0.0
+            self.short_position_open = False
+            return True
+        return True
+
+    def stop(self):
+        self.is_active = False
+        if self.ws:
+            try: self.ws.close()
+            except Exception: pass
+        if self.candle_subscriber:
+            self.candle_subscriber.stop()

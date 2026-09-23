@@ -6,6 +6,7 @@ export interface BotConfig {
   id: string;
   name: string;
   ticker: string;
+  botType?: 'antigeil' | 'multik'; // 'antigeil' (default) или 'multik' (мультистратегия MA/MACD/RSI)
   E: number; // Общий кошелек E (RUB)
   C: number; // Коэффициент мартингейла (0.1 - 1.0)
   P: number; // Процент падения для докупки (0.1 - 50.0%)
@@ -17,6 +18,29 @@ export interface BotConfig {
   createdAt: string;
   updatedAt: string;
   autoRestart?: boolean;
+  // Специфичные настройки для робота "Multik":
+  tradeMode?: 'long' | 'short' | 'both';
+  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+  maxPositionPercent?: number;
+  dailyLossLimit?: number;
+  strategies?: string[];
+  signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
+  fastPeriod?: number;
+  slowPeriod?: number;
+  maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
+  divergencePercent?: number;
+  divergenceEntryDistance?: number;
+  useMacd?: boolean;
+  macdFast?: number;
+  macdSlow?: number;
+  macdSignal?: number;
+  useMacdHist?: boolean;
+  histBarsThreshold?: number;
+  useRsi?: boolean;
+  rsiPeriod?: number;
+  rsiOverbought?: number;
+  rsiOversold?: number;
+  openTestPosition?: boolean;
 }
 
 export interface LogMessage {
@@ -52,6 +76,8 @@ export interface BotState {
   wsMode: 'full' | 'price_only';
   lastUpdate: string;
   startedAt?: string;
+  botType?: 'antigeil' | 'multik';
+  multikState?: any;
   logs: LogMessage[];
 }
 

@@ -115,7 +115,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      return (c.name || '').toLowerCase().includes(q) || (c.ticker || '').toLowerCase().includes(q);
+      return (
+        (c.name || '').toLowerCase().includes(q) ||
+        (c.ticker || '').toLowerCase().includes(q) ||
+        (c.botType || 'antigeil').toLowerCase().includes(q)
+      );
     }
     return true;
   });

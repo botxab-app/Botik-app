@@ -96,10 +96,25 @@ export const BotCard: React.FC<BotCardProps> = ({
                 <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-transparent text-gray-700 dark:text-slate-300 text-xs font-mono font-bold shrink-0">
                   {config.ticker}
                 </span>
+                {config.botType === 'multik' ? (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 shrink-0">
+                    MULTIK
+                  </span>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
+                    ANTIGEIL
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">
-                Кошелек E: <strong className="text-gray-800 dark:text-slate-200">{config.E.toLocaleString('ru-RU')} ₽</strong> • Мартингейл: <strong className="text-gray-800 dark:text-slate-200">-{config.P}% / {config.C}x / +{config.Z}%</strong>
-              </p>
+              {config.botType === 'multik' ? (
+                <p className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">
+                  Multik: <strong className="text-purple-600 dark:text-purple-400 font-semibold">{config.tradeMode?.toUpperCase() || 'BOTH'} ({config.timeframe || 'M5'})</strong> • <strong className="text-gray-800 dark:text-slate-200">{config.strategies?.join(' + ') || 'MA Cross'}</strong>
+                </p>
+              ) : (
+                <p className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">
+                  Кошелек E: <strong className="text-gray-800 dark:text-slate-200">{config.E.toLocaleString('ru-RU')} ₽</strong> • Мартингейл: <strong className="text-gray-800 dark:text-slate-200">-{config.P}% / {config.C}x / +{config.Z}%</strong>
+                </p>
+              )}
             </div>
           </div>
 

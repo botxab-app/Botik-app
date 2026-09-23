@@ -46,12 +46,36 @@ export interface ActiveBotConfig {
   id: string;
   ticker: string;
   name?: string;
+  botType?: 'antigeil' | 'multik';
   E?: number;
   P?: number;
   Z?: number;
   C?: number;
   orderType?: string;
   ignoreSchedule?: boolean;
+  tradeMode?: string;
+  timeframe?: string;
+  strategies?: string[];
+  signalCombineMode?: string;
+  fastPeriod?: number;
+  slowPeriod?: number;
+  maStrategy?: string;
+  divergencePercent?: number;
+  divergenceEntryDistance?: number;
+  useMacd?: boolean;
+  macdFast?: number;
+  macdSlow?: number;
+  macdSignal?: number;
+  useMacdHist?: boolean;
+  histBarsThreshold?: number;
+  useRsi?: boolean;
+  rsiPeriod?: number;
+  rsiOverbought?: number;
+  rsiOversold?: number;
+  maxPositionPercent?: number;
+  dailyLossLimit?: number;
+  openTestPosition?: boolean;
+  [key: string]: any;
 }
 
 export interface ActiveBotRecord {
@@ -542,18 +566,7 @@ class BotProcessManager {
     }
   }
 
-  public startBot(config: {
-    id: string;
-    ticker: string;
-    name?: string;
-    E?: number;
-    P?: number;
-    Z?: number;
-    C?: number;
-    orderType?: string;
-    token?: string;
-    ignoreSchedule?: boolean;
-  }): { success: boolean; pid?: number; message: string } {
+  public startBot(config: ActiveBotConfig & { token?: string }): { success: boolean; pid?: number; message: string } {
     const botId = config.id;
 
     if (this.processes.has(botId)) {
@@ -614,22 +627,62 @@ class BotProcessManager {
         effectiveToken = this.getAvailableToken(botId);
       }
 
-      // Build safe CLI arguments: NEVER pass secrets via CLI flags!
-      const args = [
-        'martingale_v3.py',
-        '--bot-id', botId,
-        '--ticker', config.ticker || 'SBER',
-        '--name', config.name || `Робот ${config.ticker || 'SBER'}`,
-        '--wallet', String(config.E || 50000),
-        '--drop', String(config.P || 1.0),
-        '--tp', String(config.Z || 0.8),
-        '--multiplier', String(config.C || 0.8),
-        '--order-type', config.orderType || 'market',
-        '--workdir', workdir,
-      ];
+      // Build safe CLI arguments based on bot type
+      let args: string[] = [];
 
-      if (config.ignoreSchedule) {
-        args.push('--ignore-schedule');
+      if (config.botType === 'multik') {
+        const strategiesArg = (Array.isArray(config.strategies) && config.strategies.length > 0)
+          ? config.strategies.join(',')
+          : 'ma_cross';
+
+        args = [
+          'multik_runner.py',
+          '--bot-id', botId,
+          '--ticker', config.ticker || 'SBER',
+          '--name', config.name || `Робот ${config.ticker || 'SBER'} (Multik)`,
+          '--workdir', workdir,
+          '--trade-mode', config.tradeMode || 'both',
+          '--order-type', config.orderType || 'market',
+          '--timeframe', config.timeframe || 'M5',
+          '--strategies', strategiesArg,
+          '--signal-combine-mode', config.signalCombineMode || 'any',
+          '--fast-period', String(config.fastPeriod || 9),
+          '--slow-period', String(config.slowPeriod || 21),
+          '--ma-strategy', config.maStrategy || 'cross',
+          '--divergence-percent', String(config.divergencePercent || 0.5),
+          '--divergence-distance', String(config.divergenceEntryDistance || 0.01),
+          '--macd-fast', String(config.macdFast || 12),
+          '--macd-slow', String(config.macdSlow || 26),
+          '--macd-signal', String(config.macdSignal || 9),
+          '--hist-bars-threshold', String(config.histBarsThreshold || 3),
+          '--rsi-period', String(config.rsiPeriod || 14),
+          '--rsi-overbought', String(config.rsiOverbought || 70),
+          '--rsi-oversold', String(config.rsiOversold || 30),
+          '--max-pos', String(config.maxPositionPercent || 50.0),
+          '--daily-loss', String(config.dailyLossLimit || 0.0),
+        ];
+
+        if (config.useMacd) args.push('--use-macd');
+        if (config.useRsi) args.push('--use-rsi');
+        if (config.openTestPosition) args.push('--open-test-position');
+      } else {
+        // Antigeil (default)
+        args = [
+          'martingale_v3.py',
+          '--bot-id', botId,
+          '--ticker', config.ticker || 'SBER',
+          '--name', config.name || `Робот ${config.ticker || 'SBER'}`,
+          '--wallet', String(config.E || 50000),
+          '--drop', String(config.P || 1.0),
+          '--tp', String(config.Z || 0.8),
+          '--multiplier', String(config.C || 0.8),
+          '--order-type', config.orderType || 'market',
+          '--workdir', workdir,
+        ];
+
+        if (config.ignoreSchedule) {
+          args.push('--ignore-schedule');
+        }
       }
 
       this.appendLog(botId, `Запуск Python процесса: python3 ${args.join(' ')}`);
