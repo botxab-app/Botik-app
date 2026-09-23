@@ -62,13 +62,11 @@ interface MultikStepProps {
   setOpenTestPosition: (v: boolean) => void;
 }
 
-export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode' | 'setTradeMode' | 'timeframe' | 'setTimeframe' | 'orderType' | 'setOrderType'>> = ({
+export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode' | 'setTradeMode' | 'timeframe' | 'setTimeframe'>> = ({
   tradeMode,
   setTradeMode,
   timeframe,
   setTimeframe,
-  orderType,
-  setOrderType
 }) => {
   const timeframes = [
     { id: 'M1', label: '1 мин (M1)', desc: 'Скальпинг, очень частые сигналы' },
@@ -87,7 +85,7 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
         </div>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">Режим торговли и таймфрейм свечей</h2>
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-          Настройте направление сделок, рабочий интервал для расчета индикаторов и тип биржевых заявок.
+          Настройте направление сделок и рабочий интервал свечей для расчета индикаторов.
         </p>
       </div>
 
@@ -178,39 +176,6 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
               </button>
             );
           })}
-        </div>
-      </div>
-
-      {/* Order Type */}
-      <div className="space-y-2">
-        <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">
-          Тип биржевых заявок
-        </label>
-        <div className="grid grid-cols-2 gap-3">
-          <button
-            type="button"
-            onClick={() => setOrderType('market')}
-            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-              orderType === 'market'
-                ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-900 dark:text-indigo-200'
-                : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700'
-            }`}
-          >
-            <span className="font-bold text-sm text-gray-900 dark:text-white block">Рыночные (Market)</span>
-            <span className="text-xs text-gray-500 dark:text-slate-400">Мгновенное 100% исполнение по лучшей встречной цене стакана</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setOrderType('limit')}
-            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-              orderType === 'limit'
-                ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-900 dark:text-indigo-200'
-                : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700'
-            }`}
-          >
-            <span className="font-bold text-sm text-gray-900 dark:text-white block">Лимитные (Limit)</span>
-            <span className="text-xs text-gray-500 dark:text-slate-400">Контроль цены входа без проскальзывания с шагом цены инструмента</span>
-          </button>
         </div>
       </div>
     </div>

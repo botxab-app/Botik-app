@@ -821,8 +821,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setTradeMode={setTradeMode}
             timeframe={timeframe}
             setTimeframe={setTimeframe}
-            orderType={orderType}
-            setOrderType={setOrderType}
           />
         )}
 
