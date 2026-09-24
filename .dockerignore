@@ -7,3 +7,6 @@ logs/*
 !logs/.gitkeep
 .env*
 !.env.example
+bot_data/
+__pycache__/
+*.pyc

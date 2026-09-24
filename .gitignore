@@ -11,3 +11,7 @@ state/
 long_bot_config.json
 .secrets.json
 **/.secrets.json
+bot_data/
+state.json
+__pycache__/
+*.pyc
