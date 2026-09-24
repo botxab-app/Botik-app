@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from trading_bot.ma_bot import MABot
 from trading_bot.common import setup_logging, logger
+from trading_bot.adapters import ExchangeAdapterFactory
 
 
 def main():
@@ -44,11 +45,14 @@ def main():
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
     parser.add_argument("--open-test-position", action="store_true")
+    parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
+    parser.add_argument("--account-id", default="", help="Идентификатор счета или портфеля")
     parser.add_argument("--token", default="")
 
     args = parser.parse_args()
 
-    # Determine token: CLI flag > .secrets.json > env
+    # Determine broker and token: CLI flag > .secrets.json > env
+    broker = args.broker.strip().lower()
     token = args.token.strip()
     if not token:
         secrets_path = os.path.join(args.workdir, ".secrets.json")
@@ -56,11 +60,29 @@ def main():
             try:
                 with open(secrets_path, "r", encoding="utf-8") as f:
                     sec = json.load(f)
-                    token = sec.get("bcs_refresh_token") or sec.get("token") or ""
+                    token = sec.get(f"{broker}_token") or sec.get("bcs_refresh_token") or sec.get("token") or ""
             except Exception:
                 pass
     if not token:
-        token = os.environ.get("BCS_TOKEN", "") or os.environ.get("REFRESH_TOKEN", "")
+        env_map = {
+            "bcs": ["BCS_TOKEN", "REFRESH_TOKEN"],
+            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
+            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
+            "finam": ["FINAM_TOKEN"],
+            "alor": ["ALOR_TOKEN"],
+        }
+        for env_var in env_map.get(broker, ["TOKEN"]):
+            token = os.environ.get(env_var, "")
+            if token:
+                break
+
+    # Инициализация единого коннектора (Adapter / Facade)
+    adapter = ExchangeAdapterFactory.create(
+        broker=broker,
+        token=token,
+        account_id=args.account_id,
+        workdir=args.workdir
+    )
 
     # Configure logging directly into workdir/bot.log
     log_file = os.path.join(args.workdir, "bot.log")
@@ -103,7 +125,10 @@ def main():
         candle_timeframe=args.timeframe.upper(),
         bot_id=args.bot_id,
         name=args.name,
-        workdir=args.workdir
+        workdir=args.workdir,
+        adapter=adapter,
+        broker=broker,
+        account_id=args.account_id
     )
 
     if args.daily_loss > 0:

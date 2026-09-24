@@ -3,8 +3,16 @@
 
 import asyncio
 import json
-import aiohttp
-import websockets
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
+
+try:
+    import websockets
+except ImportError:
+    websockets = None
+
 import threading
 import time
 from datetime import datetime

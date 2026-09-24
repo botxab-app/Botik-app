@@ -19,7 +19,7 @@ import {
   Cpu,
   BookmarkPlus
 } from 'lucide-react';
-import { BotConfig, BotState } from '../../types/bot';
+import { BotConfig, BotState, SUPPORTED_BROKERS, BrokerType } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
 import { formatMoexPrice } from '../../utils/formatPrice';
 
@@ -118,21 +118,22 @@ export const BotCard: React.FC<BotCardProps> = ({
             </div>
           </div>
 
-          {/* STATUS BADGE */}
+          {/* STATUS BADGE & BROKER CONNECTOR */}
           <div className="shrink-0 flex items-center gap-1.5 flex-wrap justify-end">
-            {processInfo?.state?.is_live_broker ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-transparent" title="Прямая отправка в биржевой стакан БКС через REST API">
-                ⚡ БКС LIVE
-              </span>
-            ) : isRunning ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800" title="Виртуальный симулятор: реальные заявки на биржу не отправляются">
-                🎮 Симуляция
-              </span>
-            ) : !hasValidToken ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200 dark:border-slate-700" title="Токен БКС не подключен (при запуске будет работать в симуляции)">
-                🧪 Демо
-              </span>
-            ) : null}
+            {/* Broker Badge */}
+            {(() => {
+              const brokerId = (processInfo?.state?.broker || config.broker || (processInfo?.state?.is_live_broker ? 'bcs' : 'paper')) as BrokerType;
+              const brokerInfo = SUPPORTED_BROKERS[brokerId] || SUPPORTED_BROKERS.bcs;
+              return (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${brokerInfo.badgeColor}`}
+                  title={`Коннектор адаптера: ${brokerInfo.name}`}
+                >
+                  {brokerId === 'paper' ? '🎮' : '⚡'} {brokerInfo.shortName}
+                </span>
+              );
+            })()}
+
             {isRunning ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />

@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""
+Finam Trade API Adapter
+Реализация адаптера для брокера Финам (Trade API v1).
+Инкапсулирует работу с X-Api-Key авторизацией, портфелями, заявками и инструментами.
+"""
+
+import json
+import logging
+import uuid
+from datetime import datetime, timezone, timedelta
+from typing import Dict, List, Optional, Tuple, Any
+import requests
+from requests.adapters import HTTPAdapter
+
+from .base import (
+    BaseExchangeAdapter,
+    OrderSide,
+    OrderType,
+    OrderStatus,
+    OrderResult,
+    AccountBalance,
+    Position,
+    TickerInfo,
+)
+
+logger = logging.getLogger("FinamAdapter")
+
+
+class FinamAdapter(BaseExchangeAdapter):
+    BASE_URL = "https://trade-api.finam.ru/api/v1"
+
+    def __init__(self, api_token: str, client_id: Optional[str] = None, workdir: str = "."):
+        self._broker_id = "finam"
+        self._broker_name = "Финам (Trade API)"
+        self.api_token = (api_token or "").strip()
+        self.client_id = client_id
+        self.workdir = workdir
+
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=3)
+        self.session.mount("https://", retries)
+        self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+    @property
+    def broker_id(self) -> str:
+        return self._broker_id
+
+    @property
+    def broker_name(self) -> str:
+        return self._broker_name
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "X-Api-Key": self.api_token,
+            "Content-Type": "application/json"
+        }
+
+    def authenticate(self) -> bool:
+        if not self.api_token:
+            return False
+        if not self.client_id:
+            try:
+                url = f"{self.BASE_URL}/portfolio"
+                resp = self.session.get(url, headers=self._headers(), timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    self.client_id = data.get("clientId")
+                    logger.info(f"🔑 [Финам Adapter] Авторизация успешна. Client ID: {self.client_id}")
+                    return True
+            except Exception as e:
+                logger.error(f"[Финам Adapter] Ошибка авторизации: {e}")
+                return False
+        return bool(self.client_id)
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not self.authenticate():
+            return None
+        try:
+            url = f"{self.BASE_URL}/portfolio"
+            params = {"clientId": self.client_id}
+            resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json().get("data", {})
+                money = float(data.get("money", 0.0))
+                rub_val = float(data.get("rub", money))
+                equity = float(data.get("equity", rub_val))
+                return AccountBalance(
+                    currency="RUB",
+                    available=rub_val,
+                    blocked=max(0.0, equity - rub_val),
+                    total=equity,
+                    settle_terms={"T1": rub_val},
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"[Финам Adapter] Ошибка получения баланса: {e}")
+        return None
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        positions = self.get_positions(force_refresh=force_refresh)
+        clean = ticker.strip().upper()
+        for p in positions:
+            if p.ticker == clean:
+                return p.quantity, p.average_price
+        return 0.0, 0.0
+
+    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not self.authenticate():
+            return []
+        try:
+            url = f"{self.BASE_URL}/portfolio"
+            params = {"clientId": self.client_id, "includePositions": "true"}
+            resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json().get("data", {})
+                positions = []
+                for pos in data.get("positions", []):
+                    ticker = str(pos.get("securityCode") or "").strip().upper()
+                    if not ticker:
+                        continue
+                    qty = float(pos.get("balance", 0.0))
+                    avg_p = float(pos.get("averagePrice", 0.0))
+                    cur_p = float(pos.get("currentPrice", 0.0))
+                    pnl = float(pos.get("unrealizedProfit", 0.0))
+                    positions.append(Position(
+                        ticker=ticker,
+                        quantity=qty,
+                        average_price=avg_p,
+                        current_price=cur_p,
+                        unrealized_pnl=pnl,
+                        currency="RUB",
+                        broker=self._broker_id
+                    ))
+                return positions
+        except Exception as e:
+            logger.error(f"[Финам Adapter] Ошибка получения позиций: {e}")
+        return []
+
+    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+        clean = ticker.strip().upper()
+        if clean in self._ticker_info_cache:
+            return self._ticker_info_cache[clean]
+
+        if self.authenticate():
+            try:
+                url = f"{self.BASE_URL}/securities"
+                params = {"board": "TQBR", "securities": clean}
+                resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
+                if resp.status_code == 200:
+                    items = resp.json().get("data", {}).get("securities", [])
+                    if items:
+                        item = items[0]
+                        info = TickerInfo(
+                            ticker=clean,
+                            lot_size=int(item.get("lotSize", 1)),
+                            price_step=float(item.get("minStep", 0.01)),
+                            price_scale=int(item.get("decimals", 2)),
+                            can_short=bool(item.get("shortSellEnabled", True)),
+                            class_code="TQBR",
+                            name=str(item.get("shortName") or clean)
+                        )
+                        self._ticker_info_cache[clean] = info
+                        return info
+            except Exception:
+                pass
+
+        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+        self._ticker_info_cache[clean] = default_info
+        return default_info
+
+    def get_ticker_price(self, ticker: str) -> Optional[float]:
+        clean = ticker.strip().upper()
+        # По умолчанию берем из MOEX ISS для оперативности
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get("marketdata", {}).get("data", [])
+                cols = data.get("marketdata", {}).get("columns", [])
+                if md and cols:
+                    row = dict(zip(cols, md[0]))
+                    p = row.get("LAST") or row.get("LCURRENTPRICE")
+                    if p and float(p) > 0:
+                        return float(p)
+        except Exception:
+            pass
+        return None
+
+    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+        clean = ticker.strip().upper()
+        try:
+            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+            resp = requests.get(url, params={"interval": interval_code}, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                cd = data.get("candles", {}).get("data", [])
+                cols = data.get("candles", {}).get("columns", [])
+                if cd and cols:
+                    return [{
+                        "time": dict(zip(cols, row)).get("begin"),
+                        "open": float(dict(zip(cols, row)).get("open", 0)),
+                        "high": float(dict(zip(cols, row)).get("high", 0)),
+                        "low": float(dict(zip(cols, row)).get("low", 0)),
+                        "close": float(dict(zip(cols, row)).get("close", 0)),
+                        "volume": int(dict(zip(cols, row)).get("volume", 0))
+                    } for row in cd[-count:]]
+        except Exception:
+            pass
+        return None
+
+    def place_market_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.MARKET, quantity, price=None, client_order_id=client_order_id)
+
+    def place_limit_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        price: float,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
+
+    def _send_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: int,
+        price: Optional[float] = None,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        if not self.authenticate():
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться в Финам Trade API",
+                broker=self._broker_id
+            )
+
+        cid = client_order_id or str(uuid.uuid4())
+        clean = ticker.strip().upper()
+        prop = "Buy" if side.is_buy() else "Sell"
+
+        payload = {
+            "clientId": self.client_id,
+            "securityBoard": "TQBR",
+            "securityCode": clean,
+            "buySell": prop,
+            "quantity": quantity,
+            "useCredit": True,
+            "clientOrderId": cid
+        }
+        if order_type == OrderType.LIMIT and price is not None:
+            payload["price"] = price
+
+        try:
+            url = f"{self.BASE_URL}/orders"
+            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                res = resp.json().get("data", {})
+                oid = str(res.get("transactionId") or cid)
+                logger.info(f"⚡ [Финам Adapter] Заявка {side.value} {quantity} {clean} отправлена! [ID: {oid}]")
+                return OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=OrderStatus.NEW,
+                    executed_qty=0.0,
+                    avg_price=price or 0.0,
+                    broker=self._broker_id,
+                    raw_data=res
+                )
+            else:
+                err_text = resp.text[:200]
+                logger.error(f"❌ [Финам Adapter] Ошибка создания заявки (HTTP {resp.status_code}): {err_text}")
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=f"Ошибка Финам: {err_text}",
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id
+            )
+
+    def cancel_order(self, order_id: str) -> bool:
+        if not self.authenticate():
+            return False
+        try:
+            url = f"{self.BASE_URL}/orders/{order_id}"
+            params = {"clientId": self.client_id}
+            resp = self.session.delete(url, headers=self._headers(), params=params, timeout=10)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        return None

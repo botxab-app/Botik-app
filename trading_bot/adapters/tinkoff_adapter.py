@@ -1,0 +1,449 @@
+# -*- coding: utf-8 -*-
+"""
+T-Bank (Tinkoff Invest API v2) Adapter
+Реализация адаптера для Т-Банка (Т-Инвестиции) через официальный REST API v2.
+Инкапсулирует работу с FIGI/UID, перевод форматов Quotation (units/nano),
+получение баланса, позиций и исполнение ордеров.
+"""
+
+import json
+import logging
+import time as time_module
+import uuid
+from datetime import datetime, timezone, timedelta
+from typing import Dict, List, Optional, Tuple, Any
+import requests
+from requests.adapters import HTTPAdapter
+
+from .base import (
+    BaseExchangeAdapter,
+    OrderSide,
+    OrderType,
+    OrderStatus,
+    OrderResult,
+    AccountBalance,
+    Position,
+    TickerInfo,
+)
+
+logger = logging.getLogger("TinkoffAdapter")
+
+
+def float_to_quotation(value: float) -> Dict[str, Any]:
+    units = int(value)
+    nano = int(round((value - units) * 1e9))
+    return {"units": str(units), "nano": nano}
+
+
+def quotation_to_float(q: Optional[Dict[str, Any]]) -> float:
+    if not q:
+        return 0.0
+    units = int(q.get("units", 0))
+    nano = int(q.get("nano", 0))
+    return units + (nano / 1e9)
+
+
+class TinkoffAdapter(BaseExchangeAdapter):
+    BASE_URL = "https://invest-public-api.tinkoff.ru/rest"
+
+    STATUS_MAP = {
+        "EXECUTION_REPORT_STATUS_NEW": OrderStatus.NEW,
+        "EXECUTION_REPORT_STATUS_PARTIALLYFILL": OrderStatus.PARTIALLY_FILLED,
+        "EXECUTION_REPORT_STATUS_FILL": OrderStatus.FILLED,
+        "EXECUTION_REPORT_STATUS_CANCELLED": OrderStatus.CANCELLED,
+        "EXECUTION_REPORT_STATUS_REJECTED": OrderStatus.REJECTED,
+        "EXECUTION_REPORT_STATUS_UNSPECIFIED": OrderStatus.UNKNOWN,
+    }
+
+    def __init__(self, api_token: str, account_id: Optional[str] = None, workdir: str = "."):
+        self._broker_id = "tinkoff"
+        self._broker_name = "Т-Банк (Т-Инвестиции API v2)"
+        self.api_token = (api_token or "").strip()
+        self.account_id = account_id
+        self.workdir = workdir
+
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=3)
+        self.session.mount("https://", retries)
+
+        self._figi_cache: Dict[str, str] = {}
+        self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+    @property
+    def broker_id(self) -> str:
+        return self._broker_id
+
+    @property
+    def broker_name(self) -> str:
+        return self._broker_name
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_token}",
+            "Content-Type": "application/json",
+            "x-app-name": "botik.martingale"
+        }
+
+    def authenticate(self) -> bool:
+        if not self.api_token:
+            return False
+        if not self.account_id:
+            try:
+                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.UsersService/GetAccounts"
+                resp = self.session.post(url, json={}, headers=self._headers(), timeout=10)
+                if resp.status_code == 200:
+                    accounts = resp.json().get("accounts", [])
+                    if accounts:
+                        # Берем первый открытый брокерский или ИИС счет
+                        self.account_id = accounts[0].get("id")
+                        logger.info(f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})")
+                        return True
+            except Exception as e:
+                logger.error(f"[Т-Банк Adapter] Ошибка авторизации: {e}")
+                return False
+        return bool(self.account_id)
+
+    def _resolve_figi(self, ticker: str) -> Optional[str]:
+        clean = ticker.strip().upper()
+        if clean in self._figi_cache:
+            return self._figi_cache[clean]
+
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.InstrumentsService/FindInstrument"
+            resp = self.session.post(url, json={"query": clean}, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                instruments = resp.json().get("instruments", [])
+                for inst in instruments:
+                    if inst.get("ticker") == clean and inst.get("classCode") in ("TQBR", "TQTF", "SPBFUT", ""):
+                        figi = inst.get("figi")
+                        if figi:
+                            self._figi_cache[clean] = figi
+                            lot = int(inst.get("lot", 1))
+                            min_price_increment = quotation_to_float(inst.get("minPriceIncrement"))
+                            self._ticker_info_cache[clean] = TickerInfo(
+                                ticker=clean,
+                                lot_size=lot,
+                                price_step=min_price_increment or 0.01,
+                                price_scale=2,
+                                can_short=bool(inst.get("shortEnabledFlag", True)),
+                                class_code=inst.get("classCode", "TQBR"),
+                                name=inst.get("name", clean)
+                            )
+                            return figi
+        except Exception as e:
+            logger.error(f"[Т-Банк Adapter] Ошибка разрешения FIGI для {clean}: {e}")
+        return None
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not self.authenticate():
+            return None
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPositions"
+            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                money = data.get("money", [])
+                rub_val = 0.0
+                blocked_val = 0.0
+                for m in money:
+                    if m.get("currency") in ("rub", "RUB"):
+                        rub_val += quotation_to_float(m)
+                
+                blocked = data.get("blocked", [])
+                for b in blocked:
+                    if b.get("currency") in ("rub", "RUB"):
+                        blocked_val += quotation_to_float(b)
+
+                return AccountBalance(
+                    currency="RUB",
+                    available=max(0.0, rub_val - blocked_val),
+                    blocked=blocked_val,
+                    total=rub_val,
+                    settle_terms={"T1": rub_val},
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"[Т-Банк Adapter] Ошибка баланса: {e}")
+        return None
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        positions = self.get_positions(force_refresh=force_refresh)
+        clean = ticker.strip().upper()
+        for p in positions:
+            if p.ticker == clean:
+                return p.quantity, p.average_price
+        return 0.0, 0.0
+
+    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not self.authenticate():
+            return []
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPortfolio"
+            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                positions = []
+                for pos in data.get("positions", []):
+                    qty = quotation_to_float(pos.get("quantity"))
+                    avg_p = quotation_to_float(pos.get("averagePositionPrice"))
+                    cur_p = quotation_to_float(pos.get("currentPrice"))
+                    exp_yield = quotation_to_float(pos.get("expectedYield"))
+                    ticker_name = pos.get("figi", "")
+
+                    # Пытаемся найти тикер по кэшу
+                    for t, f in self._figi_cache.items():
+                        if f == ticker_name:
+                            ticker_name = t
+                            break
+
+                    positions.append(Position(
+                        ticker=ticker_name,
+                        quantity=qty,
+                        average_price=avg_p,
+                        current_price=cur_p,
+                        unrealized_pnl=exp_yield,
+                        currency="RUB",
+                        broker=self._broker_id
+                    ))
+                return positions
+        except Exception as e:
+            logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
+        return []
+
+    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+        clean = ticker.strip().upper()
+        if clean in self._ticker_info_cache:
+            return self._ticker_info_cache[clean]
+        self._resolve_figi(clean)
+        return self._ticker_info_cache.get(clean) or TickerInfo(ticker=clean, lot_size=1, price_step=0.01)
+
+    def get_ticker_price(self, ticker: str) -> Optional[float]:
+        clean = ticker.strip().upper()
+        figi = self._resolve_figi(clean)
+        if figi and self.authenticate():
+            try:
+                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices"
+                resp = self.session.post(url, json={"figi": [figi]}, headers=self._headers(), timeout=5)
+                if resp.status_code == 200:
+                    prices = resp.json().get("lastPrices", [])
+                    if prices:
+                        return quotation_to_float(prices[0].get("price"))
+            except Exception:
+                pass
+
+        # Fallback to MOEX ISS
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get("marketdata", {}).get("data", [])
+                cols = data.get("marketdata", {}).get("columns", [])
+                if md and cols:
+                    row = dict(zip(cols, md[0]))
+                    price = row.get("LAST") or row.get("LCURRENTPRICE")
+                    if price and float(price) > 0:
+                        return float(price)
+        except Exception:
+            pass
+        return None
+
+    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+        clean = ticker.strip().upper()
+        figi = self._resolve_figi(clean)
+        if figi and self.authenticate():
+            try:
+                # CANDLE_INTERVAL_1_MIN = 1, CANDLE_INTERVAL_5_MIN = 2, CANDLE_INTERVAL_15_MIN = 3, CANDLE_INTERVAL_HOUR = 4, CANDLE_INTERVAL_DAY = 5
+                interval_map = {1: "CANDLE_INTERVAL_1_MIN", 5: "CANDLE_INTERVAL_5_MIN", 15: "CANDLE_INTERVAL_15_MIN", 60: "CANDLE_INTERVAL_HOUR", 1440: "CANDLE_INTERVAL_DAY"}
+                tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
+
+                now = datetime.now(timezone.utc)
+                from_time = now - timedelta(minutes=count * interval_minutes + 360)
+                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles"
+                payload = {
+                    "figi": figi,
+                    "from": from_time.isoformat(),
+                    "to": now.isoformat(),
+                    "interval": tf
+                }
+                resp = self.session.post(url, json=payload, headers=self._headers(), timeout=15)
+                if resp.status_code == 200:
+                    candles = resp.json().get("candles", [])
+                    return [{
+                        "time": c.get("time"),
+                        "open": quotation_to_float(c.get("open")),
+                        "high": quotation_to_float(c.get("high")),
+                        "low": quotation_to_float(c.get("low")),
+                        "close": quotation_to_float(c.get("close")),
+                        "volume": int(c.get("volume", 0))
+                    } for c in candles]
+            except Exception as e:
+                logger.error(f"[Т-Банк Adapter] Ошибка запроса свечей: {e}")
+
+        # Fallback to MOEX ISS
+        try:
+            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+            resp = requests.get(url, params={"interval": interval_code}, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                cd = data.get("candles", {}).get("data", [])
+                cols = data.get("candles", {}).get("columns", [])
+                if cd and cols:
+                    return [{
+                        "time": dict(zip(cols, row)).get("begin"),
+                        "open": float(dict(zip(cols, row)).get("open", 0)),
+                        "high": float(dict(zip(cols, row)).get("high", 0)),
+                        "low": float(dict(zip(cols, row)).get("low", 0)),
+                        "close": float(dict(zip(cols, row)).get("close", 0)),
+                        "volume": int(dict(zip(cols, row)).get("volume", 0))
+                    } for row in cd[-count:]]
+        except Exception:
+            pass
+        return None
+
+    def place_market_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._post_order(ticker, side, OrderType.MARKET, quantity, price=None, client_order_id=client_order_id)
+
+    def place_limit_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        price: float,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._post_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
+
+    def _post_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: int,
+        price: Optional[float] = None,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        if not self.authenticate():
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться в Т-Банк Invest API",
+                broker=self._broker_id
+            )
+
+        clean = ticker.strip().upper()
+        figi = self._resolve_figi(clean)
+        if not figi:
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message=f"Не найден FIGI для инструмента {clean}",
+                broker=self._broker_id
+            )
+
+        cid = client_order_id or str(uuid.uuid4())
+        direction = "ORDER_DIRECTION_BUY" if side.is_buy() else "ORDER_DIRECTION_SELL"
+        t_order_type = "ORDER_TYPE_MARKET" if order_type == OrderType.MARKET else "ORDER_TYPE_LIMIT"
+
+        info = self.get_ticker_info(clean)
+        lot_size = info.lot_size if info else 1
+        lots = max(1, quantity // lot_size)
+
+        payload: Dict[str, Any] = {
+            "figi": figi,
+            "quantity": str(lots),
+            "direction": direction,
+            "accountId": self.account_id,
+            "orderType": t_order_type,
+            "orderId": cid
+        }
+        if price is not None and order_type == OrderType.LIMIT:
+            payload["price"] = float_to_quotation(price)
+
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/PostOrder"
+            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                res = resp.json()
+                oid = res.get("orderId") or cid
+                raw_st = res.get("executionReportStatus", "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                exec_qty = int(res.get("lotsExecuted", 0)) * lot_size
+                avg_p = quotation_to_float(res.get("executedOrderPrice"))
+                logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
+                return OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=st,
+                    executed_qty=float(exec_qty),
+                    avg_price=avg_p or (price or 0.0),
+                    broker=self._broker_id,
+                    raw_data=res
+                )
+            else:
+                err_text = resp.text[:200]
+                logger.error(f"❌ [Т-Банк Adapter] Ошибка ордера (HTTP {resp.status_code}): {err_text}")
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=f"Ошибка Т-Банк API: {err_text}",
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"❌ [Т-Банк Adapter] Сетевая ошибка ордера: {e}")
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id
+            )
+
+    def cancel_order(self, order_id: str) -> bool:
+        if not self.authenticate():
+            return False
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/CancelOrder"
+            resp = self.session.post(url, json={"accountId": self.account_id, "orderId": order_id}, headers=self._headers(), timeout=10)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        if not self.authenticate():
+            return None
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrderState"
+            resp = self.session.post(url, json={"accountId": self.account_id, "orderId": order_id}, headers=self._headers(), timeout=5)
+            if resp.status_code == 200:
+                res = resp.json()
+                raw_st = res.get("executionReportStatus", "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.UNKNOWN)
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=order_id,
+                    client_order_id=client_order_id or order_id,
+                    status=st,
+                    executed_qty=float(res.get("lotsExecuted", 0)),
+                    avg_price=quotation_to_float(res.get("averagePositionPrice")),
+                    broker=self._broker_id,
+                    raw_data=res
+                )
+        except Exception:
+            pass
+        return None

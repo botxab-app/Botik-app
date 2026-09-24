@@ -2,10 +2,77 @@
  * Core type definitions for Botik Martingale Manager
  */
 
+export type BrokerType = 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper';
+
+export interface BrokerInfo {
+  id: BrokerType;
+  name: string;
+  shortName: string;
+  badgeColor: string;
+  description: string;
+  tokenPlaceholder: string;
+  hasAccountId?: boolean;
+  accountIdLabel?: string;
+  isSimulated?: boolean;
+}
+
+export const SUPPORTED_BROKERS: Record<BrokerType, BrokerInfo> = {
+  bcs: {
+    id: 'bcs',
+    name: 'БКС Мир Инвестиций',
+    shortName: 'БКС',
+    badgeColor: 'bg-blue-500/20 text-blue-400 border-blue-500/30',
+    description: 'Официальный шлюз BCS Trade API (REST + WebSocket)',
+    tokenPlaceholder: 'Refresh Token из личного кабинета БКС API',
+  },
+  tinkoff: {
+    id: 'tinkoff',
+    name: 'Т-Банк (Т-Инвестиции)',
+    shortName: 'Т-Банк',
+    badgeColor: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
+    description: 'Официальный шлюз Т-Банк Invest API v2',
+    tokenPlaceholder: 't.xxxx токен доступа Т-Инвестиций',
+    hasAccountId: true,
+    accountIdLabel: 'ID счёта (необязательно, если один)',
+  },
+  finam: {
+    id: 'finam',
+    name: 'Финам',
+    shortName: 'Финам',
+    badgeColor: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
+    description: 'Шлюз Finam Trade API v1 с авторизацией по ключу',
+    tokenPlaceholder: 'X-Api-Key токен Финам',
+    hasAccountId: true,
+    accountIdLabel: 'Client ID счёта (например, 123456)',
+  },
+  alor: {
+    id: 'alor',
+    name: 'Алор Брокер',
+    shortName: 'Алор',
+    badgeColor: 'bg-purple-500/20 text-purple-400 border-purple-500/30',
+    description: 'Alor Open API v2 (OAuth JWT + Command API)',
+    tokenPlaceholder: 'Refresh Token из кабинета Алор',
+    hasAccountId: true,
+    accountIdLabel: 'Номер портфеля (например, D12345)',
+  },
+  paper: {
+    id: 'paper',
+    name: 'Демо-симулятор (MOEX ISS)',
+    shortName: 'Демо MOEX',
+    badgeColor: 'bg-teal-500/20 text-teal-400 border-teal-500/30',
+    description: 'Безопасное тестирование на реальных котировках MOEX без API-ключей',
+    tokenPlaceholder: 'Ключи не требуются (режим симулятора)',
+    isSimulated: true,
+  },
+};
+
 export interface BotConfig {
   id: string;
   name: string;
   ticker: string;
+  broker?: BrokerType; // 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper'
+  brokerAccountId?: string;
+  brokerToken?: string;
   botType?: 'antigeil' | 'multik'; // 'antigeil' (default) или 'multik' (мультистратегия MA/MACD/RSI)
   E: number; // Общий кошелек E (RUB)
   C: number; // Коэффициент мартингейла (0.1 - 1.0)
@@ -77,6 +144,8 @@ export interface BotState {
   lastUpdate: string;
   startedAt?: string;
   botType?: 'antigeil' | 'multik';
+  broker?: BrokerType;
+  brokerName?: string;
   multikState?: any;
   logs: LogMessage[];
 }

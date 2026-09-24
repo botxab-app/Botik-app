@@ -1,0 +1,451 @@
+# -*- coding: utf-8 -*-
+"""
+BCS Trade API Adapter
+Реализация адаптера для брокера БКС (Мир Инвестиций) через REST API и WebSocket.
+Инкапсулирует авторизацию Keycloak, нормализацию портфеля T365, обработку кодов ошибок биржи
+и предохранители биржевых аукционов MOEX.
+"""
+
+import json
+import logging
+import os
+import ssl
+import threading
+import time as time_module
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone, timedelta, time
+from typing import Dict, List, Optional, Tuple, Any
+import requests
+from requests.adapters import HTTPAdapter
+
+from .base import (
+    BaseExchangeAdapter,
+    OrderSide,
+    OrderType,
+    OrderStatus,
+    OrderResult,
+    AccountBalance,
+    Position,
+    TickerInfo,
+)
+
+logger = logging.getLogger("BCSAdapter")
+
+
+class BcsAdapter(BaseExchangeAdapter):
+    AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+    OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+    CANCEL_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}/cancel"
+    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}"
+    INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
+    PORTFOLIO_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/portfolio"
+    CANDLES_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/candles-chart"
+    ORDERBOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/orderbook"
+
+    STATUS_MAP = {
+        0: OrderStatus.NEW,
+        1: OrderStatus.PARTIALLY_FILLED,
+        2: OrderStatus.FILLED,
+        4: OrderStatus.CANCELLED,
+        5: OrderStatus.CANCELLED,
+        6: OrderStatus.PENDING,
+        8: OrderStatus.REJECTED,
+        9: OrderStatus.PENDING,
+        10: OrderStatus.NEW,
+    }
+
+    def __init__(self, refresh_token: str, workdir: str = "."):
+        self._broker_id = "bcs"
+        self._broker_name = "БКС Мир Инвестиций (Trade API)"
+        self.refresh_token = (refresh_token or "").strip()
+        self.workdir = workdir
+        self.access_token: Optional[str] = None
+        self.token_expiry: float = 0
+        self._lock = threading.Lock()
+
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=3)
+        self.session.mount("https://", retries)
+
+        self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+    @property
+    def broker_id(self) -> str:
+        return self._broker_id
+
+    @property
+    def broker_name(self) -> str:
+        return self._broker_name
+
+    def authenticate(self) -> bool:
+        if not self.refresh_token:
+            return False
+        with self._lock:
+            now = time_module.time()
+            if self.access_token and now < self.token_expiry - 60:
+                return True
+            try:
+                data = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.refresh_token,
+                    "client_id": "trade-api-write",
+                }
+                resp = requests.post(self.AUTH_URL, data=data, timeout=10)
+                if resp.status_code == 200:
+                    res = resp.json()
+                    self.access_token = res.get("access_token")
+                    expires_in = int(res.get("expires_in", 3600))
+                    self.token_expiry = now + expires_in
+                    logger.info(f"🔑 [BCS Adapter] Успешная авторизация в БКС Trade API (токен на {expires_in} с)")
+                    return True
+                else:
+                    logger.error(f"❌ [BCS Adapter] Ошибка авторизации (HTTP {resp.status_code}): {resp.text[:200]}")
+                    return False
+            except Exception as e:
+                logger.error(f"❌ [BCS Adapter] Сетевая ошибка авторизации: {e}")
+                return False
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not self.authenticate():
+            return None
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            resp = self.session.get(self.PORTFOLIO_URL, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else data.get("data", [])
+                
+                rub_available = 0.0
+                rub_locked = 0.0
+                terms = {}
+
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    itype = str(item.get("type") or "")
+                    if itype == "moneyLimit":
+                        curr = str(item.get("currency") or "RUB").upper()
+                        if curr in ("RUB", "SUR"):
+                            qty = float(item.get("quantity") or 0.0)
+                            locked = float(item.get("locked") or 0.0)
+                            term = str(item.get("term") or "T0").upper()
+                            avail = max(0.0, qty - locked)
+                            terms[term] = avail
+                            # T365 отражает реальные доступные рубли с учетом Т+1
+                            if term == "T365":
+                                rub_available = avail
+                                rub_locked = locked
+
+                if rub_available == 0.0 and "T0" in terms:
+                    rub_available = terms.get("T0", 0.0)
+
+                return AccountBalance(
+                    currency="RUB",
+                    available=rub_available,
+                    blocked=rub_locked,
+                    total=rub_available + rub_locked,
+                    settle_terms=terms,
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"[BCS Adapter] Ошибка запроса баланса: {e}")
+        return None
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        positions = self.get_positions(force_refresh=force_refresh)
+        clean = ticker.strip().upper()
+        for p in positions:
+            if p.ticker == clean or p.ticker.startswith(clean + "@") or p.ticker.startswith(clean + ":"):
+                return p.quantity, p.average_price
+        return 0.0, 0.0
+
+    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not self.authenticate():
+            return []
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            resp = self.session.get(self.PORTFOLIO_URL, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else data.get("data", [])
+                positions = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    itype = str(item.get("type") or "")
+                    if itype in ("security", "depoLimit"):
+                        inst = str(item.get("ticker") or item.get("symbol") or item.get("instrument") or "").strip().upper()
+                        if not inst:
+                            continue
+                        qty = float(item.get("quantity") or 0.0)
+                        avg_p = float(item.get("balancePrice") or item.get("averagePrice") or 0.0)
+                        cur_p = float(item.get("currentPrice") or 0.0)
+                        pnl = float(item.get("unrealizedPL") or 0.0)
+                        term = str(item.get("term") or "T0")
+                        positions.append(Position(
+                            ticker=inst,
+                            quantity=qty,
+                            average_price=avg_p,
+                            current_price=cur_p,
+                            unrealized_pnl=pnl,
+                            currency="RUB",
+                            broker=self._broker_id,
+                            term=term
+                        ))
+                return positions
+        except Exception as e:
+            logger.error(f"[BCS Adapter] Ошибка получения позиций: {e}")
+        return []
+
+    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+        clean = ticker.strip().upper()
+        if clean in self._ticker_info_cache:
+            return self._ticker_info_cache[clean]
+
+        if self.authenticate():
+            try:
+                headers = {"Authorization": f"Bearer {self.access_token}"}
+                params = {"tickers": clean}
+                resp = self.session.get(self.INSTRUMENTS_URL, headers=headers, params=params, timeout=10)
+                if resp.status_code == 200:
+                    items = resp.json()
+                    if isinstance(items, list) and items:
+                        item = items[0]
+                        info = TickerInfo(
+                            ticker=clean,
+                            lot_size=int(item.get("lotSize") or 1),
+                            price_step=float(item.get("minimumStep") or item.get("priceStep") or 0.01),
+                            price_scale=int(item.get("scale") or 2),
+                            can_short=bool(item.get("canShort", True)),
+                            class_code="TQBR",
+                            name=str(item.get("name") or clean)
+                        )
+                        self._ticker_info_cache[clean] = info
+                        return info
+            except Exception:
+                pass
+
+        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+        self._ticker_info_cache[clean] = default_info
+        return default_info
+
+    def get_ticker_price(self, ticker: str) -> Optional[float]:
+        clean = ticker.strip().upper()
+        if self.authenticate():
+            try:
+                headers = {"Authorization": f"Bearer {self.access_token}"}
+                params = {"classCode": "TQBR", "ticker": clean, "depth": 1}
+                resp = self.session.get(self.ORDERBOOK_URL, headers=headers, params=params, timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    bids = data.get("bids", [])
+                    asks = data.get("asks", [])
+                    if bids and asks:
+                        return (float(bids[0][0]) + float(asks[0][0])) / 2
+            except Exception:
+                pass
+
+        # Fallback to MOEX ISS
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get("marketdata", {}).get("data", [])
+                cols = data.get("marketdata", {}).get("columns", [])
+                if md and cols:
+                    row = dict(zip(cols, md[0]))
+                    price = row.get("LAST") or row.get("LCURRENTPRICE")
+                    if price and float(price) > 0:
+                        return float(price)
+        except Exception:
+            pass
+        return None
+
+    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+        clean = ticker.strip().upper()
+        if self.authenticate():
+            interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+            tf = interval_map.get(interval_minutes, "M5")
+            end_date = datetime.now(timezone.utc)
+            start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
+            try:
+                headers = {"Authorization": f"Bearer {self.access_token}"}
+                params = {
+                    "classCode": "TQBR",
+                    "ticker": clean,
+                    "startDate": start_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "endDate": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "timeFrame": tf
+                }
+                resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
+                if resp.status_code == 200:
+                    bars = resp.json().get("bars", [])
+                    return [{
+                        "time": b.get("time"),
+                        "open": float(b.get("open", 0)),
+                        "high": float(b.get("high", 0)),
+                        "low": float(b.get("low", 0)),
+                        "close": float(b.get("close", 0)),
+                        "volume": int(b.get("volume", 0))
+                    } for b in bars if b.get("open") is not None]
+            except Exception as e:
+                logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")
+
+        # Fallback to MOEX ISS
+        try:
+            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+            resp = requests.get(url, params={"interval": interval_code}, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                cd = data.get("candles", {}).get("data", [])
+                cols = data.get("candles", {}).get("columns", [])
+                if cd and cols:
+                    return [{
+                        "time": dict(zip(cols, row)).get("begin"),
+                        "open": float(dict(zip(cols, row)).get("open", 0)),
+                        "high": float(dict(zip(cols, row)).get("high", 0)),
+                        "low": float(dict(zip(cols, row)).get("low", 0)),
+                        "close": float(dict(zip(cols, row)).get("close", 0)),
+                        "volume": int(dict(zip(cols, row)).get("volume", 0))
+                    } for row in cd[-count:]]
+        except Exception:
+            pass
+        return None
+
+    def place_market_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.MARKET, quantity, price=None, client_order_id=client_order_id)
+
+    def place_limit_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        price: float,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
+
+    def _send_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: int,
+        price: Optional[float] = None,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        if not self.authenticate():
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться в БКС Trade API",
+                broker=self._broker_id
+            )
+
+        cid = client_order_id or str(uuid.uuid4())
+        side_code = "1" if side.is_buy() else "2"
+        type_code = "1" if order_type == OrderType.MARKET else "2"
+
+        payload: Dict[str, Any] = {
+            "clientOrderId": cid,
+            "ticker": ticker.strip().upper(),
+            "classCode": "TQBR",
+            "side": side_code,
+            "orderType": type_code,
+            "orderQuantity": int(quantity),
+        }
+        if price is not None:
+            payload["price"] = round(float(price), 4)
+
+        try:
+            headers = {
+                "Authorization": f"Bearer {self.access_token}",
+                "Content-Type": "application/json",
+                "User-Agent": "Botik-Adapter/3.0"
+            }
+            resp = self.session.post(self.OPERATIONS_URL, json=payload, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                res_data = resp.json()
+                oid = str(res_data.get("orderId") or cid)
+                logger.info(f"⚡ [BCS Adapter] Ордер {side.value} {quantity} {ticker} зарегистрирован! [ID: {oid}]")
+                return OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=OrderStatus.NEW,
+                    executed_qty=0.0,
+                    avg_price=price or 0.0,
+                    broker=self._broker_id,
+                    raw_data=res_data
+                )
+            else:
+                err_text = resp.text[:200]
+                logger.error(f"❌ [BCS Adapter] Отклонение ордера (HTTP {resp.status_code}): {err_text}")
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=f"Ошибка шлюза БКС (HTTP {resp.status_code}): {err_text}",
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"❌ [BCS Adapter] Ошибка отправки ордера: {e}")
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id
+            )
+
+    def cancel_order(self, order_id: str) -> bool:
+        if not self.authenticate():
+            return False
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            url = self.CANCEL_URL.format(order_id)
+            resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
+            return resp.status_code in (200, 403)
+        except Exception:
+            return False
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        if not self.authenticate():
+            return None
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            url = self.ORDER_STATUS_URL.format(order_id)
+            resp = self.session.get(url, headers=headers, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                raw_status = data.get("status")
+                st = self.STATUS_MAP.get(raw_status, OrderStatus.UNKNOWN)
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=str(data.get("orderId") or order_id),
+                    client_order_id=client_order_id or str(data.get("clientOrderId") or ""),
+                    status=st,
+                    executed_qty=float(data.get("executedQuantity") or 0.0),
+                    avg_price=float(data.get("averagePrice") or 0.0),
+                    commission=float(data.get("commission") or 0.0),
+                    broker=self._broker_id,
+                    raw_data=data
+                )
+        except Exception:
+            pass
+        return None

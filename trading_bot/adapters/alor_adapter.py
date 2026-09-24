@@ -1,0 +1,299 @@
+# -*- coding: utf-8 -*-
+"""
+Alor Open API v2 Adapter
+Реализация адаптера для брокера Алор (Alor Open API v2).
+Инкапсулирует работу с OAuth JWT авторизацией, управлением заявками и получением портфеля.
+"""
+
+import json
+import logging
+import time as time_module
+import uuid
+from datetime import datetime, timezone, timedelta
+from typing import Dict, List, Optional, Tuple, Any
+import requests
+from requests.adapters import HTTPAdapter
+
+from .base import (
+    BaseExchangeAdapter,
+    OrderSide,
+    OrderType,
+    OrderStatus,
+    OrderResult,
+    AccountBalance,
+    Position,
+    TickerInfo,
+)
+
+logger = logging.getLogger("AlorAdapter")
+
+
+class AlorAdapter(BaseExchangeAdapter):
+    OAUTH_URL = "https://oauth.alor.ru/refresh"
+    BASE_URL = "https://api.alor.ru"
+
+    def __init__(self, refresh_token: str, portfolio: Optional[str] = None, workdir: str = "."):
+        self._broker_id = "alor"
+        self._broker_name = "Алор Брокер (Open API v2)"
+        self.refresh_token = (refresh_token or "").strip()
+        self.portfolio = portfolio
+        self.workdir = workdir
+
+        self.jwt_token: Optional[str] = None
+        self.jwt_expiry: float = 0.0
+
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=3)
+        self.session.mount("https://", retries)
+        self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+    @property
+    def broker_id(self) -> str:
+        return self._broker_id
+
+    @property
+    def broker_name(self) -> str:
+        return self._broker_name
+
+    def authenticate(self) -> bool:
+        if not self.refresh_token:
+            return False
+        now = time_module.time()
+        if self.jwt_token and now < self.jwt_expiry - 60:
+            return True
+        try:
+            url = f"{self.OAUTH_URL}?token={self.refresh_token}"
+            resp = requests.post(url, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                self.jwt_token = data.get("AccessToken")
+                self.jwt_expiry = now + 1800  # 30 min JWT lifetime
+                logger.info(f"🔑 [Алор Adapter] Авторизация успешна (JWT получен)")
+                return True
+            else:
+                logger.error(f"[Алор Adapter] Ошибка обновления JWT: {resp.text[:200]}")
+        except Exception as e:
+            logger.error(f"[Алор Adapter] Сетевая ошибка авторизации: {e}")
+        return False
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.jwt_token}",
+            "Content-Type": "application/json"
+        }
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not self.authenticate() or not self.portfolio:
+            return None
+        try:
+            url = f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/summary"
+            resp = self.session.get(url, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                buying_power = float(data.get("buyingPowerAtMorning", 0.0) or data.get("portfolioEvaluation", 0.0))
+                free_money = float(data.get("freeMoney", 0.0))
+                return AccountBalance(
+                    currency="RUB",
+                    available=free_money,
+                    blocked=max(0.0, buying_power - free_money),
+                    total=buying_power,
+                    settle_terms={"T1": free_money},
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            logger.error(f"[Алор Adapter] Ошибка баланса: {e}")
+        return None
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        positions = self.get_positions(force_refresh=force_refresh)
+        clean = ticker.strip().upper()
+        for p in positions:
+            if p.ticker == clean:
+                return p.quantity, p.average_price
+        return 0.0, 0.0
+
+    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not self.authenticate() or not self.portfolio:
+            return []
+        try:
+            url = f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/positions"
+            resp = self.session.get(url, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                items = resp.json()
+                positions = []
+                for item in items:
+                    sym = str(item.get("symbol") or "").strip().upper()
+                    if not sym:
+                        continue
+                    qty = float(item.get("qty", 0.0))
+                    avg_p = float(item.get("avgPrice", 0.0))
+                    cur_p = float(item.get("marketPrice", 0.0))
+                    pnl = float(item.get("unrealisedPnL", 0.0))
+                    positions.append(Position(
+                        ticker=sym,
+                        quantity=qty,
+                        average_price=avg_p,
+                        current_price=cur_p,
+                        unrealized_pnl=pnl,
+                        currency="RUB",
+                        broker=self._broker_id
+                    ))
+                return positions
+        except Exception as e:
+            logger.error(f"[Алор Adapter] Ошибка получения позиций: {e}")
+        return []
+
+    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+        clean = ticker.strip().upper()
+        if clean in self._ticker_info_cache:
+            return self._ticker_info_cache[clean]
+
+        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+        self._ticker_info_cache[clean] = default_info
+        return default_info
+
+    def get_ticker_price(self, ticker: str) -> Optional[float]:
+        clean = ticker.strip().upper()
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get("marketdata", {}).get("data", [])
+                cols = data.get("marketdata", {}).get("columns", [])
+                if md and cols:
+                    row = dict(zip(cols, md[0]))
+                    p = row.get("LAST") or row.get("LCURRENTPRICE")
+                    if p and float(p) > 0:
+                        return float(p)
+        except Exception:
+            pass
+        return None
+
+    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+        clean = ticker.strip().upper()
+        try:
+            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+            resp = requests.get(url, params={"interval": interval_code}, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                cd = data.get("candles", {}).get("data", [])
+                cols = data.get("candles", {}).get("columns", [])
+                if cd and cols:
+                    return [{
+                        "time": dict(zip(cols, row)).get("begin"),
+                        "open": float(dict(zip(cols, row)).get("open", 0)),
+                        "high": float(dict(zip(cols, row)).get("high", 0)),
+                        "low": float(dict(zip(cols, row)).get("low", 0)),
+                        "close": float(dict(zip(cols, row)).get("close", 0)),
+                        "volume": int(dict(zip(cols, row)).get("volume", 0))
+                    } for row in cd[-count:]]
+        except Exception:
+            pass
+        return None
+
+    def place_market_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.MARKET, quantity, price=None, client_order_id=client_order_id)
+
+    def place_limit_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        quantity: int,
+        price: float,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        return self._send_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
+
+    def _send_order(
+        self,
+        ticker: str,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: int,
+        price: Optional[float] = None,
+        client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        if not self.authenticate():
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться в Алор API",
+                broker=self._broker_id
+            )
+
+        cid = client_order_id or str(uuid.uuid4())
+        clean = ticker.strip().upper()
+        side_str = "buy" if side.is_buy() else "sell"
+        endpoint = "limit" if order_type == OrderType.LIMIT else "market"
+        url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/actions/{endpoint}"
+
+        payload: Dict[str, Any] = {
+            "side": side_str,
+            "type": endpoint,
+            "quantity": quantity,
+            "instrument": {"symbol": clean, "exchange": "MOEX"},
+            "user": {"portfolio": self.portfolio},
+            "comment": cid
+        }
+        if order_type == OrderType.LIMIT and price is not None:
+            payload["price"] = price
+
+        try:
+            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                res = resp.json()
+                oid = str(res.get("orderNumber") or cid)
+                logger.info(f"⚡ [Алор Adapter] Ордер {side.value} {quantity} {clean} отправлен! [ID: {oid}]")
+                return OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=OrderStatus.NEW,
+                    executed_qty=0.0,
+                    avg_price=price or 0.0,
+                    broker=self._broker_id,
+                    raw_data=res
+                )
+            else:
+                err_text = resp.text[:200]
+                logger.error(f"❌ [Алор Adapter] Ошибка ордера (HTTP {resp.status_code}): {err_text}")
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=f"Ошибка Алор: {err_text}",
+                    broker=self._broker_id
+                )
+        except Exception as e:
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id
+            )
+
+    def cancel_order(self, order_id: str) -> bool:
+        if not self.authenticate() or not self.portfolio:
+            return False
+        try:
+            url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/{order_id}?portfolio={self.portfolio}&exchange=MOEX"
+            resp = self.session.delete(url, headers=self._headers(), timeout=10)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        return None

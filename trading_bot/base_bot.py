@@ -5,7 +5,25 @@ import json
 import sys
 import io
 import os
-import requests
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.poolmanager import PoolManager
+except ImportError:
+    requests = None
+    HTTPAdapter = object
+    PoolManager = object
+
+try:
+    import websocket
+except ImportError:
+    websocket = None
+
+try:
+    import websockets
+except ImportError:
+    websockets = None
+
 from datetime import datetime, timedelta, time, timezone
 from zoneinfo import ZoneInfo
 import time as time_module
@@ -13,10 +31,6 @@ from typing import Dict, Optional, List, Any, Tuple, Callable
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING
 import ssl
-from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
-import websocket
-import websockets
 import threading
 import asyncio
 from collections import Counter
@@ -28,10 +42,32 @@ try:
     from .common import logger, clean_emoji
     from .candle_subscriber import LastCandleSubscriber
     from .utils import is_empty_candle, check_ticker_exists
+    from .adapters import (
+        BaseExchangeAdapter,
+        ExchangeAdapterFactory,
+        OrderSide,
+        OrderType,
+        OrderStatus,
+        OrderResult,
+        AccountBalance,
+        Position,
+        TickerInfo,
+    )
 except ImportError:
     from common import logger, clean_emoji
     from candle_subscriber import LastCandleSubscriber
     from utils import is_empty_candle, check_ticker_exists
+    from adapters import (
+        BaseExchangeAdapter,
+        ExchangeAdapterFactory,
+        OrderSide,
+        OrderType,
+        OrderStatus,
+        OrderResult,
+        AccountBalance,
+        Position,
+        TickerInfo,
+    )
 
 
 @dataclass
@@ -72,25 +108,60 @@ class BCSBaseBot:
     def _now_moscow(self) -> datetime:
         return datetime.now(self.MOSCOW_TZ)
     
-    def __init__(self, refresh_token: str, order_type: str = "market", clear_console: bool = True, candle_interval: int = 60, workdir: str = "."):
+    def __init__(
+        self,
+        refresh_token: str,
+        order_type: str = "market",
+        clear_console: bool = True,
+        candle_interval: int = 60,
+        workdir: str = ".",
+        adapter: Optional[BaseExchangeAdapter] = None,
+        broker: str = "bcs",
+        account_id: Optional[str] = None
+    ):
+        self.workdir = workdir
         self.refresh_token = refresh_token
+        self.order_type = order_type
+        self.clear_console = clear_console
+
+        # Инициализация унифицированного коннектора (Adapter / Facade)
+        if adapter is not None:
+            self.adapter = adapter
+        else:
+            self.adapter = ExchangeAdapterFactory.create(
+                broker=broker,
+                token=refresh_token,
+                account_id=account_id,
+                workdir=workdir
+            )
+        self.broker_id = self.adapter.broker_id
+        self.broker_name = self.adapter.broker_name
+
         self.access_token: Optional[str] = None
         self.token_expiry: Optional[datetime] = None
         self.base_url = "https://be.broker.ru"
-        self.session = requests.Session()
-        retries = HTTPAdapter(max_retries=3)
-        self.session.mount('https://', retries)
-        self.workdir = workdir
+        self.session = None
+        if requests is not None:
+            try:
+                self.session = requests.Session()
+                retries = HTTPAdapter(max_retries=3)
+                self.session.mount('https://', retries)
 
-        class TLSAdapter(HTTPAdapter):
-            def init_poolmanager(self, *args, **kwargs):
-                context = ssl.create_default_context()
-                context.minimum_version = ssl.TLSVersion.TLSv1_2
-                kwargs['ssl_context'] = context
-                return super().init_poolmanager(*args, **kwargs)
+                class TLSAdapter(HTTPAdapter):
+                    def init_poolmanager(self, *args, **kwargs):
+                        context = ssl.create_default_context()
+                        context.minimum_version = ssl.TLSVersion.TLSv1_2
+                        kwargs['ssl_context'] = context
+                        return super().init_poolmanager(*args, **kwargs)
 
-        self.session.mount('https://', TLSAdapter())
-        self.get_access_token()
+                self.session.mount('https://', TLSAdapter())
+            except Exception:
+                pass
+
+        if self.broker_id == "bcs" and self.refresh_token:
+            self.get_access_token()
+        else:
+            self.adapter.authenticate()
 
         self.ws_orders_lock = threading.Lock()
         self.ws = None
@@ -301,12 +372,17 @@ class BCSBaseBot:
         self.is_active = True
         self._setup_signal_handlers()
 
-        self._start_websocket()
-        self._start_orders_websocket()
-        self._start_execution_websocket()
-        self._start_orderbook_websocket()
-
-        logger.info("BCSBaseBot инициализирован: BCS schedule/status + streams")
+        if self.broker_id == "bcs" and self.refresh_token:
+            self._start_websocket()
+            self._start_orders_websocket()
+            self._start_execution_websocket()
+            self._start_orderbook_websocket()
+            logger.info("BCSBaseBot инициализирован: BCS schedule/status + streams")
+        else:
+            self.ws_connected = True
+            self.orders_stream_connected = True
+            self.execution_stream_connected = True
+            logger.info(f"Unified Connector инициализирован: брокер {self.broker_name} (ID: {self.broker_id})")
 
     def _setup_signal_handlers(self):
         import signal
@@ -978,6 +1054,11 @@ class BCSBaseBot:
         return 0.0, 0.0
 
     def sync_position_reliable(self, force_rest: bool = False) -> bool:
+        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+            qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
+            self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
+            self._connection_state['position_frozen'] = False
+            return True
         real_qty, real_avg = self._get_reliable_position(force_rest)
         if real_qty is None:
             return False
@@ -1037,6 +1118,12 @@ class BCSBaseBot:
         self.sync_position_reliable()
 
     def get_account_balance(self) -> Optional[float]:
+        if hasattr(self, 'adapter') and self.adapter:
+            bal = self.adapter.get_balance()
+            if bal is not None:
+                self.free_cash = bal.available
+                self.available_cash = bal.available
+                return bal.available
         if self.free_cash is not None:
             return self.free_cash
         return None
@@ -1187,6 +1274,14 @@ class BCSBaseBot:
         ticker = str(ticker or "").strip().upper()
         if not ticker:
             return None
+        if hasattr(self, 'adapter') and self.adapter:
+            info = self.adapter.get_ticker_info(ticker)
+            if info:
+                self.lot_size = max(1, int(info.lot_size or 1))
+                self.price_step = float(info.price_step or 0.01)
+                self.minimum_step = self.price_step
+                self.price_scale = int(info.price_scale or 2)
+                return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
         if not self.ensure_valid_token():
             return None
         url = f"{self.base_url}/trade-api-information-service/api/v1/instruments/by-tickers"
@@ -1214,6 +1309,11 @@ class BCSBaseBot:
         if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
             self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
             return self.cached_price
+        if hasattr(self, 'adapter') and self.adapter:
+            p = self.adapter.get_ticker_price(self.ticker)
+            if p and p > 0:
+                self.cached_price = p
+                return p
         if self.candles and len(self.candles) > 0:
             return float(self.candles[-1]['close'])
         return self._get_price_rest()
@@ -1237,6 +1337,11 @@ class BCSBaseBot:
         return None
 
     def get_candles(self, ticker: Optional[str], interval_minutes: int, count: int) -> Optional[List[Dict]]:
+        t = ticker or self.ticker
+        if hasattr(self, 'adapter') and self.adapter:
+            bars = self.adapter.get_candles(t, interval_minutes=interval_minutes, count=count)
+            if bars:
+                return bars
         if not ticker or not self.ensure_valid_token():
             return None
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
@@ -1324,9 +1429,28 @@ class BCSBaseBot:
         return None
 
     def place_market_order(self, side: str, quantity: int) -> Optional[str]:
+        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+            order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
+            qty = self.adjust_quantity_to_lot(quantity)
+            res = self.adapter.place_market_order(self.ticker, order_side, qty)
+            if res.success:
+                cid = res.client_order_id or res.order_id
+                self._register_active_order(cid)
+                return cid
+            return None
         return self._send_order_request(side, quantity, "1")
 
     def place_limit_order(self, side: str, quantity: int, price: float) -> Optional[str]:
+        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+            order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
+            qty = self.adjust_quantity_to_lot(quantity)
+            p = self.adjust_price_to_step(price, side)
+            res = self.adapter.place_limit_order(self.ticker, order_side, qty, p)
+            if res.success:
+                cid = res.client_order_id or res.order_id
+                self._register_active_order(cid)
+                return cid
+            return None
         return self._send_order_request(side, quantity, "2", price)
 
     def _send_order_request(self, side: str, quantity: int, order_type: str, price: Optional[float] = None) -> Optional[str]:
@@ -1357,7 +1481,14 @@ class BCSBaseBot:
         return None
 
     def cancel_order(self, client_order_id: str) -> bool:
-        if not client_order_id or not self.ensure_valid_token():
+        if not client_order_id:
+            return False
+        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+            ok = self.adapter.cancel_order(client_order_id)
+            if ok:
+                self._remove_active_order(client_order_id)
+            return ok
+        if not self.ensure_valid_token():
             return False
         url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders/{client_order_id}/cancel"
         try:
@@ -1418,3 +1549,7 @@ class BCSBaseBot:
             except Exception: pass
         if self.candle_subscriber:
             self.candle_subscriber.stop()
+
+
+# Псевдоним для архитектуры Unified Connector (Adapter / Facade)
+UnifiedBaseBot = BCSBaseBot

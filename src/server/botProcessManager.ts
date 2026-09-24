@@ -29,6 +29,8 @@ export interface BotProcessInfo {
     last_order_id?: string;
     is_live_broker?: boolean;
     price_source?: string;
+    broker?: string;
+    broker_name?: string;
     bcs_ws_connected?: boolean;
     updated_at: string;
   };
@@ -46,6 +48,9 @@ export interface ActiveBotConfig {
   id: string;
   ticker: string;
   name?: string;
+  broker?: 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper';
+  brokerAccountId?: string;
+  brokerToken?: string;
   botType?: 'antigeil' | 'multik';
   E?: number;
   P?: number;
@@ -604,11 +609,16 @@ class BotProcessManager {
       if (effectiveToken) {
         try {
           const secretsPath = this.getBotSecretsPath(botId);
+          const brokerKey = `${config.broker || 'bcs'}_token`;
           fs.writeFileSync(
             secretsPath,
             JSON.stringify(
               {
                 bcs_refresh_token: effectiveToken,
+                [brokerKey]: effectiveToken,
+                token: effectiveToken,
+                broker: config.broker || 'bcs',
+                accountId: config.brokerAccountId || '',
                 updatedAt: new Date().toISOString()
               },
               null,
@@ -629,6 +639,7 @@ class BotProcessManager {
 
       // Build safe CLI arguments based on bot type
       let args: string[] = [];
+      const broker = config.broker || 'bcs';
 
       if (config.botType === 'multik') {
         const strategiesArg = (Array.isArray(config.strategies) && config.strategies.length > 0)
@@ -660,8 +671,12 @@ class BotProcessManager {
           '--rsi-oversold', String(config.rsiOversold || 30),
           '--max-pos', String(config.maxPositionPercent || 50.0),
           '--daily-loss', String(config.dailyLossLimit || 0.0),
+          '--broker', broker,
         ];
 
+        if (config.brokerAccountId) {
+          args.push('--account-id', config.brokerAccountId);
+        }
         if (config.useMacd) args.push('--use-macd');
         if (config.useRsi) args.push('--use-rsi');
         if (config.openTestPosition) args.push('--open-test-position');
@@ -678,8 +693,12 @@ class BotProcessManager {
           '--multiplier', String(config.C || 0.8),
           '--order-type', config.orderType || 'market',
           '--workdir', workdir,
+          '--broker', broker,
         ];
 
+        if (config.brokerAccountId) {
+          args.push('--account-id', config.brokerAccountId);
+        }
         if (config.ignoreSchedule) {
           args.push('--ignore-schedule');
         }
@@ -688,10 +707,19 @@ class BotProcessManager {
       this.appendLog(botId, `Запуск Python процесса: python3 ${args.join(' ')}`);
 
       // Pass token strictly via isolated child process environment variables (not in ps aux)
-      const childEnv = {
-        ...process.env,
+      const childEnv: Record<string, string> = {
+        ...process.env as any,
         PYTHONUNBUFFERED: '1',
-        ...(effectiveToken ? { BCS_TOKEN: effectiveToken, REFRESH_TOKEN: effectiveToken } : {})
+        BROKER: broker,
+        ...(effectiveToken ? {
+          BCS_TOKEN: effectiveToken,
+          REFRESH_TOKEN: effectiveToken,
+          TINKOFF_TOKEN: effectiveToken,
+          TBANK_TOKEN: effectiveToken,
+          FINAM_TOKEN: effectiveToken,
+          ALOR_TOKEN: effectiveToken,
+          TOKEN: effectiveToken
+        } : {})
       };
 
       // Прямой вывод в изолированный файл лога bot_data/<id>/bot.log
@@ -734,6 +762,9 @@ class BotProcessManager {
           id: config.id,
           ticker: config.ticker,
           name: config.name,
+          broker: config.broker || 'bcs',
+          brokerAccountId: config.brokerAccountId,
+          botType: config.botType,
           E: config.E,
           P: config.P,
           Z: config.Z,

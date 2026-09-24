@@ -53,8 +53,19 @@ class MABot(BCSBaseBot):
                  candle_timeframe: str = "M5",
                  bot_id: Optional[str] = None,
                  name: Optional[str] = None,
-                 workdir: str = "."):
-        super().__init__(refresh_token, order_type=order_type, clear_console=clear_console, workdir=workdir)
+                 workdir: str = ".",
+                 adapter: Optional[Any] = None,
+                 broker: str = "bcs",
+                 account_id: Optional[str] = None):
+        super().__init__(
+            refresh_token,
+            order_type=order_type,
+            clear_console=clear_console,
+            workdir=workdir,
+            adapter=adapter,
+            broker=broker,
+            account_id=account_id
+        )
 
         self.bot_id = bot_id or ticker
         self.name = name or f"Робот {ticker} (Multik)"
@@ -144,11 +155,13 @@ class MABot(BCSBaseBot):
                 "total_realized_profit": round(self.realized_pl, 2),
                 "cycles_completed": len(self.execution_history),
                 "last_price": round(self.cached_price or 0.0, 4),
-                "price_source": "bcs_ws",
+                "price_source": "unified_adapter" if getattr(self, "broker_id", "bcs") != "bcs" else "bcs_ws",
+                "broker": getattr(self, "broker_id", "bcs"),
+                "broker_name": getattr(self, "broker_name", "БКС Мир Инвестиций"),
                 "bcs_ws_connected": bool(self.ws_connected),
                 "scale": self.price_scale or 2,
                 "last_order_id": self.active_orders[-1] if self.active_orders else None,
-                "is_live_broker": True,
+                "is_live_broker": getattr(self, "broker_id", "bcs") != "paper",
                 "market_status": "OPEN",
                 "workdir": self.workdir,
                 "pid": os.getpid(),
@@ -376,18 +389,18 @@ class MABot(BCSBaseBot):
         return False
 
     def run(self):
-        logger.info(f"🚀 Запуск стратегии Multik для {self.ticker}")
+        logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
-        if self.use_candle_subscription:
+        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") == "bcs":
             self.start_candle_subscription([{"ticker": self.ticker, "classCode": self.class_code}], time_frame=self.candle_timeframe)
 
         while self.is_active:
             try:
-                if not self._check_and_handle_connection():
+                if getattr(self, "broker_id", "bcs") == "bcs" and not self._check_and_handle_connection():
                     time_module.sleep(3)
                     continue
 
-                curr_p = self._get_price_safe()
+                curr_p = self.get_current_price() or self._get_price_safe()
                 if curr_p:
                     self.cached_price = curr_p
 
