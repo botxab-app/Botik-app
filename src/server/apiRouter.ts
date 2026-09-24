@@ -360,7 +360,9 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       Z: body.Z,
       C: body.C,
       orderType: body.orderType,
-      token: body.token,
+      broker: body.broker,
+      brokerAccountId: body.brokerAccountId,
+      token: body.refreshToken || body.token,
       ignoreSchedule: body.ignoreSchedule
     });
     res.json(result);
@@ -433,7 +435,9 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         Z: b.Z,
         C: b.C,
         orderType: b.orderType,
-        token: req.body.token || b.token,
+        broker: b.broker,
+        brokerAccountId: b.brokerAccountId,
+        token: b.refreshToken || b.token || req.body.token,
         ignoreSchedule: b.ignoreSchedule
       });
       if (resStart.success) {

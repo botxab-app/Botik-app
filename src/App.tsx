@@ -9,7 +9,8 @@ import {
   BotConfig, 
   BotState, 
   PresetConfig, 
-  LogMessage 
+  LogMessage,
+  BrokerType
 } from './types/bot';
 import { 
   loadSavedConfigs, 
@@ -18,7 +19,9 @@ import {
   saveGlobalRefreshToken, 
   createInitialBotState,
   loadCustomPresets,
-  saveCustomPresets 
+  saveCustomPresets,
+  loadBrokerToken,
+  saveBrokerToken
 } from './services/botStorage';
 import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
@@ -370,8 +373,15 @@ export default function App() {
 
     addLog(configId, 'action', `Отправка команды запуска Python процесса для ${cfg.name}...`);
 
+    // Resolve token specifically for the bot's broker
+    const botBroker = cfg.broker || 'bcs';
+    let botToken = cfg.refreshToken?.trim() || '';
+    if (!botToken && botBroker !== 'paper') {
+      botToken = loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
+    }
+
     // Call server API with user ID for role limits enforcement
-    const res = await botApiService.startBot(cfg, globalRefreshToken, currentUser?.id);
+    const res = await botApiService.startBot(cfg, botToken, currentUser?.id);
     if (res.success) {
       addLog(configId, 'info', `🚀 Фоновый процесс Python запущен (PID: ${res.pid || 'active'})`);
     } else {
@@ -473,7 +483,15 @@ export default function App() {
 
   // Batch START ALL on server
   const executeStartAll = async () => {
-    const res = await botApiService.startAllBots(configs, globalRefreshToken, currentUser?.id);
+    const enrichedConfigs = configs.map((c) => {
+      if (c.refreshToken) return c;
+      const bToken = loadBrokerToken(c.broker || 'bcs', currentUser?.id);
+      return {
+        ...c,
+        refreshToken: bToken || (c.broker === 'bcs' || !c.broker ? globalRefreshToken : '') || undefined
+      };
+    });
+    const res = await botApiService.startAllBots(enrichedConfigs, globalRefreshToken, currentUser?.id);
     if (!res.success) {
       alert(res.message || 'Не удалось запустить всех роботов');
     } else if (res.message) {
@@ -762,17 +780,24 @@ export default function App() {
     });
   };
 
-  // Save Global BCS Refresh Token
-  const handleSaveGlobalToken = (token: string) => {
-    setGlobalRefreshToken(token);
-    saveGlobalRefreshToken(token, currentUser?.id);
-    if (currentUser?.id) {
-      botApiService.saveUserData(currentUser.id, {
-        bots: configs,
-        globalRefreshToken: token
-      });
+  // Save Broker Token (BCS, Tinkoff, Finam, Alor, etc.)
+  const handleSaveBrokerToken = (token: string, broker: BrokerType = 'bcs') => {
+    saveBrokerToken(broker, token, currentUser?.id);
+    if (broker === 'bcs') {
+      setGlobalRefreshToken(token);
+      saveGlobalRefreshToken(token, currentUser?.id);
+      if (currentUser?.id) {
+        botApiService.saveUserData(currentUser.id, {
+          bots: configs,
+          globalRefreshToken: token
+        });
+      }
+      botApiService.verifyToken(token);
     }
-    botApiService.verifyToken(token);
+  };
+
+  const handleSaveGlobalToken = (token: string) => {
+    handleSaveBrokerToken(token, 'bcs');
   };
 
   // Clear logs for a bot
@@ -898,8 +923,9 @@ export default function App() {
               setActiveTab('dashboard');
             }}
             globalRefreshToken={globalRefreshToken}
-            onSaveToken={handleSaveGlobalToken}
+            onSaveToken={handleSaveBrokerToken}
             onNavigateToToken={() => setActiveTab('token')}
+            userId={currentUser?.id}
           />
         )}
 
@@ -941,6 +967,8 @@ export default function App() {
           <TokenView
             token={globalRefreshToken}
             onSaveToken={handleSaveGlobalToken}
+            onSaveBrokerToken={handleSaveBrokerToken}
+            userId={currentUser?.id}
           />
         )}
 

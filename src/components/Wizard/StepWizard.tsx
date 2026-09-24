@@ -22,14 +22,18 @@ import {
   Search,
   KeyRound,
   AlertTriangle,
+  AlertCircle,
   CheckCircle2,
-  Cpu
+  Cpu,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap } from '../../services/botStorage';
 import { 
   MultikStep2ModeTimeframe, 
   MultikStep3Indicators, 
@@ -41,8 +45,9 @@ interface StepWizardProps {
   onSave: (config: BotConfig, autoStart: boolean) => void;
   onCancel: () => void;
   globalRefreshToken: string;
-  onSaveToken?: (token: string) => void;
+  onSaveToken?: (token: string, broker?: BrokerType) => void;
   onNavigateToToken?: () => void;
+  userId?: string;
 }
 
 export const StepWizard: React.FC<StepWizardProps> = ({
@@ -52,6 +57,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   globalRefreshToken,
   onSaveToken,
   onNavigateToToken,
+  userId,
 }) => {
   // Bot type: 'antigeil' (default) vs 'multik'
   const [botType, setBotType] = useState<'antigeil' | 'multik'>(
@@ -198,16 +204,70 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     return 'bcs';
   });
   const [brokerAccountId, setBrokerAccountId] = useState<string>(initialConfig?.brokerAccountId || '');
-  const hasGlobalToken = Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20);
-  const [tradingMode, setTradingMode] = useState<'live' | 'simulation'>(() => {
-    if (initialConfig?.broker === 'paper') return 'simulation';
-    return hasGlobalToken ? 'live' : 'simulation';
+
+  // Broker-specific tokens map loaded from storage
+  const [brokerTokens, setBrokerTokens] = useState<BrokerTokensMap>(() => {
+    const loaded = loadBrokerTokens(userId);
+    if (globalRefreshToken && !loaded.bcs) {
+      loaded.bcs = globalRefreshToken;
+    }
+    if (initialConfig?.broker && initialConfig.broker !== 'paper' && initialConfig?.refreshToken) {
+      loaded[initialConfig.broker] = initialConfig.refreshToken;
+    }
+    return loaded;
   });
-  const [inlineTokenInput, setInlineTokenInput] = useState<string>('');
+
+  // Helper to get saved token strictly for a specific broker
+  const getSavedTokenForBroker = (b: BrokerType): string => {
+    if (b === 'paper') return '';
+    if (b === 'bcs') {
+      return (
+        brokerTokens.bcs ||
+        globalRefreshToken ||
+        (initialConfig?.broker === 'bcs' || !initialConfig?.broker ? initialConfig?.refreshToken : '') ||
+        ''
+      ).trim();
+    }
+    // For other brokers (tinkoff, finam, alor):
+    // They MUST ONLY come from brokerTokens[b] or initialConfig if initialConfig was explicitly for this broker!
+    return (
+      brokerTokens[b] ||
+      (initialConfig?.broker === b ? initialConfig?.refreshToken : '') ||
+      ''
+    ).trim();
+  };
+
+  const initialBroker = (initialConfig?.broker && initialConfig.broker !== 'paper') ? initialConfig.broker : 'bcs';
+  const initialSavedToken = getSavedTokenForBroker(initialBroker);
+
+  const [inlineTokenInput, setInlineTokenInput] = useState<string>(() => initialSavedToken);
   const [inlineTokenSaved, setInlineTokenSaved] = useState<boolean>(false);
+  const [showInlineToken, setShowInlineToken] = useState<boolean>(false);
   const [tradingModeError, setTradingModeError] = useState<string | null>(null);
 
-  const hasToken = hasGlobalToken || inlineTokenSaved || Boolean(inlineTokenInput.trim().length > 15);
+  // Check if current selected broker has a valid token in persistent storage
+  const currentBrokerSavedToken = getSavedTokenForBroker(broker);
+  const isBrokerTokenInStorage = Boolean(currentBrokerSavedToken && currentBrokerSavedToken.length > 15);
+  // Whether the user has typed or pasted a valid token in the input field
+  const isUserTypedValidToken = Boolean(inlineTokenInput.trim().length > 15);
+  const isUserTypedNewToken = isUserTypedValidToken && inlineTokenInput.trim() !== currentBrokerSavedToken;
+
+  // The bot has a configured token for this broker
+  const hasTokenForCurrentBroker = isBrokerTokenInStorage || isUserTypedValidToken || inlineTokenSaved;
+
+  const [tradingMode, setTradingMode] = useState<'live' | 'simulation'>(() => {
+    if (initialConfig?.broker === 'paper') return 'simulation';
+    return isBrokerTokenInStorage ? 'live' : 'simulation';
+  });
+
+  const handleSelectBroker = (bKey: BrokerType) => {
+    setBroker(bKey);
+    setTradingModeError(null);
+    setInlineTokenSaved(false);
+    // Explicitly load the token that belongs ONLY to this selected broker:
+    const saved = getSavedTokenForBroker(bKey);
+    setInlineTokenInput(saved);
+  };
 
   const handleSaveInlineToken = () => {
     const trimmed = inlineTokenInput.trim();
@@ -215,8 +275,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       setTradingModeError(`Токен слишком короткий. Проверьте правильность токена для брокера ${SUPPORTED_BROKERS[broker]?.shortName || broker}.`);
       return;
     }
+    saveBrokerToken(broker, trimmed, userId);
+    setBrokerTokens((prev) => ({ ...prev, [broker]: trimmed }));
     if (onSaveToken) {
-      onSaveToken(trimmed);
+      onSaveToken(trimmed, broker);
     }
     setInlineTokenSaved(true);
     setTradingMode('live');
@@ -331,20 +393,26 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   };
 
   const handleFinish = (autoStart: boolean) => {
-    const currentEffectiveToken = (inlineTokenInput.trim() || globalRefreshToken || initialConfig?.refreshToken || '').trim();
-    const tokenIsValid = Boolean(currentEffectiveToken && currentEffectiveToken.length > 15);
     const effectiveBroker: BrokerType = tradingMode === 'simulation' ? 'paper' : broker;
+    const typedToken = inlineTokenInput.trim();
+    const savedToken = getSavedTokenForBroker(effectiveBroker);
+    const currentEffectiveToken = (typedToken || savedToken || '').trim();
+    const tokenIsValid = Boolean(currentEffectiveToken && currentEffectiveToken.length > 15);
 
     // If user chose Real Live trading and clicks Start Now, but no token is provided:
-    if (autoStart && tradingMode === 'live' && !tokenIsValid) {
+    if (autoStart && tradingMode === 'live' && effectiveBroker !== 'paper' && !tokenIsValid) {
       const brokerName = SUPPORTED_BROKERS[effectiveBroker]?.shortName || 'брокера';
-      setTradingModeError(`Для запуска на реальном счете сначала укажите API-токен для ${brokerName} или переключитесь на «Тест / Демо-симуляция».`);
+      setTradingModeError(`Для запуска на реальном счете сначала укажите API-токен для ${brokerName} или переключитесь на «Демо MOEX».`);
       return;
     }
 
     // Auto-save inline token if entered but user didn't click save button yet
-    if (tradingMode === 'live' && inlineTokenInput.trim().length > 15 && onSaveToken) {
-      onSaveToken(inlineTokenInput.trim());
+    if (tradingMode === 'live' && effectiveBroker !== 'paper' && typedToken.length > 15) {
+      saveBrokerToken(effectiveBroker, typedToken, userId);
+      setBrokerTokens((prev) => ({ ...prev, [effectiveBroker]: typedToken }));
+      if (onSaveToken) {
+        onSaveToken(typedToken, effectiveBroker);
+      }
     }
 
     confetti({
@@ -365,7 +433,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
-      refreshToken: tradingMode === 'live' ? currentEffectiveToken : '',
+      refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' ? currentEffectiveToken : '',
       color,
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : `Коннектор: ${SUPPORTED_BROKERS[effectiveBroker]?.name || 'Live'}`),
       createdAt: initialConfig?.createdAt || new Date().toISOString(),
@@ -1351,7 +1419,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     Робот отправляет реальные биржевые заявки в стакан MOEX через единый шлюз адаптеров (БКС, Т-Банк, Финам, Алор).
                   </p>
                   <div className="mt-3 pt-2.5 border-t border-amber-200/60 dark:border-amber-900/40">
-                    {hasToken ? (
+                    {hasTokenForCurrentBroker ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Токен подключен ({SUPPORTED_BROKERS[broker]?.shortName || 'Брокер'})</span>
@@ -1359,7 +1427,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                         <AlertTriangle className="w-3.5 h-3.5" />
-                        <span>Требуется токен брокера</span>
+                        <span>Требуется токен ({SUPPORTED_BROKERS[broker]?.shortName || 'Брокер'})</span>
                       </span>
                     )}
                   </div>
@@ -1419,14 +1487,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {(['bcs', 'tinkoff', 'finam', 'alor'] as BrokerType[]).map((bKey) => {
                       const bInfo = SUPPORTED_BROKERS[bKey];
                       const isSelected = broker === bKey;
+                      const bToken = getSavedTokenForBroker(bKey);
+                      const bHasToken = Boolean(bToken && bToken.length > 15);
                       return (
                         <button
                           key={bKey}
                           type="button"
-                          onClick={() => {
-                            setBroker(bKey);
-                            setTradingModeError(null);
-                          }}
+                          onClick={() => handleSelectBroker(bKey)}
                           className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
                             isSelected
                               ? 'bg-white dark:bg-slate-700 border-indigo-600 dark:border-indigo-400 ring-2 ring-indigo-500/20 shadow-xs'
@@ -1445,6 +1512,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                             <div className="text-[10px] text-gray-500 dark:text-slate-400 mt-1 line-clamp-2 leading-tight">
                               {bInfo.description}
                             </div>
+                          </div>
+                          <div className="mt-2 pt-1.5 border-t border-gray-100 dark:border-slate-600/60 flex items-center justify-between">
+                            {bHasToken ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                <CheckCircle2 className="w-2.5 h-2.5" /> Токен настроен
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400/90 font-medium">
+                                <AlertCircle className="w-2.5 h-2.5" /> Токен не задан
+                              </span>
+                            )}
                           </div>
                         </button>
                       );
@@ -1474,38 +1552,70 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                         <KeyRound className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                         <span>API-токен ({SUPPORTED_BROKERS[broker].name}):</span>
                       </label>
-                      {hasToken && (
-                        <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3" /> Сохранён
+                      {isBrokerTokenInStorage ? (
+                        <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800">
+                          <CheckCircle2 className="w-3 h-3" /> Сохранён для {SUPPORTED_BROKERS[broker].shortName}
+                        </span>
+                      ) : isUserTypedNewToken ? (
+                        <span className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 flex items-center gap-1 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-0.5 rounded-full border border-blue-200 dark:border-blue-800">
+                          <AlertCircle className="w-3 h-3" /> Введён новый токен (нажмите «Сохранить»)
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1 bg-amber-50 dark:bg-amber-950/60 px-2.5 py-0.5 rounded-full border border-amber-200 dark:border-amber-800">
+                          <AlertCircle className="w-3 h-3" /> Токен не настроен для {SUPPORTED_BROKERS[broker].shortName}
                         </span>
                       )}
                     </div>
                     <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="password"
-                        placeholder={SUPPORTED_BROKERS[broker].tokenPlaceholder}
-                        value={inlineTokenInput}
-                        onChange={(e) => {
-                          setInlineTokenInput(e.target.value);
-                          setTradingModeError(null);
-                        }}
-                        className="flex-1 px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl text-xs font-mono text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
+                      <div className="relative flex-1">
+                        <input
+                          type={showInlineToken ? 'text' : 'password'}
+                          placeholder={SUPPORTED_BROKERS[broker].tokenPlaceholder}
+                          value={inlineTokenInput}
+                          onChange={(e) => {
+                            setInlineTokenInput(e.target.value);
+                            setInlineTokenSaved(false);
+                            setTradingModeError(null);
+                          }}
+                          className="w-full px-3 py-2 pr-9 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl text-xs font-mono text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowInlineToken(!showInlineToken)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 cursor-pointer"
+                          title={showInlineToken ? 'Скрыть токен' : 'Показать токен'}
+                        >
+                          {showInlineToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={handleSaveInlineToken}
-                        disabled={!inlineTokenInput.trim()}
+                        disabled={!inlineTokenInput.trim() || (isBrokerTokenInStorage && inlineTokenInput.trim() === currentBrokerSavedToken)}
                         className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
                       >
                         <Save className="w-3.5 h-3.5" />
-                        <span>Применить токен</span>
+                        <span>
+                          {isBrokerTokenInStorage && inlineTokenInput.trim() === currentBrokerSavedToken
+                            ? `Токен сохранён для ${SUPPORTED_BROKERS[broker].shortName}`
+                            : `Сохранить для ${SUPPORTED_BROKERS[broker].shortName}`}
+                        </span>
                       </button>
                     </div>
 
                     {inlineTokenSaved && (
                       <div className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1 pt-1">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Токен успешно сохранён! Теперь робот готов к реальной торговле.</span>
+                        <span>Токен для {SUPPORTED_BROKERS[broker].shortName} успешно сохранён! Теперь робот готов к реальной торговле.</span>
+                      </div>
+                    )}
+
+                    {!isBrokerTokenInStorage && (
+                      <div className="text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 p-2.5 rounded-xl border border-amber-200 dark:border-amber-900/50 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                        <div>
+                          <span>Для торговли через <strong>{SUPPORTED_BROKERS[broker].name}</strong> требуется персональный API-токен этого брокера. Ранее сохранённый ключ другого брокера (например, БКС) <strong>не подходит</strong> для {SUPPORTED_BROKERS[broker].shortName}.</span>
+                        </div>
                       </div>
                     )}
 

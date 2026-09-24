@@ -60,7 +60,13 @@ def main():
             try:
                 with open(secrets_path, "r", encoding="utf-8") as f:
                     sec = json.load(f)
-                    token = sec.get(f"{broker}_token") or sec.get("bcs_refresh_token") or sec.get("token") or ""
+                    sec_broker = (sec.get("broker") or "").strip().lower()
+                    if sec_broker and sec_broker != broker:
+                        token = ""  # Секреты принадлежат другому брокеру!
+                    else:
+                        token = (sec.get(f"{broker}_token") or "").strip()
+                        if not token and broker == "bcs":
+                            token = (sec.get("bcs_refresh_token") or sec.get("token") or "").strip()
             except Exception:
                 pass
     if not token:
@@ -71,8 +77,8 @@ def main():
             "finam": ["FINAM_TOKEN"],
             "alor": ["ALOR_TOKEN"],
         }
-        for env_var in env_map.get(broker, ["TOKEN"]):
-            token = os.environ.get(env_var, "")
+        for env_var in env_map.get(broker, []):
+            token = os.environ.get(env_var, "").strip()
             if token:
                 break
 

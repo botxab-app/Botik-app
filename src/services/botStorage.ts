@@ -1,4 +1,4 @@
-import { BotConfig, BotState, PresetConfig } from '../types/bot';
+import { BotConfig, BotState, PresetConfig, BrokerType } from '../types/bot';
 
 export const DEFAULT_PRESETS: PresetConfig[] = [
   {
@@ -100,6 +100,7 @@ const STORAGE_KEYS = {
   CONFIGS: 'botik_configs_v1',
   GLOBAL_TOKEN: 'botik_global_refresh_token_v1',
   PRESETS: 'botik_custom_presets_v1',
+  BROKER_TOKENS: 'botik_broker_tokens_v1',
 };
 
 export function getUserStorageKey(baseKey: string, userId?: string): string {
@@ -207,6 +208,82 @@ export function saveGlobalRefreshToken(token: string, userId?: string): void {
   } catch (e) {
     console.error('Failed to save refresh token to storage', e);
   }
+}
+
+export type BrokerTokensMap = Partial<Record<BrokerType, string>>;
+
+export function loadBrokerTokens(userId?: string): BrokerTokensMap {
+  try {
+    let map: BrokerTokensMap = {};
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.BROKER_TOKENS, userId);
+      const rawUser = localStorage.getItem(userKey);
+      if (rawUser) {
+        try {
+          const parsed = JSON.parse(rawUser);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            map = parsed;
+          }
+        } catch (_) {}
+      }
+    }
+    if (!map || typeof map !== 'object' || Object.keys(map).length === 0) {
+      const raw = localStorage.getItem(STORAGE_KEYS.BROKER_TOKENS);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            map = parsed;
+          }
+        } catch (_) {}
+      }
+    }
+    if (!map || typeof map !== 'object') {
+      map = {};
+    }
+    // Backward compatibility: If BCS token is not present in brokerTokens, check GLOBAL_TOKEN
+    const globalBcs = loadGlobalRefreshToken(userId);
+    if (globalBcs && !map.bcs) {
+      map.bcs = globalBcs;
+    }
+    return map;
+  } catch (e) {
+    console.error('Failed to load broker tokens from storage', e);
+    return {};
+  }
+}
+
+export function saveBrokerToken(broker: BrokerType, token: string, userId?: string): void {
+  try {
+    const clean = token.trim();
+    const current = loadBrokerTokens(userId);
+    if (clean) {
+      current[broker] = clean;
+    } else {
+      delete current[broker];
+    }
+
+    const raw = JSON.stringify(current);
+    if (userId) {
+      const userKey = getUserStorageKey(STORAGE_KEYS.BROKER_TOKENS, userId);
+      localStorage.setItem(userKey, raw);
+    }
+    localStorage.setItem(STORAGE_KEYS.BROKER_TOKENS, raw);
+
+    // If saving for BCS, maintain globalRefreshToken in sync
+    if (broker === 'bcs') {
+      saveGlobalRefreshToken(clean, userId);
+    }
+  } catch (e) {
+    console.error(`Failed to save broker token for ${broker}`, e);
+  }
+}
+
+export function loadBrokerToken(broker: BrokerType, userId?: string): string {
+  const map = loadBrokerTokens(userId);
+  if (map[broker]) return map[broker]!.trim();
+  if (broker === 'bcs') return loadGlobalRefreshToken(userId);
+  return '';
 }
 
 export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {

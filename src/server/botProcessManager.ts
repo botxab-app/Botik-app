@@ -227,28 +227,59 @@ class BotProcessManager {
   }
 
   /**
-   * Поиск токена БКС для автоматического восстановления робота после перезагрузки ОС
+   * Поиск токена для автоматического восстановления робота после перезагрузки ОС.
+   * Строго изолирован по брокерам — токен БКС ни в коем случае не используется для Т-Банка, Финама или Алора!
    */
-  private getAvailableToken(botId?: string): string {
+  private getAvailableToken(botId?: string, broker?: string): string {
+    const normalizedBroker = (broker || 'bcs').toLowerCase();
+    const brokerKey = `${normalizedBroker}_token`;
+
     // 0. ПРИОРИТЕТ: Проверяем изолированный файл .secrets.json конкретного бота с правами 0600
     if (botId) {
       const botSecretsPath = this.getBotSecretsPath(botId);
       if (fs.existsSync(botSecretsPath)) {
         try {
           const sec = JSON.parse(fs.readFileSync(botSecretsPath, 'utf-8'));
-          const token = sec?.bcs_refresh_token || sec?.token || sec?.refresh_token;
-          if (token && typeof token === 'string' && token.trim().length > 10) {
-            return token.trim();
+          if (sec && typeof sec === 'object') {
+            const secBroker = (sec.broker || '').toLowerCase();
+            // Если в файле секретов указан другой брокер — чужой токен не берем!
+            if (!secBroker || secBroker === normalizedBroker) {
+              const specific = sec[brokerKey];
+              if (specific && typeof specific === 'string' && specific.trim().length > 10) {
+                return specific.trim();
+              }
+              if (normalizedBroker === 'bcs') {
+                const bcsFallback = sec.bcs_refresh_token || sec.token || sec.refresh_token;
+                if (bcsFallback && typeof bcsFallback === 'string' && bcsFallback.trim().length > 10) {
+                  return bcsFallback.trim();
+                }
+              }
+            }
           }
         } catch (_) {}
       }
     }
 
-    // 1. Проверяем переменные окружения
+    // 1. Проверяем переменные окружения строго для выбранного брокера
+    if (normalizedBroker === 'tinkoff' || normalizedBroker === 'tbank') {
+      const t = process.env.TINKOFF_TOKEN || process.env.TBANK_TOKEN || process.env.T_TOKEN;
+      return t ? t.trim() : ''; // НИКОГДА не падать в БКС для Т-Банка!
+    }
+    if (normalizedBroker === 'finam') {
+      return process.env.FINAM_TOKEN ? process.env.FINAM_TOKEN.trim() : ''; // НИКОГДА не падать в БКС для Финама!
+    }
+    if (normalizedBroker === 'alor') {
+      return process.env.ALOR_TOKEN ? process.env.ALOR_TOKEN.trim() : ''; // НИКОГДА не падать в БКС для Алора!
+    }
+    if (normalizedBroker === 'paper') {
+      return '';
+    }
+
+    // 2. Для брокера БКС (или дефолта): проверяем переменные окружения БКС
     if (process.env.BCS_TOKEN) return process.env.BCS_TOKEN.trim();
     if (process.env.REFRESH_TOKEN) return process.env.REFRESH_TOKEN.trim();
 
-    // 2. Проверяем long_bot_config.json
+    // 3. Проверяем long_bot_config.json ТОЛЬКО для БКС
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
     if (fs.existsSync(configPath)) {
       try {
@@ -256,12 +287,12 @@ class BotProcessManager {
         if (cfg.refresh_token) return cfg.refresh_token.trim();
         if (botId && Array.isArray(cfg.bots)) {
           const bot = cfg.bots.find((b: any) => b.id === botId);
-          if (bot && bot.token) return bot.token.trim();
+          if (bot && bot.token && (bot.broker === 'bcs' || !bot.broker)) return bot.token.trim();
         }
       } catch (_) {}
     }
 
-    // 3. Проверяем state/users.json
+    // 4. Проверяем state/users.json ТОЛЬКО для БКС
     const usersPath = path.join(process.cwd(), 'state', 'users.json');
     if (fs.existsSync(usersPath)) {
       try {
@@ -606,24 +637,24 @@ class BotProcessManager {
 
       // Изолированное безопасное сохранение токена в bot_data/<id>/.secrets.json с правами 0600
       let effectiveToken = config.token?.trim() || '';
+      const broker = config.broker || 'bcs';
       if (effectiveToken) {
         try {
           const secretsPath = this.getBotSecretsPath(botId);
-          const brokerKey = `${config.broker || 'bcs'}_token`;
+          const brokerKey = `${broker}_token`;
+          const secretsPayload: Record<string, any> = {
+            [brokerKey]: effectiveToken,
+            token: effectiveToken,
+            broker: broker,
+            accountId: config.brokerAccountId || '',
+            updatedAt: new Date().toISOString()
+          };
+          if (broker === 'bcs') {
+            secretsPayload.bcs_refresh_token = effectiveToken;
+          }
           fs.writeFileSync(
             secretsPath,
-            JSON.stringify(
-              {
-                bcs_refresh_token: effectiveToken,
-                [brokerKey]: effectiveToken,
-                token: effectiveToken,
-                broker: config.broker || 'bcs',
-                accountId: config.brokerAccountId || '',
-                updatedAt: new Date().toISOString()
-              },
-              null,
-              2
-            ),
+            JSON.stringify(secretsPayload, null, 2),
             { encoding: 'utf-8', mode: 0o600 }
           );
           try {
@@ -633,13 +664,12 @@ class BotProcessManager {
           console.error(`[BotProcessManager] Ошибка записи ${botId}/.secrets.json:`, e);
         }
       } else {
-        // Если токен не передан напрямую, восстанавливаем из .secrets.json или других защищенных источников
-        effectiveToken = this.getAvailableToken(botId);
+        // Если токен не передан напрямую, восстанавливаем из .secrets.json или других защищенных источников строго для выбранного брокера
+        effectiveToken = this.getAvailableToken(botId, broker);
       }
 
       // Build safe CLI arguments based on bot type
       let args: string[] = [];
-      const broker = config.broker || 'bcs';
 
       if (config.botType === 'multik') {
         const strategiesArg = (Array.isArray(config.strategies) && config.strategies.length > 0)
