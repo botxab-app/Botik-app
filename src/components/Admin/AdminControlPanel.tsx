@@ -1046,7 +1046,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                 <tr>
                   <th className="py-3 px-3">Пользователь</th>
                   <th className="py-3 px-3">Текущая роль</th>
-                  <th className="py-3 px-3">БКС Токен</th>
+                  <th className="py-3 px-3">Мои токены</th>
                   <th className="py-3 px-3">Боты</th>
                   <th className="py-3 px-3">PnL</th>
                   <th className="py-3 px-3">Демо-баланс</th>

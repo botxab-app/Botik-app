@@ -93,7 +93,7 @@ export const KnowledgeView: React.FC = () => {
           <li>Откройте личный кабинет или веб-версию терминала БКС (<strong className="text-gray-900 dark:text-white">bcs.ru</strong>).</li>
           <li>Перейдите в раздел <strong className="dark:text-white">Профиль / Счета и тарифы / Токены API</strong>.</li>
           <li>Сгенерируйте <strong className="text-indigo-600 dark:text-indigo-400">Refresh Token</strong> (он действует до 90 дней).</li>
-          <li>Вставьте полученный токен в приложении Botik во вкладке <strong className="dark:text-white">"БКС Токен"</strong>.</li>
+          <li>Вставьте полученный токен в приложении Botik во вкладке <strong className="dark:text-white">"Мои токены"</strong>.</li>
         </ol>
 
         <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-transparent text-xs text-amber-900 dark:text-amber-300">

@@ -24,9 +24,10 @@ import {
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
-import { BotConfig } from '../../types/bot';
+import { BotConfig, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
 import { getTariffByRole } from '../../types/tariff';
 import { ChangePlanModal } from './ChangePlanModal';
+import { loadBrokerTokens } from '../../services/botStorage';
 
 interface UserProfilePageProps {
   currentUser: User | null;
@@ -242,7 +243,12 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   };
 
   const activeBotsCount = bots.length;
+  const brokerTokens = loadBrokerTokens(currentUser?.id);
+  if (globalRefreshToken && !brokerTokens.bcs) {
+    brokerTokens.bcs = globalRefreshToken;
+  }
   const isBcsConnected = Boolean(globalRefreshToken && globalRefreshToken.length > 10);
+  const configuredBrokersCount = Object.keys(brokerTokens).filter((k) => Boolean(brokerTokens[k as BrokerType]?.trim())).length;
 
   // Initials for avatar fallback
   const getInitials = (n: string) => {
@@ -265,7 +271,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   const tabsConfig = [
     { id: 'general', title: 'Общие данные', desc: 'Имя и аватар', icon: UserIcon },
     { id: 'security', title: 'Безопасность', desc: 'Смена пароля', icon: Shield },
-    { id: 'bcs_api', title: 'БКС Trade API', desc: 'Шлюз и токен', icon: KeyRound },
+    { id: 'bcs_api', title: 'Мои токены', desc: 'Шлюзы и ключи', icon: KeyRound },
     { id: 'subscription', title: 'Тариф и лимиты', desc: 'Статус подписки', icon: Zap }
   ] as const;
 
@@ -342,11 +348,11 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
           {/* Quick Info Badges + Logout */}
           <div className="flex items-center gap-2.5 self-start sm:self-center shrink-0">
             <div className="px-3 py-1.5 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent text-left">
-              <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium">Шлюз БКС Trade API</div>
+              <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium">Мои токены</div>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className={`w-2 h-2 rounded-full ${isBcsConnected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                <span className={`w-2 h-2 rounded-full ${configuredBrokersCount > 0 ? 'bg-emerald-500' : 'bg-amber-500'}`} />
                 <span className="text-xs font-bold text-gray-900 dark:text-white">
-                  {isBcsConnected ? 'Подключен' : 'Токен не задан'}
+                  {configuredBrokersCount > 0 ? `Подключено (${configuredBrokersCount})` : 'Токен не задан'}
                 </span>
               </div>
             </div>
@@ -679,92 +685,102 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
           </div>
         )}
 
-        {/* ================= TAB 3: БКС TRADE API ================= */}
+        {/* ================= TAB 3: МОИ ТОКЕНЫ ================= */}
         {activeTab === 'bcs_api' && (
           <div className="space-y-6 animate-fadeIn">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border border-cyan-100 dark:border-transparent text-xs font-medium mb-2">
-                  Раздел 3: Брокер
+                  Раздел 3: Мои токены
                 </div>
                 <h2 className="text-xl font-bold text-gray-900 dark:text-white">
-                  Интеграция с БКС Trade API
+                  Мои токены
                 </h2>
                 <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                  Статус связи с серверами Московской биржи и брокерским счетом
+                  Статус подключения и ключи торговых шлюзов брокеров (БКС, Т-Банк, Финам, Алор)
                 </p>
               </div>
 
-              <button
-                onClick={checkBcsGateway}
-                disabled={isCheckingPing}
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-transparent shadow-2xs transition-colors flex items-center gap-1.5 self-start cursor-pointer"
-              >
-                <Activity className={`w-3.5 h-3.5 text-cyan-500 ${isCheckingPing ? 'animate-spin' : ''}`} />
-                <span>Проверить пинг шлюза</span>
-              </button>
-            </div>
-
-            {/* Connection Status Card */}
-            <div className="p-4 sm:p-5 rounded-2xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className={`w-3 h-3 rounded-full ${isBcsConnected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                  <div>
-                    <div className="text-xs font-bold text-gray-900 dark:text-white">
-                      {isBcsConnected ? 'Токен БКС активен и проверен' : 'Токен БКС не установлен'}
-                    </div>
-                    <div className="text-xs text-gray-500 dark:text-slate-400">
-                      Шлюз брокера: https://be.broker.ru
-                    </div>
-                  </div>
-                </div>
-
-                {bcsPingResult && (
-                  <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/20">
-                    {bcsPingResult.latencyMs} мс (Online)
-                  </span>
-                )}
-              </div>
-
-              {/* Token Preview */}
-              <div className="pt-2 border-t border-gray-200 dark:border-slate-700/60 space-y-1">
-                <div className="text-xs font-semibold text-gray-700 dark:text-slate-300">
-                  Текущий Refresh Token:
-                </div>
-                <div className="font-mono text-xs p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 truncate">
-                  {globalRefreshToken && globalRefreshToken.length > 10 
-                    ? `${globalRefreshToken.slice(0, 15)}••••••••••••••••••••${globalRefreshToken.slice(-8)}`
-                    : 'Токен отсутствует. Для запуска реальной торговли перейдите в раздел управления токеном.'}
-                </div>
-              </div>
-
-              <div className="pt-2 flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 self-start">
                 <button
                   onClick={onNavigateToToken}
-                  className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer"
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer"
                 >
                   <KeyRound className="w-3.5 h-3.5" />
-                  <span>Перейти в управление токеном</span>
+                  <span>Управление токенами</span>
                 </button>
 
-                <a
-                  href="https://lk.bcs.ru"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-4 py-2 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-transparent text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5"
+                <button
+                  onClick={checkBcsGateway}
+                  disabled={isCheckingPing}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-transparent shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                  title="Проверить сетевой отклик торгового шлюза"
                 >
-                  <span>Кабинет БКС API</span>
-                  <ExternalLink className="w-3.5 h-3.5 text-cyan-500" />
-                </a>
+                  <Activity className={`w-3.5 h-3.5 text-cyan-500 ${isCheckingPing ? 'animate-spin' : ''}`} />
+                  <span>Пинг шлюза</span>
+                </button>
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-transparent text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
-              <Sparkles className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
-              <div>
-                <strong>Где взять токен?</strong> В личном кабинете «БКС Мир Инвестиций» перейдите в «Настройки» → «API-интеграции» и создайте Refresh Token для торгового шлюза.
+            {/* List of brokers and their token status */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {(['bcs', 'tinkoff', 'finam', 'alor'] as BrokerType[]).map((bKey) => {
+                const bInfo = SUPPORTED_BROKERS[bKey];
+                const tokenVal = (brokerTokens[bKey] || (bKey === 'bcs' ? globalRefreshToken : '') || '').trim();
+                const isConfigured = Boolean(tokenVal && tokenVal.length > 10);
+
+                return (
+                  <div
+                    key={bKey}
+                    className="p-4 rounded-2xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent flex flex-col justify-between space-y-3"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-sm text-gray-900 dark:text-white">
+                          {bInfo.name}
+                        </span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                          isConfigured
+                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
+                            : 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800'
+                        }`}>
+                          {isConfigured ? 'Подключен' : 'Не настроен'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-500 dark:text-slate-400 mt-1 line-clamp-1">
+                        {bInfo.description}
+                      </p>
+                    </div>
+
+                    <div className="pt-2 border-t border-gray-200 dark:border-slate-700/60">
+                      <div className="text-[11px] font-semibold text-gray-600 dark:text-slate-300 mb-1">
+                        Текущий ключ:
+                      </div>
+                      <div className="font-mono text-[11px] p-2 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-transparent text-gray-600 dark:text-slate-400 truncate">
+                        {isConfigured
+                          ? `${tokenVal.slice(0, 10)}••••••••••••••••••••${tokenVal.slice(-6)}`
+                          : 'Токен отсутствует'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Quick Helper Banner */}
+            <div className="p-4 rounded-2xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-transparent text-xs text-blue-900 dark:text-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Sparkles className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Где добавить или обновить токены?</strong> Перейдите во вкладку «Мои токены» в верхнем меню для добавления ключей к БКС, Т-Банку, Финаму или Алору.
+                </div>
               </div>
+              <button
+                onClick={onNavigateToToken}
+                className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl shrink-0 cursor-pointer self-start sm:self-auto transition-colors"
+              >
+                Открыть «Мои токены»
+              </button>
             </div>
           </div>
         )}

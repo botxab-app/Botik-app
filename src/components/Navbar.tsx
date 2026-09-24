@@ -195,7 +195,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               >
                 <KeyRound className="w-4 h-4" />
-                <span>БКС Токен</span>
+                <span>Мои токены</span>
                 {hasValidToken ? (
                   <span className="w-2 h-2 rounded-full bg-green-500"></span>
                 ) : (
@@ -395,7 +395,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   : 'text-gray-500 dark:text-slate-400'
               }`}
             >
-              Токен
+              Мои токены
             </button>
             <button
               onClick={() => setActiveTab('calculator')}
