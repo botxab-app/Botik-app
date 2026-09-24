@@ -18,8 +18,14 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone, timedelta, time
 from typing import Dict, List, Optional, Tuple, Any
-import requests
-from requests.adapters import HTTPAdapter
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except ImportError:
+    try:
+        from ..http_client import requests, HTTPAdapter
+    except ImportError:
+        from trading_bot.http_client import requests, HTTPAdapter
 
 from .base import (
     BaseExchangeAdapter,
@@ -44,6 +50,7 @@ class BcsAdapter(BaseExchangeAdapter):
     PORTFOLIO_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/portfolio"
     CANDLES_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/candles-chart"
     ORDERBOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/orderbook"
+    SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
 
     STATUS_MAP = {
         0: OrderStatus.NEW,
@@ -449,3 +456,19 @@ class BcsAdapter(BaseExchangeAdapter):
         except Exception:
             pass
         return None
+
+    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """Запрашивает официальное расписание торгов БКС для указанного инструмента"""
+        if not self.authenticate():
+            return None
+        clean = ticker.strip().upper()
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            params = {"classCode": class_code, "ticker": clean}
+            resp = self.session.get(self.SCHEDULE_URL, headers=headers, params=params, timeout=6)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
+        return None
+

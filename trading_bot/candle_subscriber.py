@@ -123,6 +123,10 @@ class LastCandleSubscriber:
         ):
             return self.access_token
 
+        if not aiohttp or not websockets:
+            logger.debug('[CANDLE] Библиотеки aiohttp/websockets не установлены, подписка на свечи WebSocket отключена.')
+            return None
+
         logger.info('[CANDLE][AUTH] Запрашиваем access-токен для свечей...')
         data = {
             'client_id': 'trade-api-write',
@@ -164,6 +168,8 @@ class LastCandleSubscriber:
         while self._is_running:
             access_token = await self._get_access_token()
             if not access_token:
+                if not aiohttp or not websockets:
+                    break
                 await asyncio.sleep(self.reconnect_delay)
                 continue
 

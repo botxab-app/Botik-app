@@ -10,8 +10,14 @@ import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
-import requests
-from requests.adapters import HTTPAdapter
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except ImportError:
+    try:
+        from ..http_client import requests, HTTPAdapter
+    except ImportError:
+        from trading_bot.http_client import requests, HTTPAdapter
 
 from .base import (
     BaseExchangeAdapter,

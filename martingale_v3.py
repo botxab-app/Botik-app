@@ -28,6 +28,31 @@ import struct
 import socket
 import base64
 
+# ====================== БРОКЕРСКИЕ АДАПТЕРЫ (UNIFIED BROKER CONNECTOR) ======================
+try:
+    from trading_bot.adapters import (
+        ExchangeAdapterFactory,
+        BaseExchangeAdapter,
+        OrderSide,
+        OrderType,
+        OrderStatus,
+        OrderResult,
+    )
+    HAS_EXCHANGE_ADAPTER = True
+except Exception:
+    try:
+        from adapters import (
+            ExchangeAdapterFactory,
+            BaseExchangeAdapter,
+            OrderSide,
+            OrderType,
+            OrderStatus,
+            OrderResult,
+        )
+        HAS_EXCHANGE_ADAPTER = True
+    except Exception:
+        HAS_EXCHANGE_ADAPTER = False
+
 # ====================== ОБЩИЙ SSL КОНТЕКСТ ======================
 # Предотвращает фрагментацию кучи и рост RAM при повторной инициализации контекстов OpenSSL
 _SHARED_SSL_CONTEXT = None
@@ -1706,35 +1731,65 @@ class LongBot:
         # 1. Восстанавливаем сохраненное локальное состояние (накопленный профит, история шагов)
         self._restore_saved_state()
 
-        # 2. Подключение клиента BCS Trade API
-        if not self.paper_mode and self.refresh_token:
-            self.bcs_client = BcsApiClient(self.refresh_token)
-            auth_ok = self.bcs_client.refresh_access_token()
-            if auth_ok:
-                logger.info(f"🟢 [{self.name}] ПРЯМАЯ ОТПРАВКА ОРДЕРОВ В СТАКАН БКС АКТИВИРОВАНА (LIVE REST /v1/orders)")
-                # Запуск фонового WebSocket push-синхронизатора портфеля
-                self.bcs_client.start_portfolio_websocket()
-                
-                # Получаем и логируем доступный баланс T365 (рубли за вычетом заблокированных сумм)
-                self.free_cash = self.bcs_client.get_account_balance(force_refresh=True)
-                if self.free_cash is not None:
-                    logger.info(f"💰 [{self.name}] Баланс T365 БКС: {self.free_cash:,.2f} ₽")
-            else:
-                self.free_cash = None
-                self.bcs_client = None
-                logger.warning(f"⚠️ [{self.name}] Не удалось авторизоваться в БКС. Робот работает в режиме локальной эмуляции.")
+        # 2. Инициализация брокерской обертки (ExchangeAdapterFactory)
+        self.broker = str(config.get('broker', 'bcs')).strip().lower()
+        self.account_id = str(config.get('accountId', '')).strip()
+        self.adapter = None
 
-        # 3. Загрузка характеристик акции (приоритет: BCS Information Service)
+        if HAS_EXCHANGE_ADAPTER:
+            try:
+                self.adapter = ExchangeAdapterFactory.create(
+                    broker=self.broker,
+                    token=self.refresh_token,
+                    account_id=self.account_id,
+                    workdir=self.workdir
+                )
+                logger.info(f"[{self.name}] 🔌 Подключена брокерская обертка: {self.adapter.broker_name} (ID: {self.adapter.broker_id})")
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Ошибка создания адаптера {self.broker}: {e}")
+
+        # Авторизация через брокерскую обертку
+        if self.adapter:
+            auth_ok = self.adapter.authenticate()
+            if auth_ok:
+                logger.info(f"🟢 [{self.name}] БРОКЕРСКАЯ ОБЕРТКА '{self.adapter.broker_name}' АВТОРИЗОВАНА (LIVE)")
+                bal = self.adapter.get_balance(force_refresh=True)
+                if bal is not None:
+                    self.free_cash = bal.available
+                    logger.info(f"💰 [{self.name}] Баланс {self.adapter.broker_name}: {self.free_cash:,.2f} ₽")
+                self.paper_mode = False
+            else:
+                if self.broker not in ('paper', 'simulation', 'demo'):
+                    logger.warning(f"⚠️ [{self.name}] Не удалось авторизоваться в {self.adapter.broker_name}. Робот переведен в локальный симулятор.")
+                self.paper_mode = True
+
+        # Если брокер БКС и есть токен, подключаем BcsApiClient для WebSocket push-портфеля и стакана
+        if self.broker == "bcs" and not self.paper_mode and self.refresh_token:
+            try:
+                self.bcs_client = BcsApiClient(self.refresh_token)
+                auth_ok = self.bcs_client.refresh_access_token()
+                if auth_ok:
+                    self.bcs_client.start_portfolio_websocket()
+                    if self.free_cash is None:
+                        self.free_cash = self.bcs_client.get_account_balance(force_refresh=True)
+                else:
+                    if not self.adapter:
+                        self.bcs_client = None
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Ошибка фонового клиента БКС: {e}")
+
+        # 3. Загрузка характеристик акции
         self._load_instrument_info()
 
-        # 4. Preflight Check: брокерский портфель БКС имеет абсолютный приоритет над локальным JSON
+        # 4. Preflight Check: проверка реального счета у брокера
         self.preflight_passed = False
-        if self.bcs_client and not self.paper_mode:
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
             self.run_preflight(max_retries=5, retry_delay=1.5)
         else:
             self.preflight_passed = True
 
-        logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (BCS API -> /v1/orders)' if self.bcs_client else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+        broker_title = self.adapter.broker_name if self.adapter else ("BCS Trade API" if self.bcs_client else "СЕРВЕРНЫЙ СИМУЛЯТОР")
+        logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (' + broker_title + ')' if not self.paper_mode else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
 
     def _is_pid_alive(self, pid: int) -> bool:
         try:
@@ -1821,37 +1876,119 @@ class LongBot:
         except Exception as e:
             logger.warning(f"⚠️ [{self.name}] Ошибка чтения файла сохраненного состояния {state_file}: {e}")
 
+    def _broker_get_position(self, force_refresh: bool = False) -> Tuple[Optional[float], Optional[float]]:
+        """Возвращает (quantity, average_price) из брокерской обертки или BCS клиента"""
+        if self.adapter:
+            try:
+                qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_refresh)
+                return qty, avg
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка получения позиции через адаптер: {e}")
+        if self.bcs_client:
+            try:
+                return self.bcs_client.get_portfolio_position(self.ticker, force_refresh=force_refresh)
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка получения позиции через bcs_client: {e}")
+        return 0.0, 0.0
+
+    def _broker_get_balance(self, force_refresh: bool = False) -> Optional[float]:
+        """Возвращает доступный рублевый баланс из брокерской обертки или BCS клиента"""
+        if self.adapter:
+            try:
+                bal = self.adapter.get_balance(force_refresh=force_refresh)
+                if bal is not None:
+                    return bal.available
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка получения баланса через адаптер: {e}")
+        if self.bcs_client:
+            try:
+                return self.bcs_client.get_account_balance(force_refresh=force_refresh)
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка получения баланса через bcs_client: {e}")
+        return None
+
+    def _broker_send_order(self, side: str, qty: int, price: float, cid: Optional[str] = None) -> Tuple[bool, str, Optional[str], Dict[str, Any]]:
+        """Отправляет ордер через брокерскую обертку или BCS клиент"""
+        order_side_str = side.upper()
+        if self.adapter:
+            order_side = OrderSide.BUY if order_side_str == "BUY" else OrderSide.SELL
+            if self.order_type == "market":
+                res = self.adapter.place_market_order(self.ticker, order_side, qty, client_order_id=cid)
+            else:
+                res = self.adapter.place_limit_order(self.ticker, order_side, qty, price, client_order_id=cid)
+            exec_info = {
+                "status_code": 2 if (res.status and res.status.is_filled()) else 0,
+                "executedQuantity": res.executed_qty or (qty if (res.status and res.status.is_filled()) else 0.0),
+                "averagePrice": res.avg_price or price,
+                "orderId": res.order_id
+            }
+            return res.success, res.order_id or cid or "", res.error_message, exec_info
+        elif self.bcs_client:
+            return self.bcs_client.send_order(
+                ticker=self.ticker,
+                class_code=self.class_code or "TQBR",
+                side=order_side_str,
+                order_type=self.order_type,
+                quantity_shares=qty,
+                price=price,
+                scale=self.scale,
+                client_order_id=cid
+            )
+        else:
+            oid = f"sim_{uuid.uuid4().hex[:8]}"
+            return True, oid, None, {"status_code": 2, "executedQuantity": float(qty), "averagePrice": price, "orderId": oid}
+
+    def _broker_get_order_status(self, cid_or_oid: str) -> Optional[Dict[str, Any]]:
+        """Запрашивает статус ордера из брокерской обертки или BCS клиента"""
+        if self.adapter:
+            res = self.adapter.get_order_status(cid_or_oid, client_order_id=cid_or_oid)
+            if res:
+                return {
+                    "status_code": 2 if (res.status and res.status.is_filled()) else (4 if res.status == OrderStatus.CANCELLED else 0),
+                    "executedQuantity": res.executed_qty,
+                    "averagePrice": res.avg_price,
+                    "orderId": res.order_id
+                }
+            return None
+        elif self.bcs_client:
+            return self.bcs_client.get_order_status(cid_or_oid)
+        return None
+
     def run_preflight(self, max_retries: int = 8, retry_delay: float = 1.5) -> bool:
         """
         Preflight-проверка перед началом торгов (по концепции bot_recovery_supervisor.py).
         Бот НЕ имеет права начинать цикл или совершать сделки, пока реальный портфель 
-        и позиция не будут гарантированно подтверждены шлюзом БКС.
+        и позиция не будут гарантированно подтверждены брокером.
         """
-        if not self.bcs_client or self.paper_mode:
+        if self.paper_mode or (not self.adapter and not self.bcs_client):
             self.preflight_passed = True
             return True
 
-        logger.info(f"🔍 [{self.name}] [PREFLIGHT] Запуск проверки реального состояния счета у брокера БКС...")
+        broker_name = self.adapter.broker_name if self.adapter else "БКС"
+        logger.info(f"🔍 [{self.name}] [PREFLIGHT] Запуск проверки реального состояния счета у брокера {broker_name}...")
         for attempt in range(1, max_retries + 1):
             try:
-                # 1. Проверяем валидность токена
-                if not self.bcs_client.refresh_access_token():
-                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Ожидание авторизации в БКС...")
+                # 1. Проверяем валидность авторизации
+                auth_ok = True
+                if self.adapter:
+                    auth_ok = self.adapter.authenticate()
+                elif self.bcs_client:
+                    auth_ok = self.bcs_client.refresh_access_token()
+                if not auth_ok:
+                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Ожидание авторизации в {broker_name}...")
                     time_module.sleep(retry_delay)
                     continue
 
-                # 2. Запрашиваем подтверждённую позицию из портфеля БКС
-                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+                # 2. Запрашиваем подтверждённую позицию из портфеля брокера
+                real_qty, real_avg = self._broker_get_position(force_refresh=True)
                 if real_qty is None:
-                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Портфель БКС пока не ответил, повтор...")
+                    logger.warning(f"⏳ [{self.name}] [PREFLIGHT #{attempt}] Портфель {broker_name} пока не ответил, повтор...")
                     time_module.sleep(retry_delay)
                     continue
 
                 # 3. Синхронизируем локальное состояние строго с брокером
                 if real_qty > 0:
                     target_qty = int(real_qty)
-                    # Если количество совпадает с сохраненным состоянием цикла и средняя уже рассчитана ботом,
-                    # сохраняем среднюю цену цикла мартингейла (так как portfolio API брокера может возвращать усреднение с учетом старых сделок/налогов)
                     if self.position_open and self.current_quantity == target_qty and self.average_price > 0:
                         target_avg = self.average_price
                     else:
@@ -1863,7 +2000,7 @@ class LongBot:
                     self.last_trade_price = self.average_price
                     self.last_trade_quantity = self.current_quantity
                     logger.info(
-                        f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер БКС подтвердил позицию: {self.current_quantity} шт. "
+                        f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер {broker_name} подтвердил позицию: {self.current_quantity} шт. "
                         f"по средней {self.average_price:.2f} ₽. Сетка мартингейла активна."
                     )
                 else:
@@ -1871,7 +2008,7 @@ class LongBot:
                     if saved_qty > 0:
                         logger.warning(
                             f"🔄 [{self.name}] [PREFLIGHT CORRECTION] В локальном файле числилось {saved_qty} шт., "
-                            f"но в реальном портфеле БКС 0 шт. (акции проданы). Позиция сброшена в 0, бот готов к новому циклу."
+                            f"но в реальном портфеле {broker_name} 0 шт. (акции проданы). Позиция сброшена в 0, бот готов к новому циклу."
                         )
                     else:
                         logger.info(f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер подтвердил: на счете 0 акций {self.ticker}. Ожидание стартовой точки входа.")
@@ -1884,7 +2021,7 @@ class LongBot:
                     self.last_trade_quantity = 0
 
                 # 4. Обновляем баланс свободных рублей
-                self.free_cash = self.bcs_client.get_account_balance()
+                self.free_cash = self._broker_get_balance(force_refresh=True)
                 self.save_state()
                 self.preflight_passed = True
                 if self.position_open and self.bcs_client and not self.paper_mode:
@@ -1911,11 +2048,17 @@ class LongBot:
         if getattr(self, 'ignore_schedule', False):
             return True, "Принудительный режим (--ignore-schedule)"
 
-        # 1. Запрос динамического суточного расписания из БКС Trade API (кэш 60 сек)
-        if self.bcs_client and not self.paper_mode:
+        # 1. Запрос динамического суточного расписания из адаптера или БКС Trade API (кэш 60 сек)
+        schedule_source = None
+        if self.adapter and hasattr(self.adapter, 'get_trading_schedule') and not self.paper_mode:
+            schedule_source = self.adapter
+        elif self.bcs_client and not self.paper_mode:
+            schedule_source = self.bcs_client
+
+        if schedule_source:
             now_ts = time_module.time()
             if not hasattr(self, '_schedule_cache') or self._schedule_cache is None or now_ts - getattr(self, '_schedule_cache_time', 0.0) > 60:
-                self._schedule_cache = self.bcs_client.get_trading_schedule(self.ticker, self.class_code or 'TQBR')
+                self._schedule_cache = schedule_source.get_trading_schedule(self.ticker, self.class_code or 'TQBR')
                 self._schedule_cache_time = now_ts
 
             if self._schedule_cache and isinstance(self._schedule_cache, dict):
@@ -2025,7 +2168,23 @@ class LongBot:
         Приоритет 2 (резерв): MOEX ISS TQBR.
         Параметр primaryBoard из ответа БКС строго игнорируется — всегда используется TQBR.
         """
-        # 1. Запрос официальной спецификации из BCS Information Service
+        # 1. Запрос официальной спецификации из адаптера брокера
+        if self.adapter and not self.paper_mode:
+            try:
+                adapter_info = self.adapter.get_ticker_info(self.ticker)
+                if adapter_info:
+                    if adapter_info.lot_size and int(adapter_info.lot_size) > 0:
+                        self.lot_size = int(adapter_info.lot_size)
+                    if adapter_info.price_step and float(adapter_info.price_step) > 0:
+                        self.price_step = float(adapter_info.price_step)
+                    if adapter_info.price_scale is not None:
+                        self.scale = int(adapter_info.price_scale)
+                    logger.info(f"📋 [{self.name}] Спецификация {self.adapter.broker_name}: Лот={self.lot_size} шт., Шаг цены={self.price_step}, Точность={self.scale}, Режим=TQBR")
+                    return
+            except Exception as e:
+                logger.debug(f"[{self.ticker}] Не удалось загрузить спецификацию из адаптера: {e}")
+
+        # 2. Запрос официальной спецификации из BCS Information Service
         if self.bcs_client and not self.paper_mode:
             try:
                 bcs_info = self.bcs_client.get_instrument_info(self.ticker)
@@ -2044,7 +2203,7 @@ class LongBot:
             except Exception as e:
                 logger.debug(f"[{self.ticker}] Не удалось загрузить спецификацию из БКС: {e}")
 
-        # 2. Резервный запрос через MOEX ISS
+        # 3. Резервный запрос через MOEX ISS
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{self.ticker}.json?iss.meta=off&iss.only=securities"
             req = urllib.request.Request(url, headers={'User-Agent': 'Botik/3.0'})
@@ -2167,11 +2326,12 @@ class LongBot:
         Строгая проверка наличия средств T365 перед отправкой торгового приказа.
         Предотвращает отправку ордеров при нехватке денег или при сбоях сервиса баланса БКС.
         """
-        if not self.bcs_client or self.paper_mode:
+        if self.paper_mode or (not self.adapter and not self.bcs_client):
             return True
 
         now = time_module.time()
-        live_balance = self.bcs_client.get_account_balance()
+        live_balance = self._broker_get_balance()
+        broker_title = self.adapter.broker_name if self.adapter else "БКС"
 
         if live_balance is not None:
             self.free_cash = live_balance
@@ -2180,8 +2340,8 @@ class LongBot:
                 if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
                     self._last_low_balance_warn = now
                     logger.warning(
-                        f"⚠️ [{self.name}] Недостаточно средств БКС для {operation_name}: "
-                        f"доступно {live_balance:,.2f} ₽ (T365), нужно {required_cost:,.2f} ₽. Докупка отложена."
+                        f"⚠️ [{self.name}] Недостаточно средств ({broker_title}) для {operation_name}: "
+                        f"доступно {live_balance:,.2f} ₽, нужно {required_cost:,.2f} ₽. Докупка отложена."
                     )
                 self.save_state()
                 return False
@@ -2243,14 +2403,15 @@ class LongBot:
         if now < self.next_order_retry_time:
             return
 
-        # Защита от дублирующего открытия: проверяем, нет ли уже открытой позиции в БКС
-        if self.bcs_client and not self.paper_mode:
-            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+        # Защита от дублирующего открытия: проверяем, нет ли уже открытой позиции у брокера
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
+            real_qty, real_avg = self._broker_get_position()
             if real_qty is not None and real_qty > 0:
                 target_qty = int(real_qty)
                 target_avg = real_avg if real_avg and real_avg > 0 else price
+                broker_name = self.adapter.broker_name if self.adapter else "БКС"
                 logger.warning(
-                    f"🛡️ [{self.name}] [PRE-TRADE CHECK] В портфеле БКС уже числится {target_qty} шт. (средняя {target_avg:.2f} ₽). "
+                    f"🛡️ [{self.name}] [PRE-TRADE CHECK] В портфеле {broker_name} уже числится {target_qty} шт. (средняя {target_avg:.2f} ₽). "
                     f"Повторный стартовый ордер отменен. Позиция принята на сопровождение."
                 )
                 self.position_open = True
@@ -2279,17 +2440,14 @@ class LongBot:
         self.pending_start_client_order_id = cid
 
         order_info = ""
-        if self.bcs_client and not self.paper_mode:
-            ok, order_id, err, exec_info = self.bcs_client.send_order(
-                ticker=self.ticker,
-                class_code="TQBR",
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
+            ok, order_id, err, exec_info = self._broker_send_order(
                 side="BUY",
-                order_type=self.order_type,
-                quantity_shares=qty,
+                qty=qty,
                 price=price,
-                scale=self.scale,
-                client_order_id=cid
+                cid=cid
             )
+            broker_name = self.adapter.broker_name if self.adapter else "БКС"
             if not ok:
                 is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
                 if is_timeout:
@@ -2298,16 +2456,16 @@ class LongBot:
                     self.pending_start_client_order_id = None
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
-                    logger.warning(f"⏳ [{self.name}] Старт отложен: БКС отклонил заявку ({err}). Повторная попытка через 45 сек...")
+                    logger.warning(f"⏳ [{self.name}] Старт отложен: {broker_name} отклонил заявку ({err}). Повторная попытка через 45 сек...")
                 self.save_state()
                 return
 
             self.pending_start_client_order_id = None
             self._reset_network_failure()
             self.last_order_id = str(order_id)
-            order_info = f" | [БКС Стакан: Заявка #{order_id}]"
+            order_info = f" | [{broker_name} Стакан: Заявка #{order_id}]"
 
-            # Синхронизация с фактическим исполнением из exec_info или портфеля БКС
+            # Синхронизация с фактическим исполнением из exec_info или портфеля брокера
             if exec_info and exec_info.get("status_code") == 2:
                 exec_qty = exec_info.get("executedQuantity", 0.0)
                 exec_avg = exec_info.get("averagePrice", 0.0)
@@ -2399,11 +2557,11 @@ class LongBot:
             self.pending_averaging_client_order_id = cid
         else:
             # Если был таймаут, сначала проверяем, не исполнился ли уже этот ордер на бирже
-            if self.bcs_client and not self.paper_mode:
-                existing_status = self.bcs_client.get_order_status(cid)
+            if (self.adapter or self.bcs_client) and not self.paper_mode:
+                existing_status = self._broker_get_order_status(cid)
                 if existing_status:
                     st_code = existing_status.get("status_code", -1)
-                    if st_code in self.bcs_client.TERMINAL_OK or (existing_status.get("executedQuantity", 0.0) >= buy_qty and buy_qty > 0):
+                    if st_code == 2 or (existing_status.get("executedQuantity", 0.0) >= buy_qty and buy_qty > 0):
                         logger.info(f"✅ [{self.name}] [IDEMPOTENCY RECOVERY] Ранее отправленный ордер усреднения {cid} уже исполнен биржей!")
                         self.pending_averaging_client_order_id = None
                         self._reset_network_failure()
@@ -2414,23 +2572,20 @@ class LongBot:
                         buy_cost = buy_qty * price
                         self._finalize_averaging_position(buy_qty, lots, price, buy_cost, existing_status.get("orderId") or cid)
                         return
-                    elif st_code in self.bcs_client.TERMINAL_FAILED:
+                    elif st_code in (4, 5, 8):
                         self.pending_averaging_client_order_id = None
                         cid = str(uuid.uuid4())
                         self.pending_averaging_client_order_id = cid
 
         order_info = ""
-        if self.bcs_client and not self.paper_mode:
-            ok, order_id, err, exec_info = self.bcs_client.send_order(
-                ticker=self.ticker,
-                class_code="TQBR",
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
+            ok, order_id, err, exec_info = self._broker_send_order(
                 side="BUY",
-                order_type=self.order_type,
-                quantity_shares=buy_qty,
+                qty=buy_qty,
                 price=price,
-                scale=self.scale,
-                client_order_id=cid
+                cid=cid
             )
+            broker_name = self.adapter.broker_name if self.adapter else "БКС"
             if not ok:
                 is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
                 if is_timeout:
@@ -2439,16 +2594,16 @@ class LongBot:
                     self.pending_averaging_client_order_id = None
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 45.0
-                    logger.warning(f"⏳ [{self.name}] Усреднение отложено: БКС отклонил заявку ({err}).")
+                    logger.warning(f"⏳ [{self.name}] Усреднение отложено: {broker_name} отклонил заявку ({err}).")
                 self.save_state()
                 return
 
             self.pending_averaging_client_order_id = None
             self._reset_network_failure()
             self.last_order_id = str(order_id)
-            order_info = f" | [БКС Стакан: Заявка #{order_id}]"
+            order_info = f" | [{broker_name} Стакан: Заявка #{order_id}]"
 
-            # Синхронизация с фактическим исполнением в БКС
+            # Синхронизация с фактическим исполнением
             if exec_info and exec_info.get("status_code") == 2:
                 exec_qty = exec_info.get("executedQuantity", 0.0)
                 exec_avg = exec_info.get("averagePrice", 0.0)
@@ -2484,10 +2639,10 @@ class LongBot:
         self.last_trade_price = price
         self.last_trade_quantity = buy_qty
 
-        # Если LIVE-режим, запрашиваем подтвержденную позицию у БКС
-        if self.bcs_client and not self.paper_mode:
+        # Если LIVE-режим, запрашиваем подтвержденную позицию у брокера
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
             time_module.sleep(0.5)
-            real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
+            real_qty, real_avg = self._broker_get_position()
             if real_qty is not None and real_qty > 0:
                 self.current_quantity = int(real_qty)
                 self.average_price = real_avg if real_avg and real_avg > 0 else new_avg_price
@@ -2518,12 +2673,13 @@ class LongBot:
         profit_pct = (profit / self.current_invested) * 100 if self.current_invested > 0 else 0.0
 
         order_info = ""
-        if self.bcs_client and not self.paper_mode:
-            # Защита от перепродажи/шорта: сверка фактического остатка в портфеле БКС
-            real_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
+            broker_name = self.adapter.broker_name if self.adapter else "БКС"
+            # Защита от перепродажи/шорта: сверка фактического остатка в портфеле брокера
+            real_qty, _ = self._broker_get_position()
             if real_qty is not None:
                 if real_qty <= 0:
-                    logger.warning(f"⚠️ [{self.name}] Позиция по {self.ticker} в БКС уже закрыта (0 шт.). Сброс позиции в ноль без начисления фиктивной прибыли.")
+                    logger.warning(f"⚠️ [{self.name}] Позиция по {self.ticker} в {broker_name} уже закрыта (0 шт.). Сброс позиции в ноль без начисления фиктивной прибыли.")
                     self.position_open = False
                     self.current_step = 0
                     self.current_quantity = 0
@@ -2535,18 +2691,14 @@ class LongBot:
                     self.save_state()
                     return
                 elif real_qty < qty_to_sell:
-                    logger.warning(f"⚠️ [{self.name}] Коррекция объема продажи: в боте {qty_to_sell} шт., в БКС фактически доступно {int(real_qty)} шт. Отправка ордера на {int(real_qty)} шт.")
+                    logger.warning(f"⚠️ [{self.name}] Коррекция объема продажи: в боте {qty_to_sell} шт., в {broker_name} фактически доступно {int(real_qty)} шт. Отправка ордера на {int(real_qty)} шт.")
                     qty_to_sell = int(real_qty)
                     lots_to_sell = max(1, qty_to_sell // self.lot_size)
 
-            ok, order_id, err, exec_info = self.bcs_client.send_order(
-                ticker=self.ticker,
-                class_code="TQBR",
+            ok, order_id, err, exec_info = self._broker_send_order(
                 side="SELL",
-                order_type=self.order_type,
-                quantity_shares=qty_to_sell,
-                price=price,
-                scale=self.scale
+                qty=qty_to_sell,
+                price=price
             )
             if not ok:
                 is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
@@ -2555,12 +2707,12 @@ class LongBot:
                 else:
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 15.0
-                    logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: БКС отклонил заявку ({err}).")
+                    logger.warning(f"⏳ [{self.name}] Тейк-профит отложен: {broker_name} отклонил заявку ({err}).")
                 return
 
             self._reset_network_failure()
             self.last_order_id = str(order_id)
-            order_info = f" | [БКС Продажа: Заявка #{order_id}]"
+            order_info = f" | [{broker_name} Продажа: Заявка #{order_id}]"
 
             # Учитываем фактическую цену исполнения продажи
             if exec_info and exec_info.get("status_code") == 2:
@@ -2589,10 +2741,10 @@ class LongBot:
             else:
                 # Если статус заявки не был подтвержден в течение таймаута (exec_info отсутствует), проверяем портфель
                 time_module.sleep(1.0)
-                post_qty, _ = self.bcs_client.get_portfolio_position(self.ticker)
+                post_qty, _ = self._broker_get_position()
                 if post_qty is not None and post_qty > 0 and post_qty < qty_to_sell:
                     logger.warning(
-                        f"⚠️ [{self.name}] После заявки на продажу в портфеле БКС осталось {int(post_qty)} шт. "
+                        f"⚠️ [{self.name}] После заявки на продажу в портфеле {broker_name} осталось {int(post_qty)} шт. "
                         f"Позиция скорректирована, цикл продолжается."
                     )
                     self.current_quantity = int(post_qty)
@@ -2645,7 +2797,9 @@ class LongBot:
                 "last_order_id": self.last_order_id,
                 "pending_averaging_client_order_id": getattr(self, 'pending_averaging_client_order_id', None),
                 "network_error_count": getattr(self, 'network_error_count', 0),
-                "is_live_broker": bool(self.bcs_client and not self.paper_mode),
+                "broker": getattr(self, 'broker', 'bcs'),
+                "broker_name": self.adapter.broker_name if self.adapter else "БКС Мир Инвестиций",
+                "is_live_broker": bool(not self.paper_mode and (self.adapter or self.bcs_client)),
                 "market_status": getattr(self, '_last_schedule_reason', ""),
                 "preflight_passed": getattr(self, 'preflight_passed', True),
                 "workdir": self.workdir,
@@ -2787,11 +2941,44 @@ def main():
     parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%%)")
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
-    parser.add_argument("--token", type=str, default="", help="Refresh Token БКС")
+    parser.add_argument("--token", type=str, default="", help="Refresh Token БКС или API-токен брокера")
+    parser.add_argument("--broker", type=str, default="bcs", help="Биржевой адаптер (bcs, tinkoff, tbank, finam, alor, paper)")
+    parser.add_argument("--account-id", type=str, default="", help="Идентификатор брокерского счета или портфеля")
     parser.add_argument("--workdir", type=str, default="", help="Изолированный рабочий каталог бота (workdir)")
     parser.add_argument("--ignore-schedule", action="store_true", help="Игнорировать проверку расписания торгов")
     parser.add_argument("--config-file", type=str, default="long_bot_config.json", help="Путь к файлу конфигурации")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
+
+    broker = (args.broker or "bcs").strip().lower()
+    workdir = (args.workdir or "").strip()
+    if not workdir and args.bot_id:
+        workdir = os.path.join(os.getcwd(), 'bot_data', args.bot_id)
+
+    # Попытка извлечь токен: CLI аргумент -> изолированный .secrets.json -> переменные окружения
+    token = (args.token or "").strip()
+    if not token and workdir:
+        secrets_path = os.path.join(workdir, ".secrets.json")
+        if os.path.exists(secrets_path):
+            try:
+                with open(secrets_path, "r", encoding="utf-8") as f:
+                    sec = json.load(f)
+                    token = sec.get(f"{broker}_token") or sec.get("bcs_refresh_token") or sec.get("token") or ""
+            except Exception:
+                pass
+
+    if not token:
+        env_map = {
+            "bcs": ["BCS_TOKEN", "REFRESH_TOKEN"],
+            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
+            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
+            "finam": ["FINAM_TOKEN"],
+            "alor": ["ALOR_TOKEN"],
+        }
+        for env_var in env_map.get(broker, ["BCS_TOKEN", "REFRESH_TOKEN", "TOKEN"]):
+            val = os.environ.get(env_var, "").strip()
+            if val:
+                token = val
+                break
 
     # Попытка загрузить из файла конфигурации если параметры не переданы
     config = {
@@ -2804,10 +2991,11 @@ def main():
         "Z": args.tp,
         "C": args.multiplier,
         "orderType": args.order_type,
-        "workdir": args.workdir,
+        "workdir": workdir,
+        "broker": broker,
+        "accountId": args.account_id,
         "ignoreSchedule": args.ignore_schedule
     }
-    token = args.token or os.environ.get('BCS_TOKEN', '').strip() or os.environ.get('REFRESH_TOKEN', '').strip()
 
     if os.path.exists(args.config_file):
         try:
@@ -2823,7 +3011,7 @@ def main():
         except Exception as e:
             logger.error(f"Ошибка чтения {args.config_file}: {e}")
 
-    bot = LongBot(config=config, token=token, bot_id=args.bot_id, workdir=args.workdir)
+    bot = LongBot(config=config, token=token, bot_id=args.bot_id, workdir=workdir)
     bot.run_loop(poll_interval=2.5)
 
 if __name__ == "__main__":

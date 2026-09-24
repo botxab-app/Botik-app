@@ -10,8 +10,10 @@ try:
     from requests.adapters import HTTPAdapter
     from urllib3.poolmanager import PoolManager
 except ImportError:
-    requests = None
-    HTTPAdapter = object
+    try:
+        from .http_client import requests, HTTPAdapter
+    except ImportError:
+        from trading_bot.http_client import requests, HTTPAdapter
     PoolManager = object
 
 try:
@@ -1054,7 +1056,7 @@ class BCSBaseBot:
         return 0.0, 0.0
 
     def sync_position_reliable(self, force_rest: bool = False) -> bool:
-        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+        if hasattr(self, 'adapter') and self.adapter:
             qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
             self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
             self._connection_state['position_frozen'] = False
@@ -1429,7 +1431,7 @@ class BCSBaseBot:
         return None
 
     def place_market_order(self, side: str, quantity: int) -> Optional[str]:
-        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+        if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
             res = self.adapter.place_market_order(self.ticker, order_side, qty)
@@ -1441,7 +1443,7 @@ class BCSBaseBot:
         return self._send_order_request(side, quantity, "1")
 
     def place_limit_order(self, side: str, quantity: int, price: float) -> Optional[str]:
-        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+        if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
             p = self.adjust_price_to_step(price, side)
@@ -1483,7 +1485,7 @@ class BCSBaseBot:
     def cancel_order(self, client_order_id: str) -> bool:
         if not client_order_id:
             return False
-        if hasattr(self, 'adapter') and self.adapter and self.broker_id != "bcs":
+        if hasattr(self, 'adapter') and self.adapter:
             ok = self.adapter.cancel_order(client_order_id)
             if ok:
                 self._remove_active_order(client_order_id)

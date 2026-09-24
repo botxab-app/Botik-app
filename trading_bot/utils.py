@@ -1,7 +1,13 @@
 # trading_bot/utils.py
 # Вспомогательные утилиты: проверка тикеров, предложения похожих тикеров и другие
 
-import requests
+try:
+    import requests
+except ImportError:
+    try:
+        from .http_client import requests
+    except ImportError:
+        from http_client import requests
 from typing import Optional, Dict, List, Tuple, Any
 from datetime import datetime
 
