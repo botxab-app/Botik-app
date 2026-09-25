@@ -269,10 +269,10 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
     : '8 сентября 2026 г.';
 
   const tabsConfig = [
-    { id: 'general', title: 'Общие данные', desc: 'Имя и аватар', icon: UserIcon },
-    { id: 'security', title: 'Безопасность', desc: 'Смена пароля', icon: Shield },
-    { id: 'bcs_api', title: 'Мои токены', desc: 'Шлюзы и ключи', icon: KeyRound },
-    { id: 'subscription', title: 'Тариф и лимиты', desc: 'Статус подписки', icon: Zap }
+    { id: 'general', title: 'Общие данные', icon: UserIcon },
+    { id: 'security', title: 'Безопасность', icon: Shield },
+    { id: 'bcs_api', title: 'Мои токены', icon: KeyRound },
+    { id: 'subscription', title: 'Тариф и лимиты', icon: Zap }
   ] as const;
 
   return (
@@ -398,28 +398,23 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`flex flex-col sm:flex-row items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
+                className={`flex items-center gap-2 p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                   isActive
                     ? 'bg-cyan-50 dark:bg-cyan-950/70 border border-cyan-200 dark:border-transparent text-cyan-900 dark:text-cyan-200'
                     : 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
                 }`}
               >
-                <div className="flex items-center gap-2">
-                  <div
-                    className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
-                      isActive
-                        ? 'bg-cyan-600 text-white shadow-xs'
-                        : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                  </div>
-                  <span className="font-semibold text-xs truncate">
-                    {tab.title}
-                  </span>
+                <div
+                  className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                    isActive
+                      ? 'bg-cyan-600 text-white shadow-xs'
+                      : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
                 </div>
-                <span className="hidden sm:inline text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 truncate sm:pl-8">
-                  {tab.desc}
+                <span className="font-semibold text-xs truncate">
+                  {tab.title}
                 </span>
               </button>
             );

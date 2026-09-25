@@ -505,7 +505,8 @@ class BotProcessManager {
     }
 
     const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
-    const timestamp = timeMatch ? timeMatch[0] : new Date().toLocaleTimeString('ru-RU');
+    const rawTime = timeMatch ? timeMatch[0] : new Date().toISOString().substring(11, 19);
+    const timestamp = `${rawTime} UTC`;
 
     const entry: LogEntry = {
       id: `${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
@@ -586,7 +587,8 @@ class BotProcessManager {
         }
 
         const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
-        const timestamp = timeMatch ? timeMatch[0] : new Date().toLocaleTimeString('ru-RU');
+        const rawTime = timeMatch ? timeMatch[0] : new Date().toISOString().substring(11, 19);
+        const timestamp = `${rawTime} UTC`;
 
         return {
           id: `file_${start}_${idx}_${botId}`,

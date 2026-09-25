@@ -106,15 +106,18 @@ logger.propagate = False
 
 
 def _build_formatter() -> logging.Formatter:
-    return logging.Formatter(
+    import time as time_mod
+    fmt = logging.Formatter(
         fmt=(
-            '%(asctime)s.%(msecs)03d | '
+            '%(asctime)s.%(msecs)03d UTC | '
             '%(levelname)-8s | '
             '%(name)s | '
             '%(message)s'
         ),
         datefmt='%Y-%m-%d %H:%M:%S',
     )
+    fmt.converter = time_mod.gmtime
+    return fmt
 
 
 def _close_handlers() -> None:

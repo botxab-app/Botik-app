@@ -27,7 +27,6 @@ except ImportError:
     websockets = None
 
 from datetime import datetime, timedelta, time, timezone
-from zoneinfo import ZoneInfo
 import time as time_module
 from typing import Dict, Optional, List, Any, Tuple, Callable
 import uuid
@@ -105,10 +104,6 @@ class OrderBook:
 
 class BCSBaseBot:
     _GLOBAL_RECOVERY_LOCK = threading.Lock()
-    MOSCOW_TZ = ZoneInfo("Europe/Moscow")
-
-    def _now_moscow(self) -> datetime:
-        return datetime.now(self.MOSCOW_TZ)
     
     def __init__(
         self,
@@ -291,8 +286,8 @@ class BCSBaseBot:
         self._recovery_last_attempt_time = 0.0
         self._rest_rate_limited_until = 0.0
         self._rest_rate_limit_log_time = 0.0
-        self._rest_night_block_start_hour = 0.0
-        self._rest_night_block_end_hour = 6.0
+        self._rest_night_block_start_hour = 21.0
+        self._rest_night_block_end_hour = 3.0
 
         self._portfolio_ws_snapshot_valid = False
         self._portfolio_ws_snapshot_time = 0.0
@@ -439,7 +434,8 @@ class BCSBaseBot:
     def _cached_schedule_has_open_session(self, now: Optional[datetime] = None) -> Optional[bool]:
         schedule = getattr(self, '_trading_schedule_cache', None)
         cache_key = getattr(self, '_trading_schedule_cache_key', None)
-        if not schedule or not isinstance(now := (now or self._now_moscow()), datetime):
+        now = now or datetime.now(timezone.utc)
+        if not schedule or not isinstance(now, datetime):
             return None
 
         expected_key = (str(self.class_code), str(self.ticker), now.date().isoformat())
@@ -452,6 +448,10 @@ class BCSBaseBot:
             status = str(session.get('status') or '').upper()
             if not isinstance(start, datetime) or not isinstance(end, datetime):
                 continue
+            if start.tzinfo is None and now.tzinfo is not None:
+                start = start.replace(tzinfo=timezone.utc)
+            if end.tzinfo is None and now.tzinfo is not None:
+                end = end.replace(tzinfo=timezone.utc)
             if end < start:
                 end = end + timedelta(days=1)
             if status == 'OPEN' and start <= now <= end:
@@ -459,12 +459,13 @@ class BCSBaseBot:
         return False
 
     def _is_rest_night_blocked(self, now: Optional[datetime] = None) -> bool:
-        now = now or self._now_moscow()
+        now = now or datetime.now(timezone.utc)
         hour = now.hour + now.minute / 60.0 + now.second / 3600.0
-        return self._rest_night_block_start_hour <= hour < self._rest_night_block_end_hour
+        # 21:00 - 03:00 UTC соответствует ночному технологическому окну 00:00 - 06:00 МСК
+        return hour >= self._rest_night_block_start_hour or hour < self._rest_night_block_end_hour
 
     def _rest_request_allowed(self) -> bool:
-        now = self._now_moscow()
+        now = datetime.now(timezone.utc)
         now_ts = time_module.time()
         if now_ts < self._rest_rate_limited_until:
             return False
@@ -1229,10 +1230,12 @@ class BCSBaseBot:
             pass
 
     def check_daily_loss_limit(self) -> Tuple[bool, float]:
-        today = datetime.now().strftime("%Y-%m-%d")
-        if self.daily_loss_date != today:
+        # Сброс суточного лимита перед утренней сессией (в 06:45 UTC / 09:45 МСК)
+        now_utc = datetime.now(timezone.utc)
+        trading_day = (now_utc - timedelta(hours=6, minutes=45)).strftime("%Y-%m-%d")
+        if self.daily_loss_date != trading_day:
             self.daily_loss_exceeded = False
-            self.daily_loss_date = today
+            self.daily_loss_date = trading_day
             self.daily_realized_pl = 0.0
             self._save_daily_loss_state()
 

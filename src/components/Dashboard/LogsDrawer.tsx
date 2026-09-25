@@ -130,6 +130,9 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
                   <Cpu className="w-3 h-3" />
                   <span>Live</span>
                 </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200 dark:border-slate-700 font-semibold" title="Все события логируются в стандарте UTC">
+                  UTC
+                </span>
               </div>
               <span className="text-[11px] text-gray-500 dark:text-slate-400">
                 Журнал консоли фонового процесса

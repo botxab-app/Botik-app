@@ -287,12 +287,13 @@ export function loadBrokerToken(broker: BrokerType, userId?: string): string {
 }
 
 export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {
-  const initialM = Math.min(config.E * 0.05, config.E);
-  const targetTp = initialPrice * (1 + config.Z / 100);
-  const dropThresh = initialPrice * (1 - config.P / 100);
+  const isMultik = config.botType === 'multik';
+  const targetTp = isMultik ? 0 : initialPrice * (1 + (config.Z ?? 0.8) / 100);
+  const dropThresh = isMultik ? 0 : initialPrice * (1 - (config.P ?? 1.5) / 100);
 
   return {
     configId: config.id,
+    botType: config.botType || 'antigeil',
     status: 'stopped',
     currentQuantity: 0,
     averagePrice: 0,
@@ -302,8 +303,8 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
     currentPrice: initialPrice,
     dropThreshold: dropThresh,
     targetTakeProfitPrice: targetTp,
-    freeCash: config.E,
-    totalEquity: config.E,
+    freeCash: config.E || 50000,
+    totalEquity: config.E || 50000,
     totalPnlRub: 0,
     totalPnlPct: 0,
     dailyPnlPct: 0,
@@ -312,13 +313,28 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
     currentAction: 'Готов к запуску',
     wsConnected: false,
     wsMode: 'full',
+    multikState: isMultik ? {
+      trade_mode: config.tradeMode || 'both',
+      position_side: 'flat',
+      strategies: config.strategies || ['ma_cross'],
+      timeframe: config.timeframe || 'M5',
+      fast_ma: null,
+      slow_ma: null,
+      ma_spread: null,
+      macd_line: null,
+      signal_line: null,
+      histogram: null,
+      rsi_value: null,
+    } : undefined,
     lastUpdate: new Date().toISOString(),
     logs: [
       {
         id: 'init-1',
         timestamp: new Date().toLocaleTimeString(),
         level: 'info',
-        message: `Робот ${config.name} (${config.ticker}) инициализирован с бюджетом ${config.E.toLocaleString('ru-RU')} ₽`
+        message: isMultik
+          ? `Робот Multik ${config.name} (${config.ticker}) инициализирован: режим ${config.tradeMode?.toUpperCase() || 'BOTH'}, ТФ ${config.timeframe || 'M5'}`
+          : `Робот ${config.name} (${config.ticker}) инициализирован с бюджетом ${(config.E || 50000).toLocaleString('ru-RU')} ₽`
       }
     ]
   };

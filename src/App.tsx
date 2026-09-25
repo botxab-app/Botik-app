@@ -214,13 +214,23 @@ export default function App() {
         id: c.id,
         name: c.name,
         ticker: c.ticker,
+        botType: c.botType || 'antigeil',
+        broker: c.broker,
         classCode: 'TQBR',
         E: c.E,
         P: c.P,
         Z: c.Z,
         C: c.C,
         orderType: c.orderType,
-        token: globalRefreshToken
+        token: globalRefreshToken,
+        tradeMode: c.tradeMode,
+        timeframe: c.timeframe,
+        strategies: c.strategies,
+        signalCombineMode: c.signalCombineMode,
+        fastPeriod: c.fastPeriod,
+        slowPeriod: c.slowPeriod,
+        maxPositionPercent: c.maxPositionPercent,
+        dailyLossLimit: c.dailyLossLimit,
       }))
     };
     botApiService.syncConfig(payload);

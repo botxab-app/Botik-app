@@ -165,7 +165,7 @@ class MABot(BCSBaseBot):
                 "market_status": "OPEN",
                 "workdir": self.workdir,
                 "pid": os.getpid(),
-                "updated_at": datetime.now().isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
                 "multik_state": {
                     "trade_mode": self.trade_mode,
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
