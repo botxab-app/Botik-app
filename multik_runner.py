@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--macd-fast", type=int, default=12)
     parser.add_argument("--macd-slow", type=int, default=26)
     parser.add_argument("--macd-signal", type=int, default=9)
+    parser.add_argument("--hist-bars-threshold", type=int, default=3, help="MACD histogram bars threshold")
     parser.add_argument("--use-rsi", action="store_true")
     parser.add_argument("--rsi-period", type=int, default=14)
     parser.add_argument("--rsi-overbought", type=int, default=70)
@@ -123,6 +124,7 @@ def main():
         macd_fast=args.macd_fast,
         macd_slow=args.macd_slow,
         macd_signal=args.macd_signal,
+        hist_bars_threshold=args.hist_bars_threshold,
         use_rsi=args.use_rsi or any("rsi" in s for s in strategy_list),
         rsi_period=args.rsi_period,
         rsi_overbought=args.rsi_overbought,
