@@ -14,11 +14,27 @@ try:
     from .base_bot import BCSBaseBot
     from .strategies import SignalCombiner, DivergenceTrackerPrice
     from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
+    from .candle_store import (
+        CandleStore,
+        calculate_sma as store_calculate_sma,
+        calculate_sma_series as store_calculate_sma_series,
+        calculate_macd_indicator,
+        calculate_rsi_indicator,
+        valid_indicator_candles
+    )
 except ImportError:
     from common import logger
     from base_bot import BCSBaseBot
     from strategies import SignalCombiner, DivergenceTrackerPrice
     from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
+    from candle_store import (
+        CandleStore,
+        calculate_sma as store_calculate_sma,
+        calculate_sma_series as store_calculate_sma_series,
+        calculate_macd_indicator,
+        calculate_rsi_indicator,
+        valid_indicator_candles
+    )
 
 
 class MABot(BCSBaseBot):
@@ -101,6 +117,7 @@ class MABot(BCSBaseBot):
         self.rsi_overbought = rsi_overbought
         self.rsi_oversold = rsi_oversold
 
+        self.store = CandleStore(max_candles=max(1000, self.slow_period * 10))
         self.candles: List[Dict] = []
         self.fast_ma: Optional[float] = None
         self.slow_ma: Optional[float] = None
@@ -191,74 +208,71 @@ class MABot(BCSBaseBot):
         required_candles = max(300, self.slow_period * 3 + 50)
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
-            self.candles = candles_data
-            return True
+            self.store.bulk_load(candles_data)
+            self.candles = self.store.valid_candles()
+            stats = self.store.stats()
+            if self.candles:
+                logger.info(
+                    f"[Multik] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
+                    f"всего={stats['total']}, отфильтровано={stats['filtered_out']}): "
+                    f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}"
+                )
+            return bool(self.candles)
         return False
 
-    def calculate_sma(self, candles: List[Dict], period: int) -> List[Optional[float]]:
-        closes = [float(c['close']) for c in candles]
-        res = [None] * len(closes)
-        if len(closes) < period:
-            return res
-        for i in range(period - 1, len(closes)):
-            res[i] = sum(closes[i - period + 1 : i + 1]) / period
-        return res
+    def _on_candle_received(self, candle) -> None:
+        """Callback для обновления свечей в реальном времени из WebSocket."""
+        try:
+            c_dict = candle.to_dict() if hasattr(candle, 'to_dict') else (candle if isinstance(candle, dict) else {})
+            c_close = float(c_dict.get('close') or getattr(candle, 'close', 0.0) or 0.0)
+            if c_close <= 0:
+                return
 
-    def calculate_ema(self, candles: List[Dict], period: int) -> List[Optional[float]]:
-        closes = [float(c['close']) for c in candles]
-        res = [None] * len(closes)
-        if not closes or len(closes) < period:
-            return res
-        k = 2.0 / (period + 1)
-        ema = closes[0]
-        for i, val in enumerate(closes):
-            if i > 0:
-                ema = val * k + ema * (1 - k)
-            if i >= period - 1:
-                res[i] = ema
-        return res
+            c_time = c_dict.get('time') or c_dict.get('datetime_start') or (str(getattr(candle, 'datetime_start', '')) if hasattr(candle, 'datetime_start') else '')
+            c_open = float(c_dict.get('open') or getattr(candle, 'open', c_close) or c_close)
+            c_high = float(c_dict.get('high') or getattr(candle, 'high', max(c_open, c_close)) or max(c_open, c_close))
+            c_low = float(c_dict.get('low') or getattr(candle, 'low', min(c_open, c_close)) or min(c_open, c_close))
+            c_vol = int(c_dict.get('volume') or getattr(candle, 'volume', 0) or 0)
+            c_time_str = str(c_time or '')
+
+            # Потокобезопасный upsert с дедупликацией по ключу времени
+            changed = self.store.upsert({
+                'time': c_time_str,
+                'open': c_open,
+                'high': c_high,
+                'low': c_low,
+                'close': c_close,
+                'volume': c_vol
+            })
+
+            # Если данные не изменились, пропускаем повторный расчёт
+            if not changed:
+                return
+
+            self.candles = self.store.valid_candles()
+            self.cached_price = c_close
+            self.update_indicators()
+            self.save_state()
+        except Exception as e:
+            logger.debug(f"[Multik] Ошибка обработки live-свечи: {e}")
+
+    def calculate_sma(self, candles: List[Dict], period: int) -> Optional[float]:
+        return store_calculate_sma(candles, period)
+
+    def calculate_sma_series(self, candles: List[Dict], period: int) -> List[Optional[float]]:
+        return store_calculate_sma_series(candles, period)
 
     def calculate_macd_optimized(self, candles: List[Dict], fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, Optional[float]]:
-        closes = [float(c['close']) for c in candles]
-        if len(closes) < slow:
-            return {'macd_line': None, 'signal_line': None, 'histogram': None}
-        
-        k_fast = 2.0 / (fast + 1)
-        k_slow = 2.0 / (slow + 1)
-        ema_fast = closes[0]
-        ema_slow = closes[0]
-        macd_series = []
-        for i, val in enumerate(closes):
-            ema_fast = val * k_fast + ema_fast * (1 - k_fast)
-            ema_slow = val * k_slow + ema_slow * (1 - k_slow)
-            macd_series.append(ema_fast - ema_slow)
-
-        k_sig = 2.0 / (signal + 1)
-        sig = macd_series[0]
-        for val in macd_series:
-            sig = val * k_sig + sig * (1 - k_sig)
-
-        curr_macd = macd_series[-1]
-        hist = curr_macd - sig
-        return {'macd_line': curr_macd, 'signal_line': sig, 'histogram': hist}
+        return calculate_macd_indicator(candles, fast, slow, signal)
 
     def calculate_rsi_wilders(self, candles: List[Dict], period: int = 14) -> Optional[float]:
-        closes = [float(c['close']) for c in candles]
-        if len(closes) < period + 1:
-            return None
-        deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-        gains = [max(d, 0) for d in deltas]
-        losses = [max(-d, 0) for d in deltas]
-        avg_gain = sum(gains[-period:]) / period
-        avg_loss = sum(losses[-period:]) / period
-        if avg_loss == 0:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return float(100 - (100 / (1 + rs)))
+        return calculate_rsi_indicator(candles, period)
 
     def update_indicators(self) -> None:
-        if not self.candles or len(self.candles) < max(self.slow_period, 2):
+        valid = self.store.valid_candles() if hasattr(self, 'store') else self.candles
+        if not valid or len(valid) < max(self.slow_period, 2):
             return
+        self.candles = valid
         self.prev_fast_ma = self.fast_ma
         self.prev_slow_ma = self.slow_ma
         self.prev_macd_line = self.macd_line
@@ -266,19 +280,17 @@ class MABot(BCSBaseBot):
         self.prev_rsi_value = self.rsi_value
 
         try:
-            fast_vals = self.calculate_sma(self.candles, self.fast_period)
-            slow_vals = self.calculate_sma(self.candles, self.slow_period)
-            self.fast_ma = fast_vals[-1]
-            self.slow_ma = slow_vals[-1]
+            self.fast_ma = self.calculate_sma(valid, self.fast_period)
+            self.slow_ma = self.calculate_sma(valid, self.slow_period)
 
             if self.use_macd:
-                macd_data = self.calculate_macd_optimized(self.candles, self.macd_fast, self.macd_slow, self.macd_signal)
+                macd_data = self.calculate_macd_optimized(valid, self.macd_fast, self.macd_slow, self.macd_signal)
                 self.macd_line = macd_data['macd_line']
                 self.signal_line = macd_data['signal_line']
                 self.histogram = macd_data['histogram']
 
             if self.use_rsi:
-                self.rsi_value = self.calculate_rsi_wilders(self.candles, self.rsi_period)
+                self.rsi_value = self.calculate_rsi_wilders(valid, self.rsi_period)
                 if self.rsi_value is not None:
                     self.rsi_hist.append(self.rsi_value)
                     if len(self.rsi_hist) > 100:
@@ -392,7 +404,11 @@ class MABot(BCSBaseBot):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
         if self.use_candle_subscription and getattr(self, "broker_id", "bcs") == "bcs":
-            self.start_candle_subscription([{"ticker": self.ticker, "classCode": self.class_code}], time_frame=self.candle_timeframe)
+            self.start_candle_subscription(
+                [{"ticker": self.ticker, "classCode": self.class_code}], 
+                time_frame=self.candle_timeframe,
+                callback=self._on_candle_received
+            )
 
         while self.is_active:
             try:
@@ -403,6 +419,14 @@ class MABot(BCSBaseBot):
                 curr_p = self.get_current_price() or self._get_price_safe()
                 if curr_p:
                     self.cached_price = curr_p
+                    last_c = self.store.last_candle()
+                    if last_c:
+                        c_dict = dict(last_c)
+                        c_dict['close'] = curr_p
+                        c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
+                        c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
+                        self.store.upsert(c_dict)
+                        self.candles = self.store.valid_candles()
 
                 self.update_indicators()
                 signal = self.check_signal()

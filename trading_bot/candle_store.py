@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""
+trading_bot/candle_store.py
+Потокобезопасное хранилище свечей и эталонная фильтрация для индикаторов.
+Исключает дубликаты, пустые свечи аукционов/клиринга и обеспечивает
+точное совпадение расчёта MA, MACD и RSI с терминалом брокера.
+"""
+
+import threading
+from typing import Dict, List, Optional, Any
+from datetime import datetime
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
+try:
+    from .utils import safe_float, is_empty_candle
+    from .common import logger
+except ImportError:
+    from utils import safe_float, is_empty_candle
+    from common import logger
+
+
+def candle_key(c: Dict) -> str:
+    """Извлекает нормализованный строковый ключ времени свечи для дедупликации."""
+    raw = c.get("time") or c.get("datetime_start") or c.get("timestamp") or ""
+    if isinstance(raw, datetime):
+        return raw.isoformat()
+    return str(raw).strip()
+
+
+def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
+    """
+    Единый эталонный набор свечей для всех индикаторов (MA, MACD, RSI):
+      - volume > 0
+      - не пустая OHLC (не нулевые цены)
+      - корректные числовые значения
+      - строго одна свеча на временную метку (дедупликация)
+      - строгий хронологический порядок (ASC)
+    """
+    if not candles:
+        return []
+
+    filtered: List[Dict] = []
+    for candle in candles:
+        try:
+            if safe_float(candle.get("volume", 0)) <= 0:
+                continue
+            if is_empty_candle(candle):
+                continue
+            if any(candle.get(k) is None for k in ("open", "high", "low", "close")):
+                continue
+            o = safe_float(candle.get("open"))
+            h = safe_float(candle.get("high"))
+            l = safe_float(candle.get("low"))
+            c = safe_float(candle.get("close"))
+            if min(o, h, l, c) <= 0.0:
+                continue
+
+            filtered.append(candle)
+        except Exception:
+            continue
+
+    # Сортировка по времени
+    filtered.sort(key=candle_key)
+
+    # Дедупликация: последняя версия свечи для одного и того же timestamp
+    by_key: Dict[str, Dict] = {}
+    no_key: List[Dict] = []
+    for candle in filtered:
+        k = candle_key(candle)
+        if not k:
+            no_key.append(candle)
+        else:
+            by_key[k] = candle
+
+    deduped = list(by_key.values()) + no_key
+    deduped.sort(key=candle_key)
+    return deduped
+
+
+class CandleStore:
+    """
+    Потокобезопасное хранилище свечей:
+      - потокобезопасный доступ через RLock
+      - обновление/добавление ровно одной свечи на timestamp
+      - автоматическое ограничение истории (rolling buffer)
+      - мгновенное получение очищенного набора для индикаторов
+    """
+
+    def __init__(self, max_candles: int = 1000):
+        self._lock = threading.RLock()
+        self._by_time: Dict[str, Dict] = {}
+        self._max = max(100, max_candles)
+
+    def upsert(self, candle_dict: Dict) -> bool:
+        """
+        Добавляет или обновляет свечу по временному ключу.
+        Возвращает True, если данные свечи изменились или свеча новая.
+        """
+        key = candle_key(candle_dict)
+        if not key:
+            return False
+
+        with self._lock:
+            old = self._by_time.get(key)
+            if old is not None and all(
+                old.get(k) == candle_dict.get(k)
+                for k in ("open", "high", "low", "close", "volume")
+            ):
+                return False
+
+            self._by_time[key] = dict(candle_dict)
+
+            # Ограничение размера хранилища (удаляем самые старые)
+            if len(self._by_time) > self._max:
+                keys = sorted(self._by_time.keys())
+                excess = len(keys) - self._max
+                for k in keys[:excess]:
+                    self._by_time.pop(k, None)
+
+            return True
+
+    def bulk_load(self, candles: List[Dict]) -> int:
+        """Массовая загрузка исторических свечей."""
+        if not candles:
+            return 0
+        loaded = 0
+        with self._lock:
+            for c in candles:
+                k = candle_key(c)
+                if k:
+                    self._by_time[k] = dict(c)
+                    loaded += 1
+
+            if len(self._by_time) > self._max:
+                keys = sorted(self._by_time.keys())
+                excess = len(keys) - self._max
+                for k in keys[:excess]:
+                    self._by_time.pop(k, None)
+
+        return loaded
+
+    def all_candles(self) -> List[Dict]:
+        """Все свечи в хранилище (включая нефильтрованные), отсортированные по времени."""
+        with self._lock:
+            items = sorted(self._by_time.items(), key=lambda kv: kv[0])
+            return [v for _, v in items]
+
+    def valid_candles(self) -> List[Dict]:
+        """Только валидные свечи без нулевых объёмов и пустых баров, упорядоченные ASC."""
+        with self._lock:
+            return valid_indicator_candles(list(self._by_time.values()))
+
+    def last_candle(self) -> Optional[Dict]:
+        """Последняя (самая свежая) свеча в хранилище."""
+        with self._lock:
+            if not self._by_time:
+                return None
+            items = sorted(self._by_time.items(), key=lambda kv: kv[0])
+            return items[-1][1]
+
+    def stats(self) -> Dict[str, int]:
+        """Статистика хранилища (всего, валидных, отфильтровано)."""
+        with self._lock:
+            total = len(self._by_time)
+            valid = len(valid_indicator_candles(list(self._by_time.values())))
+            return {
+                "total": total,
+                "valid": valid,
+                "filtered_out": total - valid,
+            }
+
+
+# ======================================================================
+# ЭТАЛОННЫЕ ФУНКЦИИ РАСЧЁТА ИНДИКАТОРОВ
+# ======================================================================
+
+def calculate_sma(candles: List[Dict], period: int) -> Optional[float]:
+    """SMA: rolling(window=period).mean() — быстрое вычисление последнего значения O(1)."""
+    if len(candles) < period:
+        return None
+    closes = [float(c["close"]) for c in candles]
+    return sum(closes[-period:]) / period
+
+
+def calculate_sma_series(candles: List[Dict], period: int) -> List[Optional[float]]:
+    """SMA по всей серии (для графиков и истории)."""
+    closes = [float(c["close"]) for c in candles]
+    result: List[Optional[float]] = [None] * len(closes)
+    if len(closes) < period:
+        return result
+    for i in range(period - 1, len(closes)):
+        result[i] = sum(closes[i - period + 1 : i + 1]) / period
+    return result
+
+
+def calculate_macd_indicator(
+    candles: List[Dict],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> Dict[str, Optional[float]]:
+    """
+    MACD: EMA(fast) - EMA(slow), signal = EMA(MACD), hist = MACD - signal.
+    Соответствует формуле pandas.Series.ewm(adjust=False) и терминалам брокеров.
+    """
+    closes = [float(c["close"]) for c in candles]
+    if len(closes) < slow:
+        return {"macd_line": None, "signal_line": None, "histogram": None}
+
+    if pd is not None:
+        series = pd.Series(closes, dtype="float64")
+        exp1 = series.ewm(span=fast, adjust=False).mean()
+        exp2 = series.ewm(span=slow, adjust=False).mean()
+        macd = exp1 - exp2
+        signal_series = macd.ewm(span=signal, adjust=False).mean()
+        hist = macd - signal_series
+        return {
+            "macd_line": float(macd.iloc[-1]),
+            "signal_line": float(signal_series.iloc[-1]),
+            "histogram": float(hist.iloc[-1]),
+        }
+
+    # 100% эквивалентная чистая реализация recursive EMA (adjust=False)
+    k_fast = 2.0 / (fast + 1)
+    k_slow = 2.0 / (slow + 1)
+    k_sig = 2.0 / (signal + 1)
+
+    ema_f = closes[0]
+    ema_s = closes[0]
+    macd_series = [ema_f - ema_s]
+
+    for val in closes[1:]:
+        ema_f = (1.0 - k_fast) * ema_f + k_fast * val
+        ema_s = (1.0 - k_slow) * ema_s + k_slow * val
+        macd_series.append(ema_f - ema_s)
+
+    sig = macd_series[0]
+    sig_series = [sig]
+    for m in macd_series[1:]:
+        sig = (1.0 - k_sig) * sig + k_sig * m
+        sig_series.append(sig)
+
+    curr_macd = macd_series[-1]
+    curr_sig = sig_series[-1]
+    hist = curr_macd - curr_sig
+    return {
+        "macd_line": curr_macd,
+        "signal_line": curr_sig,
+        "histogram": hist,
+    }
+
+
+def calculate_rsi_indicator(candles: List[Dict], period: int = 14) -> Optional[float]:
+    """
+    RSI: rolling mean gain/loss с защитой от деления на ноль.
+    Совпадает с графическим модулем и терминалом брокера.
+    """
+    closes = [float(c["close"]) for c in candles]
+    if len(closes) < period + 1:
+        return None
+
+    if pd is not None:
+        series = pd.Series(closes, dtype="float64")
+        delta = series.diff()
+        gain = delta.where(delta > 0, 0).rolling(window=period).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+
+        avg_gain = gain.iloc[-1]
+        avg_loss = loss.iloc[-1]
+
+        if pd.isna(avg_gain) or pd.isna(avg_loss):
+            return None
+        if avg_loss == 0:
+            return 100.0
+
+        rs = avg_gain / avg_loss
+        return float(100.0 - (100.0 / (1.0 + rs)))
+
+    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    recent_deltas = deltas[-period:]
+    avg_gain = sum(max(d, 0.0) for d in recent_deltas) / period
+    avg_loss = sum(max(-d, 0.0) for d in recent_deltas) / period
+
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+
+    rs = avg_gain / avg_loss
+    return float(100.0 - (100.0 / (1.0 + rs)))

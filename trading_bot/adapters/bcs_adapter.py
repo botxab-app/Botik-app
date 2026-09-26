@@ -274,11 +274,12 @@ class BcsAdapter(BaseExchangeAdapter):
 
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
+        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+        tf = interval_map.get(interval_minutes, "M5")
+        end_date = datetime.now(timezone.utc)
+        start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
+
         if self.authenticate():
-            interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
-            tf = interval_map.get(interval_minutes, "M5")
-            end_date = datetime.now(timezone.utc)
-            start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 params = {
@@ -291,7 +292,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
                 if resp.status_code == 200:
                     bars = resp.json().get("bars", [])
-                    return [{
+                    result = [{
                         "time": b.get("time"),
                         "open": float(b.get("open", 0)),
                         "high": float(b.get("high", 0)),
@@ -299,29 +300,37 @@ class BcsAdapter(BaseExchangeAdapter):
                         "close": float(b.get("close", 0)),
                         "volume": int(b.get("volume", 0))
                     } for b in bars if b.get("open") is not None]
+                    if result:
+                        # Гарантируем строгий хронологический порядок (от старых к новым)
+                        result.sort(key=lambda b: str(b.get("time") or ""))
+                        return result[-count:] if len(result) > count else result
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")
 
-        # Fallback to MOEX ISS
+        # Fallback to MOEX ISS with recent date
         try:
-            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+            from_str = start_date.strftime("%Y-%m-%d")
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            resp = requests.get(url, params={"interval": interval_code}, timeout=10)
+            resp = requests.get(url, params={"interval": interval_code, "from": from_str}, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 cd = data.get("candles", {}).get("data", [])
                 cols = data.get("candles", {}).get("columns", [])
                 if cd and cols:
-                    return [{
+                    moex_bars = [{
                         "time": dict(zip(cols, row)).get("begin"),
                         "open": float(dict(zip(cols, row)).get("open", 0)),
                         "high": float(dict(zip(cols, row)).get("high", 0)),
                         "low": float(dict(zip(cols, row)).get("low", 0)),
                         "close": float(dict(zip(cols, row)).get("close", 0)),
                         "volume": int(dict(zip(cols, row)).get("volume", 0))
-                    } for row in cd[-count:]]
-        except Exception:
-            pass
+                    } for row in cd]
+                    if moex_bars:
+                        moex_bars.sort(key=lambda b: str(b.get("time") or ""))
+                        return moex_bars[-count:] if len(moex_bars) > count else moex_bars
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка MOEX fallback: {e}")
         return None
 
     def place_market_order(

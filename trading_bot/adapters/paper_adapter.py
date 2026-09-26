@@ -168,17 +168,20 @@ class PaperAdapter(BaseExchangeAdapter):
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
         # MOEX ISS intervals: 1=1m, 10=10m, 60=1h, 24=1d, 7=1w, 31=1m
-        interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else 60)
+        interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+        end_date = datetime.now(timezone.utc)
+        start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
+        from_str = start_date.strftime("%Y-%m-%d")
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            resp = self.session.get(url, params={'interval': interval_code}, timeout=10)
+            resp = self.session.get(url, params={'interval': interval_code, 'from': from_str}, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 cd = data.get('candles', {}).get('data', [])
                 cols = data.get('candles', {}).get('columns', [])
                 if cd and cols:
                     bars = []
-                    for row in cd[-count:]:
+                    for row in cd:
                         d = dict(zip(cols, row))
                         bars.append({
                             'time': d.get('begin'),
@@ -188,7 +191,9 @@ class PaperAdapter(BaseExchangeAdapter):
                             'close': float(d.get('close', 0)),
                             'volume': int(d.get('volume', 0))
                         })
-                    return bars
+                    if bars:
+                        bars.sort(key=lambda b: str(b.get('time') or ''))
+                        return bars[-count:] if len(bars) > count else bars
         except Exception:
             pass
         return None

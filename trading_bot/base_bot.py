@@ -1346,7 +1346,8 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             bars = self.adapter.get_candles(t, interval_minutes=interval_minutes, count=count)
             if bars:
-                return bars
+                bars.sort(key=lambda x: str(x.get("time") or ""))
+                return bars[-count:] if len(bars) > count else bars
         if not ticker or not self.ensure_valid_token():
             return None
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
@@ -1364,11 +1365,14 @@ class BCSBaseBot:
             resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
             if resp.status_code == 200:
                 bars = resp.json().get('bars', [])
-                return [{
+                res = [{
                     'time': b.get('time'), 'open': float(b.get('open', 0)),
                     'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
                     'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
                 } for b in bars if not is_empty_candle(b)]
+                if res:
+                    res.sort(key=lambda x: str(x.get("time") or ""))
+                    return res[-count:] if len(res) > count else res
         except Exception as e:
             logger.error(f"Candles error: {e}")
         return None
