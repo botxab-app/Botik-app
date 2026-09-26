@@ -462,3 +462,39 @@ class TinkoffAdapter(BaseExchangeAdapter):
         except Exception:
             pass
         return None
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        if not self.authenticate():
+            return []
+        clean = (ticker or "").strip().upper()
+        target_figi = self._resolve_figi(clean) if clean else None
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrders"
+            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                orders = data.get("orders", [])
+                results = []
+                for o in orders:
+                    figi = str(o.get("figi") or "")
+                    if target_figi and figi and figi != target_figi:
+                        continue
+                    raw_st = o.get("executionReportStatus", "")
+                    st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                    if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                        continue
+                    oid = str(o.get("orderId") or "")
+                    results.append(OrderResult(
+                        success=True,
+                        order_id=oid,
+                        client_order_id=oid,
+                        status=st,
+                        executed_qty=float(o.get("lotsExecuted", 0)),
+                        avg_price=quotation_to_float(o.get("averagePositionPrice")),
+                        broker=self._broker_id,
+                        raw_data=o
+                    ))
+                return results
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка запроса активных заявок: {e}")
+        return []

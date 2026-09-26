@@ -40,6 +40,14 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   const multikState = processInfo?.state?.multik_state || state?.multikState || {};
   const positionSide: 'long' | 'short' | 'flat' = multikState.position_side || (currentQuantity > 0 ? 'long' : 'flat');
 
+  const dailyRealizedPl = multikState.daily_realized_pl !== undefined && multikState.daily_realized_pl !== null 
+    ? Number(multikState.daily_realized_pl) 
+    : 0;
+  const dailyLossLimit = multikState.daily_loss_limit !== undefined && multikState.daily_loss_limit !== null
+    ? Number(multikState.daily_loss_limit)
+    : Number(config.dailyLossLimit || 0);
+  const dailyLossExceeded = Boolean(multikState.daily_loss_exceeded);
+
   // Indicators
   const fastMa = multikState.fast_ma !== undefined && multikState.fast_ma !== null ? multikState.fast_ma : null;
   const slowMa = multikState.slow_ma !== undefined && multikState.slow_ma !== null ? multikState.slow_ma : null;
@@ -242,18 +250,27 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         </div>
         <div className="flex items-center justify-between text-[11px] text-gray-400 dark:text-slate-400 pt-0.5">
           <span>Стратегии: <strong className="text-gray-700 dark:text-slate-300">{config.strategies?.join(', ') || 'MA Cross'}</strong></span>
-          {config.dailyLossLimit ? (
-            <span className="text-rose-600 dark:text-rose-400 font-medium">Стоп-лосс дня: -{config.dailyLossLimit}%</span>
+          {dailyLossLimit > 0 ? (
+            <span className="text-rose-600 dark:text-rose-400 font-medium">Лимит дня: -{dailyLossLimit} ₽</span>
           ) : (
-            <span>Стоп-лосс: Без лимита</span>
+            <span>Лимит дня: Без лимита</span>
           )}
         </div>
+
+        {dailyLossExceeded && (
+          <div className="flex items-center gap-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300 text-[11px] font-medium mt-1">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span>Дневной лимит исчерпан (-{Math.abs(dailyRealizedPl).toFixed(0)} ₽). Входы заблокированы до 03:45 UTC.</span>
+          </div>
+        )}
       </div>
 
       {/* 4. PERFORMANCE & TRADES */}
       <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-slate-800 text-xs">
         <div>
-          <span className="text-gray-400 dark:text-slate-400 block text-[10px]">Реализованный P&L:</span>
+          <span className="text-gray-400 dark:text-slate-400 block text-[10px]">
+            Реализованный P&L {dailyLossLimit > 0 ? `(сегодня: ${dailyRealizedPl >= 0 ? '+' : ''}${dailyRealizedPl.toFixed(2)} ₽)` : ''}:
+          </span>
           <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
             {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
           </span>

@@ -481,3 +481,40 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
         return None
 
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        """Возвращает список активных неисполненных заявок по тикеру или всему портфелю"""
+        if not self.authenticate():
+            return []
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}"}
+            resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else (data.get("orders") or data.get("data") or [])
+                clean = (ticker or "").strip().upper()
+                results = []
+                for item in (items if isinstance(items, list) else []):
+                    if not isinstance(item, dict):
+                        continue
+                    t = str(item.get("ticker") or "").strip().upper()
+                    if clean and t != clean:
+                        continue
+                    raw_st = item.get("status") or item.get("orderStatus")
+                    st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                    if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                        continue
+                    results.append(OrderResult(
+                        success=True,
+                        order_id=str(item.get("orderId") or ""),
+                        client_order_id=str(item.get("clientOrderId") or ""),
+                        status=st,
+                        executed_qty=float(item.get("executedQuantity") or 0.0),
+                        avg_price=float(item.get("price") or item.get("averagePrice") or 0.0),
+                        broker=self._broker_id,
+                        raw_data=item
+                    ))
+                return results
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка запроса активных заявок: {e}")
+        return []
+

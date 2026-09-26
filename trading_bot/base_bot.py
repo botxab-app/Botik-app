@@ -1230,9 +1230,9 @@ class BCSBaseBot:
             pass
 
     def check_daily_loss_limit(self) -> Tuple[bool, float]:
-        # Сброс суточного лимита перед утренней сессией (в 06:45 UTC / 09:45 МСК)
+        # Сброс суточного лимита перед утренней сессией MOEX (в 03:45 UTC / 06:45 МСК)
         now_utc = datetime.now(timezone.utc)
-        trading_day = (now_utc - timedelta(hours=6, minutes=45)).strftime("%Y-%m-%d")
+        trading_day = (now_utc - timedelta(hours=3, minutes=45)).strftime("%Y-%m-%d")
         if self.daily_loss_date != trading_day:
             self.daily_loss_exceeded = False
             self.daily_loss_date = trading_day
@@ -1242,7 +1242,7 @@ class BCSBaseBot:
         if self.daily_loss_limit is None or self.daily_loss_limit <= 0:
             return False, 0.0
 
-        current_loss = abs(min(0.0, self.realized_pl))
+        current_loss = abs(min(0.0, self.daily_realized_pl))
         if current_loss >= self.daily_loss_limit:
             self.daily_loss_exceeded = True
             self._save_daily_loss_state()
@@ -1405,6 +1405,9 @@ class BCSBaseBot:
 
     def can_open_new_position(self) -> bool:
         if self._connection_state.get('recovery_mode') or self._connection_state.get('position_frozen'):
+            return False
+        exceeded, _ = self.check_daily_loss_limit()
+        if exceeded or self.daily_loss_exceeded:
             return False
         return not self.has_pending_orders()
 

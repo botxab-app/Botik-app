@@ -196,7 +196,10 @@ class MABot(BCSBaseBot):
                     "histogram": round(self.histogram, 6) if self.histogram is not None else None,
                     "rsi_value": round(self.rsi_value, 2) if self.rsi_value is not None else None,
                     "last_signal": self.last_signal,
-                    "signal_combine_mode": self.signal_combine_mode
+                    "signal_combine_mode": self.signal_combine_mode,
+                    "daily_realized_pl": round(self.daily_realized_pl, 2),
+                    "daily_loss_limit": self.daily_loss_limit,
+                    "daily_loss_exceeded": bool(self.daily_loss_exceeded)
                 }
             }
             with open(workdir_state, 'w', encoding='utf-8') as f:
@@ -435,15 +438,29 @@ class MABot(BCSBaseBot):
                     if signal == 'BUY' and self.trade_mode in ('long', 'both'):
                         if self.short_position_open:
                             self.close_short()
-                        if not self.position_open and self.can_open_new_position():
-                            self.open_long(self.max_position_percent)
-                            self.last_signal = 'BUY'
+                        if not self.position_open:
+                            if self.daily_loss_exceeded:
+                                if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                    logger.warning(
+                                        f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
+                                    )
+                                    self._last_loss_limit_warn = time_module.time()
+                            elif self.can_open_new_position():
+                                self.open_long(self.max_position_percent)
+                                self.last_signal = 'BUY'
                     elif signal == 'SELL' and self.trade_mode in ('short', 'both'):
                         if self.position_open:
                             self.close_long()
-                        if not self.short_position_open and self.can_open_new_position():
-                            self.open_short(self.max_position_percent)
-                            self.last_signal = 'SELL'
+                        if not self.short_position_open:
+                            if self.daily_loss_exceeded:
+                                if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                    logger.warning(
+                                        f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
+                                    )
+                                    self._last_loss_limit_warn = time_module.time()
+                            elif self.can_open_new_position():
+                                self.open_short(self.max_position_percent)
+                                self.last_signal = 'SELL'
 
                 self.save_state()
                 time_module.sleep(5)

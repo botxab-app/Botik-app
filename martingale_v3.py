@@ -1038,6 +1038,68 @@ class BcsApiClient:
             logger.debug(f"[BCS API] Ошибка запроса статуса заявки {client_order_id}: {e}")
             return None
 
+    def cancel_order(self, order_id: str) -> bool:
+        """Отменяет активный ордер в БКС Trade API по его ID"""
+        if not order_id:
+            return False
+        if not self.refresh_access_token() or not self.access_token:
+            return False
+        url = f"https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{order_id}/cancel"
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Botik-Bcs/3.0",
+        }
+        body = json.dumps({"clientOrderId": str(uuid.uuid4())}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10, context=get_shared_ssl_context()) as resp:
+                return resp.status in (200, 403)
+        except urllib.error.HTTPError as e:
+            return e.code in (200, 403)
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка отмены заявки {order_id}: {e}")
+            return False
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Запрашивает список активных ордеров из БКС Trade API:
+        GET https://be.broker.ru/trade-api-bff-operations/api/v1/orders
+        """
+        if not self.refresh_access_token() or not self.access_token:
+            return []
+        try:
+            ctx = get_shared_ssl_context()
+            req = urllib.request.Request(self.OPERATIONS_URL, headers={
+                'Authorization': f'Bearer {self.access_token}',
+                'Accept': 'application/json',
+                'User-Agent': 'Botik-Martingale/3.0'
+            })
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                items = data if isinstance(data, list) else (data.get('orders') or data.get('data') or [])
+                clean = (ticker or "").strip().upper()
+                res = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if clean and str(item.get('ticker') or '').strip().upper() != clean:
+                        continue
+                    status_raw = item.get('status') or item.get('orderStatus')
+                    try:
+                        code = int(status_raw)
+                    except (TypeError, ValueError):
+                        code = 0
+                    # 2 = FILLED, 4 = CANCELLED, 8 = REJECTED
+                    if code in (2, 4, 8):
+                        continue
+                    res.append(item)
+                return res
+        except Exception as e:
+            logger.debug(f"[BCS API] Ошибка запроса активных заявок: {e}")
+            return []
+
     def wait_for_order_execution(
         self,
         client_order_id: str,
@@ -1097,8 +1159,8 @@ class BcsApiClient:
         # Предохранитель Варианта Б: Проверка запрета рыночных заявок в фазе биржевых аукционов MOEX (в UTC)
         utc_now = datetime.now(timezone.utc)
         utc_time = utc_now.time()
-        # Торговый день определяется с учетом утреннего старта (06:45 UTC)
-        trading_day_dt = utc_now - timedelta(hours=6, minutes=45)
+        # Торговый день определяется с учетом утреннего старта (03:45 UTC / 06:45 МСК)
+        trading_day_dt = utc_now - timedelta(hours=3, minutes=45)
         is_weekday = trading_day_dt.weekday() < 5
         is_opening_auction = is_weekday and (time(6, 50) <= utc_time < time(7, 0))
         is_closing_auction = is_weekday and (time(15, 40) <= utc_time < time(15, 50))
@@ -1715,6 +1777,10 @@ class LongBot:
         self.pending_start_client_order_id: Optional[str] = None
         self.network_error_count: int = 0
 
+        # Защита от проскальзывания при открытии первой позиции (Шаг 0)
+        self.max_start_price_deviation: float = float(config.get('maxStartPriceDeviation', 0.005))
+        self.start_order_timeout: float = float(config.get('startOrderTimeout', 15.0))
+
         self.is_running = True
         self.cached_price = 0.0
         self.price_source = "moex_iss"
@@ -1947,8 +2013,17 @@ class LongBot:
         if self.adapter:
             res = self.adapter.get_order_status(cid_or_oid, client_order_id=cid_or_oid)
             if res:
+                code = 0
+                if res.status and res.status.is_filled():
+                    code = 2
+                elif res.status == OrderStatus.PARTIALLY_FILLED:
+                    code = 1
+                elif res.status == OrderStatus.CANCELLED:
+                    code = 4
+                elif res.status == OrderStatus.REJECTED:
+                    code = 8
                 return {
-                    "status_code": 2 if (res.status and res.status.is_filled()) else (4 if res.status == OrderStatus.CANCELLED else 0),
+                    "status_code": code,
                     "executedQuantity": res.executed_qty,
                     "averagePrice": res.avg_price,
                     "orderId": res.order_id
@@ -1957,6 +2032,150 @@ class LongBot:
         elif self.bcs_client:
             return self.bcs_client.get_order_status(cid_or_oid)
         return None
+
+    def _broker_cancel_order(self, order_id_or_cid: str) -> bool:
+        """Отменяет активный ордер через адаптер брокера или BCS клиент"""
+        if not order_id_or_cid:
+            return False
+        if self.adapter:
+            try:
+                return bool(self.adapter.cancel_order(order_id_or_cid))
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка отмены заявки через адаптер: {e}")
+                return False
+        elif self.bcs_client:
+            try:
+                return bool(self.bcs_client.cancel_order(order_id_or_cid))
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка отмены заявки через bcs_client: {e}")
+                return False
+        return True
+
+    def _broker_get_active_orders(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Запрашивает список активных неисполненных заявок по тикеру от текущего брокера.
+        Возвращает стандартизированный список словарей:
+        [{"order_id": str, "client_order_id": str, "ticker": str, "quantity": int, "price": float}]
+        """
+        clean = (ticker or self.ticker or "").strip().upper()
+        res = []
+        if self.adapter:
+            try:
+                ad_orders = self.adapter.get_active_orders(clean)
+                for ord_res in ad_orders:
+                    res.append({
+                        "order_id": ord_res.order_id,
+                        "client_order_id": ord_res.client_order_id,
+                        "ticker": clean,
+                        "quantity": int(ord_res.executed_qty) or 0,
+                        "price": ord_res.avg_price or 0.0,
+                    })
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка get_active_orders в адаптере: {e}")
+        elif self.bcs_client:
+            try:
+                bcs_orders = self.bcs_client.get_active_orders(clean)
+                for o in bcs_orders:
+                    res.append({
+                        "order_id": str(o.get("orderId") or o.get("id") or ""),
+                        "client_order_id": str(o.get("clientOrderId") or ""),
+                        "ticker": str(o.get("ticker") or clean),
+                        "quantity": int(o.get("orderQuantity") or o.get("quantity") or 0),
+                        "price": float(o.get("price") or 0.0),
+                    })
+            except Exception as e:
+                logger.debug(f"[{self.name}] Ошибка get_active_orders в bcs_client: {e}")
+        return res
+
+
+    def wait_for_limit_order_with_price_check(
+        self,
+        order_id: str,
+        client_order_id: str,
+        initial_price: float,
+        quantity: int,
+        max_price_deviation: float = 0.005,
+        timeout: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> Tuple[bool, int, float, str]:
+        """
+        Защита от проскальзывания при открытии первой позиции (Шаг 0):
+        Ожидает исполнения лимитной заявки в стакане брокера.
+        Если цена инструмента уходит выше initial_price * (1 + max_price_deviation) [по умолчанию +0.5%],
+        или истекает таймаут ожидания, ордер немедленно отменяется для защиты от покупки на локальном пике.
+
+        Возвращает: (успех_исполнения: bool, факт_количество: int, факт_цена: float, причина: str)
+        """
+        deadline = time_module.time() + timeout
+        executed_qty = 0
+        executed_avg = initial_price
+        target_id = order_id or client_order_id
+        broker_name = self.adapter.broker_name if self.adapter else "БКС"
+
+        while time_module.time() < deadline:
+            time_module.sleep(poll_interval)
+
+            # 1. Проверяем биржевой статус ордера у брокера
+            status_info = self._broker_get_order_status(target_id)
+            if status_info:
+                code = status_info.get("status_code", 0)
+                eqty = float(status_info.get("executedQuantity", 0.0) or 0.0)
+                eavg = float(status_info.get("averagePrice", 0.0) or 0.0)
+                if eqty > 0:
+                    executed_qty = int(eqty)
+                if eavg > 0:
+                    executed_avg = eavg
+
+                # 2 = FILLED
+                if code == 2 or (executed_qty > 0 and executed_qty >= quantity):
+                    return True, executed_qty or quantity, executed_avg or initial_price, "filled"
+
+                # 4 = CANCELLED, 8 = REJECTED
+                if code in (4, 8):
+                    return False, executed_qty, executed_avg, f"ордер отменен/отклонен брокером (код {code})"
+
+            # 2. Проверяем девиацию цены (защита от проскальзывания вверх)
+            curr_price = self.get_current_price()
+            if curr_price and curr_price > 0 and initial_price > 0:
+                deviation = (curr_price - initial_price) / initial_price
+                if deviation > max_price_deviation:
+                    logger.warning(
+                        f"🛡️ [{self.name}] [SLIPPAGE PROTECTION] Цена ушла выше допустимого порога "
+                        f"(рыночная {curr_price:.2f} ₽ против цены заявки {initial_price:.2f} ₽, "
+                        f"отклонение +{deviation * 100:.2f}% > {max_price_deviation * 100:.1f}%). "
+                        f"Снимаем лимитную заявку #{target_id} для защиты от входа на пике..."
+                    )
+                    self._broker_cancel_order(target_id)
+                    time_module.sleep(0.5)
+
+                    # Контрольная проверка: не свелась ли сделка прямо перед отменой
+                    final_check = self._broker_get_order_status(target_id)
+                    if final_check and final_check.get("status_code") == 2:
+                        final_qty = int(final_check.get("executedQuantity", 0) or quantity)
+                        final_avg = float(final_check.get("averagePrice", 0) or initial_price)
+                        return True, final_qty, final_avg, "filled_before_cancel"
+
+                    return False, executed_qty, executed_avg, f"превышена девиация цены (+{deviation * 100:.2f}%)"
+
+        # Таймаут ожидания исполнения истек
+        logger.warning(
+            f"⏱️ [{self.name}] [TIMEOUT] Стартовая лимитная заявка #{target_id} не исполнилась в стакане {broker_name} "
+            f"за {timeout:.0f} сек. Снимаем ордер для предотвращения зависания..."
+        )
+        self._broker_cancel_order(target_id)
+        time_module.sleep(0.5)
+
+        # Контрольная проверка после таймаута
+        final_check = self._broker_get_order_status(target_id)
+        if final_check and final_check.get("status_code") == 2:
+            final_qty = int(final_check.get("executedQuantity", 0) or quantity)
+            final_avg = float(final_check.get("averagePrice", 0) or initial_price)
+            return True, final_qty, final_avg, "filled_before_cancel"
+
+        if executed_qty > 0:
+            return True, executed_qty, executed_avg, "partially_filled"
+
+        return False, 0, initial_price, "таймаут ожидания исполнения"
 
     def run_preflight(self, max_retries: int = 8, retry_delay: float = 1.5) -> bool:
         """
@@ -2024,7 +2243,27 @@ class LongBot:
                     self.last_trade_price = 0.0
                     self.last_trade_quantity = 0
 
-                # 4. Обновляем баланс свободных рублей
+                # 4. Очистка осиротевших активных заявок от предыдущей сессии бота (Clean Start)
+                active_orders = self._broker_get_active_orders(self.ticker)
+                if active_orders:
+                    logger.warning(
+                        f"🧹 [{self.name}] [PREFLIGHT SANITY CHECK] Обнаружено {len(active_orders)} активных неснятых заявок "
+                        f"по {self.ticker} от предыдущей сессии. Выполняем безопасную отмену..."
+                    )
+                    for ao in active_orders:
+                        target_oid = ao.get("order_id") or ao.get("client_order_id")
+                        if target_oid:
+                            if self._broker_cancel_order(target_oid):
+                                logger.info(f"   🗑️ Успешно снята зависшая заявка #{target_oid}")
+                            else:
+                                logger.warning(f"   ⚠️ Не удалось снять заявку #{target_oid}")
+                    time_module.sleep(0.5)
+
+                # Сбрасываем незавершенные идентификаторы заявок
+                self.pending_start_client_order_id = None
+                self.pending_averaging_client_order_id = None
+
+                # 5. Обновляем баланс свободных рублей
                 self.free_cash = self._broker_get_balance(force_refresh=True)
                 self.save_state()
                 self.preflight_passed = True
@@ -2122,8 +2361,8 @@ class LongBot:
         # 2. Резервный расчет по расписанию MOEX TQBR (в стандарте UTC)
         utc_now = datetime.now(timezone.utc)
         current_time = utc_now.time()
-        # Торговый день определяется с учетом утреннего старта (06:45 UTC)
-        trading_day_dt = utc_now - timedelta(hours=6, minutes=45)
+        # Торговый день определяется с учетом утреннего старта (03:45 UTC / 06:45 МСК)
+        trading_day_dt = utc_now - timedelta(hours=3, minutes=45)
         weekday = trading_day_dt.weekday()
 
         if weekday >= 5:
@@ -2280,6 +2519,17 @@ class LongBot:
             self.cached_price = self.bcs_ws_client.last_price
             self.price_source = "bcs_ws"
             return self.cached_price
+
+        # Источник котировок от унифицированного адаптера брокера (Т-Банк, Финам, Алор, БКС)
+        if self.adapter:
+            try:
+                ad_price = self.adapter.get_ticker_price(self.ticker)
+                if ad_price and ad_price > 0:
+                    self.cached_price = ad_price
+                    self.price_source = f"{self.adapter.broker_id}_adapter"
+                    return ad_price
+            except Exception:
+                pass
 
         # Резервный источник (Fallback): официальный шлюз MOEX ISS TQBR
         moex_price = self.get_moex_price()
@@ -2470,7 +2720,7 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [{broker_name} Стакан: Заявка #{order_id}]"
 
-            # Синхронизация с фактическим исполнением из exec_info или портфеля брокера
+            # Синхронизация с фактическим исполнением из exec_info или ожидания лимитки с контролем девиации цены
             if exec_info and exec_info.get("status_code") == 2:
                 exec_qty = exec_info.get("executedQuantity", 0.0)
                 exec_avg = exec_info.get("averagePrice", 0.0)
@@ -2480,24 +2730,31 @@ class LongBot:
                 if exec_avg > 0:
                     price = exec_avg
                 cost = qty * price
-            elif exec_info and exec_info.get("status_code") == 1:
-                exec_qty = exec_info.get("executedQuantity", 0.0)
-                exec_avg = exec_info.get("averagePrice", 0.0)
-                if exec_qty > 0:
-                    qty = int(exec_qty)
-                    lots = max(1, qty // self.lot_size)
-                if exec_avg > 0:
-                    price = exec_avg
-                cost = qty * price
             else:
-                time_module.sleep(1.0)
-                real_qty, real_avg = self.bcs_client.get_portfolio_position(self.ticker)
-                if real_qty is not None and real_qty > 0:
-                    qty = int(real_qty)
-                    lots = max(1, qty // self.lot_size)
-                    if real_avg and real_avg > 0:
-                        price = real_avg
-                    cost = qty * price
+                # Ожидание исполнения стартовой лимитной заявки в стакане с контролем девиации цены (защита от проскальзывания)
+                filled, fact_qty, fact_price, reason = self.wait_for_limit_order_with_price_check(
+                    order_id=str(order_id),
+                    client_order_id=cid,
+                    initial_price=price,
+                    quantity=qty,
+                    max_price_deviation=self.max_start_price_deviation,
+                    timeout=self.start_order_timeout,
+                )
+                if not filled:
+                    logger.warning(
+                        f"⏳ [{self.name}] Стартовая позиция НЕ открыта ({reason}). "
+                        f"Повторная оценка точки входа через 10 секунд..."
+                    )
+                    self.pending_start_client_order_id = None
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 10.0
+                    self.save_state()
+                    return
+
+                qty = int(fact_qty)
+                lots = max(1, qty // self.lot_size)
+                price = fact_price
+                cost = qty * price
 
         self.current_step = 0
         self.current_quantity = qty

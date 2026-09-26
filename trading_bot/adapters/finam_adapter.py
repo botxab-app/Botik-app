@@ -328,3 +328,34 @@ class FinamAdapter(BaseExchangeAdapter):
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
         return None
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        if not self.authenticate():
+            return []
+        try:
+            url = f"{self.BASE_URL}/orders"
+            params = {"clientId": self.client_id}
+            resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                orders = data.get("data", {}).get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                clean = (ticker or "").strip().upper()
+                results = []
+                for o in (orders if isinstance(orders, list) else []):
+                    t = str(o.get("securityCode") or o.get("ticker") or "").strip().upper()
+                    if clean and t != clean:
+                        continue
+                    oid = str(o.get("transactionId") or o.get("orderId") or "")
+                    results.append(OrderResult(
+                        success=True,
+                        order_id=oid,
+                        client_order_id=oid,
+                        status=OrderStatus.NEW,
+                        broker=self._broker_id,
+                        raw_data=o
+                    ))
+                return results
+        except Exception as e:
+            logger.debug(f"[Финам Adapter] Ошибка запроса активных заявок: {e}")
+        return []
+

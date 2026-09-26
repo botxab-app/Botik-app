@@ -43,6 +43,7 @@ import {
 } from '../../services/adminApiService';
 import { AdminBroadcast } from './AdminBroadcast';
 import { AdminAnalyticsView } from './AdminAnalyticsView';
+import { EmergencyStopModal } from './EmergencyStopModal';
 
 interface AdminControlPanelProps {
   currentUser: User | null;
@@ -82,6 +83,9 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   // Balance edit modal
   const [editingBalanceUser, setEditingBalanceUser] = useState<AdminUserItem | null>(null);
   const [newBalanceInput, setNewBalanceInput] = useState<string>('');
+
+  // Emergency stop modal
+  const [showEmergencyStopModal, setShowEmergencyStopModal] = useState<boolean>(false);
 
   const isAdmin = currentUser?.role === 'admin';
 
@@ -157,13 +161,12 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
   const handleEmergencyStopAll = async () => {
     if (!currentUser) return;
-    const confirmed = window.confirm('ВНИМАНИЕ! Вы собираетесь принудительно остановить ВСЕ запущенные процессы роботов на сервере. Продолжить?');
-    if (!confirmed) return;
 
     setActionLoading('emergency-stop');
     try {
       const res = await adminApiService.emergencyStopAll(currentUser.id);
       showNotification(res.message);
+      setShowEmergencyStopModal(false);
       await loadData(true);
     } catch (err: any) {
       setError(err.message || 'Ошибка аварийной остановки');
@@ -364,7 +367,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           </button>
 
           <button
-            onClick={handleEmergencyStopAll}
+            onClick={() => setShowEmergencyStopModal(true)}
             disabled={actionLoading === 'emergency-stop' || overview?.bots.activeProcesses === 0}
             className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 active:scale-95 rounded-xl transition-all shadow-xs disabled:opacity-50 cursor-pointer"
             title="Принудительно остановить все запущенные боты на сервере"
@@ -1401,6 +1404,17 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* MODAL: EMERGENCY KILL ALL CONFIRMATION */}
+      <EmergencyStopModal
+        isOpen={showEmergencyStopModal}
+        onClose={() => setShowEmergencyStopModal(false)}
+        onConfirm={handleEmergencyStopAll}
+        activeProcessesCount={overview?.bots.activeProcesses ?? fleet.filter(f => f.isRunning).length}
+        activeUsersCount={Array.from(new Set(fleet.filter(f => f.isRunning).map(f => f.userEmail).filter(Boolean))).length}
+        activeTickers={Array.from(new Set(fleet.filter(f => f.isRunning).map(f => f.ticker).filter(Boolean))) as string[]}
+        loading={actionLoading === 'emergency-stop'}
+      />
 
     </div>
   );

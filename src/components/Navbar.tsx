@@ -204,18 +204,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
 
               <button
-                onClick={() => setActiveTab('calculator')}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
-                  activeTab === 'calculator'
-                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
-                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
-                }`}
-              >
-                <Calculator className="w-4 h-4" />
-                <span>Калькулятор лесенки</span>
-              </button>
-
-              <button
                 onClick={() => setActiveTab('presets')}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === 'presets'
@@ -225,6 +213,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Sliders className="w-4 h-4" />
                 <span>Шаблоны</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('calculator')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
+                  activeTab === 'calculator'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <Calculator className="w-4 h-4" />
+                <span>Калькулятор лесенки</span>
               </button>
 
               <button
@@ -398,16 +398,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               Мои токены
             </button>
             <button
-              onClick={() => setActiveTab('calculator')}
-              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'calculator' 
-                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
-                  : 'text-gray-500 dark:text-slate-400'
-              }`}
-            >
-              Калькулятор
-            </button>
-            <button
               onClick={() => setActiveTab('presets')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
                 activeTab === 'presets' 
@@ -416,6 +406,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             >
               Шаблоны
+            </button>
+            <button
+              onClick={() => setActiveTab('calculator')}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
+                activeTab === 'calculator' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
+              }`}
+            >
+              Калькулятор
             </button>
             <button
               onClick={() => setActiveTab('knowledge')}

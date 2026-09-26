@@ -24,6 +24,7 @@ import { BotCard } from './BotCard';
 import { ServerSystemInfo, BotProcessStatus } from '../../services/botApiService';
 import { User } from '../../types/auth';
 import { getTariffByRole } from '../../types/tariff';
+import { StopAllConfirmModal } from '../Modals/StopAllConfirmModal';
 
 interface DashboardProps {
   configs: BotConfig[];
@@ -73,6 +74,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
   const [syncedToast, setSyncedToast] = useState(false);
+  const [isStopAllModalOpen, setIsStopAllModalOpen] = useState(false);
 
   // Aggregated calculations
   const stateList = Object.values(states || {}) as BotState[];
@@ -292,7 +294,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </button>
 
           <button
-            onClick={onStopAll}
+            onClick={() => setIsStopAllModalOpen(true)}
             className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-transparent transition-colors whitespace-nowrap cursor-pointer"
             title="Остановить всех роботов"
           >
@@ -358,6 +360,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
           ))}
         </div>
       )}
+
+      {/* MODAL: STOP ALL ROBOTS CONFIRMATION */}
+      <StopAllConfirmModal
+        isOpen={isStopAllModalOpen}
+        onClose={() => setIsStopAllModalOpen(false)}
+        onConfirm={onStopAll}
+        activeBotsCount={activeBots}
+        totalBotsCount={configs.length}
+        totalInvestedRub={totalInvested}
+      />
 
     </div>
   );

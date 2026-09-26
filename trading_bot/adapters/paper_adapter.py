@@ -295,3 +295,13 @@ class PaperAdapter(BaseExchangeAdapter):
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
         key = client_order_id or order_id
         return self.orders.get(key)
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        clean = (ticker or "").strip().upper()
+        res = []
+        for ord_res in self.orders.values():
+            if ord_res.is_active:
+                if clean and ord_res.raw_data and str(ord_res.raw_data.get("ticker") or "").upper() != clean:
+                    continue
+                res.append(ord_res)
+        return res

@@ -377,6 +377,35 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setTickerError(null);
   };
 
+  const wizardTopRef = useRef<HTMLDivElement>(null);
+
+  // Smoothly scroll to the beginning of the wizard whenever the step changes
+  useEffect(() => {
+    const scrollToTop = () => {
+      if (wizardTopRef.current) {
+        const navOffset = 76; // Account for sticky navbar (64px) + breathing room (12px)
+        const currentScrollY = window.scrollY ?? window.pageYOffset ?? document.documentElement.scrollTop ?? 0;
+        const rect = wizardTopRef.current.getBoundingClientRect();
+        const targetY = Math.max(0, rect.top + currentScrollY - navOffset);
+
+        // Only scroll if there is an actual difference from target
+        if (Math.abs(currentScrollY - targetY) > 8) {
+          window.scrollTo({
+            top: targetY,
+            behavior: 'smooth'
+          });
+        }
+      }
+    };
+
+    // Use requestAnimationFrame to ensure new step's DOM layout is ready
+    const frameId = requestAnimationFrame(() => {
+      scrollToTop();
+    });
+
+    return () => cancelAnimationFrame(frameId);
+  }, [currentStep]);
+
   const handleCustomTickerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customTickerInput.trim()) return;
@@ -481,7 +510,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   ];
 
   return (
-    <div className="max-w-4xl mx-auto py-6 px-4 sm:px-6">
+    <div ref={wizardTopRef} className="max-w-4xl mx-auto py-6 px-4 sm:px-6 scroll-mt-20">
       
       {/* HEADER WIZARD PROGRESS */}
       <div className="mb-8">
@@ -577,7 +606,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       </div>
 
       {/* STEP CONTAINER */}
-      <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
+      <div 
+        aria-live="polite"
+        className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors"
+      >
         
         {/* STEP 0: CHOOSE ROBOT TYPE */}
         {currentStep === 0 && (

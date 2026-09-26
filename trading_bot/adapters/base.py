@@ -221,6 +221,10 @@ class BaseExchangeAdapter(ABC):
         """Проверяет доступность торговой сессии на бирже."""
         return True, "Сессия открыта"
 
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        """Возвращает список активных неисполненных ордеров по тикеру или всему портфелю."""
+        return []
+
     def close(self) -> None:
         """Освобождает сетевые подключения и WebSocket-сессии."""
         pass
