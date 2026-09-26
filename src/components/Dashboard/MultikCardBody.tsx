@@ -50,8 +50,16 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   const rsiValue = multikState.rsi_value !== undefined && multikState.rsi_value !== null ? multikState.rsi_value : null;
 
   // Indicator usages configured
-  const hasMacd = Boolean(config.useMacd || config.strategies?.some(s => s.toLowerCase().includes('macd')));
-  const hasRsi = Boolean(config.useRsi || config.strategies?.some(s => s.toLowerCase().includes('rsi')));
+  const hasMacd = Boolean(
+    config.useMacd || 
+    config.strategies?.some(s => s.toLowerCase().includes('macd')) ||
+    (macdLine !== null && histogram !== null)
+  );
+  const hasRsi = Boolean(
+    config.useRsi || 
+    config.strategies?.some(s => s.toLowerCase().includes('rsi')) ||
+    rsiValue !== null
+  );
 
   return (
     <div className="p-5 space-y-4">
@@ -142,33 +150,79 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
 
         {/* Optional MACD / RSI Sub-metrics */}
         {(hasMacd || hasRsi) && (
-          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-purple-100/80 dark:border-purple-900/30 text-xs">
+          <div className="space-y-2 pt-1 border-t border-purple-100/80 dark:border-purple-900/30 text-xs">
             {hasMacd && (
-              <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-[10px] text-gray-400 dark:text-slate-400 font-sans">MACD Hist:</span>
-                <span className={`font-mono font-bold text-xs ${
-                  histogram !== null && histogram > 0
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : histogram !== null && histogram < 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-gray-700 dark:text-slate-300'
-                }`}>
-                  {histogram !== null ? `${histogram > 0 ? '+' : ''}${histogram.toFixed(4)}` : 'Расчет...'}
-                </span>
+              <div className="bg-white/80 dark:bg-slate-900/80 p-2 rounded-lg border border-purple-100 dark:border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-gray-600 dark:text-slate-300 font-semibold flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-blue-500 inline-block"></span>
+                    MACD ({config.macdFast || 8}, {config.macdSlow || 18}, {config.macdSignal || 5}):
+                  </span>
+                  <span className={`font-mono font-bold text-xs ${
+                    histogram !== null && histogram > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : histogram !== null && histogram < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-gray-700 dark:text-slate-300'
+                  }`}>
+                    {histogram !== null ? `Hist: ${histogram > 0 ? '+' : ''}${histogram.toFixed(2)}` : 'Расчет...'}
+                  </span>
+                </div>
+                
+                {/* 3 mini-badges: MACD Line (Blue), Signal Line (Orange), Hist (Green/Red) */}
+                <div className="grid grid-cols-3 gap-1.5 text-center">
+                  <div className="bg-blue-50/80 dark:bg-blue-950/40 px-1.5 py-1 rounded-md border border-blue-200/70 dark:border-blue-900/40">
+                    <span className="text-[9px] text-blue-600 dark:text-blue-400 block font-medium">MACD</span>
+                    <span className="font-mono font-bold text-xs text-blue-700 dark:text-blue-300">
+                      {macdLine !== null ? macdLine.toFixed(2) : '—'}
+                    </span>
+                  </div>
+                  <div className="bg-amber-50/80 dark:bg-amber-950/40 px-1.5 py-1 rounded-md border border-amber-200/70 dark:border-amber-900/40">
+                    <span className="text-[9px] text-amber-600 dark:text-amber-400 block font-medium">Signal</span>
+                    <span className="font-mono font-bold text-xs text-amber-700 dark:text-amber-300">
+                      {signalLine !== null ? signalLine.toFixed(2) : '—'}
+                    </span>
+                  </div>
+                  <div className={`px-1.5 py-1 rounded-md border ${
+                    histogram !== null && histogram > 0
+                      ? 'bg-emerald-50/80 dark:bg-emerald-950/40 border-emerald-200/70 dark:border-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                      : histogram !== null && histogram < 0
+                      ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-200/70 dark:border-rose-900/40 text-rose-700 dark:text-rose-300'
+                      : 'bg-gray-50/80 dark:bg-slate-800/40 border-gray-200/70 dark:border-slate-700 text-gray-700 dark:text-slate-300'
+                  }`}>
+                    <span className="text-[9px] block font-medium text-gray-500 dark:text-slate-400">Hist (Δ)</span>
+                    <span className="font-mono font-bold text-xs">
+                      {histogram !== null ? `${histogram > 0 ? '+' : ''}${histogram.toFixed(2)}` : '—'}
+                    </span>
+                  </div>
+                </div>
               </div>
             )}
 
             {hasRsi && (
-              <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-[10px] text-gray-400 dark:text-slate-400 font-sans">RSI ({config.rsiPeriod || 14}):</span>
+              <div className="bg-white/80 dark:bg-slate-900/80 p-2 rounded-lg border border-purple-100 dark:border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-gray-600 dark:text-slate-300 font-semibold">RSI ({config.rsiPeriod || 14}):</span>
+                  {rsiValue !== null && (
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                      rsiValue >= (config.rsiOverbought || 70)
+                        ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                        : rsiValue <= (config.rsiOversold || 30)
+                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-purple-100/60 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300'
+                    }`}>
+                      {rsiValue >= (config.rsiOverbought || 70) ? 'Перекуплен' : rsiValue <= (config.rsiOversold || 30) ? 'Перепродан' : 'Нейтрально'}
+                    </span>
+                  )}
+                </div>
                 <span className={`font-mono font-bold text-xs ${
                   rsiValue !== null && rsiValue >= (config.rsiOverbought || 70)
                     ? 'text-rose-600 dark:text-rose-400'
                     : rsiValue !== null && rsiValue <= (config.rsiOversold || 30)
                     ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-purple-700 dark:text-purple-300'
                 }`}>
-                  {rsiValue !== null ? rsiValue.toFixed(1) : 'Расчет...'}
+                  {rsiValue !== null ? rsiValue.toFixed(2) : 'Расчет...'}
                 </span>
               </div>
             )}

@@ -59,7 +59,7 @@ class MABot(BCSBaseBot):
                  divergence_percent: float = 0.5,
                  divergence_entry_distance: float = 0.01,
                  use_macd: bool = False,
-                 macd_fast: int = 12, macd_slow: int = 26, macd_signal: int = 9,
+                 macd_fast: int = 8, macd_slow: int = 18, macd_signal: int = 5,
                  hist_bars_threshold: int = 3,
                  adverse_exit_percent: float = 1.5,
                  use_rsi: bool = False,

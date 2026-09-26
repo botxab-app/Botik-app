@@ -372,7 +372,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                 min={2}
                 max={50}
                 value={macdFast}
-                onChange={(e) => setMacdFast(Math.max(2, parseInt(e.target.value) || 12))}
+                onChange={(e) => setMacdFast(Math.max(2, parseInt(e.target.value) || 8))}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
               />
             </div>
@@ -383,7 +383,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                 min={5}
                 max={100}
                 value={macdSlow}
-                onChange={(e) => setMacdSlow(Math.max(5, parseInt(e.target.value) || 26))}
+                onChange={(e) => setMacdSlow(Math.max(5, parseInt(e.target.value) || 18))}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
               />
             </div>
@@ -394,7 +394,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                 min={2}
                 max={50}
                 value={macdSignal}
-                onChange={(e) => setMacdSignal(Math.max(2, parseInt(e.target.value) || 9))}
+                onChange={(e) => setMacdSignal(Math.max(2, parseInt(e.target.value) || 5))}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
               />
             </div>

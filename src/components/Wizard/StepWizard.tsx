@@ -103,13 +103,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     initialConfig?.useMacd ?? false
   );
   const [macdFast, setMacdFast] = useState<number>(
-    initialConfig?.macdFast || 12
+    initialConfig?.macdFast || 8
   );
   const [macdSlow, setMacdSlow] = useState<number>(
-    initialConfig?.macdSlow || 26
+    initialConfig?.macdSlow || 18
   );
   const [macdSignal, setMacdSignal] = useState<number>(
-    initialConfig?.macdSignal || 9
+    initialConfig?.macdSignal || 5
   );
   const [useRsi, setUseRsi] = useState<boolean>(
     initialConfig?.useRsi ?? false
