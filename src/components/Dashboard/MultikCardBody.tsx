@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
-import { formatMoexPrice } from '../../utils/formatPrice';
+import { formatMoexPrice, formatIndicatorValue } from '../../utils/formatPrice';
 
 interface MultikCardBodyProps {
   config: BotConfig;
@@ -151,7 +151,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 ? 'text-rose-600 dark:text-rose-400' 
                 : 'text-gray-700 dark:text-slate-300'
             }`}>
-              {maSpread !== null ? `${maSpread > 0 ? '+' : ''}${formatMoexPrice(maSpread, scale)} ₽` : '—'}
+              {maSpread !== null ? `${maSpread > 0 ? '+' : ''}${formatIndicatorValue(maSpread, price)} ₽` : '—'}
             </span>
           </div>
         </div>
@@ -173,7 +173,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                       ? 'text-rose-600 dark:text-rose-400'
                       : 'text-gray-700 dark:text-slate-300'
                   }`}>
-                    {histogram !== null ? `Hist: ${histogram > 0 ? '+' : ''}${histogram.toFixed(2)}` : 'Расчет...'}
+                    {histogram !== null ? `Hist: ${histogram > 0 ? '+' : ''}${formatIndicatorValue(histogram, price)}` : 'Расчет...'}
                   </span>
                 </div>
                 
@@ -182,13 +182,13 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                   <div className="bg-blue-50/80 dark:bg-blue-950/40 px-1.5 py-1 rounded-md border border-blue-200/70 dark:border-blue-900/40">
                     <span className="text-[9px] text-blue-600 dark:text-blue-400 block font-medium">MACD</span>
                     <span className="font-mono font-bold text-xs text-blue-700 dark:text-blue-300">
-                      {macdLine !== null ? macdLine.toFixed(2) : '—'}
+                      {macdLine !== null ? formatIndicatorValue(macdLine, price) : '—'}
                     </span>
                   </div>
                   <div className="bg-amber-50/80 dark:bg-amber-950/40 px-1.5 py-1 rounded-md border border-amber-200/70 dark:border-amber-900/40">
                     <span className="text-[9px] text-amber-600 dark:text-amber-400 block font-medium">Signal</span>
                     <span className="font-mono font-bold text-xs text-amber-700 dark:text-amber-300">
-                      {signalLine !== null ? signalLine.toFixed(2) : '—'}
+                      {signalLine !== null ? formatIndicatorValue(signalLine, price) : '—'}
                     </span>
                   </div>
                   <div className={`px-1.5 py-1 rounded-md border ${
@@ -200,7 +200,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                   }`}>
                     <span className="text-[9px] block font-medium text-gray-500 dark:text-slate-400">Hist (Δ)</span>
                     <span className="font-mono font-bold text-xs">
-                      {histogram !== null ? `${histogram > 0 ? '+' : ''}${histogram.toFixed(2)}` : '—'}
+                      {histogram !== null ? `${histogram > 0 ? '+' : ''}${formatIndicatorValue(histogram, price)}` : '—'}
                     </span>
                   </div>
                 </div>

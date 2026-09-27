@@ -146,6 +146,12 @@ class MABot(BCSBaseBot):
         self.adverse_exit_percent = max(0.0, float(adverse_exit_percent))
         self.pending_signal = None
 
+        if self.ticker:
+            try:
+                self.get_ticker_info(self.ticker)
+            except Exception:
+                pass
+
         self._load_historical_candles()
         self.update_indicators()
         self.save_state()
@@ -156,6 +162,24 @@ class MABot(BCSBaseBot):
             pos_qty = self.current_quantity if self.position_open else self.short_quantity
             avg_p = self.average_price if self.position_open else self.short_average_price
             invested = self.current_invested if self.position_open else self.short_invested
+            
+            eff_scale = self.price_scale
+            p_ref = self.cached_price or avg_p or 0.0
+            if not eff_scale or eff_scale <= 2:
+                if p_ref > 0:
+                    if p_ref < 0.01:
+                        eff_scale = 6
+                    elif p_ref < 0.1:
+                        eff_scale = 5
+                    elif p_ref < 1.0:
+                        eff_scale = 4
+                    elif p_ref < 10.0:
+                        eff_scale = 3
+                    else:
+                        eff_scale = 2
+                else:
+                    eff_scale = 2
+
             state_data = {
                 "bot_id": self.bot_id,
                 "bot_type": "multik",
@@ -164,19 +188,19 @@ class MABot(BCSBaseBot):
                 "position_open": bool(self.position_open or self.short_position_open),
                 "current_step": 1 if (self.position_open or self.short_position_open) else 0,
                 "current_quantity": pos_qty,
-                "average_price": round(avg_p, 4),
+                "average_price": round(avg_p, eff_scale),
                 "current_invested": round(invested, 2),
-                "last_trade_price": round(avg_p, 4),
+                "last_trade_price": round(avg_p, eff_scale),
                 "take_profit_price": 0.0,
                 "next_drop_price": 0.0,
                 "total_realized_profit": round(self.realized_pl, 2),
                 "cycles_completed": len(self.execution_history),
-                "last_price": round(self.cached_price or 0.0, 4),
+                "last_price": round(self.cached_price or 0.0, eff_scale),
                 "price_source": "unified_adapter" if getattr(self, "broker_id", "bcs") != "bcs" else "bcs_ws",
                 "broker": getattr(self, "broker_id", "bcs"),
                 "broker_name": getattr(self, "broker_name", "БКС Мир Инвестиций"),
                 "bcs_ws_connected": bool(self.ws_connected),
-                "scale": self.price_scale or 2,
+                "scale": eff_scale,
                 "last_order_id": self.active_orders[-1] if self.active_orders else None,
                 "is_live_broker": getattr(self, "broker_id", "bcs") != "paper",
                 "market_status": "OPEN",
@@ -188,9 +212,9 @@ class MABot(BCSBaseBot):
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
                     "strategies": self.strategies,
                     "timeframe": self.candle_timeframe,
-                    "fast_ma": round(self.fast_ma, 4) if self.fast_ma is not None else None,
-                    "slow_ma": round(self.slow_ma, 4) if self.slow_ma is not None else None,
-                    "ma_spread": round(self.get_ma_spread() or 0.0, 4) if self.get_ma_spread() is not None else None,
+                    "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
+                    "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
+                    "ma_spread": round(self.get_ma_spread() or 0.0, eff_scale) if self.get_ma_spread() is not None else None,
                     "macd_line": round(self.macd_line, 6) if self.macd_line is not None else None,
                     "signal_line": round(self.signal_line, 6) if self.signal_line is not None else None,
                     "histogram": round(self.histogram, 6) if self.histogram is not None else None,

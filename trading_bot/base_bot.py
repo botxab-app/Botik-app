@@ -1285,7 +1285,19 @@ class BCSBaseBot:
                 self.lot_size = max(1, int(info.lot_size or 1))
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
-                self.price_scale = int(info.price_scale or 2)
+                scale = int(info.price_scale or 0)
+                if scale <= 0 or scale == 2:
+                    if self.price_step < 0.0001:
+                        scale = 6
+                    elif self.price_step < 0.001:
+                        scale = 5
+                    elif self.price_step < 0.01:
+                        scale = 4
+                    elif self.price_step < 0.1:
+                        scale = 3
+                    elif scale <= 0:
+                        scale = 2
+                self.price_scale = scale
                 return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
         if not self.ensure_valid_token():
             return None
@@ -1302,6 +1314,16 @@ class BCSBaseBot:
                     if step:
                         self.minimum_step = float(step)
                         self.price_step = float(step)
+                        if self.price_step < 0.0001:
+                            self.price_scale = 6
+                        elif self.price_step < 0.001:
+                            self.price_scale = 5
+                        elif self.price_step < 0.01:
+                            self.price_scale = 4
+                        elif self.price_step < 0.1:
+                            self.price_scale = 3
+                        else:
+                            self.price_scale = 2
                     self.settle_code = self._normalize_settle_code(item.get("settleCode")) or "T1"
                     return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
         except Exception:
