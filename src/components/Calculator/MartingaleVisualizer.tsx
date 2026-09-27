@@ -71,7 +71,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
             <Calculator className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-            <span>Калькулятор лесенки Мартингейла v3</span>
+            <span>Калькулятор лесенки Антигейл</span>
           </h1>
           <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
             Наглядный расчет всех шагов усреднения, средней цены и фиксации прибыли на ваш бюджет E

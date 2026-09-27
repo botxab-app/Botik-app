@@ -48,6 +48,8 @@ import { SupportWidget } from './components/Support/SupportWidget';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
 import { SimulationWarningModal } from './components/Modals/SimulationWarningModal';
+import { MultikProModal } from './components/Modals/MultikProModal';
+import { ChangePlanModal } from './components/UserProfile/ChangePlanModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { LiveBotCounter } from './components/Footer/LiveBotCounter';
@@ -97,6 +99,11 @@ export default function App() {
     config?: BotConfig;
     isAll?: boolean;
   } | null>(null);
+  const [multikProModalTarget, setMultikProModalTarget] = useState<{
+    isOpen: boolean;
+    botName?: string;
+  } | null>(null);
+  const [isChangePlanModalOpen, setIsChangePlanModalOpen] = useState<boolean>(false);
   const [customPresets, setCustomPresets] = useState<PresetConfig[]>(() => {
     const user = authService.getCurrentUser();
     return loadCustomPresets(user?.id);
@@ -440,6 +447,13 @@ export default function App() {
       : configOrId;
     if (!cfg) return;
 
+    // Multik robot restriction: Only PRO and Admin users can run Multik
+    const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
+    if (cfg.botType === 'multik' && !isProOrAdmin) {
+      setMultikProModalTarget({ isOpen: true, botName: cfg.name || cfg.ticker });
+      return;
+    }
+
     const hasToken = Boolean(
       (cfg.refreshToken && cfg.refreshToken.trim().length > 20) ||
       (globalRefreshToken && globalRefreshToken.trim().length > 20)
@@ -529,6 +543,13 @@ export default function App() {
   };
 
   const handleStartAll = async (skipTokenCheck = false) => {
+    const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
+    const multikBots = configs.filter(c => c.botType === 'multik');
+    if (!isProOrAdmin && multikBots.length > 0 && configs.length === multikBots.length) {
+      setMultikProModalTarget({ isOpen: true, botName: 'Все роботы Multik' });
+      return;
+    }
+
     const hasToken = Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20);
     if (!hasToken && !skipTokenCheck && configs.length > 0) {
       setSimulationWarningTarget({ isAll: true });
@@ -921,6 +942,7 @@ export default function App() {
             onSaveAsPreset={handleOpenSavePresetModal}
             onSimulatePriceChange={handleSimulatePriceChange}
             onSyncConfigFile={handleSyncConfigFile}
+            onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
           />
         )}
 
@@ -936,6 +958,8 @@ export default function App() {
             onSaveToken={handleSaveBrokerToken}
             onNavigateToToken={() => setActiveTab('token')}
             userId={currentUser?.id}
+            currentUser={currentUser}
+            onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
           />
         )}
 
@@ -1120,6 +1144,26 @@ export default function App() {
           setSimulationWarningTarget(null);
           setActiveTab('token');
         }}
+      />
+
+      {/* MULTIK PRO ONLY ACCESS MODAL */}
+      <MultikProModal
+        isOpen={Boolean(multikProModalTarget?.isOpen)}
+        onClose={() => setMultikProModalTarget(null)}
+        botName={multikProModalTarget?.botName}
+        currentUser={currentUser}
+        onUpgradeToPro={() => {
+          setMultikProModalTarget(null);
+          setIsChangePlanModalOpen(true);
+        }}
+      />
+
+      {/* CHANGE TARIFF PLAN MODAL */}
+      <ChangePlanModal
+        isOpen={isChangePlanModalOpen}
+        onClose={() => setIsChangePlanModalOpen(false)}
+        currentUser={currentUser}
+        defaultPlanId="pro"
       />
 
     </div>

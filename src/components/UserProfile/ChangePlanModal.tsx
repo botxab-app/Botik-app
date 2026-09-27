@@ -22,17 +22,19 @@ interface ChangePlanModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: User | null;
+  defaultPlanId?: UserRole;
 }
 
 export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
   isOpen,
   onClose,
-  currentUser
+  currentUser,
+  defaultPlanId
 }) => {
   const currentTariff = getTariffByRole(currentUser?.role);
   
   // Default selected plan: if user is on trader, suggest 'plus'; if on plus, suggest 'pro'; else keep current
-  const initialSelectedRole: UserRole = currentUser?.role === 'trader' ? 'plus' : currentUser?.role === 'plus' ? 'pro' : 'pro';
+  const initialSelectedRole: UserRole = defaultPlanId || (currentUser?.role === 'trader' ? 'plus' : 'pro');
   
   const [selectedPlanId, setSelectedPlanId] = useState<UserRole>(initialSelectedRole);
   const [email, setEmail] = useState('');
@@ -48,17 +50,17 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
     if (currentUser) {
       setEmail(currentUser.email || '');
       setName(currentUser.name || '');
-      if (currentUser.role === 'trader') {
+      if (defaultPlanId) {
+        setSelectedPlanId(defaultPlanId);
+      } else if (currentUser.role === 'trader') {
         setSelectedPlanId('plus');
-      } else if (currentUser.role === 'plus') {
-        setSelectedPlanId('pro');
       } else {
         setSelectedPlanId('pro');
       }
     }
     setErrorMsg(null);
     setIsSuccess(false);
-  }, [currentUser, isOpen]);
+  }, [currentUser, isOpen, defaultPlanId]);
 
   // Handle ESC key
   useEffect(() => {

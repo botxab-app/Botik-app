@@ -6,9 +6,12 @@ import {
   Terminal, 
   Edit3, 
   Trash2, 
-  BookmarkPlus
+  BookmarkPlus,
+  Lock,
+  Crown
 } from 'lucide-react';
 import { BotConfig, BotState, SUPPORTED_BROKERS, BrokerType } from '../../types/bot';
+import { UserRole } from '../../types/auth';
 import { BotProcessStatus } from '../../services/botApiService';
 import { AntigeilCardBody } from './AntigeilCardBody';
 import { MultikCardBody } from './MultikCardBody';
@@ -19,6 +22,7 @@ interface BotCardProps {
   processInfo?: BotProcessStatus;
   hasValidToken?: boolean;
   isAdmin?: boolean;
+  userRole?: UserRole;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onPause: (id: string) => void;
@@ -28,6 +32,7 @@ interface BotCardProps {
   onExport?: (config: BotConfig) => void;
   onSaveAsPreset?: (config: BotConfig) => void;
   onSimulatePriceChange?: (configId: string, changePct: number) => void;
+  onRequireProModal?: (botName: string) => void;
 }
 
 export const BotCard: React.FC<BotCardProps> = ({
@@ -36,6 +41,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   processInfo,
   hasValidToken,
   isAdmin,
+  userRole,
   onStart,
   onStop,
   onPause,
@@ -44,12 +50,14 @@ export const BotCard: React.FC<BotCardProps> = ({
   onDelete,
   onExport,
   onSaveAsPreset,
+  onRequireProModal,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';
   const isRunning = isServerProcessRunning || state?.status === 'running' || state?.status === 'take_profit';
   const isPaused = state?.status === 'paused';
   const currentQuantity = processInfo?.state?.current_quantity ?? state?.currentQuantity ?? 0;
   const isMultik = config.botType === 'multik';
+  const isProOrAdmin = userRole === 'pro' || userRole === 'admin' || Boolean(isAdmin);
 
   return (
     <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-2xl overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col justify-between">
@@ -101,9 +109,20 @@ export const BotCard: React.FC<BotCardProps> = ({
           {/* Strategy Type & Broker tags */}
           <div className="flex items-center gap-1.5 shrink-0">
             {isMultik ? (
-              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide uppercase bg-purple-500/10 text-purple-600 dark:text-purple-300 border border-purple-500/20">
-                MULTIK
-              </span>
+              <div className="flex items-center gap-1">
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide uppercase bg-purple-500/10 text-purple-600 dark:text-purple-300 border border-purple-500/20">
+                  MULTIK
+                </span>
+                {!isProOrAdmin && (
+                  <span 
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                    title="Запуск Multik доступен только для пользователей тарифа PRO и Администратор"
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                    <span>PRO</span>
+                  </span>
+                )}
+              </div>
             ) : (
               <span className="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide uppercase bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20">
                 ANTIGEIL
@@ -186,15 +205,33 @@ export const BotCard: React.FC<BotCardProps> = ({
           ) : (
             <button
               type="button"
-              onClick={() => onStart(config.id)}
+              onClick={() => {
+                if (isMultik && !isProOrAdmin) {
+                  onRequireProModal?.(config.name || config.ticker);
+                  return;
+                }
+                onStart(config.id);
+              }}
               className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-medium text-xs shadow-sm transition-all cursor-pointer ${
                 isMultik
-                  ? 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
+                  ? !isProOrAdmin
+                    ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700'
+                    : 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
                   : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500'
               }`}
+              title={isMultik && !isProOrAdmin ? 'Запуск доступен только для пользователей тарифа PRO и Администратор' : 'Запустить робота'}
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Запустить робота</span>
+              {isMultik && !isProOrAdmin ? (
+                <>
+                  <Lock className="w-3.5 h-3.5 text-amber-300" />
+                  <span>Запуск (Тариф PRO)</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Запустить робота</span>
+                </>
+              )}
             </button>
           )}
 

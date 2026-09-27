@@ -47,6 +47,7 @@ interface DashboardProps {
   onSaveAsPreset?: (config: BotConfig) => void;
   onSimulatePriceChange: (configId: string, changePct: number) => void;
   onSyncConfigFile?: () => void;
+  onRequireProModal?: (botName: string) => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -70,6 +71,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onSaveAsPreset,
   onSimulatePriceChange,
   onSyncConfigFile,
+  onRequireProModal,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
@@ -347,6 +349,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               processInfo={processStatuses[config.id]}
               hasValidToken={hasValidToken}
               isAdmin={currentUser?.role === 'admin'}
+              userRole={currentUser?.role}
               onStart={onStart}
               onStop={onStop}
               onPause={onPause}
@@ -356,6 +359,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onExport={onExport}
               onSaveAsPreset={onSaveAsPreset}
               onSimulatePriceChange={onSimulatePriceChange}
+              onRequireProModal={onRequireProModal}
             />
           ))}
         </div>

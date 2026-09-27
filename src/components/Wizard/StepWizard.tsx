@@ -26,10 +26,13 @@ import {
   CheckCircle2,
   Cpu,
   Eye,
-  EyeOff
+  EyeOff,
+  Lock,
+  Crown
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
+import { User } from '../../types/auth';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
@@ -48,6 +51,8 @@ interface StepWizardProps {
   onSaveToken?: (token: string, broker?: BrokerType) => void;
   onNavigateToToken?: () => void;
   userId?: string;
+  currentUser?: User | null;
+  onRequireProModal?: (botName: string) => void;
 }
 
 export const StepWizard: React.FC<StepWizardProps> = ({
@@ -58,8 +63,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   onSaveToken,
   onNavigateToToken,
   userId,
+  currentUser,
+  onRequireProModal,
 }) => {
   // Bot type: 'antigeil' (default) vs 'multik'
+  const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
   const [botType, setBotType] = useState<'antigeil' | 'multik'>(
     initialConfig?.botType || 'antigeil'
   );
@@ -687,9 +695,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     <div className="w-12 h-12 rounded-2xl bg-purple-50 dark:bg-purple-950 flex items-center justify-center text-purple-600 dark:text-purple-400 group-hover:scale-110 transition-transform">
                       <Cpu className="w-6 h-6" />
                     </div>
-                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
-                      Мультистратегия
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+                        Мультистратегия
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                        <Crown className="w-3.5 h-3.5 text-amber-500" />
+                        <span>PRO</span>
+                      </span>
+                    </div>
                   </div>
                   <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2 group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors">
                     Робот "Multik"
@@ -697,7 +711,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed mb-4">
                     Индикаторный робот: скользящие средние (Cross и Divergence V2 по цене в рублях), индикаторы MACD и RSI с гибким объединением сигналов.
                   </p>
-                  <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-6">
+                  <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-4">
                     <li className="flex items-center gap-2">
                       <Check className="w-4 h-4 text-purple-500 shrink-0" />
                       <span>Режимы: только LONG, только SHORT или оба (BOTH)</span>
@@ -711,6 +725,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       <span>Комбинация сигналов (ANY, ALL, MAJORITY, WEIGHTED)</span>
                     </li>
                   </ul>
+                  {!isProOrAdmin && (
+                    <div className="mb-4 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                      <span>Запуск Multik доступен только на тарифах PRO и Администратор. Вы можете настроить и сохранить шаблон.</span>
+                    </div>
+                  )}
                 </div>
                 <button 
                   type="button"
@@ -1725,27 +1745,44 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Actions: Start now or Save */}
             <div className="pt-2 flex flex-col sm:flex-row gap-3">
-              <button
-                type="button"
-                onClick={() => handleFinish(true)}
-                className={`flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${
-                  tradingMode === 'live'
-                    ? 'bg-amber-600 hover:bg-amber-700'
-                    : 'bg-indigo-600 hover:bg-indigo-700'
-                }`}
-              >
-                {tradingMode === 'live' ? (
-                  <>
-                    <Zap className="w-4 h-4 fill-current" />
-                    <span>Запустить на счёте {SUPPORTED_BROKERS[broker]?.shortName || 'брокера'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4 fill-current" />
-                    <span>Запустить в режиме симуляции</span>
-                  </>
-                )}
-              </button>
+              {botType === 'multik' && !isProOrAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onRequireProModal) {
+                      onRequireProModal(name.trim() || `Робот ${ticker} (Multik)`);
+                    }
+                    handleFinish(false);
+                  }}
+                  className="flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700 active:scale-[0.98] transition-all cursor-pointer"
+                  title="Запуск Multik требует тариф PRO или Администратор. Настройки будут сохранены в список."
+                >
+                  <Lock className="w-4 h-4 text-amber-300" />
+                  <span>Запуск (Тариф PRO) • Сохранить в список</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleFinish(true)}
+                  className={`flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${
+                    tradingMode === 'live'
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  {tradingMode === 'live' ? (
+                    <>
+                      <Zap className="w-4 h-4 fill-current" />
+                      <span>Запустить на счёте {SUPPORTED_BROKERS[broker]?.shortName || 'брокера'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>Запустить в режиме симуляции</span>
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

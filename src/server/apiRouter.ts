@@ -324,6 +324,34 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId)) || null;
     }
 
+    // Determine bot type
+    let botType = body.botType;
+    if (!botType && user && Array.isArray(user.bots)) {
+      const userBot = user.bots.find(b => b.id === botId);
+      if (userBot?.botType) botType = userBot.botType;
+    }
+    if (!botType) {
+      const botCfgPath = path.join(process.cwd(), 'bot_data', botId, 'config.json');
+      if (fs.existsSync(botCfgPath)) {
+        try {
+          const cfg = JSON.parse(fs.readFileSync(botCfgPath, 'utf-8'));
+          if (cfg.botType) botType = cfg.botType;
+        } catch (_) {}
+      }
+    }
+
+    // Role verification: Multik robot can ONLY be started by 'pro' or 'admin' users
+    if (botType === 'multik') {
+      const userRole = user?.role || 'trader';
+      const isAllowed = userRole === 'pro' || userRole === 'admin';
+      if (!isAllowed) {
+        return res.status(403).json({
+          success: false,
+          message: `Запуск робота «Multik» (мультистратегия) доступен только для пользователей тарифа PRO и Администратор. Ваш текущий тариф — «${userRole === 'plus' ? 'Plus' : 'Базовый'}». Перейдите на тариф PRO для запуска Multik.`
+        });
+      }
+    }
+
     if (user) {
       let maxRunning = 1;
       if (user.role === 'pro' || user.role === 'admin') {
@@ -408,8 +436,21 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
 
     const results: any[] = [];
     let skippedDueToLimit = 0;
+    let skippedDueToMultikPro = 0;
+    const isProOrAdmin = user && (user.role === 'pro' || user.role === 'admin');
 
     for (const b of bots) {
+      // Check Multik restriction: only PRO and Admin users can run Multik
+      if (b.botType === 'multik' && !isProOrAdmin) {
+        skippedDueToMultikPro++;
+        results.push({
+          id: b.id,
+          success: false,
+          message: `Пропущен: робот «Multik» (${b.name || b.ticker}) доступен для запуска только на тарифах PRO и Администратор`
+        });
+        continue;
+      }
+
       const alreadyRunning = fleet.some(p => p.botId === b.id);
       if (alreadyRunning) {
         results.push({ id: b.id, success: true, message: 'Уже запущен' });
@@ -430,6 +471,29 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         id: b.id,
         ticker: b.ticker,
         name: b.name,
+        botType: b.botType,
+        tradeMode: b.tradeMode,
+        timeframe: b.timeframe,
+        strategies: b.strategies,
+        signalCombineMode: b.signalCombineMode,
+        fastPeriod: b.fastPeriod,
+        slowPeriod: b.slowPeriod,
+        maStrategy: b.maStrategy,
+        divergencePercent: b.divergencePercent,
+        divergenceEntryDistance: b.divergenceEntryDistance,
+        useMacd: b.useMacd,
+        macdFast: b.macdFast,
+        macdSlow: b.macdSlow,
+        macdSignal: b.macdSignal,
+        useMacdHist: b.useMacdHist,
+        histBarsThreshold: b.histBarsThreshold,
+        useRsi: b.useRsi,
+        rsiPeriod: b.rsiPeriod,
+        rsiOverbought: b.rsiOverbought,
+        rsiOversold: b.rsiOversold,
+        maxPositionPercent: b.maxPositionPercent,
+        dailyLossLimit: b.dailyLossLimit,
+        openTestPosition: b.openTestPosition,
         E: b.E,
         P: b.P,
         Z: b.Z,
@@ -450,8 +514,11 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
     if (skippedDueToLimit > 0) {
       message += `. Пропущено из-за лимита тарифа (${maxRunning} шт.): ${skippedDueToLimit}`;
     }
+    if (skippedDueToMultikPro > 0) {
+      message += `. Пропущено Multik (требуется PRO): ${skippedDueToMultikPro}`;
+    }
 
-    res.json({ success: true, results, message, skippedDueToLimit });
+    res.json({ success: true, results, message, skippedDueToLimit, skippedDueToMultikPro });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
