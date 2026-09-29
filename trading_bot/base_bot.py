@@ -726,9 +726,15 @@ class BCSBaseBot:
         self.last_candle_callback = callback
         self.candle_subscriber = LastCandleSubscriber(
             refresh_token=self.refresh_token,
-            on_candle_update=self._on_candle_update
+            on_candle_update=self._on_candle_update,
+            on_price_update=self._on_price_update
         )
         self.candle_subscriber.start(instruments, time_frame)
+
+    def _on_price_update(self, price: float):
+        if price and price > 0:
+            self.cached_price = price
+            self.last_price_fetch = time_module.time()
 
     def _on_candle_update(self, candle):
         if self.last_candle_callback:
@@ -771,13 +777,22 @@ class BCSBaseBot:
                         "instruments": [{"ticker": self.ticker, "classCode": "TQBR"}]
                     }
 
-                    async with websockets.connect(
-                        ws_url,
-                        additional_headers={"Authorization": f"Bearer {access_token}"},
-                        ping_interval=30,
-                        ping_timeout=10,
-                        open_timeout=10,
-                    ) as ws:
+                    connect_kwargs = {
+                        "ping_interval": 30,
+                        "ping_timeout": 10,
+                        "open_timeout": 10,
+                    }
+                    try:
+                        import inspect
+                        sig = inspect.signature(websockets.connect)
+                        if 'additional_headers' in sig.parameters:
+                            connect_kwargs['additional_headers'] = {"Authorization": f"Bearer {access_token}"}
+                        else:
+                            connect_kwargs['extra_headers'] = {"Authorization": f"Bearer {access_token}"}
+                    except Exception:
+                        connect_kwargs['extra_headers'] = {"Authorization": f"Bearer {access_token}"}
+
+                    async with websockets.connect(ws_url, **connect_kwargs) as ws:
                         self.orderbook_ws = ws
                         self.orderbook_ws_connected = True
                         await ws.send(json.dumps(subscribe_message))

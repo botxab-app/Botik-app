@@ -352,6 +352,17 @@ class MABot(BCSBaseBot):
         except Exception as e:
             logger.debug(f"[Multik] Ошибка обработки live-свечи: {e}")
 
+    def _on_price_update(self, price: float) -> None:
+        """Callback для мгновенного обновления котировки и индикаторов из WebSocket стакана (Level 1)."""
+        try:
+            super()._on_price_update(price)
+            if price and price > 0:
+                self._update_live_candle(price)
+                self.update_indicators()
+                self.save_state()
+        except Exception as e:
+            logger.debug(f"[Multik] Ошибка обработки цены из стакана WS: {e}")
+
     def calculate_sma(self, candles: List[Dict], period: int) -> Optional[float]:
         return store_calculate_sma(candles, period)
 

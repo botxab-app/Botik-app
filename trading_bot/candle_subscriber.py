@@ -13,6 +13,11 @@ try:
 except ImportError:
     websockets = None
 
+try:
+    import websocket
+except ImportError:
+    websocket = None
+
 import threading
 import time
 from datetime import datetime
@@ -80,11 +85,17 @@ class Candle:
 
 
 class LastCandleSubscriber:
-    """Подписка на live-свечи BCS через отдельный поток/event loop."""
+    """Подписка на live-свечи и стакан BCS через отдельный поток/event loop."""
 
-    def __init__(self, refresh_token: str, on_candle_update: Optional[Callable] = None):
+    def __init__(
+        self,
+        refresh_token: str,
+        on_candle_update: Optional[Callable] = None,
+        on_price_update: Optional[Callable] = None
+    ):
         self.refresh_token = refresh_token
         self.on_candle_update = on_candle_update
+        self.on_price_update = on_price_update
 
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0.0
@@ -114,6 +125,30 @@ class LastCandleSubscriber:
         }
         return mapping.get(time_frame, 1)
 
+    def _fetch_access_token_sync(self) -> Optional[str]:
+        data = {
+            'client_id': 'trade-api-write',
+            'refresh_token': self.refresh_token,
+            'grant_type': 'refresh_token',
+        }
+        headers = {
+            'Accept': 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded',
+        }
+        try:
+            import requests
+            resp = requests.post(self.auth_url, data=data, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                token_data = resp.json()
+                self.access_token = token_data.get('access_token')
+                self.refresh_token = token_data.get('refresh_token', self.refresh_token)
+                expires_in = int(token_data.get('expires_in', 86400))
+                self.token_expiry = time.time() + expires_in
+                return self.access_token
+        except Exception:
+            pass
+        return None
+
     async def _get_access_token(self, force_refresh: bool = False) -> Optional[str]:
         now = time.time()
         if (
@@ -123,11 +158,14 @@ class LastCandleSubscriber:
         ):
             return self.access_token
 
-        if not aiohttp or not websockets:
-            logger.debug('[CANDLE] Библиотеки aiohttp/websockets не установлены, подписка на свечи WebSocket отключена.')
+        # Сначала пробуем надежный синхронный requests
+        sync_token = self._fetch_access_token_sync()
+        if sync_token:
+            return sync_token
+
+        if not aiohttp:
             return None
 
-        logger.info('[CANDLE][AUTH] Запрашиваем access-токен для свечей...')
         data = {
             'client_id': 'trade-api-write',
             'refresh_token': self.refresh_token,
@@ -142,24 +180,37 @@ class LastCandleSubscriber:
             async with aiohttp.ClientSession() as session:
                 async with session.post(self.auth_url, data=data, headers=headers) as response:
                     if response.status != 200:
-                        text = await response.text()
-                        logger.error(f'[CANDLE][AUTH][ERROR] HTTP {response.status}: {text}')
                         return None
                     token_data = await response.json()
-        except Exception as exc:
-            logger.error(f'[CANDLE][AUTH][ERROR] {exc}')
+        except Exception:
             return None
 
         self.access_token = token_data.get('access_token')
         self.refresh_token = token_data.get('refresh_token', self.refresh_token)
         expires_in = int(token_data.get('expires_in', 86400))
         self.token_expiry = time.time() + expires_in
-        if not self.access_token:
-            logger.error('[CANDLE][AUTH][ERROR] В ответе отсутствует access_token')
-            return None
+        return self.access_token
 
         logger.info(f'[CANDLE][AUTH] Access-токен получен, expires_in={expires_in}s')
         return self.access_token
+
+    def _get_connect_kwargs(self, headers: Dict[str, str]) -> Dict[str, Any]:
+        """Определяет корректный аргумент заголовков (websockets < 14 vs >= 14)."""
+        connect_kwargs: Dict[str, Any] = {
+            'ping_interval': 30,
+            'ping_timeout': 10,
+        }
+        if websockets is not None:
+            try:
+                import inspect
+                sig = inspect.signature(websockets.connect)
+                if 'additional_headers' in sig.parameters:
+                    connect_kwargs['additional_headers'] = headers
+                else:
+                    connect_kwargs['extra_headers'] = headers
+            except Exception:
+                connect_kwargs['extra_headers'] = headers
+        return connect_kwargs
 
     async def _subscribe(self, instruments: List[Dict[str, str]], time_frame: str = 'M1'):
         self._timeframe = time_frame
@@ -168,8 +219,6 @@ class LastCandleSubscriber:
         while self._is_running:
             access_token = await self._get_access_token()
             if not access_token:
-                if not aiohttp or not websockets:
-                    break
                 await asyncio.sleep(self.reconnect_delay)
                 continue
 
@@ -177,30 +226,35 @@ class LastCandleSubscriber:
             try:
                 attempt = self.reconnect_attempts + 1
                 logger.info(
-                    f'[CANDLE][WS] Подключение (попытка={attempt}) | '
+                    f'[CANDLE][WS] Подключение к {self.ws_url} (попытка={attempt}) | '
                     f'instruments={instruments} | timeFrame={time_frame}'
                 )
 
-                async with websockets.connect(
-                    self.ws_url,
-                    additional_headers=headers,
-                    ping_interval=30,
-                    ping_timeout=10,
-                ) as websocket:
+                connect_kwargs = self._get_connect_kwargs(headers)
+                async with websockets.connect(self.ws_url, **connect_kwargs) as websocket:
                     self.websocket = websocket
                     self.reconnect_attempts = 0
-                    logger.info('[CANDLE][WS] Соединение установлено')
+                    logger.info('[CANDLE][WS] Соединение с Market Data WS успешно установлено')
 
-                    subscribe_message = {
+                    # 1. Подписка на формирующиеся свечи в реальном времени
+                    sub_candles = {
                         'subscribeType': 0,
                         'dataType': 1,
                         'timeFrame': time_frame,
                         'instruments': instruments,
                     }
-                    logger.info(
-                        f'[CANDLE][WS] SUBSCRIBE {json.dumps(subscribe_message, ensure_ascii=False)}'
-                    )
-                    await websocket.send(json.dumps(subscribe_message))
+                    await websocket.send(json.dumps(sub_candles))
+                    logger.info(f'[CANDLE][WS] Подписка на свечи отправлена ({time_frame})')
+
+                    # 2. Подписка на стакан (OrderBook Level 1) для мгновенной фиксации котировок без задержки
+                    sub_orderbook = {
+                        'subscribeType': 0,
+                        'dataType': 0,
+                        'depth': 1,
+                        'instruments': instruments,
+                    }
+                    await websocket.send(json.dumps(sub_orderbook))
+                    logger.info('[CANDLE][WS] Подписка на стакан (Level 1) отправлена')
 
                     async for message in websocket:
                         if not self._is_running:
@@ -246,6 +300,25 @@ class LastCandleSubscriber:
                 )
                 return
 
+            if response_type == 'OrderBookSuccess':
+                logger.info(f'[CANDLE][ORDERBOOK_SUBSCRIBED] ticker={data.get("ticker", "")}')
+                return
+
+            # Обновление стакана в реальном времени (Level 1 котировка с 0ms задержкой)
+            if response_type == 'OrderBook':
+                bids = data.get('bids', [])
+                asks = data.get('asks', [])
+                if bids and asks:
+                    best_bid = float(bids[0][0])
+                    best_ask = float(asks[0][0])
+                    mid_price = (best_bid + best_ask) / 2.0
+                    if mid_price > 0 and self.on_price_update:
+                        try:
+                            self.on_price_update(mid_price)
+                        except Exception as e:
+                            logger.debug(f"[CANDLE][PRICE_UPDATE][ERROR] {e}")
+                return
+
             if response_type == 'CandleStick':
                 candle = self._parse_candle(data)
                 if candle is None:
@@ -270,6 +343,11 @@ class LastCandleSubscriber:
                             self.on_candle_update(candle)
                         except Exception as exc:
                             logger.exception(f'[CANDLE][CALLBACK][ERROR] {exc}')
+                    if self.on_price_update and candle.close > 0:
+                        try:
+                            self.on_price_update(candle.close)
+                        except Exception as exc:
+                            logger.debug(f'[CANDLE][PRICE_CALLBACK][ERROR] {exc}')
                 return
 
             if 'errors' in data:
@@ -334,6 +412,75 @@ class LastCandleSubscriber:
             or old.datetime_start != new.datetime_start
         )
 
+    def _run_sync_websocketApp(self, instruments: List[Dict[str, str]], time_frame: str):
+        while self._is_running:
+            token = self._fetch_access_token_sync()
+            if not token:
+                time.sleep(self.reconnect_delay)
+                continue
+
+            headers = {'Authorization': f'Bearer {token}'}
+
+            def on_open(ws):
+                logger.info('[CANDLE][WS] Соединение с Market Data WS установлено (WebSocketApp)')
+                sub_c = {'subscribeType': 0, 'dataType': 1, 'timeFrame': time_frame, 'instruments': instruments}
+                ws.send(json.dumps(sub_c))
+                sub_ob = {'subscribeType': 0, 'dataType': 0, 'depth': 1, 'instruments': instruments}
+                ws.send(json.dumps(sub_ob))
+
+            def on_msg(ws, message):
+                if isinstance(message, bytes):
+                    message = message.decode('utf-8')
+                try:
+                    data = json.loads(message)
+                    resp_type = data.get('responseType')
+                    if resp_type == 'OrderBook':
+                        bids = data.get('bids', [])
+                        asks = data.get('asks', [])
+                        if bids and asks:
+                            mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+                            if mid > 0 and self.on_price_update:
+                                self.on_price_update(mid)
+                    elif resp_type == 'CandleStick':
+                        candle = self._parse_candle(data)
+                        if candle:
+                            key = f'{candle.ticker}_{candle.class_code}'
+                            prev = self.last_candles.get(key)
+                            changed = prev is None or self._has_changed(prev, candle)
+                            self.last_candles[key] = candle
+                            if changed:
+                                if self.on_candle_update:
+                                    self.on_candle_update(candle)
+                                if self.on_price_update and candle.close > 0:
+                                    self.on_price_update(candle.close)
+                except Exception:
+                    pass
+
+            def on_err(ws, error):
+                logger.error(f'[CANDLE][WS][ERROR] {error}')
+
+            def on_cls(ws, close_status_code, close_msg):
+                logger.warning(f'[CANDLE][WS][CLOSED] code={close_status_code}')
+
+            try:
+                if websocket is not None:
+                    ws_app = websocket.WebSocketApp(
+                        self.ws_url,
+                        header=headers,
+                        on_open=on_open,
+                        on_message=on_msg,
+                        on_error=on_err,
+                        on_close=on_cls,
+                    )
+                    self.websocket = ws_app
+                    ws_app.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                logger.error(f'[CANDLE][WS] Ошибка WebSocketApp: {e}')
+
+            if not self._is_running:
+                break
+            time.sleep(self.reconnect_delay)
+
     def _run_async(self, instruments: List[Dict[str, str]], time_frame: str):
         try:
             loop = asyncio.new_event_loop()
@@ -357,8 +504,10 @@ class LastCandleSubscriber:
         self._subscriptions = list(instruments)
         self._timeframe = time_frame
 
+        target_fn = self._run_async if websockets is not None else self._run_sync_websocketApp
+
         self._thread = threading.Thread(
-            target=self._run_async,
+            target=target_fn,
             args=(instruments, time_frame),
             daemon=True,
             name='BCS-CandleSubscriber',
