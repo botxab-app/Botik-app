@@ -235,8 +235,8 @@ class MABot(BCSBaseBot):
 
     def _load_historical_candles(self) -> bool:
         # Для корректного прогрева рекурсивного EMA (MACD) и точного совпадения с графиком брокера
-        # загружаем не менее 500 исторических свечей
-        required_candles = max(500, self.slow_period * 10 + 100)
+        # загружаем не менее 1000 исторических свечей
+        required_candles = max(1000, self.slow_period * 20 + 200)
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -252,9 +252,8 @@ class MABot(BCSBaseBot):
         return False
 
     def _get_current_bucket_time(self) -> str:
-        """Определяет округленное начало текущего интервала таймфрейма в биржевом времени MOEX (MSK / UTC+3)."""
-        msk_tz = timezone(timedelta(hours=3))
-        now = datetime.now(msk_tz)
+        """Определяет округленное начало текущего интервала таймфрейма в UTC ISO формате."""
+        now = datetime.now(timezone.utc)
         mins = max(1, self.interval_minutes)
         if mins >= 1440:
             bucket = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -265,7 +264,7 @@ class MABot(BCSBaseBot):
         else:
             m = (now.minute // mins) * mins
             bucket = now.replace(minute=m, second=0, microsecond=0)
-        return bucket.strftime("%Y-%m-%d %H:%M:%S")
+        return bucket.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _update_live_candle(self, curr_p: float) -> None:
         """

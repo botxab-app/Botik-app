@@ -325,14 +325,26 @@ class BcsAdapter(BaseExchangeAdapter):
                 cd = data.get("candles", {}).get("data", [])
                 cols = data.get("candles", {}).get("columns", [])
                 if cd and cols:
-                    moex_bars = [{
-                        "time": dict(zip(cols, row)).get("begin"),
-                        "open": float(dict(zip(cols, row)).get("open", 0)),
-                        "high": float(dict(zip(cols, row)).get("high", 0)),
-                        "low": float(dict(zip(cols, row)).get("low", 0)),
-                        "close": float(dict(zip(cols, row)).get("close", 0)),
-                        "volume": int(dict(zip(cols, row)).get("volume", 0))
-                    } for row in cd]
+                    moex_bars = []
+                    for row in cd:
+                        r_dict = dict(zip(cols, row))
+                        begin_str = r_dict.get("begin")
+                        time_iso = begin_str
+                        if begin_str:
+                            try:
+                                # MOEX ISS begin is in MSK (UTC+3)
+                                dt_msk = datetime.strptime(str(begin_str)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=3)))
+                                time_iso = dt_msk.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            except Exception:
+                                time_iso = begin_str
+                        moex_bars.append({
+                            "time": time_iso,
+                            "open": float(r_dict.get("open", 0)),
+                            "high": float(r_dict.get("high", 0)),
+                            "low": float(r_dict.get("low", 0)),
+                            "close": float(r_dict.get("close", 0)),
+                            "volume": int(r_dict.get("volume", 0))
+                        })
                     if moex_bars:
                         moex_bars.sort(key=lambda b: str(b.get("time") or ""))
                         return moex_bars[-count:] if len(moex_bars) > count else moex_bars
