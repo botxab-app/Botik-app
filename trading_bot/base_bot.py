@@ -1331,19 +1331,28 @@ class BCSBaseBot:
         return None
 
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
+        now = time_module.time()
         if self.cached_price is not None and not force_update:
-            return self.cached_price
+            if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 5:
+                return self.cached_price
         if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
             self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
+            self.last_price_fetch = now
             return self.cached_price
         if hasattr(self, 'adapter') and self.adapter:
             p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
                 self.cached_price = p
+                self.last_price_fetch = now
                 return p
+        p = self._get_price_rest()
+        if p and p > 0:
+            self.cached_price = p
+            self.last_price_fetch = now
+            return p
         if self.candles and len(self.candles) > 0:
             return float(self.candles[-1]['close'])
-        return self._get_price_rest()
+        return self.cached_price
 
     def _get_price_rest(self) -> Optional[float]:
         if not self.ensure_valid_token() or not self.ticker:

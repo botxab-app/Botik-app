@@ -508,11 +508,13 @@ class MABot(BCSBaseBot):
 
         while self.is_active:
             try:
-                if getattr(self, "broker_id", "bcs") == "bcs" and not self._check_and_handle_connection():
-                    time_module.sleep(3)
-                    continue
+                # Проверка готовности торгового шлюза брокера
+                connection_ready = True
+                if getattr(self, "broker_id", "bcs") == "bcs":
+                    connection_ready = self._check_and_handle_connection()
 
-                curr_p = self.get_current_price() or self._get_price_safe()
+                # Котировка, формирование live-бара и индикаторы обновляются ВСЕГДА
+                curr_p = self.get_current_price(force_update=True) or self._get_price_safe(max_age=5)
                 if curr_p:
                     self._update_live_candle(curr_p)
 
@@ -520,7 +522,13 @@ class MABot(BCSBaseBot):
                 signal = self.check_signal()
 
                 if signal and curr_p:
-                    if signal == 'BUY' and self.trade_mode in ('long', 'both'):
+                    if not connection_ready:
+                        if time_module.time() - getattr(self, '_last_recovery_warn', 0) > 30:
+                            logger.warning(
+                                f"⚠️ Торговый сигнал {signal} обнаружен, но выставление ордера отложено: ожидание готовности WS-потоков брокера"
+                            )
+                            self._last_recovery_warn = time_module.time()
+                    elif signal == 'BUY' and self.trade_mode in ('long', 'both'):
                         if self.short_position_open:
                             self.close_short()
                         if not self.position_open:
