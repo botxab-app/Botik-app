@@ -287,6 +287,8 @@ class MABot(BCSBaseBot):
                 c_dict['close'] = curr_p
                 c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
                 c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
+                vol = int(c_dict.get('volume', 0) or 0)
+                c_dict['volume'] = max(1, vol)
                 self.store.upsert(c_dict)
             elif last_key < bucket_key:
                 # Наступил новый период — фиксируем закрытие предыдущего и открываем новый бар
@@ -296,12 +298,14 @@ class MABot(BCSBaseBot):
                     'high': curr_p,
                     'low': curr_p,
                     'close': curr_p,
-                    'volume': 0
+                    'volume': 1
                 }
                 self.store.upsert(new_c)
             else:
                 c_dict = dict(last_c)
                 c_dict['close'] = curr_p
+                vol = int(c_dict.get('volume', 0) or 0)
+                c_dict['volume'] = max(1, vol)
                 self.store.upsert(c_dict)
         else:
             new_c = {
@@ -310,7 +314,7 @@ class MABot(BCSBaseBot):
                 'high': curr_p,
                 'low': curr_p,
                 'close': curr_p,
-                'volume': 0
+                'volume': 1
             }
             self.store.upsert(new_c)
 

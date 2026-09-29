@@ -79,7 +79,8 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
     Единый эталонный набор свечей для всех индикаторов (MA, MACD, RSI):
       - не пустая OHLC (не нулевые цены)
       - корректные числовые значения (open, high, low, close > 0)
-      - непрерывность временного ряда (свечи с нулевым объемом сохраняются, как на графике брокера)
+      - правило отбрасывания свечей: если OHLC равны между собой с точностью до 8 знаков
+        после запятой и объем равен нулю, тогда свеча отбрасывается
       - строго одна свеча на временную метку (дедупликация)
       - строгий хронологический порядок (ASC)
     """
@@ -96,6 +97,17 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
             l = safe_float(candle.get("low"))
             c = safe_float(candle.get("close"))
             if min(o, h, l, c) <= 0.0:
+                continue
+
+            v = safe_float(candle.get("volume", 0))
+
+            # Правило отбрасывания свечей:
+            # OHLC равны между собой с точностью до 8 знаков после запятой и объем равен нулю
+            is_zero_volume_flat = (
+                round(o, 8) == round(h, 8) == round(l, 8) == round(c, 8)
+                and (v is None or v <= 0)
+            )
+            if is_zero_volume_flat:
                 continue
 
             filtered.append(candle)
