@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
+import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 
 export interface StoredUser {
   id: string;
@@ -15,7 +16,9 @@ export interface StoredUser {
   emailVerified?: boolean;
   bots?: any[];
   globalRefreshToken?: string;
+  brokerTokens?: Record<string, string>;
   customPresets?: any[];
+  tokenVersion?: number;
 }
 
 export interface PendingRegistrationRecord {
@@ -106,6 +109,7 @@ const DEFAULT_USERS: StoredUser[] = [
     bcsConnected: true,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
+    tokenVersion: 0,
   },
   {
     id: 'user-admin-kravkin',
@@ -118,6 +122,7 @@ const DEFAULT_USERS: StoredUser[] = [
     bcsConnected: true,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
+    tokenVersion: 0,
   },
   {
     id: 'user-demo-1',
@@ -130,6 +135,7 @@ const DEFAULT_USERS: StoredUser[] = [
     bcsConnected: true,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
+    tokenVersion: 0,
   },
   {
     id: 'user-demo-plus',
@@ -142,6 +148,7 @@ const DEFAULT_USERS: StoredUser[] = [
     bcsConnected: true,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
+    tokenVersion: 0,
   },
   {
     id: 'user-demo-2',
@@ -154,6 +161,7 @@ const DEFAULT_USERS: StoredUser[] = [
     bcsConnected: false,
     bots: INITIAL_USER_BOTS,
     globalRefreshToken: '',
+    tokenVersion: 0,
   }
 ];
 
@@ -227,6 +235,20 @@ class UserStore {
           if (u.passwordHash && !u.passwordHash.startsWith('$2')) {
             console.log(`[UserStore] Upgrading legacy plaintext password for ${u.email} to bcrypt...`);
             u.passwordHash = hashPassword(u.passwordHash);
+            updated = true;
+          }
+          // Auto-migration: encrypt any existing unencrypted tokens
+          if (u.globalRefreshToken && !u.globalRefreshToken.startsWith('enc:v1:')) {
+            console.log(`[UserStore] Encrypting legacy plaintext broker token for ${u.email}...`);
+            const encrypted = encryptSensitive(u.globalRefreshToken);
+            if (encrypted) {
+              u.globalRefreshToken = encrypted;
+              updated = true;
+            }
+          }
+          // Auto-migration: ensure tokenVersion is set for instant session revocation
+          if (u.tokenVersion === undefined || typeof u.tokenVersion !== 'number') {
+            u.tokenVersion = 0;
             updated = true;
           }
         }
@@ -424,6 +446,7 @@ class UserStore {
       bots: [],
       globalRefreshToken: '',
       customPresets: [],
+      tokenVersion: 0,
     };
 
     users.push(newUser);
@@ -432,20 +455,119 @@ class UserStore {
     return newUser;
   }
 
-  public getUserData(identifier: string): { bots: any[]; globalRefreshToken: string; customPresets: any[]; user?: any } | null {
+  public getUserData(identifier: string): {
+    bots: any[];
+    globalRefreshToken: string;
+    customPresets: any[];
+    user?: any;
+    hasToken: boolean;
+    maskedToken: string;
+    maskedBrokerTokens: Record<string, string>;
+  } | null {
     const user = this.findByEmailOrId(identifier);
     if (!user) {
       return null;
     }
 
     const bots = Array.isArray(user.bots) ? user.bots : [];
+    const rawToken = decryptSensitive(user.globalRefreshToken) || user.globalRefreshToken || '';
+    const hasToken = rawToken.trim().length > 10;
+    const masked = maskToken(rawToken);
+
+    const maskedBrokerTokens = this.getMaskedBrokerTokens(user.id);
+    if (masked && !maskedBrokerTokens.bcs) {
+      maskedBrokerTokens.bcs = masked;
+    }
 
     return {
       bots,
-      globalRefreshToken: user.globalRefreshToken || '',
+      // For security against XSS: NEVER return the raw plaintext token over the API!
+      globalRefreshToken: masked,
+      hasToken,
+      maskedToken: masked,
+      maskedBrokerTokens,
       customPresets: user.customPresets || [],
       user: this.sanitize(user)
     };
+  }
+
+  /**
+   * Internal server-only method: gets the raw decrypted token for bot processes
+   */
+  public getDecryptedToken(identifier: string): string {
+    const user = this.findByEmailOrId(identifier);
+    if (!user || !user.globalRefreshToken) return '';
+    const clean = user.globalRefreshToken.trim();
+    return decryptSensitive(clean) || clean;
+  }
+
+  /**
+   * Internal server-only method: gets the raw decrypted broker token
+   */
+  public getDecryptedBrokerToken(identifier: string, broker: string): string {
+    const user = this.findByEmailOrId(identifier);
+    if (!user) return '';
+    const bKey = broker.toLowerCase().trim();
+    if (bKey === 'bcs') {
+      return this.getDecryptedToken(identifier);
+    }
+    if (user.brokerTokens && user.brokerTokens[bKey]) {
+      const clean = user.brokerTokens[bKey].trim();
+      return decryptSensitive(clean) || clean;
+    }
+    return '';
+  }
+
+  /**
+   * Gets masked broker tokens for secure display in client UI
+   */
+  public getMaskedBrokerTokens(identifier: string): Record<string, string> {
+    const user = this.findByEmailOrId(identifier);
+    if (!user || !user.brokerTokens) return {};
+    const result: Record<string, string> = {};
+    for (const [broker, encToken] of Object.entries(user.brokerTokens)) {
+      if (encToken && typeof encToken === 'string') {
+        const dec = decryptSensitive(encToken.trim()) || encToken.trim();
+        if (dec) {
+          result[broker] = maskToken(dec);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Stores broker token encrypted with AES-256-GCM
+   */
+  public saveBrokerToken(identifier: string, broker: string, rawToken: string): boolean {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return false;
+
+    const bKey = broker.toLowerCase().trim();
+    const clean = (rawToken || '').trim();
+
+    if (!users[idx].brokerTokens) {
+      users[idx].brokerTokens = {};
+    }
+
+    if (!clean) {
+      delete users[idx].brokerTokens[bKey];
+      if (bKey === 'bcs') {
+        users[idx].globalRefreshToken = '';
+        users[idx].bcsConnected = false;
+      }
+    } else if (!clean.includes('••••') && !clean.includes('***')) {
+      const enc = encryptSensitive(clean);
+      users[idx].brokerTokens[bKey] = enc;
+      if (bKey === 'bcs') {
+        users[idx].globalRefreshToken = enc;
+        users[idx].bcsConnected = true;
+      }
+    }
+
+    this.saveUsers(users);
+    return true;
   }
 
   public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; error?: string } {
@@ -525,7 +647,7 @@ class UserStore {
     };
   }
 
-  public saveUserData(identifier: string, data: { bots?: any[]; globalRefreshToken?: string; customPresets?: any[] }): StoredUser | null {
+  public saveUserData(identifier: string, data: { bots?: any[]; globalRefreshToken?: string; brokerTokens?: Record<string, string>; customPresets?: any[] }): StoredUser | null {
     const users = this.getUsers();
     const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
     if (idx === -1) {
@@ -536,9 +658,38 @@ class UserStore {
       users[idx].bots = data.bots;
     }
     if (typeof data.globalRefreshToken === 'string') {
-      users[idx].globalRefreshToken = data.globalRefreshToken.trim();
-      if (data.globalRefreshToken.trim().length > 10) {
+      const cleanToken = data.globalRefreshToken.trim();
+      // If client sends back masked token (e.g., "••••••••abcd"), do not overwrite real secret!
+      if (cleanToken.includes('••••') || cleanToken.includes('***')) {
+        // Keep existing token
+      } else if (cleanToken.length > 10) {
         users[idx].bcsConnected = true;
+        // Always store securely encrypted with AES-256-GCM
+        const enc = encryptSensitive(cleanToken) || cleanToken;
+        users[idx].globalRefreshToken = enc;
+        if (!users[idx].brokerTokens) users[idx].brokerTokens = {};
+        users[idx].brokerTokens.bcs = enc;
+      } else if (cleanToken.length === 0) {
+        users[idx].globalRefreshToken = '';
+        users[idx].bcsConnected = false;
+        if (users[idx].brokerTokens) delete users[idx].brokerTokens.bcs;
+      }
+    }
+    if (data.brokerTokens && typeof data.brokerTokens === 'object') {
+      if (!users[idx].brokerTokens) users[idx].brokerTokens = {};
+      for (const [broker, tokenVal] of Object.entries(data.brokerTokens)) {
+        const bKey = broker.toLowerCase().trim();
+        const clean = (tokenVal || '').trim();
+        if (!clean) {
+          delete users[idx].brokerTokens[bKey];
+        } else if (!clean.includes('••••') && !clean.includes('***')) {
+          const enc = encryptSensitive(clean);
+          users[idx].brokerTokens[bKey] = enc;
+          if (bKey === 'bcs') {
+            users[idx].globalRefreshToken = enc;
+            users[idx].bcsConnected = true;
+          }
+        }
       }
     }
     if (Array.isArray(data.customPresets)) {
@@ -550,8 +701,13 @@ class UserStore {
   }
 
   public sanitize(user: StoredUser) {
-    const { passwordHash, ...safeUser } = user;
-    return safeUser;
+    const { passwordHash, globalRefreshToken, ...safeUser } = user;
+    const rawToken = decryptSensitive(globalRefreshToken) || globalRefreshToken || '';
+    return {
+      ...safeUser,
+      hasToken: rawToken.trim().length > 10,
+      maskedToken: maskToken(rawToken)
+    };
   }
 
   /**
@@ -559,7 +715,7 @@ class UserStore {
    */
   public getAllUsers() {
     return this.getUsers().map((u) => {
-      const { passwordHash, ...safe } = u;
+      const safe = this.sanitize(u);
       const botCount = Array.isArray(u.bots) ? u.bots.length : 0;
 
       let totalRealizedProfit = 0;
@@ -674,6 +830,8 @@ class UserStore {
 
     // Always store as salted bcrypt hash
     users[index].passwordHash = hashPassword(cleanPassword);
+    // Instant session revocation across all devices
+    users[index].tokenVersion = (users[index].tokenVersion || 0) + 1;
     this.saveUsers(users);
     return users[index];
   }
@@ -709,8 +867,23 @@ class UserStore {
       throw new Error('Новый пароль должен содержать минимум 5 символов');
     }
     users[index].passwordHash = hashPassword(cleanNew);
+    // Instant session revocation across all devices
+    users[index].tokenVersion = (users[index].tokenVersion || 0) + 1;
     this.saveUsers(users);
     return users[index];
+  }
+
+  /**
+   * Increments the user's tokenVersion to immediately revoke all active sessions across all devices
+   */
+  public incrementTokenVersion(identifier: string): number {
+    const users = this.getUsers();
+    const clean = (identifier || '').trim().toLowerCase();
+    const index = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === clean);
+    if (index === -1) return 0;
+    users[index].tokenVersion = (users[index].tokenVersion || 0) + 1;
+    this.saveUsers(users);
+    return users[index].tokenVersion || 0;
   }
 
   // --- Verification Code Store (Email Confirmation) with Disk Persistence ---

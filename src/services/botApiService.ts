@@ -46,6 +46,26 @@ export interface ServerLogEntry {
   botId: string;
 }
 
+function getClientAuthHeaders(userId?: string): HeadersInit {
+  let sessionToken = '';
+  try {
+    const raw = localStorage.getItem('botik_current_session_user') || sessionStorage.getItem('botik_current_session_user');
+    if (raw) {
+      const u = JSON.parse(raw);
+      if (u && u.sessionToken) sessionToken = u.sessionToken;
+    }
+  } catch (_) {}
+
+  return {
+    'Content-Type': 'application/json',
+    ...(userId ? { 'x-user-id': userId } : {}),
+    ...(sessionToken ? {
+      'Authorization': `Bearer ${sessionToken}`,
+      'x-session-token': sessionToken
+    } : {})
+  };
+}
+
 export const botApiService = {
   // 1. Get system info
   async getSystemInfo(): Promise<ServerSystemInfo | null> {
@@ -63,7 +83,10 @@ export const botApiService = {
   // 2. Get statuses of all bots
   async getAllBotStatuses(): Promise<BotProcessStatus[]> {
     try {
-      const res = await fetch('/api/bots');
+      const res = await fetch('/api/bots', {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       if (!res.ok) return [];
       const json = await res.json();
       return json.data || [];
@@ -78,10 +101,8 @@ export const botApiService = {
     try {
       const res = await fetch(`/api/bots/${config.id}/start`, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          ...(userId ? { 'x-user-id': userId } : {})
-        },
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
         body: JSON.stringify({
           ...config,
           token,
@@ -98,7 +119,9 @@ export const botApiService = {
   async stopBot(botId: string): Promise<{ success: boolean; message: string }> {
     try {
       const res = await fetch(`/api/bots/${botId}/stop`, {
-        method: 'POST'
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
       });
       return await res.json();
     } catch (e: any) {
@@ -122,10 +145,8 @@ export const botApiService = {
     try {
       const res = await fetch('/api/bots/start-all', {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          ...(userId ? { 'x-user-id': userId } : {})
-        },
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
         body: JSON.stringify({ bots, token, userId })
       });
       return await res.json();
@@ -138,7 +159,9 @@ export const botApiService = {
   async stopAllBots(): Promise<{ success: boolean; message?: string }> {
     try {
       const res = await fetch('/api/bots/stop-all', {
-        method: 'POST'
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
       });
       return await res.json();
     } catch (e: any) {
@@ -149,7 +172,10 @@ export const botApiService = {
   // 7. Get logs for specific bot
   async getLogs(botId: string, limit = 150): Promise<ServerLogEntry[]> {
     try {
-      const res = await fetch(`/api/bots/${botId}/logs?limit=${limit}`);
+      const res = await fetch(`/api/bots/${botId}/logs?limit=${limit}`, {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       if (!res.ok) return [];
       const json = await res.json();
       return json.data || [];
@@ -161,7 +187,10 @@ export const botApiService = {
   // 7b. Download full log file for specific bot
   async downloadFullLogs(botId: string, ticker?: string): Promise<boolean> {
     try {
-      const res = await fetch(`/api/bots/${botId}/logs/download`);
+      const res = await fetch(`/api/bots/${botId}/logs/download`, {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       if (!res.ok) return false;
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -182,7 +211,11 @@ export const botApiService = {
   // 8. Clear logs
   async clearLogs(botId: string): Promise<boolean> {
     try {
-      const res = await fetch(`/api/bots/${botId}/clear-logs`, { method: 'POST' });
+      const res = await fetch(`/api/bots/${botId}/clear-logs`, {
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       return res.ok;
     } catch (e) {
       return false;
@@ -194,7 +227,8 @@ export const botApiService = {
     try {
       const res = await fetch('/api/config/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
         body: JSON.stringify(configData)
       });
       return res.ok;
@@ -206,7 +240,10 @@ export const botApiService = {
   // 9b. Read configuration file from disk
   async readConfig(): Promise<{ refresh_token?: string; bots?: any[] } | null> {
     try {
-      const res = await fetch('/api/config/read');
+      const res = await fetch('/api/config/read', {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       if (!res.ok) return null;
       const json = await res.json();
       return json.success ? json.data : null;
@@ -230,11 +267,20 @@ export const botApiService = {
   },
 
   // 11. Get user bots, token & presets from server (Cross-device sync)
-  async getUserData(userIdOrEmail: string): Promise<{ bots?: BotConfig[]; globalRefreshToken?: string; customPresets?: any[]; user?: any } | null> {
+  async getUserData(userIdOrEmail: string): Promise<{
+    bots?: BotConfig[];
+    globalRefreshToken?: string;
+    hasToken?: boolean;
+    maskedToken?: string;
+    maskedBrokerTokens?: Record<string, string>;
+    customPresets?: any[];
+    user?: any;
+  } | null> {
     if (!userIdOrEmail) return null;
     try {
       const res = await fetch(`/api/user/data?userId=${encodeURIComponent(userIdOrEmail)}`, {
-        headers: { 'x-user-id': userIdOrEmail }
+        headers: getClientAuthHeaders(userIdOrEmail),
+        credentials: 'include'
       });
       if (!res.ok) return null;
       const json = await res.json();
@@ -242,6 +288,9 @@ export const botApiService = {
         return {
           bots: json.bots || [],
           globalRefreshToken: json.globalRefreshToken || '',
+          hasToken: json.hasToken || false,
+          maskedToken: json.maskedToken || '',
+          maskedBrokerTokens: json.maskedBrokerTokens || {},
           customPresets: json.customPresets || [],
           user: json.user
         };
@@ -254,25 +303,56 @@ export const botApiService = {
   },
 
   // 12. Save user bots, token & presets to server (Cross-device sync)
-  async saveUserData(userIdOrEmail: string, data: { bots: BotConfig[]; globalRefreshToken?: string; customPresets?: any[] }): Promise<boolean> {
+  async saveUserData(userIdOrEmail: string, data: { bots: BotConfig[]; globalRefreshToken?: string; brokerTokens?: Record<string, string>; customPresets?: any[] }): Promise<boolean> {
     if (!userIdOrEmail) return false;
     try {
       const res = await fetch('/api/user/data', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': userIdOrEmail
-        },
+        headers: getClientAuthHeaders(userIdOrEmail),
+        credentials: 'include',
         body: JSON.stringify({
           userId: userIdOrEmail,
           bots: data.bots,
           globalRefreshToken: data.globalRefreshToken,
+          brokerTokens: data.brokerTokens,
           customPresets: data.customPresets
         })
       });
       return res.ok;
     } catch (e) {
       console.warn('[botApiService] Failed to save user data to server:', e);
+      return false;
+    }
+  },
+
+  // 12b. Get server-stored masked broker tokens
+  async getBrokerTokens(userId: string): Promise<Record<string, string>> {
+    if (!userId) return {};
+    try {
+      const res = await fetch(`/api/user/broker-tokens?userId=${encodeURIComponent(userId)}`, {
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      if (!res.ok) return {};
+      const json = await res.json();
+      return json.success && json.data ? json.data : {};
+    } catch (_) {
+      return {};
+    }
+  },
+
+  // 12c. Save server-stored encrypted broker token
+  async saveBrokerToken(broker: string, token: string, userId: string): Promise<boolean> {
+    if (!userId || !broker) return false;
+    try {
+      const res = await fetch('/api/user/broker-tokens', {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
+        body: JSON.stringify({ userId, broker, token })
+      });
+      return res.ok;
+    } catch (_) {
       return false;
     }
   },
@@ -285,10 +365,8 @@ export const botApiService = {
     try {
       const res = await fetch('/api/user/bots', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': userId
-        },
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
         body: JSON.stringify({
           userId,
           bot
@@ -314,9 +392,8 @@ export const botApiService = {
     try {
       const res = await fetch(`/api/user/bots/${encodeURIComponent(botId)}?userId=${encodeURIComponent(userId)}`, {
         method: 'DELETE',
-        headers: {
-          'x-user-id': userId
-        }
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
       });
       const json = await res.json();
       return {

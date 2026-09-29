@@ -6,11 +6,211 @@ import { botProcessManager } from './botProcessManager';
 import { userStore } from './userStore';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
+import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 
 export const apiRouter = express.Router();
 
 apiRouter.use(express.json({ limit: '15mb' }));
 apiRouter.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+// --- Security: In-memory Rate Limiting for Auth Endpoints ---
+const authRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkAuthRateLimit(req: Request, res: Response, maxAttempts = 10, windowMs = 60000): boolean {
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const record = authRateLimitMap.get(ip);
+
+  if (!record || now > record.resetAt) {
+    authRateLimitMap.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+
+  if (record.count >= maxAttempts) {
+    res.status(429).json({
+      success: false,
+      error: 'Слишком много попыток входа или запросов кода. Пожалуйста, подождите минуту перед следующей попыткой.'
+    });
+    return false;
+  }
+
+  record.count += 1;
+  return true;
+}
+
+// Cleanup stale rate limit items every 5 minutes
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of authRateLimitMap.entries()) {
+    if (now > v.resetAt) authRateLimitMap.delete(k);
+  }
+}, 300000);
+if (typeof cleanupTimer.unref === 'function') {
+  cleanupTimer.unref();
+}
+
+/**
+ * Extracts and verifies caller identity using HMAC session token or fallback to headers/query
+ */
+function resolveCallerUser(req: Request): { user: any | null; isCryptographicallyVerified: boolean } {
+  // 1. Check Bearer token, x-session-token, query param, or HttpOnly cookie
+  const authHeader = req.headers['authorization'];
+  let sessionToken = (authHeader && authHeader.startsWith('Bearer '))
+    ? authHeader.slice(7).trim()
+    : (req.headers['x-session-token'] as string) || (req.query.sessionToken as string);
+
+  if (!sessionToken && req.headers.cookie) {
+    const match = req.headers.cookie.match(/(?:^|;\s*)botik_session=([^;]+)/);
+    if (match) {
+      try {
+        sessionToken = decodeURIComponent(match[1]);
+      } catch (_) {
+        sessionToken = match[1];
+      }
+    }
+  }
+
+  if (sessionToken) {
+    const verified = verifySessionToken(sessionToken);
+    if (verified && verified.userId) {
+      const u = userStore.findById(verified.userId) || userStore.findByEmail(verified.email);
+      if (u) {
+        // Instant session revocation: verify token version matches stored user's tokenVersion
+        const userTokenVersion = u.tokenVersion || 0;
+        const sessionTokenVersion = verified.tokenVersion || 0;
+        if (sessionTokenVersion === userTokenVersion) {
+          return { user: u, isCryptographicallyVerified: true };
+        }
+      }
+    }
+  }
+
+  // Security: Unverified header/query spoofing is rejected. Only cryptographically verified callers are accepted.
+  return { user: null, isCryptographicallyVerified: false };
+}
+
+/**
+ * Sets cryptographically signed session in HttpOnly, SameSite cookie
+ */
+function setSessionCookie(res: Response, sessionToken: string): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const secureFlag = isProd ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureFlag}`);
+}
+
+function clearSessionCookie(res: Response): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const secureFlag = isProd ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `botik_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`);
+}
+
+// OWASP Security headers for all API routes
+apiRouter.use((_req: Request, res: Response, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// --- OWASP CSRF Protection: Same-Origin Guard (Sec-Fetch-Site & Origin validation) ---
+// Protects all mutating endpoints (POST, PUT, DELETE, PATCH) including trading operations from CSRF attacks.
+apiRouter.use((req: Request, res: Response, next) => {
+  const method = req.method.toUpperCase();
+  // Safe read-only HTTP methods are exempt from CSRF checks
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    return next();
+  }
+
+  // 1. Check Sec-Fetch-Site (W3C Fetch Metadata):
+  // Modern browsers set this header automatically and untamperably by client JS.
+  // Allowed values for legitimate intra-app requests: 'same-origin', 'same-site', 'none'
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (secFetchSite && typeof secFetchSite === 'string') {
+    const site = secFetchSite.toLowerCase().trim();
+    if (site === 'cross-site') {
+      return res.status(403).json({
+        success: false,
+        error: 'Доступ заблокирован (CSRF / Cross-Site Request Forbidden): запрос со стороннего источника отклонен.'
+      });
+    }
+  }
+
+  // 2. Check Origin header if present:
+  const originHeader = req.headers['origin'];
+  if (originHeader && typeof originHeader === 'string') {
+    try {
+      const originUrl = new URL(originHeader);
+      const originHost = originUrl.host.toLowerCase();
+      const originHostname = originUrl.hostname.toLowerCase();
+
+      const hostHeader = (req.headers['host'] || '').split(',')[0].trim().toLowerCase();
+      const forwardedHostHeader = ((req.headers['x-forwarded-host'] as string) || '').split(',')[0].trim().toLowerCase();
+
+      const allowedHosts = new Set([
+        hostHeader,
+        hostHeader.split(':')[0],
+        forwardedHostHeader,
+        forwardedHostHeader.split(':')[0],
+      ].filter(Boolean));
+
+      if (allowedHosts.has('localhost') || allowedHosts.has('127.0.0.1') || allowedHosts.has('0.0.0.0')) {
+        allowedHosts.add('localhost');
+        allowedHosts.add('127.0.0.1');
+      }
+
+      if (!allowedHosts.has(originHost) && !allowedHosts.has(originHostname)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Доступ заблокирован (CSRF / Origin Mismatch): источник запроса не совпадает с доменом платформы.'
+        });
+      }
+    } catch {
+      return res.status(403).json({
+        success: false,
+        error: 'Доступ заблокирован: некорректный заголовок Origin.'
+      });
+    }
+  }
+
+  // 3. Fallback: If Origin is not present, check Referer header if available
+  const refererHeader = req.headers['referer'];
+  if (!originHeader && refererHeader && typeof refererHeader === 'string') {
+    try {
+      const refererUrl = new URL(refererHeader);
+      const refererHost = refererUrl.host.toLowerCase();
+      const refererHostname = refererUrl.hostname.toLowerCase();
+
+      const hostHeader = (req.headers['host'] || '').split(',')[0].trim().toLowerCase();
+      const forwardedHostHeader = ((req.headers['x-forwarded-host'] as string) || '').split(',')[0].trim().toLowerCase();
+
+      const allowedHosts = new Set([
+        hostHeader,
+        hostHeader.split(':')[0],
+        forwardedHostHeader,
+        forwardedHostHeader.split(':')[0],
+      ].filter(Boolean));
+
+      if (allowedHosts.has('localhost') || allowedHosts.has('127.0.0.1') || allowedHosts.has('0.0.0.0')) {
+        allowedHosts.add('localhost');
+        allowedHosts.add('127.0.0.1');
+      }
+
+      if (!allowedHosts.has(refererHost) && !allowedHosts.has(refererHostname)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Доступ заблокирован (CSRF / Referer Mismatch): источник запроса не совпадает с доменом платформы.'
+        });
+      }
+    } catch {
+      return res.status(403).json({
+        success: false,
+        error: 'Доступ заблокирован: некорректный заголовок Referer.'
+      });
+    }
+  }
+
+  next();
+});
 
 // 1. System info & status
 apiRouter.get('/system', (req: Request, res: Response) => {
@@ -304,7 +504,17 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       botProcessManager.getBotProcessStatus(c.id, c.ticker, c.name)
     );
 
-    res.json({ success: true, data: statuses });
+    // Filter statuses to caller's bots unless admin
+    const caller = resolveCallerUser(req);
+    let filteredStatuses = statuses;
+    if (caller.user && caller.user.role !== 'admin') {
+      const allowedIds = new Set(Array.isArray(caller.user.bots) ? caller.user.bots.map((b: any) => b.id) : []);
+      filteredStatuses = statuses.filter((s) => allowedIds.has(s.botId));
+    } else if (!caller.user) {
+      filteredStatuses = [];
+    }
+
+    res.json({ success: true, data: filteredStatuses });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -313,15 +523,29 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
 // 3. Start bot process
 apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Требуется авторизация для запуска торгового робота'
+      });
+    }
+
     const botId = req.params.id;
     const body = req.body || {};
-    const userId = (req.headers['x-user-id'] as string) || (req.query.userId as string) || body.userId;
+    const user = (caller.user.role === 'admin' && (body.userId || req.headers['x-user-id']))
+      ? (userStore.findByEmailOrId(body.userId || (req.headers['x-user-id'] as string)) || caller.user)
+      : caller.user;
 
-    // Enforce role-based limits for concurrently running bots
-    let user = userId ? userStore.findByEmailOrId(userId) : null;
-    if (!user) {
-      const allUsers = userStore.getUsers();
-      user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId)) || null;
+    // BOLA / IDOR Verification: ensure caller owns this bot or is admin
+    if (caller.user.role !== 'admin') {
+      const ownsBot = Array.isArray(caller.user.bots) && caller.user.bots.some(b => b.id === botId);
+      if (!ownsBot) {
+        return res.status(403).json({
+          success: false,
+          message: 'Доступ запрещен: вы можете запускать только собственных роботов (BOLA/IDOR protection).'
+        });
+      }
     }
 
     // Determine bot type
@@ -381,6 +605,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
     const result = botProcessManager.startBot({
       id: botId,
       ...body,
+      userId: user?.id,
       ticker: body.ticker || 'SBER',
       name: body.name || `Робот ${body.ticker || 'SBER'}`,
       E: body.E,
@@ -402,7 +627,27 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
 // 4. Stop bot process
 apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Требуется авторизация для остановки робота'
+      });
+    }
+
     const botId = req.params.id;
+
+    // BOLA / IDOR check on bot stopping
+    if (caller.user.role !== 'admin') {
+      const ownsBot = Array.isArray(caller.user.bots) && caller.user.bots.some(b => b.id === botId);
+      if (!ownsBot) {
+        return res.status(403).json({
+          success: false,
+          message: 'Доступ запрещен: вы можете останавливать только собственных роботов (BOLA/IDOR protection).'
+        });
+      }
+    }
+
     const result = botProcessManager.stopBot(botId);
     res.json(result);
   } catch (err: any) {
@@ -413,12 +658,24 @@ apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
 // 5. Start all bots
 apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
   try {
-    const bots = req.body.bots || [];
-    const userId = (req.headers['x-user-id'] as string) || req.body.userId;
-    let user = userId ? userStore.findByEmailOrId(userId) : null;
-    if (!user && bots.length > 0) {
-      const allUsers = userStore.getUsers();
-      user = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === bots[0].id)) || null;
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Требуется авторизация для запуска группы роботов'
+      });
+    }
+
+    const incomingBots = req.body.bots || [];
+    const user = (caller.user.role === 'admin' && (req.headers['x-user-id'] || req.body.userId))
+      ? (userStore.findByEmailOrId((req.headers['x-user-id'] as string) || req.body.userId) || caller.user)
+      : caller.user;
+
+    // BOLA / IDOR protection: non-admins can only start bots belonging to their own account
+    let bots = incomingBots;
+    if (caller.user.role !== 'admin') {
+      const callerBotIds = new Set(Array.isArray(caller.user.bots) ? caller.user.bots.map((b: any) => b.id) : []);
+      bots = incomingBots.filter((b: any) => callerBotIds.has(b.id));
     }
 
     let maxRunning = 1;
@@ -469,6 +726,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
 
       const resStart = botProcessManager.startBot({
         id: b.id,
+        userId: user?.id,
         ticker: b.ticker,
         name: b.name,
         botType: b.botType,
@@ -524,11 +782,28 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
   }
 });
 
-// 6. Stop all bots
+// 6. Stop all bots (scoped to caller unless admin)
 apiRouter.post('/bots/stop-all', (req: Request, res: Response) => {
   try {
-    const result = botProcessManager.stopAll();
-    res.json({ success: true, ...result, message: `Остановлено ${result.count} процессов роботов.` });
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для управления процессами роботов' });
+    }
+
+    if (caller.user.role === 'admin') {
+      const result = botProcessManager.stopAll();
+      return res.json({ success: true, ...result, message: `[Администратор] Остановлено ${result.count} процессов роботов.` });
+    }
+
+    const userBots = Array.isArray(caller.user.bots) ? caller.user.bots : [];
+    let count = 0;
+    for (const b of userBots) {
+      if (b && b.id) {
+        const stopped = botProcessManager.stopBot(b.id);
+        if (stopped) count++;
+      }
+    }
+    res.json({ success: true, count, message: `Остановлено ваших роботов: ${count}.` });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -537,7 +812,20 @@ apiRouter.post('/bots/stop-all', (req: Request, res: Response) => {
 // 7. Get logs for specific bot
 apiRouter.get('/bots/:id/logs', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для просмотра логов' });
+    }
     const botId = req.params.id;
+
+    // BOLA / IDOR protection: only owner or admin can read bot logs
+    if (caller.user.role !== 'admin') {
+      const ownsBot = Array.isArray(caller.user.bots) && caller.user.bots.some(b => b.id === botId);
+      if (!ownsBot) {
+        return res.status(403).json({ success: false, error: 'Доступ к логам чужого робота запрещен (BOLA/IDOR protection)' });
+      }
+    }
+
     const limit = parseInt(req.query.limit as string) || 100;
     const logs = botProcessManager.getLogs(botId, limit);
     res.json({ success: true, data: logs });
@@ -549,7 +837,20 @@ apiRouter.get('/bots/:id/logs', (req: Request, res: Response) => {
 // 7b. Download full log file for specific bot
 apiRouter.get('/bots/:id/logs/download', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для скачивания логов' });
+    }
     const botId = req.params.id;
+
+    // BOLA / IDOR protection
+    if (caller.user.role !== 'admin') {
+      const ownsBot = Array.isArray(caller.user.bots) && caller.user.bots.some(b => b.id === botId);
+      if (!ownsBot) {
+        return res.status(403).json({ success: false, error: 'Доступ к логам чужого робота запрещен (BOLA/IDOR protection)' });
+      }
+    }
+
     const content = botProcessManager.getFullLogContent(botId);
     const filename = `bot_${botId}_full.log`;
 
@@ -564,7 +865,20 @@ apiRouter.get('/bots/:id/logs/download', (req: Request, res: Response) => {
 // 8. Clear logs
 apiRouter.post('/bots/:id/clear-logs', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для очистки логов' });
+    }
     const botId = req.params.id;
+
+    // BOLA / IDOR protection
+    if (caller.user.role !== 'admin') {
+      const ownsBot = Array.isArray(caller.user.bots) && caller.user.bots.some(b => b.id === botId);
+      if (!ownsBot) {
+        return res.status(403).json({ success: false, error: 'Запрещено очищать логи чужого робота (BOLA/IDOR protection)' });
+      }
+    }
+
     botProcessManager.clearLogs(botId);
     res.json({ success: true });
   } catch (err: any) {
@@ -583,13 +897,22 @@ function writeSecureJsonSync(filePath: string, data: any): void {
 // 9. Sync/Save long_bot_config.json
 apiRouter.post('/config/sync', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
     const configData = req.body;
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
     writeSecureJsonSync(configPath, configData);
     
-    // Also if userId is attached, save to that user
-    if (configData && configData.userId) {
-      userStore.saveUserData(configData.userId, {
+    // Also if userId is attached, save to that user (strictly scoped to caller unless admin)
+    const targetUserId = (caller.user.role === 'admin' && configData && configData.userId)
+      ? configData.userId
+      : caller.user.id;
+
+    if (configData) {
+      userStore.saveUserData(targetUserId, {
         bots: configData.bots,
         globalRefreshToken: configData.refresh_token
       });
@@ -604,20 +927,31 @@ apiRouter.post('/config/sync', (req: Request, res: Response) => {
 // 9b. Get user data (bots, token, presets) - Cross-device sync
 apiRouter.get('/user/data', (req: Request, res: Response) => {
   try {
-    const userId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.query.email as string);
-    if (!userId) {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
       return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь имеет доступ к настройкам' });
     }
 
+    const requestedId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.query.email as string);
+    // BOLA / IDOR protection: non-admin cannot read other users' configurations
+    if (caller.user.role !== 'admin' && requestedId && requestedId !== caller.user.id && requestedId.toLowerCase() !== caller.user.email.toLowerCase()) {
+      return res.status(403).json({ success: false, error: 'Доступ к чужим настройкам запрещен (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && requestedId) ? requestedId : caller.user.id;
+
     const userData = userStore.getUserData(userId);
     if (!userData) {
-      return res.status(401).json({ success: false, error: 'Пользователь не найден или не авторизован' });
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
     }
 
     res.json({
       success: true,
       bots: userData.bots || [],
-      globalRefreshToken: userData.globalRefreshToken || '',
+      // For security against XSS: return safe status and masked token ••••••••abcd
+      hasToken: userData.hasToken,
+      maskedToken: userData.maskedToken,
+      globalRefreshToken: userData.maskedToken,
       customPresets: userData.customPresets || [],
       user: userData.user
     });
@@ -629,12 +963,20 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
 // 9c. Save user data (bots, token, presets) - Cross-device sync
 apiRouter.post('/user/data', (req: Request, res: Response) => {
   try {
-    const { userId, email, bots, globalRefreshToken, customPresets } = req.body || {};
-    const identifier = userId || email || (req.headers['x-user-id'] as string);
-
-    if (!identifier) {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
       return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может изменять настройки' });
     }
+
+    const { userId, email, bots, globalRefreshToken, customPresets } = req.body || {};
+    const target = userId || email;
+
+    // BOLA / IDOR protection: cannot modify another user's profile
+    if (caller.user.role !== 'admin' && target && target !== caller.user.id && target.toLowerCase() !== caller.user.email.toLowerCase()) {
+      return res.status(403).json({ success: false, error: 'Запрещено изменять настройки другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const identifier = (caller.user.role === 'admin' && target) ? target : caller.user.id;
 
     const updated = userStore.saveUserData(identifier, {
       bots,
@@ -646,11 +988,13 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Пользователь не найден. Пожалуйста, выполните вход' });
     }
 
-    // Sync to long_bot_config.json for active Python runners
+    // Sync to long_bot_config.json for active Python runners (with AES-256-GCM encrypted token & 0600 permissions)
     if (bots && Array.isArray(bots)) {
       const configPath = path.join(process.cwd(), 'long_bot_config.json');
+      const rawToken = userStore.getDecryptedToken(updated.id);
+      const encryptedToken = encryptSensitive(rawToken);
       const payload = {
-        refresh_token: globalRefreshToken || updated.globalRefreshToken || '',
+        refresh_token: encryptedToken,
         userId: updated.id,
         userEmail: updated.email,
         bots: bots.map((c: any) => ({
@@ -663,17 +1007,20 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
           Z: c.Z,
           C: c.C,
           orderType: c.orderType,
-          token: globalRefreshToken || updated.globalRefreshToken || ''
+          token: encryptedToken
         }))
       };
       writeSecureJsonSync(configPath, payload);
     }
 
+    const safeMasked = maskToken(updated.globalRefreshToken);
     res.json({
       success: true,
       message: 'Конфигурация роботов успешно сохранена в базе данных',
       bots: updated.bots || [],
-      globalRefreshToken: updated.globalRefreshToken,
+      hasToken: Boolean(updated.globalRefreshToken && updated.globalRefreshToken.length > 10),
+      maskedToken: safeMasked,
+      globalRefreshToken: safeMasked,
       user: userStore.sanitize(updated)
     });
   } catch (err: any) {
@@ -684,10 +1031,18 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
 // 9d. Create or Update single Bot for Registered User
 apiRouter.post('/user/bots', (req: Request, res: Response) => {
   try {
-    const userId = (req.body?.userId as string) || (req.headers['x-user-id'] as string) || (req.body?.email as string);
-    if (!userId) {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
       return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может создавать или изменять настройки роботов' });
     }
+
+    const target = req.body?.userId || req.body?.email;
+    // BOLA / IDOR protection
+    if (caller.user.role !== 'admin' && target && target !== caller.user.id && target.toLowerCase() !== caller.user.email.toLowerCase()) {
+      return res.status(403).json({ success: false, error: 'Запрещено создавать или изменять роботов другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && target) ? target : caller.user.id;
 
     const botConfig = req.body?.bot || req.body;
     const result = userStore.addOrUpdateBot(userId, botConfig);
@@ -699,8 +1054,10 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
     const user = userStore.findByEmailOrId(userId);
     if (user) {
       const configPath = path.join(process.cwd(), 'long_bot_config.json');
+      const rawToken = userStore.getDecryptedToken(user.id);
+      const encryptedToken = encryptSensitive(rawToken);
       const payload = {
-        refresh_token: user.globalRefreshToken || '',
+        refresh_token: encryptedToken,
         userId: user.id,
         userEmail: user.email,
         bots: (user.bots || []).map((c: any) => ({
@@ -713,10 +1070,10 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
           Z: c.Z,
           C: c.C,
           orderType: c.orderType,
-          token: user.globalRefreshToken || ''
+          token: encryptedToken
         }))
       };
-      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
+      writeSecureJsonSync(configPath, payload);
     }
 
     res.json({
@@ -734,9 +1091,27 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
 apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
   try {
     const botId = req.params.id;
-    const userId = (req.query.userId as string) || (req.headers['x-user-id'] as string) || (req.body?.userId as string);
-    if (!userId) {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
       return res.status(401).json({ success: false, error: 'Только зарегистрированный пользователь может удалять настройки роботов' });
+    }
+
+    const target = req.query?.userId || req.body?.userId;
+    if (caller.user.role !== 'admin' && target && target !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено удалять роботов другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && target) ? String(target) : caller.user.id;
+
+    const user = userStore.findByEmailOrId(userId);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+
+    // BOLA / IDOR protection: verify ownership of the bot
+    const ownsBot = Array.isArray(user.bots) && user.bots.some((b) => b.id === botId);
+    if (!ownsBot && caller.user.role !== 'admin') {
+      return res.status(403).json({ success: false, error: 'У вас нет прав на удаление этого робота (BOLA/IDOR protection)' });
     }
 
     // Stop background process if active and remove isolated bot secrets
@@ -749,28 +1124,27 @@ apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
     }
 
     // Sync to long_bot_config.json
-    const user = userStore.findByEmailOrId(userId);
-    if (user) {
-      const configPath = path.join(process.cwd(), 'long_bot_config.json');
-      const payload = {
-        refresh_token: user.globalRefreshToken || '',
-        userId: user.id,
-        userEmail: user.email,
-        bots: (user.bots || []).map((c: any) => ({
-          id: c.id,
-          name: c.name,
-          ticker: c.ticker,
-          classCode: 'TQBR',
-          E: c.E,
-          P: c.P,
-          Z: c.Z,
-          C: c.C,
-          orderType: c.orderType,
-          token: user.globalRefreshToken || ''
-        }))
-      };
-      fs.writeFileSync(configPath, JSON.stringify(payload, null, 2), 'utf-8');
-    }
+    const rawToken = userStore.getDecryptedToken(user.id);
+    const encryptedToken = encryptSensitive(rawToken);
+    const configPath = path.join(process.cwd(), 'long_bot_config.json');
+    const payload = {
+      refresh_token: encryptedToken,
+      userId: user.id,
+      userEmail: user.email,
+      bots: (result.bots || []).map((c: any) => ({
+        id: c.id,
+        name: c.name,
+        ticker: c.ticker,
+        classCode: 'TQBR',
+        E: c.E,
+        P: c.P,
+        Z: c.Z,
+        C: c.C,
+        orderType: c.orderType,
+        token: encryptedToken
+      }))
+    };
+    writeSecureJsonSync(configPath, payload);
 
     res.json({
       success: true,
@@ -782,13 +1156,82 @@ apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
   }
 });
 
-// 10. Read long_bot_config.json
+// 9f. Get broker tokens (masked) for authenticated user
+apiRouter.get('/user/broker-tokens', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const requestedId = req.query.userId as string;
+    if (caller.user.role !== 'admin' && requestedId && requestedId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Доступ к токенам другого пользователя запрещен (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && requestedId) ? requestedId : caller.user.id;
+    const tokens = userStore.getMaskedBrokerTokens(userId);
+    res.json({ success: true, data: tokens });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9g. Save broker token (AES-256-GCM encrypted on server)
+apiRouter.post('/user/broker-tokens', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const { broker, token, userId: targetId } = req.body || {};
+    if (caller.user.role !== 'admin' && targetId && targetId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено изменять токены другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
+    if (!broker || typeof broker !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите наименование брокера' });
+    }
+
+    const saved = userStore.saveBrokerToken(userId, broker, token || '');
+    if (!saved) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+
+    const tokens = userStore.getMaskedBrokerTokens(userId);
+    res.json({
+      success: true,
+      message: `Токен для брокера ${broker} успешно сохранен в защищенном хранилище`,
+      data: tokens
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 10. Read long_bot_config.json (sanitized with masked tokens)
 apiRouter.get('/config/read', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
     if (fs.existsSync(configPath)) {
       const data = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-      res.json({ success: true, data });
+      const rawToken = decryptSensitive(data.refresh_token || '') || data.refresh_token || '';
+      const safeData = {
+        ...data,
+        refresh_token: maskToken(rawToken),
+        bots: Array.isArray(data.bots) ? data.bots.map((b: any) => ({
+          ...b,
+          token: maskToken(decryptSensitive(b.token || '') || b.token || '')
+        })) : []
+      };
+      res.json({ success: true, data: safeData });
     } else {
       res.json({ success: false, message: 'Конфигурация еще не создана' });
     }
@@ -824,6 +1267,7 @@ apiRouter.post('/token/verify', (req: Request, res: Response) => {
 
 // 12. Register new user - Stage 1: Request Registration & Send Confirmation Email via Exim SMTP
 apiRouter.post('/auth/register-request', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email, password, name } = req.body || {};
 
@@ -864,8 +1308,6 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
       emailSent: !emailResult.simulated,
       smtpError: emailResult.error,
       configUsed: emailResult.configUsed,
-      // Provide devCode for easy testing in sandboxed/offline environments
-      devCode: code,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка при оформлении заявки на регистрацию' });
@@ -874,6 +1316,7 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
 
 // 12b. Register new user - Stage 2: Verify Code and Activate Account
 apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000)) return;
   try {
     const { email, code } = req.body || {};
 
@@ -889,12 +1332,16 @@ apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
 
     const createdUser = userStore.verifyPendingRegistration(cleanEmail, cleanCode);
     const userData = userStore.getUserData(createdUser.id);
+    const sessionToken = signSessionToken(createdUser.id, createdUser.email, createdUser.role, createdUser.tokenVersion || 0);
+    setSessionCookie(res, sessionToken);
 
     res.json({
       success: true,
       user: userStore.sanitize(createdUser),
       bots: userData?.bots || [],
       globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
       message: 'Email успешно подтвержден! Ваш аккаунт в BOTIK активирован.'
     });
   } catch (err: any) {
@@ -904,6 +1351,7 @@ apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
 
 // 12c. Resend Registration Confirmation Code
 apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email } = req.body || {};
     if (!email || typeof email !== 'string') {
@@ -931,7 +1379,6 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
       emailSent: !emailResult.simulated,
       smtpError: emailResult.error,
       configUsed: emailResult.configUsed,
-      devCode: resent.code,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка при повторной отправке кода' });
@@ -940,6 +1387,7 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
 
 // 12d. Direct Register fallback (for backward compatibility / quick registration)
 apiRouter.post('/auth/register', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email, password, name } = req.body || {};
 
@@ -962,12 +1410,16 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
     });
 
     const userData = userStore.getUserData(created.id);
+    const sessionToken = signSessionToken(created.id, created.email, created.role, created.tokenVersion || 0);
+    setSessionCookie(res, sessionToken);
 
     res.json({
       success: true,
       user: userStore.sanitize(created),
-      bots: userData.bots,
-      globalRefreshToken: userData.globalRefreshToken,
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
       message: 'Регистрация успешно завершена'
     });
   } catch (err: any) {
@@ -977,6 +1429,7 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
 
 // 13. Login user
 apiRouter.post('/auth/login', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 8, 60000)) return;
   try {
     const { email, password } = req.body || {};
 
@@ -1011,13 +1464,18 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
       }
     }
 
-    const userData = userStore.getUserData(user.id);
+    const freshUser = userStore.findById(user.id) || user;
+    const userData = userStore.getUserData(freshUser.id);
+    const sessionToken = signSessionToken(freshUser.id, freshUser.email, freshUser.role, freshUser.tokenVersion || 0);
+    setSessionCookie(res, sessionToken);
 
     res.json({
       success: true,
-      user: userStore.sanitize(user),
+      user: userStore.sanitize(freshUser),
       bots: userData?.bots || [],
       globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
       customPresets: userData?.customPresets || []
     });
   } catch (err: any) {
@@ -1037,13 +1495,18 @@ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
       });
     }
 
-    const userData = userStore.getUserData(demoUser.id);
+    const freshDemo = userStore.findById(demoUser.id) || demoUser;
+    const userData = userStore.getUserData(freshDemo.id);
+    const sessionToken = signSessionToken(freshDemo.id, freshDemo.email, freshDemo.role, freshDemo.tokenVersion || 0);
+    setSessionCookie(res, sessionToken);
 
     res.json({
       success: true,
-      user: userStore.sanitize(demoUser),
+      user: userStore.sanitize(freshDemo),
       bots: userData?.bots || [],
       globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
       customPresets: userData?.customPresets || []
     });
   } catch (err: any) {
@@ -1051,8 +1514,40 @@ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
   }
 });
 
-// 15. Check all users or sync (internal verification)
+// 14b. Logout user (clears HttpOnly session cookie and increments tokenVersion to revoke all active sessions)
+apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (caller.user) {
+      userStore.incrementTokenVersion(caller.user.id);
+    }
+  } catch (_) {}
+  clearSessionCookie(res);
+  res.json({ success: true, message: 'Сессия успешно завершена' });
+});
+
+// 14c. Current Authenticated User (validated via HttpOnly cookie or signed token)
+apiRouter.get('/auth/me', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Сессия не найдена или истекла' });
+  }
+
+  const userData = userStore.getUserData(caller.user.id);
+  res.json({
+    success: true,
+    user: userStore.sanitize(caller.user),
+    bots: userData?.bots || [],
+    hasToken: userData?.hasToken || false,
+    maskedToken: userData?.maskedToken || '',
+    maskedBrokerTokens: userData?.maskedBrokerTokens || {},
+    customPresets: userData?.customPresets || []
+  });
+});
+
+// 15. Check all users (protected: admin only)
 apiRouter.get('/auth/users', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   try {
     const users = userStore.getUsers().map((u) => userStore.sanitize(u));
     res.json({ success: true, count: users.length, users });
@@ -1094,8 +1589,6 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
       emailSent: !emailResult.simulated,
       smtpError: emailResult.error,
       configUsed: emailResult.configUsed,
-      // Provide dev code for convenience during testing/sandbox
-      devCode: code,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка отправки кода подтверждения' });
@@ -1192,7 +1685,6 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
       smtpError: emailResult.error,
-      devCode: code,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1249,8 +1741,6 @@ apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
 
     res.json({
       success: true,
-      testCode,
-      result,
       deliveredToSMTP: !result.simulated,
       diagnosis: result.error || null,
     });
@@ -1298,12 +1788,19 @@ apiRouter.post('/feedback', async (req: Request, res: Response) => {
 // 23. Update User Profile (Name, Avatar)
 apiRouter.post('/user/profile', (req: Request, res: Response) => {
   try {
-    const { userId, name, avatar } = req.body || {};
-    if (!userId) {
-      return res.status(400).json({ success: false, error: 'userId обязателен' });
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
     }
 
-    const updated = userStore.updateProfile(userId, { name, avatar });
+    const { userId, name, avatar } = req.body || {};
+    if (caller.user.role !== 'admin' && userId && userId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено изменять профиль другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const targetUserId = (caller.user.role === 'admin' && userId) ? userId : caller.user.id;
+
+    const updated = userStore.updateProfile(targetUserId, { name, avatar });
     res.json({
       success: true,
       user: userStore.sanitize(updated),
@@ -1317,12 +1814,29 @@ apiRouter.post('/user/profile', (req: Request, res: Response) => {
 // 24. Change User Password
 apiRouter.post('/user/change-password', (req: Request, res: Response) => {
   try {
-    const { userId, currentPassword, newPassword } = req.body || {};
-    if (!userId || !currentPassword || !newPassword) {
-      return res.status(400).json({ success: false, error: 'Заполните все обязательные поля' });
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
     }
 
-    userStore.changePassword(userId, currentPassword, newPassword);
+    const { userId, currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, error: 'Заполните все обязательные поля' });
+    }
+    if (caller.user.role !== 'admin' && userId && userId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено менять пароль другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const targetUserId = (caller.user.role === 'admin' && userId) ? userId : caller.user.id;
+
+    const updatedUser = userStore.changePassword(targetUserId, currentPassword, newPassword);
+
+    // If caller changed their own password, reissue session cookie with the new tokenVersion so the current session stays authenticated
+    if (targetUserId === caller.user.id) {
+      const newSessionToken = signSessionToken(updatedUser.id, updatedUser.email, updatedUser.role, updatedUser.tokenVersion || 0);
+      setSessionCookie(res, newSessionToken);
+    }
+
     res.json({
       success: true,
       message: 'Пароль успешно изменен'
@@ -1368,19 +1882,18 @@ apiRouter.get('/bcs/ping', async (req: Request, res: Response) => {
 // ADMIN CONTROL PANEL (/cp) API ROUTES
 // ==========================================
 
-// Helper: check admin permissions
+// Helper: check admin permissions (strictly requiring cryptographically verified HMAC session)
 function verifyAdminAuth(req: Request, res: Response): boolean {
-  const userId = (req.headers['x-user-id'] as string) || (req.query.adminUserId as string) || req.body?.adminUserId;
-  if (!userId) {
-    res.status(401).json({ success: false, error: 'Требуется идентификатор администратора' });
-    return false;
+  const resolved = resolveCallerUser(req);
+  if (resolved.user && resolved.user.role === 'admin' && resolved.isCryptographicallyVerified) {
+    return true;
   }
-  const user = userStore.findById(userId) || userStore.findByEmail(userId);
-  if (!user || user.role !== 'admin') {
-    res.status(403).json({ success: false, error: 'Доступ запрещен: требуются права администратора платформы (role: admin)' });
-    return false;
-  }
-  return true;
+
+  res.status(403).json({
+    success: false,
+    error: 'Доступ запрещен: требуются права администратора платформы и действующая криптографически подписанная сессия (role: admin)'
+  });
+  return false;
 }
 
 // Directory size calculation helper

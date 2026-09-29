@@ -264,7 +264,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
 
                 now = datetime.now(timezone.utc)
-                from_time = now - timedelta(minutes=count * interval_minutes + 360)
+                # Учитываем, что на бирже MOEX торги идут ~9-14 часов в день и 5 дней в неделю (плюс выходные).
+                trading_hours_per_day = 9 if interval_minutes >= 60 else 14
+                needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+                from_time = now - timedelta(days=needed_calendar_days)
                 url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles"
                 payload = {
                     "figi": figi,
@@ -293,7 +296,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
         try:
             interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
             now = datetime.now(timezone.utc)
-            from_time = now - timedelta(minutes=count * interval_minutes + 1440)
+            trading_hours_per_day = 9 if interval_minutes >= 60 else 14
+            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+            from_time = now - timedelta(days=needed_calendar_days)
             from_str = from_time.strftime("%Y-%m-%d")
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
             resp = requests.get(url, params={"interval": interval_code, "from": from_str}, timeout=10)

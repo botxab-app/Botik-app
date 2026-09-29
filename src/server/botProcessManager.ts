@@ -1,6 +1,8 @@
 import { spawn, ChildProcess, execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { decryptSensitive, encryptSensitive } from './cryptoService';
+import { userStore } from './userStore';
 
 export interface BotProcessInfo {
   botId: string;
@@ -230,11 +232,35 @@ class BotProcessManager {
    * Поиск токена для автоматического восстановления робота после перезагрузки ОС.
    * Строго изолирован по брокерам — токен БКС ни в коем случае не используется для Т-Банка, Финама или Алора!
    */
-  private getAvailableToken(botId?: string, broker?: string): string {
+  private getAvailableToken(botId?: string, broker?: string, userId?: string): string {
     const normalizedBroker = (broker || 'bcs').toLowerCase();
     const brokerKey = `${normalizedBroker}_token`;
 
-    // 0. ПРИОРИТЕТ: Проверяем изолированный файл .secrets.json конкретного бота с правами 0600
+    // 0. ПРИОРИТЕТ 1: Проверяем защищенное хранилище пользователя на бэкенде
+    if (userId) {
+      const userToken = (normalizedBroker === 'bcs' || !normalizedBroker)
+        ? userStore.getDecryptedToken(userId)
+        : userStore.getDecryptedBrokerToken(userId, normalizedBroker);
+      if (userToken && userToken.trim().length > 10) {
+        return userToken.trim();
+      }
+    }
+
+    // 0b. ПРИОРИТЕТ 2: Если передан botId, ищем владельца бота в базе
+    if (botId) {
+      const allUsers = userStore.getUsers();
+      const owner = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId));
+      if (owner && owner.id) {
+        const ownerToken = (normalizedBroker === 'bcs' || !normalizedBroker)
+          ? userStore.getDecryptedToken(owner.id)
+          : userStore.getDecryptedBrokerToken(owner.id, normalizedBroker);
+        if (ownerToken && ownerToken.trim().length > 10) {
+          return ownerToken.trim();
+        }
+      }
+    }
+
+    // 0c. Проверяем изолированный файл .secrets.json конкретного бота с правами 0600
     if (botId) {
       const botSecretsPath = this.getBotSecretsPath(botId);
       if (fs.existsSync(botSecretsPath)) {
@@ -246,12 +272,14 @@ class BotProcessManager {
             if (!secBroker || secBroker === normalizedBroker) {
               const specific = sec[brokerKey];
               if (specific && typeof specific === 'string' && specific.trim().length > 10) {
-                return specific.trim();
+                const dec = decryptSensitive(specific.trim()) || specific.trim();
+                return dec;
               }
               if (normalizedBroker === 'bcs') {
                 const bcsFallback = sec.bcs_refresh_token || sec.token || sec.refresh_token;
                 if (bcsFallback && typeof bcsFallback === 'string' && bcsFallback.trim().length > 10) {
-                  return bcsFallback.trim();
+                  const dec = decryptSensitive(bcsFallback.trim()) || bcsFallback.trim();
+                  return dec;
                 }
               }
             }
@@ -284,10 +312,16 @@ class BotProcessManager {
     if (fs.existsSync(configPath)) {
       try {
         const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-        if (cfg.refresh_token) return cfg.refresh_token.trim();
+        if (cfg.refresh_token) {
+          const dec = decryptSensitive(cfg.refresh_token.trim()) || cfg.refresh_token.trim();
+          if (dec) return dec;
+        }
         if (botId && Array.isArray(cfg.bots)) {
           const bot = cfg.bots.find((b: any) => b.id === botId);
-          if (bot && bot.token && (bot.broker === 'bcs' || !bot.broker)) return bot.token.trim();
+          if (bot && bot.token && (bot.broker === 'bcs' || !bot.broker)) {
+            const dec = decryptSensitive(bot.token.trim()) || bot.token.trim();
+            if (dec) return dec;
+          }
         }
       } catch (_) {}
     }
@@ -299,7 +333,10 @@ class BotProcessManager {
         const usersData = JSON.parse(fs.readFileSync(usersPath, 'utf-8'));
         const users = usersData.users || [];
         for (const u of users) {
-          if (u.globalRefreshToken) return u.globalRefreshToken.trim();
+          if (u.globalRefreshToken) {
+            const dec = decryptSensitive(u.globalRefreshToken.trim()) || u.globalRefreshToken.trim();
+            if (dec) return dec;
+          }
         }
       } catch (_) {}
     }
@@ -638,21 +675,30 @@ class BotProcessManager {
       } catch (_) {}
 
       // Изолированное безопасное сохранение токена в bot_data/<id>/.secrets.json с правами 0600
-      let effectiveToken = config.token?.trim() || '';
+      let rawEffectiveToken = config.token?.trim() || '';
       const broker = config.broker || 'bcs';
-      if (effectiveToken) {
+      // Если передан замаскированный токен (••••••••abcd) или строка короче 10 символов,
+      // клиент не передал открытый ключ — берем реальный токен из защищенного хранилища на бэкенде
+      if (rawEffectiveToken && (rawEffectiveToken.includes('••••') || rawEffectiveToken.includes('***') || rawEffectiveToken.length < 10)) {
+        rawEffectiveToken = '';
+      }
+
+      if (rawEffectiveToken) {
+        // If incoming token was encrypted, decrypt for execution environment
+        const decryptedToken = decryptSensitive(rawEffectiveToken) || rawEffectiveToken;
         try {
           const secretsPath = this.getBotSecretsPath(botId);
           const brokerKey = `${broker}_token`;
+          const encryptedVal = encryptSensitive(decryptedToken) || decryptedToken;
           const secretsPayload: Record<string, any> = {
-            [brokerKey]: effectiveToken,
-            token: effectiveToken,
+            [brokerKey]: encryptedVal,
+            token: encryptedVal,
             broker: broker,
             accountId: config.brokerAccountId || '',
             updatedAt: new Date().toISOString()
           };
           if (broker === 'bcs') {
-            secretsPayload.bcs_refresh_token = effectiveToken;
+            secretsPayload.bcs_refresh_token = encryptedVal;
           }
           fs.writeFileSync(
             secretsPath,
@@ -665,9 +711,10 @@ class BotProcessManager {
         } catch (e) {
           console.error(`[BotProcessManager] Ошибка записи ${botId}/.secrets.json:`, e);
         }
+        var effectiveToken = decryptedToken;
       } else {
-        // Если токен не передан напрямую, восстанавливаем из .secrets.json или других защищенных источников строго для выбранного брокера
-        effectiveToken = this.getAvailableToken(botId, broker);
+        // Если токен не передан напрямую, восстанавливаем из хранилища пользователя или .secrets.json
+        var effectiveToken = this.getAvailableToken(botId, broker, (config as any).userId);
       }
 
       // Build safe CLI arguments based on bot type
@@ -738,21 +785,36 @@ class BotProcessManager {
 
       this.appendLog(botId, `Запуск Python процесса: python3 ${args.join(' ')}`);
 
-      // Pass token strictly via isolated child process environment variables (not in ps aux)
+      // Pass token strictly via isolated child process environment variables (not in ps aux).
+      // Security standard: Principle of Least Privilege - sanitize child process environment.
+      // Whitelist only necessary runtime system variables, strip sensitive platform secrets (APP_SECRET_KEY, SMTP_*).
+      const safeEnvKeys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP'];
       const childEnv: Record<string, string> = {
-        ...process.env as any,
         PYTHONUNBUFFERED: '1',
         BROKER: broker,
-        ...(effectiveToken ? {
-          BCS_TOKEN: effectiveToken,
-          REFRESH_TOKEN: effectiveToken,
-          TINKOFF_TOKEN: effectiveToken,
-          TBANK_TOKEN: effectiveToken,
-          FINAM_TOKEN: effectiveToken,
-          ALOR_TOKEN: effectiveToken,
-          TOKEN: effectiveToken
-        } : {})
       };
+
+      for (const key of safeEnvKeys) {
+        if (process.env[key]) {
+          childEnv[key] = process.env[key]!;
+        }
+      }
+
+      // Inject strictly the relevant broker's token to prevent token crossover
+      if (effectiveToken) {
+        childEnv.TOKEN = effectiveToken;
+        if (broker === 'bcs') {
+          childEnv.BCS_TOKEN = effectiveToken;
+          childEnv.REFRESH_TOKEN = effectiveToken;
+        } else if (broker === 'tinkoff') {
+          childEnv.TINKOFF_TOKEN = effectiveToken;
+          childEnv.TBANK_TOKEN = effectiveToken;
+        } else if (broker === 'finam') {
+          childEnv.FINAM_TOKEN = effectiveToken;
+        } else if (broker === 'alor') {
+          childEnv.ALOR_TOKEN = effectiveToken;
+        }
+      }
 
       // Прямой вывод в изолированный файл лога bot_data/<id>/bot.log
       const logFilePath = path.join(workdir, 'bot.log');

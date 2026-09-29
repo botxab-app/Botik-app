@@ -247,7 +247,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   if (globalRefreshToken && !brokerTokens.bcs) {
     brokerTokens.bcs = globalRefreshToken;
   }
-  const isBcsConnected = Boolean(globalRefreshToken && globalRefreshToken.length > 10);
+  const isBcsConnected = Boolean(currentUser?.hasToken || currentUser?.bcsConnected || (globalRefreshToken && globalRefreshToken.length > 5));
   const configuredBrokersCount = Object.keys(brokerTokens).filter((k) => Boolean(brokerTokens[k as BrokerType]?.trim())).length;
 
   // Initials for avatar fallback

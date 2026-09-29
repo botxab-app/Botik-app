@@ -8,7 +8,7 @@ trading_bot/candle_store.py
 
 import threading
 from typing import Dict, List, Optional, Any
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 try:
     import pandas as pd
@@ -23,20 +23,63 @@ except ImportError:
     from common import logger
 
 
+def normalize_candle_time(raw: Any) -> str:
+    """
+    Нормализует временную метку свечи в UTC ISO строку YYYY-MM-DDTHH:MM:SSZ.
+    Обеспечивает строгое совпадение ключей дедупликации и правильный хронологический порядок.
+    """
+    if not raw:
+        return ""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None:
+            raw = raw.replace(tzinfo=timezone.utc)
+        else:
+            raw = raw.astimezone(timezone.utc)
+        return raw.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    s = str(raw).strip()
+    if not s:
+        return ""
+
+    if s.isdigit():
+        try:
+            val = int(s)
+            if val > 1e11:
+                val /= 1000
+            return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            pass
+
+    # Замена пробела на T: "2026-09-28 18:00:00" -> "2026-09-28T18:00:00"
+    if " " in s and "T" not in s:
+        s = s.replace(" ", "T")
+
+    if not s.endswith("Z") and "+" not in s:
+        if len(s) >= 19:
+            return s[:19] + "Z"
+        return s + "Z"
+    elif s.endswith("Z"):
+        return s[:19] + "Z"
+    else:
+        try:
+            dt = datetime.fromisoformat(s)
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            return s[:19] + "Z"
+
+
 def candle_key(c: Dict) -> str:
     """Извлекает нормализованный строковый ключ времени свечи для дедупликации."""
     raw = c.get("time") or c.get("datetime_start") or c.get("timestamp") or ""
-    if isinstance(raw, datetime):
-        return raw.isoformat()
-    return str(raw).strip()
+    return normalize_candle_time(raw)
 
 
 def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
     """
     Единый эталонный набор свечей для всех индикаторов (MA, MACD, RSI):
-      - volume > 0
       - не пустая OHLC (не нулевые цены)
-      - корректные числовые значения
+      - корректные числовые значения (open, high, low, close > 0)
+      - непрерывность временного ряда (свечи с нулевым объемом сохраняются, как на графике брокера)
       - строго одна свеча на временную метку (дедупликация)
       - строгий хронологический порядок (ASC)
     """
@@ -46,10 +89,6 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
     filtered: List[Dict] = []
     for candle in candles:
         try:
-            if safe_float(candle.get("volume", 0)) <= 0:
-                continue
-            if is_empty_candle(candle):
-                continue
             if any(candle.get(k) is None for k in ("open", "high", "low", "close")):
                 continue
             o = safe_float(candle.get("open"))
@@ -90,10 +129,10 @@ class CandleStore:
       - мгновенное получение очищенного набора для индикаторов
     """
 
-    def __init__(self, max_candles: int = 1000):
+    def __init__(self, max_candles: int = 3000):
         self._lock = threading.RLock()
         self._by_time: Dict[str, Dict] = {}
-        self._max = max(100, max_candles)
+        self._max = max(500, max_candles)
 
     def upsert(self, candle_dict: Dict) -> bool:
         """
@@ -256,37 +295,31 @@ def calculate_macd_indicator(
 
 def calculate_rsi_indicator(candles: List[Dict], period: int = 14) -> Optional[float]:
     """
-    RSI: rolling mean gain/loss с защитой от деления на ноль.
-    Совпадает с графическим модулем и терминалом брокера.
+    RSI: стандартное экспоненциальное сглаживание Уайлдера (Wilder's RSI).
+    Точно соответствует индикатору RSI в TradingView и мобильных терминалах брокеров.
     """
     closes = [float(c["close"]) for c in candles]
     if len(closes) < period + 1:
         return None
 
-    if pd is not None:
-        series = pd.Series(closes, dtype="float64")
-        delta = series.diff()
-        gain = delta.where(delta > 0, 0).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-
-        avg_gain = gain.iloc[-1]
-        avg_loss = loss.iloc[-1]
-
-        if pd.isna(avg_gain) or pd.isna(avg_loss):
-            return None
-        if avg_loss == 0:
-            return 100.0
-
-        rs = avg_gain / avg_loss
-        return float(100.0 - (100.0 / (1.0 + rs)))
-
     deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-    recent_deltas = deltas[-period:]
-    avg_gain = sum(max(d, 0.0) for d in recent_deltas) / period
-    avg_loss = sum(max(-d, 0.0) for d in recent_deltas) / period
+    if len(deltas) < period:
+        return None
+
+    # Инициализация первого среднего по первым period изменениям
+    avg_gain = sum(max(d, 0.0) for d in deltas[:period]) / period
+    avg_loss = sum(max(-d, 0.0) for d in deltas[:period]) / period
+
+    # Рекурсивное сглаживание Уайлдера
+    for d in deltas[period:]:
+        g = max(d, 0.0)
+        l = max(-d, 0.0)
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + l) / period
 
     if avg_loss == 0:
         return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
     return float(100.0 - (100.0 / (1.0 + rs)))
+

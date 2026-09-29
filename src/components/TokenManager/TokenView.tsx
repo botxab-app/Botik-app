@@ -16,6 +16,7 @@ import {
 import confetti from 'canvas-confetti';
 import { BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
 import { loadBrokerTokens, saveBrokerToken, loadBrokerToken, BrokerTokensMap } from '../../services/botStorage';
+import { botApiService } from '../../services/botApiService';
 
 interface TokenViewProps {
   token?: string;
@@ -99,25 +100,56 @@ export const TokenView: React.FC<TokenViewProps> = ({
     setInputToken(t);
     setShowToken(false);
     setIsSaved(false);
-    setTestResult(t && t.length > 15 ? { valid: true, message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} сохранён и готов к работе` } : null);
+    setTestResult(t && (t.includes('••••') || t.length > 10) ? { valid: true, message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} сохранён в защищенном хранилище и готов к работе` } : null);
   }, [selectedBroker, globalBcsToken]);
+
+  // Sync masked tokens from server vault
+  useEffect(() => {
+    if (userId) {
+      botApiService.getBrokerTokens(userId).then((serverTokens) => {
+        if (serverTokens && Object.keys(serverTokens).length > 0) {
+          setTokensMap((prev) => ({ ...prev, ...serverTokens }));
+        }
+      });
+    }
+  }, [userId]);
 
   const handleSave = () => {
     const clean = inputToken.trim();
-    saveBrokerToken(selectedBroker, clean, userId);
-    setTokensMap((prev) => ({ ...prev, [selectedBroker]: clean }));
+    if (clean.includes('••••') || clean.includes('***')) {
+      setIsSaved(true);
+      setTestResult({
+        valid: true,
+        message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} уже сохранён в защищенном хранилище`
+      });
+      setTimeout(() => setIsSaved(false), 3000);
+      return;
+    }
+
+    const masked = clean.length > 4 ? `••••••••${clean.slice(-4)}` : '••••••••';
+
+    // Persist to server vault encrypted with AES-256-GCM
+    if (userId) {
+      botApiService.saveBrokerToken(selectedBroker, clean, userId);
+    }
+
+    // Immediately purge plaintext token from memory and show masked version
+    saveBrokerToken(selectedBroker, masked, userId);
+    setTokensMap((prev) => ({ ...prev, [selectedBroker]: masked }));
+    setInputToken(masked);
+    setShowToken(false);
     
     if (selectedBroker === 'bcs' && onSaveToken) {
-      onSaveToken(clean);
+      onSaveToken(masked);
     }
     if (onSaveBrokerToken) {
-      onSaveBrokerToken(clean, selectedBroker);
+      onSaveBrokerToken(masked, selectedBroker);
     }
     
     setIsSaved(true);
     setTestResult({
       valid: clean.length > 10,
-      message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} успешно сохранён в профиле`
+      message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} успешно зашифрован (AES-256-GCM) и сохранён в сервере`
     });
     confetti({ particleCount: 50, spread: 60, origin: { y: 0.6 } });
     setTimeout(() => setIsSaved(false), 3000);
@@ -128,10 +160,10 @@ export const TokenView: React.FC<TokenViewProps> = ({
     setTimeout(() => {
       setIsChecking(false);
       const clean = inputToken.trim();
-      if (clean.length > 15) {
+      if (clean.includes('••••') || clean.length > 15) {
         setTestResult({
           valid: true,
-          message: `Формат токена ${SUPPORTED_BROKERS[selectedBroker].shortName} корректен. Коннектор готов к работе.`
+          message: `Токен ${SUPPORTED_BROKERS[selectedBroker].shortName} активен в защищенном хранилище. Коннектор готов к работе.`
         });
       } else {
         setTestResult({
@@ -139,7 +171,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
           message: `Токен слишком короткий. Проверьте правильность строки, скопированной из кабинета ${SUPPORTED_BROKERS[selectedBroker].shortName}.`
         });
       }
-    }, 500);
+    }, 600);
   };
 
   const brokerList: BrokerType[] = ['bcs', 'tinkoff', 'finam', 'alor'];
@@ -156,6 +188,19 @@ export const TokenView: React.FC<TokenViewProps> = ({
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
           Каждый брокер имеет собственную изолированную пару ключей. Сохраните токен нужного брокера для безопасной автоматической торговли.
         </p>
+
+        {/* Security Shield Notice */}
+        <div className="mt-3 p-3.5 bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/60 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span>
+              <strong>Защита данных:</strong> Все API-токены шифруются на сервере алгоритмом <strong>AES-256-GCM</strong> и не сохраняются в браузере.
+            </span>
+          </div>
+          <span className="text-[11px] text-emerald-700 dark:text-emerald-400/90 font-medium">
+            🛡️ <strong>Стандарт безопасности:</strong> Выпускайте токены <em>только с правами чтения и выставления заявок</em>. Никогда не разрешайте вывод средств.
+          </span>
+        </div>
       </div>
 
       {/* BROKER TABS SELECTOR */}

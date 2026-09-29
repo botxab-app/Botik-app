@@ -174,15 +174,29 @@ class AdminApiService {
   private baseUrl = '/api/admin';
 
   private getHeaders(adminUserId: string): HeadersInit {
+    let sessionToken = '';
+    try {
+      const raw = localStorage.getItem('botik_current_session_user') || sessionStorage.getItem('botik_current_session_user');
+      if (raw) {
+        const u = JSON.parse(raw);
+        if (u && u.sessionToken) sessionToken = u.sessionToken;
+      }
+    } catch (_) {}
+
     return {
       'Content-Type': 'application/json',
       'x-user-id': adminUserId,
+      ...(sessionToken ? {
+        'Authorization': `Bearer ${sessionToken}`,
+        'x-session-token': sessionToken
+      } : {})
     };
   }
 
   public async getOverview(adminUserId: string): Promise<AdminOverviewData> {
     const res = await fetch(`${this.baseUrl}/overview`, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -194,6 +208,7 @@ class AdminApiService {
   public async getFleet(adminUserId: string): Promise<AdminFleetItem[]> {
     const res = await fetch(`${this.baseUrl}/fleet`, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -206,6 +221,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/fleet/${botId}/stop`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -218,6 +234,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/fleet/${botId}/start`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -230,6 +247,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/fleet/emergency-stop`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -241,6 +259,7 @@ class AdminApiService {
   public async getUsers(adminUserId: string): Promise<AdminUserItem[]> {
     const res = await fetch(`${this.baseUrl}/users`, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -253,6 +272,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/users/${targetUserId}/role`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
       body: JSON.stringify({ role }),
     });
     const data = await res.json();
@@ -266,6 +286,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/users/${targetUserId}/balance`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
       body: JSON.stringify({ balance }),
     });
     const data = await res.json();
@@ -279,6 +300,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/users/${targetUserId}`, {
       method: 'DELETE',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -292,6 +314,7 @@ class AdminApiService {
       : `${this.baseUrl}/logs?limit=${limit}`;
     const res = await fetch(url, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -304,6 +327,7 @@ class AdminApiService {
     const url = `${this.baseUrl}/logs/download?botId=${encodeURIComponent(botId)}`;
     const res = await fetch(url, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     if (!res.ok) {
       throw new Error('Не удалось скачать файл логов');
@@ -323,6 +347,7 @@ class AdminApiService {
   public async getBroadcastHistory(adminUserId: string): Promise<BroadcastCampaignItem[]> {
     const res = await fetch(`${this.baseUrl}/broadcast/history`, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -335,6 +360,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/broadcast/send`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
       body: JSON.stringify(params),
     });
     const data = await res.json();
@@ -347,6 +373,7 @@ class AdminApiService {
   public async getAnalytics(adminUserId: string, range: '7d' | '14d' | '30d' = '14d'): Promise<AdminAnalyticsData> {
     const res = await fetch(`${this.baseUrl}/analytics?range=${range}`, {
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {
@@ -359,6 +386,7 @@ class AdminApiService {
     const res = await fetch(`${this.baseUrl}/analytics/reset`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
+      credentials: 'include',
     });
     const data = await res.json();
     if (!data.success) {

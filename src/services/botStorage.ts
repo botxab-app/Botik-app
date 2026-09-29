@@ -103,6 +103,22 @@ const STORAGE_KEYS = {
   BROKER_TOKENS: 'botik_broker_tokens_v1',
 };
 
+// Security: Permanently purge any legacy unencrypted tokens from browser localStorage
+try {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    localStorage.removeItem(STORAGE_KEYS.GLOBAL_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.BROKER_TOKENS);
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(STORAGE_KEYS.GLOBAL_TOKEN) || k.startsWith(STORAGE_KEYS.BROKER_TOKENS))) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  }
+} catch (_) {}
+
 export function getUserStorageKey(baseKey: string, userId?: string): string {
   if (!userId) return baseKey;
   return `${baseKey}_user_${userId}`;
@@ -184,106 +200,40 @@ export function saveCustomPresets(presets: PresetConfig[], userId?: string): voi
   }
 }
 
-export function loadGlobalRefreshToken(userId?: string): string {
-  try {
-    if (userId) {
-      const userKey = getUserStorageKey(STORAGE_KEYS.GLOBAL_TOKEN, userId);
-      const userToken = localStorage.getItem(userKey);
-      if (userToken) return userToken;
-    }
-    return localStorage.getItem(STORAGE_KEYS.GLOBAL_TOKEN) || '';
-  } catch {
-    return '';
-  }
+// Ephemeral in-memory store for masked status during browser session (never writes raw tokens to disk)
+const inMemoryMaskedTokens: Record<string, BrokerTokensMap> = {};
+
+export function loadGlobalRefreshToken(_userId?: string): string {
+  // Security Standard: Plaintext tokens are NEVER stored in or read from browser localStorage.
+  // Masked token status is retrieved from the server vault via botApiService.getUserData().
+  return '';
 }
 
-export function saveGlobalRefreshToken(token: string, userId?: string): void {
-  try {
-    const clean = token.trim();
-    if (userId) {
-      const userKey = getUserStorageKey(STORAGE_KEYS.GLOBAL_TOKEN, userId);
-      localStorage.setItem(userKey, clean);
-    }
-    localStorage.setItem(STORAGE_KEYS.GLOBAL_TOKEN, clean);
-  } catch (e) {
-    console.error('Failed to save refresh token to storage', e);
-  }
+export function saveGlobalRefreshToken(_token: string, _userId?: string): void {
+  // Security Standard: Raw broker tokens are strictly sent to the server vault via API and never stored in localStorage.
 }
 
 export type BrokerTokensMap = Partial<Record<BrokerType, string>>;
 
 export function loadBrokerTokens(userId?: string): BrokerTokensMap {
-  try {
-    let map: BrokerTokensMap = {};
-    if (userId) {
-      const userKey = getUserStorageKey(STORAGE_KEYS.BROKER_TOKENS, userId);
-      const rawUser = localStorage.getItem(userKey);
-      if (rawUser) {
-        try {
-          const parsed = JSON.parse(rawUser);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            map = parsed;
-          }
-        } catch (_) {}
-      }
-    }
-    if (!map || typeof map !== 'object' || Object.keys(map).length === 0) {
-      const raw = localStorage.getItem(STORAGE_KEYS.BROKER_TOKENS);
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            map = parsed;
-          }
-        } catch (_) {}
-      }
-    }
-    if (!map || typeof map !== 'object') {
-      map = {};
-    }
-    // Backward compatibility: If BCS token is not present in brokerTokens, check GLOBAL_TOKEN
-    const globalBcs = loadGlobalRefreshToken(userId);
-    if (globalBcs && !map.bcs) {
-      map.bcs = globalBcs;
-    }
-    return map;
-  } catch (e) {
-    console.error('Failed to load broker tokens from storage', e);
-    return {};
-  }
+  const key = userId || 'default';
+  return inMemoryMaskedTokens[key] || {};
 }
 
 export function saveBrokerToken(broker: BrokerType, token: string, userId?: string): void {
-  try {
-    const clean = token.trim();
-    const current = loadBrokerTokens(userId);
-    if (clean) {
-      current[broker] = clean;
-    } else {
-      delete current[broker];
-    }
-
-    const raw = JSON.stringify(current);
-    if (userId) {
-      const userKey = getUserStorageKey(STORAGE_KEYS.BROKER_TOKENS, userId);
-      localStorage.setItem(userKey, raw);
-    }
-    localStorage.setItem(STORAGE_KEYS.BROKER_TOKENS, raw);
-
-    // If saving for BCS, maintain globalRefreshToken in sync
-    if (broker === 'bcs') {
-      saveGlobalRefreshToken(clean, userId);
-    }
-  } catch (e) {
-    console.error(`Failed to save broker token for ${broker}`, e);
+  // In-memory update for session UI only (only masked or empty state)
+  const key = userId || 'default';
+  if (!inMemoryMaskedTokens[key]) inMemoryMaskedTokens[key] = {};
+  if (token) {
+    inMemoryMaskedTokens[key]![broker] = token.includes('••••') ? token : (token.length > 4 ? `••••••••${token.slice(-4)}` : '••••••••');
+  } else {
+    delete inMemoryMaskedTokens[key]![broker];
   }
 }
 
 export function loadBrokerToken(broker: BrokerType, userId?: string): string {
   const map = loadBrokerTokens(userId);
-  if (map[broker]) return map[broker]!.trim();
-  if (broker === 'bcs') return loadGlobalRefreshToken(userId);
-  return '';
+  return map[broker] || '';
 }
 
 export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {

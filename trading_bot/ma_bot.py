@@ -16,6 +16,7 @@ try:
     from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
     from .candle_store import (
         CandleStore,
+        candle_key,
         calculate_sma as store_calculate_sma,
         calculate_sma_series as store_calculate_sma_series,
         calculate_macd_indicator,
@@ -29,6 +30,7 @@ except ImportError:
     from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
     from candle_store import (
         CandleStore,
+        candle_key,
         calculate_sma as store_calculate_sma,
         calculate_sma_series as store_calculate_sma_series,
         calculate_macd_indicator,
@@ -232,7 +234,9 @@ class MABot(BCSBaseBot):
             logger.debug(f"Save state error: {e}")
 
     def _load_historical_candles(self) -> bool:
-        required_candles = max(300, self.slow_period * 3 + 50)
+        # Для корректного прогрева рекурсивного EMA (MACD) и точного совпадения с графиком брокера
+        # загружаем не менее 500 исторических свечей
+        required_candles = max(500, self.slow_period * 10 + 100)
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -246,6 +250,69 @@ class MABot(BCSBaseBot):
                 )
             return bool(self.candles)
         return False
+
+    def _get_current_bucket_time(self) -> str:
+        """Определяет округленное начало текущего интервала таймфрейма в UTC ISO формате."""
+        now = datetime.now(timezone.utc)
+        mins = max(1, self.interval_minutes)
+        if mins >= 1440:
+            bucket = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif mins >= 60:
+            bucket_hours = mins // 60
+            h = (now.hour // bucket_hours) * bucket_hours
+            bucket = now.replace(hour=h, minute=0, second=0, microsecond=0)
+        else:
+            m = (now.minute // mins) * mins
+            bucket = now.replace(minute=m, second=0, microsecond=0)
+        return bucket.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _update_live_candle(self, curr_p: float) -> None:
+        """
+        Обновляет текущую формирующуюся свечу либо открывает новую при переходе границы интервала.
+        Гарантирует строгое совпадение индикаторов с графиком брокера в реальном времени.
+        """
+        if not curr_p or curr_p <= 0:
+            return
+
+        self.cached_price = curr_p
+        bucket_time = self._get_current_bucket_time()
+        last_c = self.store.last_candle()
+
+        if last_c is not None:
+            last_key = candle_key(last_c)
+            if last_key == bucket_time:
+                c_dict = dict(last_c)
+                c_dict['close'] = curr_p
+                c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
+                c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
+                self.store.upsert(c_dict)
+            elif last_key < bucket_time:
+                # Наступил новый период — фиксируем закрытие предыдущего и открываем новый бар
+                new_c = {
+                    'time': bucket_time,
+                    'open': curr_p,
+                    'high': curr_p,
+                    'low': curr_p,
+                    'close': curr_p,
+                    'volume': 0
+                }
+                self.store.upsert(new_c)
+            else:
+                c_dict = dict(last_c)
+                c_dict['close'] = curr_p
+                self.store.upsert(c_dict)
+        else:
+            new_c = {
+                'time': bucket_time,
+                'open': curr_p,
+                'high': curr_p,
+                'low': curr_p,
+                'close': curr_p,
+                'volume': 0
+            }
+            self.store.upsert(new_c)
+
+        self.candles = self.store.valid_candles()
 
     def _on_candle_received(self, candle) -> None:
         """Callback для обновления свечей в реальном времени из WebSocket."""
@@ -328,7 +395,7 @@ class MABot(BCSBaseBot):
     def get_ma_spread(self) -> Optional[float]:
         if self.fast_ma is None or self.slow_ma is None:
             return None
-        return abs(self.fast_ma - self.slow_ma)
+        return self.fast_ma - self.slow_ma
 
     def check_signal_ma_cross(self) -> Optional[str]:
         if self.prev_fast_ma is None or self.prev_slow_ma is None or self.fast_ma is None or self.slow_ma is None:
@@ -445,15 +512,7 @@ class MABot(BCSBaseBot):
 
                 curr_p = self.get_current_price() or self._get_price_safe()
                 if curr_p:
-                    self.cached_price = curr_p
-                    last_c = self.store.last_candle()
-                    if last_c:
-                        c_dict = dict(last_c)
-                        c_dict['close'] = curr_p
-                        c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
-                        c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
-                        self.store.upsert(c_dict)
-                        self.candles = self.store.valid_candles()
+                    self._update_live_candle(curr_p)
 
                 self.update_indicators()
                 signal = self.check_signal()

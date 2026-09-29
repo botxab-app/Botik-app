@@ -12,6 +12,7 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - APP_SECRET_KEY=${APP_SECRET_KEY}
     volumes:
       # Сохраняем логи и состояние запущенных роботов между перезапусками
       - ./logs:/app/logs

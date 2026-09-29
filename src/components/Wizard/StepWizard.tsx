@@ -434,7 +434,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     const typedToken = inlineTokenInput.trim();
     const savedToken = getSavedTokenForBroker(effectiveBroker);
     const currentEffectiveToken = (typedToken || savedToken || '').trim();
-    const tokenIsValid = Boolean(currentEffectiveToken && currentEffectiveToken.length > 15);
+    const tokenIsValid = Boolean(currentEffectiveToken && (currentEffectiveToken.includes('••••') || currentEffectiveToken.length > 10));
 
     // If user chose Real Live trading and clicks Start Now, but no token is provided:
     if (autoStart && tradingMode === 'live' && effectiveBroker !== 'paper' && !tokenIsValid) {
@@ -444,7 +444,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     }
 
     // Auto-save inline token if entered but user didn't click save button yet
-    if (tradingMode === 'live' && effectiveBroker !== 'paper' && typedToken.length > 15) {
+    if (tradingMode === 'live' && effectiveBroker !== 'paper' && typedToken.length > 10 && !typedToken.includes('••••')) {
       saveBrokerToken(effectiveBroker, typedToken, userId);
       setBrokerTokens((prev) => ({ ...prev, [effectiveBroker]: typedToken }));
       if (onSaveToken) {
@@ -470,7 +470,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
-      refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' ? currentEffectiveToken : '',
+      refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' && !currentEffectiveToken.includes('••••') ? currentEffectiveToken : '',
       color,
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : `Коннектор: ${SUPPORTED_BROKERS[effectiveBroker]?.name || 'Live'}`),
       createdAt: initialConfig?.createdAt || new Date().toISOString(),

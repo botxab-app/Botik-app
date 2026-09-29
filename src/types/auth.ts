@@ -10,6 +10,9 @@ export interface User {
   demoBalance?: number;
   bcsConnected?: boolean;
   emailVerified?: boolean;
+  sessionToken?: string;
+  hasToken?: boolean;
+  maskedToken?: string;
 }
 
 export interface AuthState {

@@ -1375,7 +1375,9 @@ class BCSBaseBot:
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
-        start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
+        trading_hours_per_day = 9 if interval_minutes >= 60 else 14
+        needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+        start_date = end_date - timedelta(days=needed_calendar_days)
         try:
             url = f"{self.base_url}/trade-api-market-data-connector/api/v1/candles-chart"
             params = {

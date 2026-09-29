@@ -26,14 +26,6 @@ import {
 import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard/Dashboard';
-import { StepWizard } from './components/Wizard/StepWizard';
-import { MartingaleVisualizer } from './components/Calculator/MartingaleVisualizer';
-import { PresetsView } from './components/Presets/PresetsView';
-import { SavePresetModal } from './components/Presets/SavePresetModal';
-import { KnowledgeView } from './components/KnowledgeBase/KnowledgeView';
-import { TokenView } from './components/TokenManager/TokenView';
-import { LogsDrawer } from './components/Dashboard/LogsDrawer';
-import { ExportModal } from './components/ExportModal/ExportModal';
 import { 
   botApiService, 
   ServerSystemInfo, 
@@ -42,9 +34,20 @@ import {
 import { adminApiService } from './services/adminApiService';
 import { User } from './types/auth';
 import { authService } from './services/authService';
-import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 import { BrandLogo } from './components/BrandLogo';
 import { SupportWidget } from './components/Support/SupportWidget';
+import { LiveBotCounter } from './components/Footer/LiveBotCounter';
+import { Heart } from 'lucide-react';
+
+import { StepWizard } from './components/Wizard/StepWizard';
+import { MartingaleVisualizer } from './components/Calculator/MartingaleVisualizer';
+import { PresetsView } from './components/Presets/PresetsView';
+import { SavePresetModal } from './components/Presets/SavePresetModal';
+import { KnowledgeView } from './components/KnowledgeBase/KnowledgeView';
+import { TokenView } from './components/TokenManager/TokenView';
+import { LogsDrawer } from './components/Dashboard/LogsDrawer';
+import { ExportModal } from './components/ExportModal/ExportModal';
+import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
 import { SimulationWarningModal } from './components/Modals/SimulationWarningModal';
@@ -52,8 +55,6 @@ import { MultikProModal } from './components/Modals/MultikProModal';
 import { ChangePlanModal } from './components/UserProfile/ChangePlanModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
-import { LiveBotCounter } from './components/Footer/LiveBotCounter';
-import { Heart } from 'lucide-react';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
@@ -143,6 +144,15 @@ export default function App() {
     adminApiService.trackPageView(currentPath, document.referrer);
   }, [activeTab]);
 
+  // Verify active server session via HttpOnly cookie on application mount
+  useEffect(() => {
+    authService.verifySession().then((verifiedUser) => {
+      if (verifiedUser) {
+        setCurrentUser(verifiedUser);
+      }
+    });
+  }, []);
+
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
   useEffect(() => {
     if (!currentUser?.id) {
@@ -160,9 +170,11 @@ export default function App() {
         setConfigs(data.bots);
         saveConfigs(data.bots, currentUser.id);
       }
-      if (typeof data.globalRefreshToken === 'string') {
-        setGlobalRefreshToken(data.globalRefreshToken);
-        saveGlobalRefreshToken(data.globalRefreshToken, currentUser.id);
+      if (typeof data.globalRefreshToken === 'string' || data.hasToken) {
+        setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
+      }
+      if (data.user) {
+        setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
       }
       if (Array.isArray(data.customPresets)) {
         setCustomPresets(data.customPresets);
@@ -455,8 +467,10 @@ export default function App() {
     }
 
     const hasToken = Boolean(
-      (cfg.refreshToken && cfg.refreshToken.trim().length > 20) ||
-      (globalRefreshToken && globalRefreshToken.trim().length > 20)
+      (cfg.refreshToken && cfg.refreshToken.trim().length > 5) ||
+      (globalRefreshToken && globalRefreshToken.trim().length > 5) ||
+      currentUser?.hasToken ||
+      currentUser?.bcsConnected
     );
 
     if (!hasToken && !skipTokenCheck) {
@@ -550,7 +564,11 @@ export default function App() {
       return;
     }
 
-    const hasToken = Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20);
+    const hasToken = Boolean(
+      (globalRefreshToken && globalRefreshToken.trim().length > 5) ||
+      currentUser?.hasToken ||
+      currentUser?.bcsConnected
+    );
     if (!hasToken && !skipTokenCheck && configs.length > 0) {
       setSimulationWarningTarget({ isAll: true });
       return;
@@ -871,9 +889,11 @@ export default function App() {
               setConfigs(data.bots);
               saveConfigs(data.bots, user.id);
             }
-            if (data && typeof data.globalRefreshToken === 'string') {
-              setGlobalRefreshToken(data.globalRefreshToken);
-              saveGlobalRefreshToken(data.globalRefreshToken, user.id);
+            if (data && (typeof data.globalRefreshToken === 'string' || data.hasToken)) {
+              setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
+            }
+            if (data?.user) {
+              setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
             }
             setIsLoadedFromServer(true);
           });
@@ -891,7 +911,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         activeBotsCount={activeBotsCount}
         totalBotsCount={configs.length}
-        hasValidToken={Boolean(globalRefreshToken && globalRefreshToken.length > 20)}
+        hasValidToken={Boolean(currentUser?.hasToken || (globalRefreshToken && globalRefreshToken.length > 5))}
         currentUser={currentUser}
         onLogout={() => {
           authService.logout();
@@ -914,7 +934,7 @@ export default function App() {
             serverInfo={serverInfo}
             processStatuses={processStatuses}
             currentUser={currentUser}
-            hasValidToken={Boolean(globalRefreshToken && globalRefreshToken.trim().length > 20)}
+            hasValidToken={Boolean(currentUser?.hasToken || (globalRefreshToken && globalRefreshToken.trim().length > 5))}
             onNavigateToToken={() => setActiveTab('token')}
             onStart={handleStartBot}
             onStop={handleStopBot}
@@ -946,94 +966,98 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'wizard' && (
-          <StepWizard
-            initialConfig={editingConfig || undefined}
-            onSave={handleSaveConfig}
-            onCancel={() => {
-              setEditingConfig(null);
-              setActiveTab('dashboard');
-            }}
-            globalRefreshToken={globalRefreshToken}
-            onSaveToken={handleSaveBrokerToken}
-            onNavigateToToken={() => setActiveTab('token')}
-            userId={currentUser?.id}
-            currentUser={currentUser}
-            onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
-          />
-        )}
+        {activeTab !== 'dashboard' && (
+          <>
+            {activeTab === 'wizard' && (
+              <StepWizard
+                initialConfig={editingConfig || undefined}
+                onSave={handleSaveConfig}
+                onCancel={() => {
+                  setEditingConfig(null);
+                  setActiveTab('dashboard');
+                }}
+                globalRefreshToken={globalRefreshToken}
+                onSaveToken={handleSaveBrokerToken}
+                onNavigateToToken={() => setActiveTab('token')}
+                userId={currentUser?.id}
+                currentUser={currentUser}
+                onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
+              />
+            )}
 
-        {activeTab === 'calculator' && (
-          <MartingaleVisualizer
-            onUseConfig={(calcConfig) => {
-              setEditingConfig({
-                id: `bot-${Date.now()}`,
-                name: calcConfig.name || `Робот ${calcConfig.ticker || 'SBER'}`,
-                ticker: calcConfig.ticker || 'SBER',
-                E: calcConfig.E || 50000,
-                C: calcConfig.C ?? 0.8,
-                P: calcConfig.P ?? 1.5,
-                Z: calcConfig.Z ?? 0.8,
-                orderType: 'market',
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              });
-              setActiveTab('wizard');
-            }}
-          />
-        )}
+            {activeTab === 'calculator' && (
+              <MartingaleVisualizer
+                onUseConfig={(calcConfig) => {
+                  setEditingConfig({
+                    id: `bot-${Date.now()}`,
+                    name: calcConfig.name || `Робот ${calcConfig.ticker || 'SBER'}`,
+                    ticker: calcConfig.ticker || 'SBER',
+                    E: calcConfig.E || 50000,
+                    C: calcConfig.C ?? 0.8,
+                    P: calcConfig.P ?? 1.5,
+                    Z: calcConfig.Z ?? 0.8,
+                    orderType: 'market',
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  });
+                  setActiveTab('wizard');
+                }}
+              />
+            )}
 
-        {activeTab === 'presets' && (
-          <PresetsView 
-            onApplyPreset={handleApplyPreset}
-            customPresets={customPresets}
-            onDeleteCustomPreset={handleDeleteCustomPreset}
-            onOpenCreatePreset={() => handleOpenSavePresetModal()}
-            availableBotsCount={configs.length}
-          />
-        )}
+            {activeTab === 'presets' && (
+              <PresetsView 
+                onApplyPreset={handleApplyPreset}
+                customPresets={customPresets}
+                onDeleteCustomPreset={handleDeleteCustomPreset}
+                onOpenCreatePreset={() => handleOpenSavePresetModal()}
+                availableBotsCount={configs.length}
+              />
+            )}
 
-        {activeTab === 'knowledge' && (
-          <KnowledgeView />
-        )}
+            {activeTab === 'knowledge' && (
+              <KnowledgeView />
+            )}
 
-        {activeTab === 'token' && (
-          <TokenView
-            token={globalRefreshToken}
-            onSaveToken={handleSaveGlobalToken}
-            onSaveBrokerToken={handleSaveBrokerToken}
-            userId={currentUser?.id}
-          />
-        )}
+            {activeTab === 'token' && (
+              <TokenView
+                token={globalRefreshToken}
+                onSaveToken={handleSaveGlobalToken}
+                onSaveBrokerToken={handleSaveBrokerToken}
+                userId={currentUser?.id}
+              />
+            )}
 
-        {activeTab === 'profile' && (
-          <UserProfilePage
-            currentUser={currentUser}
-            onUserUpdate={(updated) => setCurrentUser(updated)}
-            onLogout={() => {
-              authService.logout();
-              setCurrentUser(null);
-              setIsLoadedFromServer(false);
-              setConfigs([]);
-            }}
-            bots={configs}
-            globalRefreshToken={globalRefreshToken}
-            onNavigateToToken={() => setActiveTab('token')}
-            onNavigateToCp={() => setActiveTab('cp')}
-          />
-        )}
+            {activeTab === 'profile' && (
+              <UserProfilePage
+                currentUser={currentUser}
+                onUserUpdate={(updated) => setCurrentUser(updated)}
+                onLogout={() => {
+                  authService.logout();
+                  setCurrentUser(null);
+                  setIsLoadedFromServer(false);
+                  setConfigs([]);
+                }}
+                bots={configs}
+                globalRefreshToken={globalRefreshToken}
+                onNavigateToToken={() => setActiveTab('token')}
+                onNavigateToCp={() => setActiveTab('cp')}
+              />
+            )}
 
-        {activeTab === 'cp' && (
-          <AdminControlPanel
-            currentUser={currentUser}
-            onNavigateToDashboard={() => setActiveTab('dashboard')}
-            onOpenLogsForBot={(botId) => {
-              const cfg = configs.find(c => c.id === botId);
-              if (cfg) {
-                setLogsBotConfig(cfg);
-              }
-            }}
-          />
+            {activeTab === 'cp' && (
+              <AdminControlPanel
+                currentUser={currentUser}
+                onNavigateToDashboard={() => setActiveTab('dashboard')}
+                onOpenLogsForBot={(botId) => {
+                  const cfg = configs.find(c => c.id === botId);
+                  if (cfg) {
+                    setLogsBotConfig(cfg);
+                  }
+                }}
+              />
+            )}
+          </>
         )}
       </main>
 
@@ -1114,57 +1138,67 @@ export default function App() {
       />
 
       {/* LEGAL & REGULATORY MODAL */}
-      <LegalModal
-        isOpen={showLegalModal}
-        onClose={() => setShowLegalModal(false)}
-      />
+      {showLegalModal && (
+        <LegalModal
+          isOpen={showLegalModal}
+          onClose={() => setShowLegalModal(false)}
+        />
+      )}
 
       {/* DONATION MODAL */}
-      <DonationModal
-        isOpen={showDonateModal}
-        onClose={() => setShowDonateModal(false)}
-      />
+      {showDonateModal && (
+        <DonationModal
+          isOpen={showDonateModal}
+          onClose={() => setShowDonateModal(false)}
+        />
+      )}
 
       {/* SIMULATION MODE WARNING MODAL */}
-      <SimulationWarningModal
-        isOpen={Boolean(simulationWarningTarget)}
-        onClose={() => setSimulationWarningTarget(null)}
-        botName={simulationWarningTarget?.config?.name}
-        isAll={simulationWarningTarget?.isAll}
-        onConfirmSimulation={() => {
-          const target = simulationWarningTarget;
-          setSimulationWarningTarget(null);
-          if (target?.isAll) {
-            handleStartAll(true);
-          } else if (target?.config) {
-            handleStartBot(target.config, true);
-          }
-        }}
-        onNavigateToToken={() => {
-          setSimulationWarningTarget(null);
-          setActiveTab('token');
-        }}
-      />
+      {Boolean(simulationWarningTarget) && (
+        <SimulationWarningModal
+          isOpen={Boolean(simulationWarningTarget)}
+          onClose={() => setSimulationWarningTarget(null)}
+          botName={simulationWarningTarget?.config?.name}
+          isAll={simulationWarningTarget?.isAll}
+          onConfirmSimulation={() => {
+            const target = simulationWarningTarget;
+            setSimulationWarningTarget(null);
+            if (target?.isAll) {
+              handleStartAll(true);
+            } else if (target?.config) {
+              handleStartBot(target.config, true);
+            }
+          }}
+          onNavigateToToken={() => {
+            setSimulationWarningTarget(null);
+            setActiveTab('token');
+          }}
+        />
+      )}
 
       {/* MULTIK PRO ONLY ACCESS MODAL */}
-      <MultikProModal
-        isOpen={Boolean(multikProModalTarget?.isOpen)}
-        onClose={() => setMultikProModalTarget(null)}
-        botName={multikProModalTarget?.botName}
-        currentUser={currentUser}
-        onUpgradeToPro={() => {
-          setMultikProModalTarget(null);
-          setIsChangePlanModalOpen(true);
-        }}
-      />
+      {Boolean(multikProModalTarget?.isOpen) && (
+        <MultikProModal
+          isOpen={Boolean(multikProModalTarget?.isOpen)}
+          onClose={() => setMultikProModalTarget(null)}
+          botName={multikProModalTarget?.botName}
+          currentUser={currentUser}
+          onUpgradeToPro={() => {
+            setMultikProModalTarget(null);
+            setIsChangePlanModalOpen(true);
+          }}
+        />
+      )}
 
       {/* CHANGE TARIFF PLAN MODAL */}
-      <ChangePlanModal
-        isOpen={isChangePlanModalOpen}
-        onClose={() => setIsChangePlanModalOpen(false)}
-        currentUser={currentUser}
-        defaultPlanId="pro"
-      />
+      {isChangePlanModalOpen && (
+        <ChangePlanModal
+          isOpen={isChangePlanModalOpen}
+          onClose={() => setIsChangePlanModalOpen(false)}
+          currentUser={currentUser}
+          defaultPlanId="pro"
+        />
+      )}
 
     </div>
   );
