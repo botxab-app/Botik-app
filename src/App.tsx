@@ -255,22 +255,44 @@ export default function App() {
     botApiService.syncConfig(payload);
   }, [configs, globalRefreshToken, customPresets, currentUser?.id, isLoadedFromServer]);
 
-  // Background polling for server system info, Python process statuses & live MOEX quotes
+  // High-frequency polling for Python process statuses & live bot state (1000ms)
+  // Low-frequency background polling for server system info & MOEX fallback quotes (5000ms)
   useEffect(() => {
     let isMounted = true;
+    let isPolling = false;
+    let lastSlowPoll = 0;
+    let cachedSys: ServerSystemInfo | null = null;
+    let cachedQuotes: Record<string, any> = {};
 
     const pollServer = async () => {
+      if (isPolling) return;
+      isPolling = true;
+
       try {
+        const now = Date.now();
+        const shouldSlowPoll = now - lastSlowPoll >= 5000;
         const tickers: string[] = Array.from(new Set(configs.map((c) => c.ticker)));
-        const [sys, botList, quotes] = await Promise.all([
-          botApiService.getSystemInfo(),
+
+        // Fast query: local bot process statuses and state (<10ms)
+        // Slow query: remote /api/system and external iss.moex.com
+        const [botList, sys, quotes] = await Promise.all([
           botApiService.getAllBotStatuses(),
-          tickers.length > 0 ? fetchBatchMoexQuotes(tickers) : Promise.resolve({})
+          shouldSlowPoll ? botApiService.getSystemInfo() : Promise.resolve(cachedSys),
+          shouldSlowPoll && tickers.length > 0 ? fetchBatchMoexQuotes(tickers) : Promise.resolve(cachedQuotes)
         ]);
 
         if (!isMounted) return;
 
-        if (sys) setServerInfo(sys);
+        if (shouldSlowPoll) {
+          lastSlowPoll = now;
+          if (sys) {
+            cachedSys = sys;
+            setServerInfo(sys);
+          }
+          if (quotes) {
+            cachedQuotes = quotes;
+          }
+        }
 
         const statusMap: Record<string, BotProcessStatus> = {};
         if (botList && Array.isArray(botList)) {
@@ -287,7 +309,7 @@ export default function App() {
           let updated = false;
           const next = { ...prev };
 
-          // 1. Process server background daemon state updates
+          // 1. Process server background daemon state updates (fast 1s refresh)
           if (botList && Array.isArray(botList)) {
             botList.forEach((proc) => {
               if (!proc || !proc.botId) return;
@@ -323,7 +345,7 @@ export default function App() {
           // 2. Update real-time quotes for bots
           configs.forEach((cfg) => {
             const cur = next[cfg.id];
-            const live = quotes[cfg.ticker];
+            const live = (quotes && quotes[cfg.ticker]) || cachedQuotes[cfg.ticker];
             if (cur && live && live.lastPrice && live.lastPrice > 0) {
               const proc = statusMap[cfg.id];
               const isServerRunning = proc?.status === 'running';
@@ -347,11 +369,14 @@ export default function App() {
         });
       } catch (e) {
         // ignore polling errors
+      } finally {
+        isPolling = false;
       }
     };
 
     pollServer();
-    const interval = setInterval(pollServer, 2500);
+    // High-frequency 1-second interval ensures UI cards match live terminal ticks without lag
+    const interval = setInterval(pollServer, 1000);
 
     return () => {
       isMounted = false;
