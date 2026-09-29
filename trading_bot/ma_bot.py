@@ -166,7 +166,7 @@ class MABot(BCSBaseBot):
             invested = self.current_invested if self.position_open else self.short_invested
             
             eff_scale = self.price_scale
-            p_ref = self.cached_price or avg_p or 0.0
+            p_ref = self.cached_price or avg_p or (float(self.candles[-1].get('close', 0.0)) if self.candles else 0.0) or 0.0
             if not eff_scale or eff_scale <= 2:
                 if p_ref > 0:
                     if p_ref < 0.01:
@@ -180,7 +180,7 @@ class MABot(BCSBaseBot):
                     else:
                         eff_scale = 2
                 else:
-                    eff_scale = 2
+                    eff_scale = 4
 
             state_data = {
                 "bot_id": self.bot_id,
@@ -252,8 +252,9 @@ class MABot(BCSBaseBot):
         return False
 
     def _get_current_bucket_time(self) -> str:
-        """Определяет округленное начало текущего интервала таймфрейма в UTC ISO формате."""
-        now = datetime.now(timezone.utc)
+        """Определяет округленное начало текущего интервала таймфрейма в биржевом времени MOEX (MSK / UTC+3)."""
+        msk_tz = timezone(timedelta(hours=3))
+        now = datetime.now(msk_tz)
         mins = max(1, self.interval_minutes)
         if mins >= 1440:
             bucket = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -264,7 +265,7 @@ class MABot(BCSBaseBot):
         else:
             m = (now.minute // mins) * mins
             bucket = now.replace(minute=m, second=0, microsecond=0)
-        return bucket.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return bucket.strftime("%Y-%m-%d %H:%M:%S")
 
     def _update_live_candle(self, curr_p: float) -> None:
         """
@@ -276,17 +277,18 @@ class MABot(BCSBaseBot):
 
         self.cached_price = curr_p
         bucket_time = self._get_current_bucket_time()
+        bucket_key = candle_key({'time': bucket_time})
         last_c = self.store.last_candle()
 
         if last_c is not None:
             last_key = candle_key(last_c)
-            if last_key == bucket_time:
+            if last_key == bucket_key:
                 c_dict = dict(last_c)
                 c_dict['close'] = curr_p
                 c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
                 c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
                 self.store.upsert(c_dict)
-            elif last_key < bucket_time:
+            elif last_key < bucket_key:
                 # Наступил новый период — фиксируем закрытие предыдущего и открываем новый бар
                 new_c = {
                     'time': bucket_time,

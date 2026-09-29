@@ -1371,6 +1371,31 @@ class BCSBaseBot:
                 bars.sort(key=lambda x: str(x.get("time") or ""))
                 return bars[-count:] if len(bars) > count else bars
         if not ticker or not self.ensure_valid_token():
+            # Fallback к MOEX ISS с iss.reverse=true для получения самых свежих свечей
+            try:
+                clean = (t or "").strip().upper()
+                interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+                params = {"interval": interval_code, "iss.reverse": "true"}
+                resp = requests.get(url, params=params, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    cd = data.get("candles", {}).get("data", [])
+                    cols = data.get("candles", {}).get("columns", [])
+                    if cd and cols:
+                        moex_bars = [{
+                            "time": dict(zip(cols, row)).get("begin"),
+                            "open": float(dict(zip(cols, row)).get("open", 0)),
+                            "high": float(dict(zip(cols, row)).get("high", 0)),
+                            "low": float(dict(zip(cols, row)).get("low", 0)),
+                            "close": float(dict(zip(cols, row)).get("close", 0)),
+                            "volume": int(dict(zip(cols, row)).get("volume", 0))
+                        } for row in cd]
+                        if moex_bars:
+                            moex_bars.sort(key=lambda b: str(b.get("time") or ""))
+                            return moex_bars[-count:] if len(moex_bars) > count else moex_bars
+            except Exception:
+                pass
             return None
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
         tf = interval_map.get(interval_minutes, "M5")

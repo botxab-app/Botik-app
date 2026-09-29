@@ -311,12 +311,15 @@ class BcsAdapter(BaseExchangeAdapter):
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")
 
-        # Fallback to MOEX ISS with recent date
+        # Fallback to MOEX ISS with iss.reverse=true to always get the most recent candles
         try:
             interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
-            from_str = start_date.strftime("%Y-%m-%d")
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            resp = requests.get(url, params={"interval": interval_code, "from": from_str}, timeout=10)
+            params = {
+                "interval": interval_code,
+                "iss.reverse": "true"
+            }
+            resp = requests.get(url, params=params, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 cd = data.get("candles", {}).get("data", [])
