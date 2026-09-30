@@ -254,10 +254,12 @@ class MABot(BCSBaseBot):
             self.candles = self.store.valid_candles()
             stats = self.store.stats()
             if self.candles:
+                self.cached_price = float(self.candles[-1].get('close', 0.0))
                 logger.info(
                     f"[Multik] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
                     f"всего={stats['total']}, отфильтровано={stats['filtered_out']}): "
-                    f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}"
+                    f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}, "
+                    f"стартовая цена C={self.cached_price}"
                 )
             return bool(self.candles)
         return False
@@ -367,15 +369,20 @@ class MABot(BCSBaseBot):
             logger.debug(f"[Multik] Ошибка обработки live-свечи: {e}")
 
     def _on_price_update(self, price: float) -> None:
-        """Callback для мгновенного обновления котировки и индикаторов из WebSocket стакана (Level 1)."""
+        """Callback для обновления последней котировки сделки."""
         try:
             super()._on_price_update(price)
             if price and price > 0:
-                self._update_live_candle(price)
-                self.update_indicators()
-                self.save_state()
+                old_p = self.cached_price
+                self.cached_price = price
+                # Если подписка на live-свечи выключена (fallback режим), обновляем виртуальную свечу
+                if not self.use_candle_subscription:
+                    self._update_live_candle(price)
+                    self.update_indicators()
+                if old_p != price:
+                    self.save_state()
         except Exception as e:
-            logger.debug(f"[Multik] Ошибка обработки цены из стакана WS: {e}")
+            logger.debug(f"[Multik] Ошибка обработки цены: {e}")
 
     def calculate_sma(self, candles: List[Dict], period: int) -> Optional[float]:
         return store_calculate_sma(candles, period)

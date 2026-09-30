@@ -185,17 +185,9 @@ def is_empty_candle(candle: Dict) -> bool:
     high = safe_float(candle.get('high'))
     low = safe_float(candle.get('low'))
     close = safe_float(candle.get('close'))
-    volume = safe_float(candle.get('volume'))
 
-    if (
-        open_p == 0.0 and
-        high == 0.0 and
-        low == 0.0 and
-        close == 0.0
-    ):
-        return True
-
-    if volume <= 0:
+    # Свеча пустая/битая только если цены отсутствуют или равны нулю
+    if open_p <= 0.0 or high <= 0.0 or low <= 0.0 or close <= 0.0:
         return True
 
     return False

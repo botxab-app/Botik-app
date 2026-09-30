@@ -99,17 +99,6 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
             if min(o, h, l, c) <= 0.0:
                 continue
 
-            v = safe_float(candle.get("volume", 0))
-
-            # Правило отбрасывания свечей:
-            # OHLC равны между собой с точностью до 8 знаков после запятой и объем равен нулю
-            is_zero_volume_flat = (
-                round(o, 8) == round(h, 8) == round(l, 8) == round(c, 8)
-                and (v is None or v <= 0)
-            )
-            if is_zero_volume_flat:
-                continue
-
             filtered.append(candle)
         except Exception:
             continue

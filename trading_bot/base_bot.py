@@ -750,9 +750,16 @@ class BCSBaseBot:
         self.candle_subscriber = LastCandleSubscriber(
             refresh_token=self.refresh_token,
             on_candle_update=self._on_candle_update,
-            on_price_update=self._on_price_update
+            on_price_update=self._on_price_update,
+            on_orderbook_update=self._on_orderbook_update
         )
         self.candle_subscriber.start(instruments, time_frame)
+
+    def _on_orderbook_update(self, data: Dict[str, Any]):
+        try:
+            self._process_orderbook_data(data)
+        except Exception:
+            pass
 
     def _on_price_update(self, price: float):
         if price and price > 0:
@@ -991,16 +998,20 @@ class BCSBaseBot:
             if self.last_order_book.bids and self.last_order_book.asks:
                 self.cached_bid = self.last_order_book.bids[0].price
                 self.cached_ask = self.last_order_book.asks[0].price
-                self.cached_price = (self.cached_bid + self.cached_ask) / 2
-                self.last_price_fetch = time_module.time()
+                self.cached_spread = self.cached_ask - self.cached_bid
+                if self.cached_price is None or self.cached_price <= 0:
+                    self.cached_price = (self.cached_bid + self.cached_ask) / 2
+                    self.last_price_fetch = time_module.time()
             elif self.last_order_book.bids:
                 self.cached_bid = self.last_order_book.bids[0].price
-                self.cached_price = self.cached_bid
-                self.last_price_fetch = time_module.time()
+                if self.cached_price is None or self.cached_price <= 0:
+                    self.cached_price = self.cached_bid
+                    self.last_price_fetch = time_module.time()
             elif self.last_order_book.asks:
                 self.cached_ask = self.last_order_book.asks[0].price
-                self.cached_price = self.cached_ask
-                self.last_price_fetch = time_module.time()
+                if self.cached_price is None or self.cached_price <= 0:
+                    self.cached_price = self.cached_ask
+                    self.last_price_fetch = time_module.time()
         except Exception:
             pass
 
@@ -1397,10 +1408,12 @@ class BCSBaseBot:
         if self.cached_price is not None and not force_update:
             if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 5:
                 return self.cached_price
-        if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
-            self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
-            self.last_price_fetch = now
-            return self.cached_price
+        if self.candles and len(self.candles) > 0:
+            c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
+            if c_p > 0:
+                self.cached_price = c_p
+                self.last_price_fetch = now
+                return c_p
         if hasattr(self, 'adapter') and self.adapter:
             p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
@@ -1412,8 +1425,10 @@ class BCSBaseBot:
             self.cached_price = p
             self.last_price_fetch = now
             return p
-        if self.candles and len(self.candles) > 0:
-            return float(self.candles[-1]['close'])
+        if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
+            self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
+            self.last_price_fetch = now
+            return self.cached_price
         return self.cached_price
 
     def _get_price_rest(self) -> Optional[float]:

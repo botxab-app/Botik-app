@@ -91,11 +91,13 @@ class LastCandleSubscriber:
         self,
         refresh_token: str,
         on_candle_update: Optional[Callable] = None,
-        on_price_update: Optional[Callable] = None
+        on_price_update: Optional[Callable] = None,
+        on_orderbook_update: Optional[Callable] = None
     ):
         self.refresh_token = refresh_token
         self.on_candle_update = on_candle_update
         self.on_price_update = on_price_update
+        self.on_orderbook_update = on_orderbook_update
 
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0.0
@@ -304,19 +306,13 @@ class LastCandleSubscriber:
                 logger.info(f'[CANDLE][ORDERBOOK_SUBSCRIBED] ticker={data.get("ticker", "")}')
                 return
 
-            # Обновление стакана в реальном времени (Level 1 котировка с 0ms задержкой)
+            # Обновление стакана в реальном времени (передаем в on_orderbook_update, не искажая цену сделок)
             if response_type == 'OrderBook':
-                bids = data.get('bids', [])
-                asks = data.get('asks', [])
-                if bids and asks:
-                    best_bid = float(bids[0][0])
-                    best_ask = float(asks[0][0])
-                    mid_price = (best_bid + best_ask) / 2.0
-                    if mid_price > 0 and self.on_price_update:
-                        try:
-                            self.on_price_update(mid_price)
-                        except Exception as e:
-                            logger.debug(f"[CANDLE][PRICE_UPDATE][ERROR] {e}")
+                if self.on_orderbook_update:
+                    try:
+                        self.on_orderbook_update(data)
+                    except Exception as e:
+                        logger.debug(f"[CANDLE][ORDERBOOK_UPDATE][ERROR] {e}")
                 return
 
             if response_type == 'CandleStick':
@@ -436,23 +432,11 @@ class LastCandleSubscriber:
                     data = json.loads(message)
                     resp_type = data.get('responseType')
                     if resp_type == 'OrderBook':
-                        bids = data.get('bids', [])
-                        asks = data.get('asks', [])
-                        if bids and asks:
-                            def _get_lvl_price(lvl):
-                                if isinstance(lvl, dict):
-                                    return float(lvl.get('price') or lvl.get('p') or 0.0)
-                                if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
-                                    return float(lvl[0])
-                                return 0.0
-                            b_p = _get_lvl_price(bids[0])
-                            a_p = _get_lvl_price(asks[0])
-                            mid = (b_p + a_p) / 2.0 if (b_p > 0 and a_p > 0) else (b_p or a_p)
-                            if mid > 0 and self.on_price_update:
-                                try:
-                                    self.on_price_update(mid)
-                                except Exception as exc:
-                                    logger.debug(f"[CANDLE][PRICE_UPDATE][ERROR] {exc}")
+                        if self.on_orderbook_update:
+                            try:
+                                self.on_orderbook_update(data)
+                            except Exception as exc:
+                                logger.debug(f"[CANDLE][ORDERBOOK_UPDATE][ERROR] {exc}")
                     elif resp_type == 'CandleStick':
                         candle = self._parse_candle(data)
                         if candle:
