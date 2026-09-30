@@ -147,6 +147,7 @@ class MABot(BCSBaseBot):
         self.required_confirmations = 1
         self.adverse_exit_percent = max(0.0, float(adverse_exit_percent))
         self.pending_signal = None
+        self._state_lock = threading.Lock()
 
         if self.ticker:
             try:
@@ -228,8 +229,17 @@ class MABot(BCSBaseBot):
                     "daily_loss_exceeded": bool(self.daily_loss_exceeded)
                 }
             }
-            with open(workdir_state, 'w', encoding='utf-8') as f:
-                json.dump(state_data, f, ensure_ascii=False, indent=2)
+            state_lock = getattr(self, '_state_lock', None)
+            if state_lock:
+                state_lock.acquire()
+            try:
+                tmp_state = workdir_state + ".tmp"
+                with open(tmp_state, 'w', encoding='utf-8') as f:
+                    json.dump(state_data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_state, workdir_state)
+            finally:
+                if state_lock:
+                    state_lock.release()
         except Exception as e:
             logger.debug(f"Save state error: {e}")
 

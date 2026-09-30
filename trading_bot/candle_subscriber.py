@@ -246,15 +246,15 @@ class LastCandleSubscriber:
                     await websocket.send(json.dumps(sub_candles))
                     logger.info(f'[CANDLE][WS] Подписка на свечи отправлена ({time_frame})')
 
-                    # 2. Подписка на стакан (OrderBook Level 1) для мгновенной фиксации котировок без задержки
+                    # 2. Подписка на стакан (OrderBook Level 1/20) для мгновенной фиксации котировок без задержки
                     sub_orderbook = {
                         'subscribeType': 0,
                         'dataType': 0,
-                        'depth': 1,
+                        'depth': 20,
                         'instruments': instruments,
                     }
                     await websocket.send(json.dumps(sub_orderbook))
-                    logger.info('[CANDLE][WS] Подписка на стакан (Level 1) отправлена')
+                    logger.info('[CANDLE][WS] Подписка на стакан (depth=20) отправлена')
 
                     async for message in websocket:
                         if not self._is_running:
@@ -425,8 +425,9 @@ class LastCandleSubscriber:
                 logger.info('[CANDLE][WS] Соединение с Market Data WS установлено (WebSocketApp)')
                 sub_c = {'subscribeType': 0, 'dataType': 1, 'timeFrame': time_frame, 'instruments': instruments}
                 ws.send(json.dumps(sub_c))
-                sub_ob = {'subscribeType': 0, 'dataType': 0, 'depth': 1, 'instruments': instruments}
+                sub_ob = {'subscribeType': 0, 'dataType': 0, 'depth': 20, 'instruments': instruments}
                 ws.send(json.dumps(sub_ob))
+                logger.info('[CANDLE][WS] Подписка на стакан (depth=20) и свечи отправлена')
 
             def on_msg(ws, message):
                 if isinstance(message, bytes):
@@ -440,7 +441,10 @@ class LastCandleSubscriber:
                         if bids and asks:
                             mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
                             if mid > 0 and self.on_price_update:
-                                self.on_price_update(mid)
+                                try:
+                                    self.on_price_update(mid)
+                                except Exception as exc:
+                                    logger.debug(f"[CANDLE][PRICE_UPDATE][ERROR] {exc}")
                     elif resp_type == 'CandleStick':
                         candle = self._parse_candle(data)
                         if candle:
@@ -450,11 +454,17 @@ class LastCandleSubscriber:
                             self.last_candles[key] = candle
                             if changed:
                                 if self.on_candle_update:
-                                    self.on_candle_update(candle)
+                                    try:
+                                        self.on_candle_update(candle)
+                                    except Exception as exc:
+                                        logger.debug(f"[CANDLE][CALLBACK][ERROR] {exc}")
                                 if self.on_price_update and candle.close > 0:
-                                    self.on_price_update(candle.close)
-                except Exception:
-                    pass
+                                    try:
+                                        self.on_price_update(candle.close)
+                                    except Exception as exc:
+                                        logger.debug(f"[CANDLE][PRICE_CALLBACK][ERROR] {exc}")
+                except Exception as exc:
+                    logger.debug(f"[CANDLE][WS][ERROR] {exc}")
 
             def on_err(ws, error):
                 logger.error(f'[CANDLE][WS][ERROR] {error}')

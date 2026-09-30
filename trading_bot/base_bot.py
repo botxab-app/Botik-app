@@ -326,7 +326,12 @@ class BCSBaseBot:
             'recovery_health_log_interval': 30,
             'recovery_min_attempt_interval': 5,
             'recovery_success_cooldown': 15,
+            'startup_grace_period': 15.0,
         }
+
+        self._startup_timestamp = time_module.time()
+        self._next_reconnect_attempt_time = 0.0
+        self._last_reconnect_max_warn_time = 0.0
 
         self._recovery_cache = {
             'last_known_price': None,
@@ -649,28 +654,46 @@ class BCSBaseBot:
     def _handle_reconnect_attempt(self) -> bool:
         if not self._connection_state['recovery_mode']:
             return True
-        if time_module.time() < self._recovery_cooldown_until:
+        now = time_module.time()
+        if now < self._recovery_cooldown_until or now < getattr(self, '_next_reconnect_attempt_time', 0.0):
             return False
         attempts = self._connection_state['reconnect_attempts']
         max_attempts = self._recovery_config['max_reconnect_attempts']
         if attempts >= max_attempts:
-            logger.error("⚠️ Превышено максимальное количество попыток переподключения")
-            self.is_active = False
+            now_ts = time_module.time()
+            if now_ts - getattr(self, '_last_reconnect_max_warn_time', 0.0) >= 60.0:
+                self._last_reconnect_max_warn_time = now_ts
+                logger.warning(
+                    "⚠️ Превышено максимальное количество попыток переподключения торговых WS брокера. "
+                    "Робот продолжает отслеживать котировки и рассчитывать индикаторы; торговые операции приостановлены."
+                )
             return False
         delay = min(
             self._recovery_config['reconnect_delay_base'] * (2 ** attempts),
             self._recovery_config['reconnect_delay_max']
         )
         self._connection_state['reconnect_attempts'] += 1
-        time_module.sleep(delay)
+        self._next_reconnect_attempt_time = now + delay
+        # Неблокирующий шедулинг: НИКАКОГО time.sleep(delay) в основном потоке,
+        # чтобы котировки, расчет MA/индикаторов и обновление карточки UI не зависали!
         return True
 
     def _check_and_handle_connection(self) -> bool:
+        now = time_module.time()
+        # 1. Grace-период при первом старте бота:
+        # Даем фоновым сокетам время спокойно выполнить сетевое рукопожатие без ложного входа в recovery mode
+        grace_period = getattr(self, '_recovery_config', {}).get('startup_grace_period', 15.0)
+        if (now - getattr(self, '_startup_timestamp', 0.0)) < grace_period:
+            if not self.ws_connected or not self.orders_stream_connected or not self.execution_stream_connected:
+                return False
+            return True
+
         if self._connection_state['recovery_mode']:
             if self._handle_recovery():
                 return True
             self._handle_reconnect_attempt()
             return False
+
         if not self.ws_connected or not self.orders_stream_connected or not self.execution_stream_connected:
             self._enter_recovery_mode("WS потоки недоступны")
             return False
