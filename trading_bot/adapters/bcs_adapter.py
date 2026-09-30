@@ -250,8 +250,21 @@ class BcsAdapter(BaseExchangeAdapter):
                     data = resp.json()
                     bids = data.get("bids", [])
                     asks = data.get("asks", [])
-                    if bids and asks:
-                        return (float(bids[0][0]) + float(asks[0][0])) / 2
+                    if bids or asks:
+                        def _get_p(lvl):
+                            if isinstance(lvl, dict):
+                                return float(lvl.get("price") or lvl.get("p") or 0.0)
+                            if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                                return float(lvl[0])
+                            return 0.0
+                        b_price = _get_p(bids[0]) if bids else 0.0
+                        a_price = _get_p(asks[0]) if asks else 0.0
+                        if b_price > 0 and a_price > 0:
+                            return (b_price + a_price) / 2
+                        elif b_price > 0:
+                            return b_price
+                        elif a_price > 0:
+                            return a_price
             except Exception:
                 pass
 

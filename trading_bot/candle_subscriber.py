@@ -439,7 +439,15 @@ class LastCandleSubscriber:
                         bids = data.get('bids', [])
                         asks = data.get('asks', [])
                         if bids and asks:
-                            mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+                            def _get_lvl_price(lvl):
+                                if isinstance(lvl, dict):
+                                    return float(lvl.get('price') or lvl.get('p') or 0.0)
+                                if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                                    return float(lvl[0])
+                                return 0.0
+                            b_p = _get_lvl_price(bids[0])
+                            a_p = _get_lvl_price(asks[0])
+                            mid = (b_p + a_p) / 2.0 if (b_p > 0 and a_p > 0) else (b_p or a_p)
                             if mid > 0 and self.on_price_update:
                                 try:
                                     self.on_price_update(mid)

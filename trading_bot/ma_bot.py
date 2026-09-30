@@ -203,7 +203,7 @@ class MABot(BCSBaseBot):
                 "price_source": "unified_adapter" if getattr(self, "broker_id", "bcs") != "bcs" else "bcs_ws",
                 "broker": getattr(self, "broker_id", "bcs"),
                 "broker_name": getattr(self, "broker_name", "БКС Мир Инвестиций"),
-                "bcs_ws_connected": bool(self.ws_connected),
+                "bcs_ws_connected": bool(self.ws_connected or (hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, '_is_running', False)) or getattr(self, 'orderbook_ws_connected', False)),
                 "scale": eff_scale,
                 "last_order_id": self.active_orders[-1] if self.active_orders else None,
                 "is_live_broker": getattr(self, "broker_id", "bcs") != "paper",
@@ -520,6 +520,22 @@ class MABot(BCSBaseBot):
             self.save_state()
             return True
         return False
+
+    def _check_and_handle_connection(self) -> bool:
+        """
+        Проверка доступности торговых сервисов для робота Multik.
+        Multik использует поток рыночных данных (Market Data WS/REST) и REST-эндпоинты БКС.
+        Не блокирует работу робота при отсутствии неиспользуемых WebSocket-потоков портфеля.
+        """
+        if not self.ensure_valid_token():
+            if not self._connection_state.get('recovery_mode', False):
+                self._enter_recovery_mode("Ошибка авторизации токена БКС")
+            return False
+
+        if self._connection_state.get('recovery_mode', False):
+            self._exit_recovery_mode()
+
+        return True
 
     def run(self):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")

@@ -961,13 +961,29 @@ class BCSBaseBot:
 
     def _process_orderbook_data(self, data: Dict[str, Any]) -> None:
         try:
+            def _parse_levels(raw_levels):
+                res = []
+                for item in raw_levels or []:
+                    if isinstance(item, dict):
+                        p = float(item.get('price') or item.get('p') or 0.0)
+                        q = int(item.get('quantity') or item.get('q') or 0)
+                        res.append(OrderBookLevel(price=p, quantity=q))
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        res.append(OrderBookLevel(price=float(item[0]), quantity=int(item[1])))
+                    elif isinstance(item, (list, tuple)) and len(item) == 1:
+                        res.append(OrderBookLevel(price=float(item[0]), quantity=0))
+                return res
+
+            parsed_bids = _parse_levels(data.get('bids', []))
+            parsed_asks = _parse_levels(data.get('asks', []))
+
             self.last_order_book = OrderBook(
                 ticker=data['ticker'],
                 class_code=data['classCode'],
                 depth=data.get('depth', 20),
                 timestamp=datetime.fromisoformat(data['dateTime'].replace('Z', '+00:00')),
-                bids=[OrderBookLevel(**b) for b in data.get('bids', [])],
-                asks=[OrderBookLevel(**a) for a in data.get('asks', [])],
+                bids=parsed_bids,
+                asks=parsed_asks,
                 bid_volume=int(data.get('bidVolume', 0)),
                 ask_volume=int(data.get('askVolume', 0))
             )
@@ -976,6 +992,14 @@ class BCSBaseBot:
                 self.cached_bid = self.last_order_book.bids[0].price
                 self.cached_ask = self.last_order_book.asks[0].price
                 self.cached_price = (self.cached_bid + self.cached_ask) / 2
+                self.last_price_fetch = time_module.time()
+            elif self.last_order_book.bids:
+                self.cached_bid = self.last_order_book.bids[0].price
+                self.cached_price = self.cached_bid
+                self.last_price_fetch = time_module.time()
+            elif self.last_order_book.asks:
+                self.cached_ask = self.last_order_book.asks[0].price
+                self.cached_price = self.cached_ask
                 self.last_price_fetch = time_module.time()
         except Exception:
             pass
@@ -1402,10 +1426,23 @@ class BCSBaseBot:
                 data = resp.json()
                 bids = data.get('bids', [])
                 asks = data.get('asks', [])
-                if bids and asks:
-                    p = (float(bids[0][0]) + float(asks[0][0])) / 2
-                    self.cached_price = p
-                    return p
+                if bids or asks:
+                    def _lvl_price(lvl):
+                        if isinstance(lvl, dict):
+                            return float(lvl.get('price') or lvl.get('p') or 0.0)
+                        if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                            return float(lvl[0])
+                        return 0.0
+                    b_p = _lvl_price(bids[0]) if bids else 0.0
+                    a_p = _lvl_price(asks[0]) if asks else 0.0
+                    if b_p > 0 and a_p > 0:
+                        p = (b_p + a_p) / 2
+                    else:
+                        p = b_p or a_p
+                    if p > 0:
+                        self.cached_price = p
+                        self.last_price_fetch = time_module.time()
+                        return p
         except Exception:
             pass
         return None
