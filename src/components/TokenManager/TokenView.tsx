@@ -209,7 +209,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
           const info = SUPPORTED_BROKERS[bKey];
           const isSelected = selectedBroker === bKey;
           const tokenVal = (tokensMap[bKey] || (bKey === 'bcs' ? globalBcsToken : '') || '').trim();
-          const hasToken = Boolean(tokenVal && tokenVal.length > 15);
+          const hasToken = Boolean(tokenVal && (tokenVal.length > 15 || tokenVal.includes('••••') || tokenVal.includes('***')));
 
           return (
             <button
@@ -267,7 +267,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
           </div>
 
           <div>
-            {Boolean(currentToken && currentToken.length > 15) ? (
+            {Boolean(currentToken && (currentToken.length > 15 || currentToken.includes('••••') || currentToken.includes('***'))) ? (
               <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1 rounded-full border border-emerald-200 dark:border-emerald-800">
                 <CheckCircle2 className="w-3.5 h-3.5" /> Сохранён для {SUPPORTED_BROKERS[selectedBroker].shortName}
               </span>

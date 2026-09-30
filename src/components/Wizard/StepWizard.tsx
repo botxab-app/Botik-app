@@ -37,6 +37,7 @@ import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSea
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap } from '../../services/botStorage';
+import { botApiService } from '../../services/botApiService';
 import { 
   MultikStep2ModeTimeframe, 
   MultikStep3Indicators, 
@@ -255,10 +256,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
   // Check if current selected broker has a valid token in persistent storage
   const currentBrokerSavedToken = getSavedTokenForBroker(broker);
-  const isBrokerTokenInStorage = Boolean(currentBrokerSavedToken && currentBrokerSavedToken.length > 15);
+  const isBrokerTokenInStorage = Boolean(
+    currentBrokerSavedToken && (currentBrokerSavedToken.length > 15 || currentBrokerSavedToken.includes('••••') || currentBrokerSavedToken.includes('***'))
+  );
   // Whether the user has typed or pasted a valid token in the input field
-  const isUserTypedValidToken = Boolean(inlineTokenInput.trim().length > 15);
-  const isUserTypedNewToken = isUserTypedValidToken && inlineTokenInput.trim() !== currentBrokerSavedToken;
+  const isUserTypedValidToken = Boolean(
+    inlineTokenInput.trim().length > 15 || inlineTokenInput.includes('••••') || inlineTokenInput.includes('***')
+  );
+  const isUserTypedNewToken = Boolean(inlineTokenInput.trim()) && inlineTokenInput.trim() !== currentBrokerSavedToken && !inlineTokenInput.includes('••••');
 
   // The bot has a configured token for this broker
   const hasTokenForCurrentBroker = isBrokerTokenInStorage || isUserTypedValidToken || inlineTokenSaved;
@@ -279,7 +284,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
   const handleSaveInlineToken = () => {
     const trimmed = inlineTokenInput.trim();
-    if (trimmed.length < 15) {
+    if (trimmed.length < 15 && !trimmed.includes('••••') && !trimmed.includes('***')) {
       setTradingModeError(`Токен слишком короткий. Проверьте правильность токена для брокера ${SUPPORTED_BROKERS[broker]?.shortName || broker}.`);
       return;
     }
@@ -287,6 +292,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setBrokerTokens((prev) => ({ ...prev, [broker]: trimmed }));
     if (onSaveToken) {
       onSaveToken(trimmed, broker);
+    }
+    if (userId && !trimmed.includes('••••') && !trimmed.includes('***')) {
+      botApiService.saveBrokerToken(broker, trimmed, userId);
     }
     setInlineTokenSaved(true);
     setTradingMode('live');

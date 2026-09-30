@@ -857,6 +857,9 @@ export default function App() {
   // Save Broker Token (BCS, Tinkoff, Finam, Alor, etc.)
   const handleSaveBrokerToken = (token: string, broker: BrokerType = 'bcs') => {
     saveBrokerToken(broker, token, currentUser?.id);
+    if (currentUser?.id && !token.includes('••••') && !token.includes('***')) {
+      botApiService.saveBrokerToken(broker, token, currentUser.id);
+    }
     if (broker === 'bcs') {
       setGlobalRefreshToken(token);
       saveGlobalRefreshToken(token, currentUser?.id);
@@ -866,7 +869,9 @@ export default function App() {
           globalRefreshToken: token
         });
       }
-      botApiService.verifyToken(token);
+      if (!token.includes('••••') && !token.includes('***')) {
+        botApiService.verifyToken(token);
+      }
     }
   };
 
