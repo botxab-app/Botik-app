@@ -1,0 +1,181 @@
+import { Pool, PoolClient, QueryResult } from 'pg';
+
+let pool: Pool | null = null;
+let isConnected = false;
+let isInitialized = false;
+
+/**
+ * Checks if PostgreSQL configuration is available in environment variables
+ */
+export function isPostgresConfigured(): boolean {
+  return !!(
+    process.env.DATABASE_URL ||
+    (process.env.PGHOST && process.env.PGDATABASE && process.env.PGUSER)
+  );
+}
+
+/**
+ * Gets or initializes the PostgreSQL connection pool
+ */
+export function getDbPool(): Pool | null {
+  if (!isPostgresConfigured()) {
+    return null;
+  }
+
+  if (!pool) {
+    const connectionString = process.env.DATABASE_URL;
+    pool = new Pool(
+      connectionString
+        ? {
+            connectionString,
+            max: 20,
+            idleTimeoutMillis: 30000,
+            connectionTimeoutMillis: 10000,
+            ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+          }
+        : {
+            host: process.env.PGHOST || 'localhost',
+            port: parseInt(process.env.PGPORT || '5432', 10),
+            database: process.env.PGDATABASE || 'botik_prod',
+            user: process.env.PGUSER || 'botik_user',
+            password: process.env.PGPASSWORD || '',
+            max: 20,
+            idleTimeoutMillis: 30000,
+            connectionTimeoutMillis: 10000,
+          }
+    );
+
+    pool.on('error', (err) => {
+      console.error('[PostgreSQL] Unexpected client error in idle connection pool:', err.message);
+    });
+  }
+
+  return pool;
+}
+
+/**
+ * Executes a SQL query with parameters using the connection pool
+ */
+export async function query<T = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
+  const p = getDbPool();
+  if (!p) {
+    throw new Error('PostgreSQL is not configured. DATABASE_URL is required.');
+  }
+  return p.query<T>(text, params);
+}
+
+/**
+ * Executes a function within a transactional client
+ */
+export async function withTransaction<T>(
+  callback: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  const p = getDbPool();
+  if (!p) {
+    throw new Error('PostgreSQL is not configured. DATABASE_URL is required.');
+  }
+
+  const client = await p.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      console.error('[PostgreSQL] Failed to rollback transaction:', rbErr);
+    }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Initializes database tables, indexes, and constraints if they do not exist
+ */
+export async function initPostgresSchema(): Promise<boolean> {
+  if (!isPostgresConfigured()) {
+    console.log('[PostgreSQL] DATABASE_URL not set. Running in local JSON storage mode.');
+    return false;
+  }
+
+  const p = getDbPool();
+  if (!p) return false;
+
+  try {
+    console.log('[PostgreSQL] Connecting and verifying PostgreSQL schema...');
+
+    // 1. Create tables
+    await p.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id VARCHAR(128) PRIMARY KEY,
+        email VARCHAR(255) UNIQUE NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        avatar TEXT DEFAULT '',
+        password_hash TEXT NOT NULL,
+        role VARCHAR(32) NOT NULL DEFAULT 'trader',
+        demo_balance NUMERIC(15, 2) NOT NULL DEFAULT 100000.00,
+        bcs_connected BOOLEAN NOT NULL DEFAULT false,
+        email_verified BOOLEAN NOT NULL DEFAULT true,
+        global_refresh_token TEXT DEFAULT '',
+        broker_tokens JSONB NOT NULL DEFAULT '{}'::jsonb,
+        custom_presets JSONB NOT NULL DEFAULT '[]'::jsonb,
+        token_version INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS bots (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        ticker VARCHAR(32) NOT NULL,
+        config JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_registrations (
+        email VARCHAR(255) PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        password_hash TEXT NOT NULL,
+        code VARCHAR(32) NOT NULL,
+        expires_at BIGINT NOT NULL,
+        attempts INT NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS verification_codes (
+        key VARCHAR(255) PRIMARY KEY,
+        email VARCHAR(255) NOT NULL,
+        code VARCHAR(32) NOT NULL,
+        type VARCHAR(64) NOT NULL,
+        expires_at BIGINT NOT NULL,
+        attempts INT NOT NULL DEFAULT 0
+      );
+    `);
+
+    // 2. Create indexes
+    await p.query(`
+      CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+      CREATE INDEX IF NOT EXISTS idx_bots_user_id ON bots (user_id);
+      CREATE INDEX IF NOT EXISTS idx_bots_ticker ON bots (ticker);
+      CREATE INDEX IF NOT EXISTS idx_verification_codes_expires ON verification_codes (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pending_reg_expires ON pending_registrations (expires_at);
+    `);
+
+    isConnected = true;
+    isInitialized = true;
+    console.log('[PostgreSQL] Database schema successfully verified and ready.');
+    return true;
+  } catch (err: any) {
+    console.error('[PostgreSQL] Schema initialization error:', err.message);
+    return false;
+  }
+}
+
+export function isDbConnected(): boolean {
+  return isConnected && isInitialized;
+}

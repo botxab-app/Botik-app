@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
 import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 
 export interface StoredUser {
   id: string;
@@ -170,6 +171,9 @@ class UserStore {
   private pendingRegFilePath: string;
   private verificationCodesFilePath: string;
 
+  private usersCache: StoredUser[] | null = null;
+  private isPgActive = false;
+
   private pendingRegistrations: Map<string, PendingRegistrationRecord> = new Map();
   private verificationCodes: Map<string, VerificationCodeRecord> = new Map();
 
@@ -190,6 +194,12 @@ class UserStore {
     this.ensureInitialized();
     this.loadPendingRegistrations();
     this.loadVerificationCodes();
+
+    if (isPostgresConfigured()) {
+      this.initializePostgres().catch((e) => {
+        console.warn('[UserStore] Async PostgreSQL bootstrap notice:', e.message);
+      });
+    }
   }
 
   /**
@@ -367,26 +377,200 @@ class UserStore {
   }
 
   public getUsers(): StoredUser[] {
+    if (this.usersCache && Array.isArray(this.usersCache) && this.usersCache.length > 0) {
+      return this.usersCache;
+    }
     try {
       if (fs.existsSync(this.usersFilePath)) {
         const raw = fs.readFileSync(this.usersFilePath, 'utf-8');
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
+          this.usersCache = parsed;
           return parsed;
         }
       }
     } catch (e) {
       console.error('[UserStore] Failed to read users.json', e);
     }
+    this.usersCache = DEFAULT_USERS;
     return DEFAULT_USERS;
   }
 
   /**
-   * Persist users to users.json.
+   * Persist users to users.json and update memory cache.
    * Re-throws any filesystem error (e.g. EACCES) to prevent false success reports.
    */
   public saveUsers(users: StoredUser[]): void {
+    this.usersCache = users;
     this.atomicWriteJsonSync(this.usersFilePath, users);
+  }
+
+  public async initializePostgres(): Promise<boolean> {
+    if (!isPostgresConfigured()) {
+      return false;
+    }
+    try {
+      const ok = await initPostgresSchema();
+      if (!ok) return false;
+
+      // Check if postgres already has users
+      const countRes = await query<{ count: string }>('SELECT COUNT(*) AS count FROM users');
+      const count = parseInt(countRes.rows[0]?.count || '0', 10);
+
+      if (count === 0) {
+        // Auto-migrate from JSON file
+        const currentUsers = this.getUsers();
+        if (currentUsers.length > 0) {
+          console.log(`[UserStore] PostgreSQL users table is empty. Auto-migrating ${currentUsers.length} users from JSON...`);
+          for (const u of currentUsers) {
+            await this.syncUserToPostgres(u);
+            if (Array.isArray(u.bots)) {
+              for (const b of u.bots) {
+                if (b && b.id) {
+                  await this.syncBotToPostgres(u.id, b);
+                }
+              }
+            }
+          }
+          console.log(`[UserStore] Auto-migration to PostgreSQL completed successfully.`);
+        }
+      } else {
+        // Load authoritative data from PostgreSQL into cache and sync to json
+        const usersRes = await query<any>('SELECT * FROM users ORDER BY created_at ASC');
+        const botsRes = await query<any>('SELECT * FROM bots ORDER BY created_at ASC');
+
+        const botsByUserId = new Map<string, any[]>();
+        for (const b of botsRes.rows) {
+          const list = botsByUserId.get(b.user_id) || [];
+          const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
+          list.push(cfg);
+          botsByUserId.set(b.user_id, list);
+        }
+
+        const loadedUsers: StoredUser[] = usersRes.rows.map((row) => ({
+          id: row.id,
+          email: row.email,
+          name: row.name,
+          avatar: row.avatar || '',
+          passwordHash: row.password_hash,
+          createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+          role: row.role,
+          demoBalance: parseFloat(row.demo_balance) || 0,
+          bcsConnected: !!row.bcs_connected,
+          emailVerified: !!row.email_verified,
+          bots: botsByUserId.get(row.id) || [],
+          globalRefreshToken: row.global_refresh_token || '',
+          brokerTokens: typeof row.broker_tokens === 'object' && row.broker_tokens !== null ? row.broker_tokens : JSON.parse(row.broker_tokens || '{}'),
+          customPresets: Array.isArray(row.custom_presets) ? row.custom_presets : (typeof row.custom_presets === 'string' ? JSON.parse(row.custom_presets) : []),
+          tokenVersion: row.token_version || 0
+        }));
+
+        this.usersCache = loadedUsers;
+        this.atomicWriteJsonSync(this.usersFilePath, loadedUsers);
+        console.log(`[UserStore] Authoritative state loaded from PostgreSQL: ${loadedUsers.length} user(s), ${botsRes.rows.length} bot(s).`);
+      }
+
+      this.isPgActive = true;
+      return true;
+    } catch (err: any) {
+      console.error('[UserStore] Error initializing PostgreSQL sync:', err.message);
+      return false;
+    }
+  }
+
+  public async syncUserToPostgres(user: StoredUser): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      await query(
+        `INSERT INTO users (
+          id, email, name, avatar, password_hash, role, demo_balance,
+          bcs_connected, email_verified, global_refresh_token, broker_tokens,
+          custom_presets, token_version, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+          email = EXCLUDED.email,
+          name = EXCLUDED.name,
+          avatar = EXCLUDED.avatar,
+          password_hash = EXCLUDED.password_hash,
+          role = EXCLUDED.role,
+          demo_balance = EXCLUDED.demo_balance,
+          bcs_connected = EXCLUDED.bcs_connected,
+          email_verified = EXCLUDED.email_verified,
+          global_refresh_token = EXCLUDED.global_refresh_token,
+          broker_tokens = EXCLUDED.broker_tokens,
+          custom_presets = EXCLUDED.custom_presets,
+          token_version = EXCLUDED.token_version,
+          updated_at = NOW()`,
+        [
+          user.id,
+          user.email.trim().toLowerCase(),
+          user.name || user.email.split('@')[0],
+          user.avatar || '',
+          user.passwordHash || '',
+          user.role || 'trader',
+          typeof user.demoBalance === 'number' ? user.demoBalance : 100000,
+          !!user.bcsConnected,
+          user.emailVerified !== false,
+          user.globalRefreshToken || '',
+          JSON.stringify(user.brokerTokens || {}),
+          JSON.stringify(user.customPresets || []),
+          user.tokenVersion || 0,
+          user.createdAt ? new Date(user.createdAt) : new Date()
+        ]
+      );
+    } catch (err: any) {
+      console.error(`[UserStore] PostgreSQL sync error for user ${user.id}:`, err.message);
+    }
+  }
+
+  public async syncBotToPostgres(userId: string, bot: any): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      const botId = String(bot.id);
+      const name = String(bot.name || `Робот ${bot.ticker || 'SBER'}`);
+      const ticker = String(bot.ticker || 'SBER').toUpperCase();
+      const createdAt = bot.createdAt ? new Date(bot.createdAt) : new Date();
+      const updatedAt = bot.updatedAt ? new Date(bot.updatedAt) : new Date();
+
+      await query(
+        `INSERT INTO bots (id, user_id, name, ticker, config, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name,
+           ticker = EXCLUDED.ticker,
+           config = EXCLUDED.config,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          botId,
+          userId,
+          name,
+          ticker,
+          JSON.stringify(bot),
+          createdAt,
+          updatedAt
+        ]
+      );
+    } catch (err: any) {
+      console.error(`[UserStore] PostgreSQL sync error for bot ${bot.id}:`, err.message);
+    }
+  }
+
+  public async deleteBotFromPostgres(botId: string): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      await query('DELETE FROM bots WHERE id = $1', [botId]);
+    } catch (err: any) {
+      console.error(`[UserStore] PostgreSQL delete error for bot ${botId}:`, err.message);
+    }
+  }
+
+  public async deleteUserFromPostgres(userId: string): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      await query('DELETE FROM users WHERE id = $1', [userId]);
+    } catch (err: any) {
+      console.error(`[UserStore] PostgreSQL delete error for user ${userId}:`, err.message);
+    }
   }
 
   public verifyPassword(password: string, storedHash: string): boolean {
@@ -452,6 +636,9 @@ class UserStore {
     users.push(newUser);
     // Crucial: saveUsers will throw if write fails (e.g. EACCES), propagating to the caller
     this.saveUsers(users);
+    this.syncUserToPostgres(newUser).catch((err) => {
+      console.error('[UserStore] Error syncing new user to Postgres:', err.message);
+    });
     return newUser;
   }
 

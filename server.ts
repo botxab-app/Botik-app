@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
+import { userStore } from './src/server/userStore.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -75,6 +76,11 @@ try {
   console.error('[Botik Server FATAL] Cryptography initialization failed before binding HTTP port:', err?.message || err);
   process.exit(1);
 }
+
+// Bootstrap PostgreSQL if DATABASE_URL or Postgres credentials are provided in environment
+userStore.initializePostgres().catch((err: any) => {
+  console.warn('[Botik Server] Database bootstrap notice:', err?.message || err);
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);

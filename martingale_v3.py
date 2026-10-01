@@ -2602,14 +2602,14 @@ class LongBot:
                 return False
             return True
 
-        # Если шлюз баланса БКС ответил ошибкой или таймаутом:
+        # Если шлюз баланса брокера ответил ошибкой или таймаутом:
         # Проверяем последний подтверждённый кэшированный баланс
         if self.free_cash is not None and self.free_cash < required_cost:
             self.next_order_retry_time = now + 60.0
             if now - getattr(self, '_last_low_balance_warn', 0.0) > 60.0:
                 self._last_low_balance_warn = now
                 logger.warning(
-                    f"⚠️ [{self.name}] Недостаточно средств БКС для {operation_name} (по кэшу T365): "
+                    f"⚠️ [{self.name}] Недостаточно средств ({broker_title}) для {operation_name}: "
                     f"доступно {self.free_cash:,.2f} ₽, нужно {required_cost:,.2f} ₽. Докупка отложена."
                 )
             self.save_state()
@@ -2620,17 +2620,18 @@ class LongBot:
         if now - getattr(self, '_last_balance_err_warn', 0.0) > 60.0:
             self._last_balance_err_warn = now
             logger.warning(
-                f"⏳ [{self.name}] Сервис баланса БКС временно не отвечает (таймаут шлюза). "
+                f"⏳ [{self.name}] Сервис баланса {broker_title} временно не отвечает (таймаут шлюза). "
                 f"Отправка заявки {operation_name} отложена на 30 сек в целях безопасности счета."
             )
         return False
 
     def _handle_network_failure(self, err_msg: str, operation: str = "торговая операция"):
         """
-        Экспоненциальная задержка (Exponential Backoff) и Circuit Breaker при сбоях шлюза БКС.
+        Экспоненциальная задержка (Exponential Backoff) и Circuit Breaker при сбоях шлюза брокера.
         Предотвращает флуд запросами и блокировку API со стороны брокера.
         """
         now = time_module.time()
+        broker_title = self.adapter.broker_name if (hasattr(self, 'adapter') and self.adapter) else "БКС"
         self.network_error_count += 1
         # 1-я ошибка: 15с, 2-я: 30с, 3-я: 60с, 4-я: 120с, 5+: 300с (5 минут)
         delay = min(300.0, 15.0 * (2 ** min(self.network_error_count - 1, 4)))
@@ -2638,12 +2639,12 @@ class LongBot:
 
         if self.network_error_count >= 5:
             logger.error(
-                f"🛑 [{self.name}] [CIRCUIT BREAKER] Шлюз БКС не отвечает уже {self.network_error_count} раз подряд ({err_msg}). "
+                f"🛑 [{self.name}] [CIRCUIT BREAKER] Шлюз {broker_title} не отвечает уже {self.network_error_count} раз подряд ({err_msg}). "
                 f"Активирована защитная пауза на {int(delay // 60)} мин во избежание спама и блокировки аккаунта."
             )
         else:
             logger.warning(
-                f"⏱️ [{self.name}] Сбой шлюза БКС ({err_msg}). "
+                f"⏱️ [{self.name}] Сбой шлюза {broker_title} ({err_msg}). "
                 f"Попытка #{self.network_error_count}. Повтор через {int(delay)} сек..."
             )
         self.save_state()

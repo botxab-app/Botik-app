@@ -9,6 +9,7 @@
     "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
+    "db:migrate": "tsx scripts/migrate-to-postgres.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

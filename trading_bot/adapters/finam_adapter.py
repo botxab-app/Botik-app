@@ -57,40 +57,120 @@ class FinamAdapter(BaseExchangeAdapter):
         return self._broker_name
 
     def _headers(self) -> Dict[str, str]:
-        return {
+        headers = {
             "X-Api-Key": self.api_token,
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Botik-Trade/1.0"
         }
+        if self.api_token.startswith("ey"):
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        return headers
 
     def authenticate(self) -> bool:
         if not self.api_token:
+            logger.error("❌ [Финам Adapter] API токен Финам не указан!")
             return False
-        if not self.client_id:
-            try:
-                url = f"{self.BASE_URL}/portfolio"
-                resp = self.session.get(url, headers=self._headers(), timeout=10)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self.client_id = data.get("clientId")
-                    logger.info(f"🔑 [Финам Adapter] Авторизация успешна. Client ID: {self.client_id}")
-                    return True
-            except Exception as e:
-                logger.error(f"[Финам Adapter] Ошибка авторизации: {e}")
+        if getattr(self, '_auth_verified', False):
+            return True
+
+        try:
+            url = f"{self.BASE_URL}/portfolio"
+            params = {}
+            if self.client_id:
+                params["ClientId"] = self.client_id
+                params["clientId"] = self.client_id
+            resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
+            if resp.status_code == 200:
+                raw_text = resp.text.strip() if resp.text else ""
+                if raw_text:
+                    try:
+                        resp_json = resp.json()
+                        data = resp_json.get("data", {}) if isinstance(resp_json, dict) else {}
+                        cid = data.get("clientId")
+                        if cid and not self.client_id:
+                            self.client_id = str(cid).strip()
+                    except Exception:
+                        pass
+                self._auth_verified = True
+                logger.info(f"🔑 [Финам Adapter] Авторизация подтверждена. Client ID: {self.client_id or 'не указан'}")
+                return True
+            elif resp.status_code in (401, 403):
+                logger.error(f"❌ [Финам Adapter] Ошибка авторизации (HTTP {resp.status_code}): недействительный токен или отсутствуют права доступа. Ответ: {resp.text[:200]}")
                 return False
-        return bool(self.client_id)
+            else:
+                logger.warning(f"⚠️ [Финам Adapter] Ответ сервера при проверке авторизации: HTTP {resp.status_code} ({resp.text[:200]})")
+                if self.client_id:
+                    self._auth_verified = True
+                    return True
+                return False
+        except Exception as e:
+            logger.error(f"[Финам Adapter] Ошибка при проверке авторизации: {e}")
+            if self.client_id:
+                self._auth_verified = True
+                return True
+            return False
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
         if not self.authenticate():
             return None
         try:
             url = f"{self.BASE_URL}/portfolio"
-            params = {"clientId": self.client_id}
+            params = {
+                "ClientId": self.client_id,
+                "clientId": self.client_id,
+                "Content.IncludeMoney": "true",
+                "Content.IncludeCurrencies": "true",
+            }
             resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
             if resp.status_code == 200:
-                data = resp.json().get("data", {})
-                money = float(data.get("money", 0.0))
-                rub_val = float(data.get("rub", money))
-                equity = float(data.get("equity", rub_val))
+                raw_text = resp.text.strip() if resp.text else ""
+                if not raw_text:
+                    logger.warning("⚠️ [Финам Adapter] Сервер Финам вернул пустой ответ (HTTP 200, 0 байт) при запросе баланса")
+                    return None
+                try:
+                    resp_json = resp.json()
+                except Exception as json_err:
+                    logger.error(f"[Финам Adapter] Не удалось распарсить JSON баланса: {json_err}. Ответ: {raw_text[:200]}")
+                    return None
+
+                data = resp_json.get("data", {}) if isinstance(resp_json, dict) else (resp_json if isinstance(resp_json, dict) else {})
+                rub_val = 0.0
+
+                # 1. Прямое поле 'rub'
+                if "rub" in data and isinstance(data["rub"], (int, float)):
+                    rub_val = float(data["rub"])
+
+                # 2. Поле 'money' (может быть числом, словарем или списком записей)
+                money_data = data.get("money")
+                if isinstance(money_data, (int, float)):
+                    if rub_val == 0.0:
+                        rub_val = float(money_data)
+                elif isinstance(money_data, list):
+                    for m in money_data:
+                        if isinstance(m, dict):
+                            cur = str(m.get("currency") or "").upper()
+                            market = str(m.get("market") or "").lower()
+                            if cur == "RUB" or market in ("stock", "tqbr"):
+                                rub_val = float(m.get("balance", m.get("currentBalance", 0.0)))
+                                break
+                elif isinstance(money_data, dict):
+                    rub_val = float(money_data.get("balance", money_data.get("rub", 0.0)))
+
+                # 3. Поле 'currencies'
+                if rub_val == 0.0 and isinstance(data.get("currencies"), list):
+                    for c in data["currencies"]:
+                        if isinstance(c, dict) and str(c.get("name") or "").upper() == "RUB":
+                            rub_val = float(c.get("balance", 0.0))
+                            break
+
+                # 4. Поле 'equity' / 'balance'
+                equity = float(data.get("equity", 0.0)) if isinstance(data.get("equity"), (int, float)) else 0.0
+                if rub_val == 0.0 and equity > 0:
+                    rub_val = equity
+                if equity == 0.0 and rub_val > 0:
+                    equity = rub_val
+
                 return AccountBalance(
                     currency="RUB",
                     available=rub_val,
@@ -99,35 +179,56 @@ class FinamAdapter(BaseExchangeAdapter):
                     settle_terms={"T1": rub_val},
                     broker=self._broker_id
                 )
+            else:
+                logger.error(f"[Финам Adapter] Ошибка получения баланса (HTTP {resp.status_code}): {resp.text[:300]}")
         except Exception as e:
             logger.error(f"[Финам Adapter] Ошибка получения баланса: {e}")
         return None
 
-    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[Optional[float], Optional[float]]:
         positions = self.get_positions(force_refresh=force_refresh)
+        if positions is None:
+            return None, None
         clean = ticker.strip().upper()
         for p in positions:
             if p.ticker == clean:
                 return p.quantity, p.average_price
         return 0.0, 0.0
 
-    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+    def get_positions(self, force_refresh: bool = False) -> Optional[List[Position]]:
         if not self.authenticate():
-            return []
+            return None
         try:
             url = f"{self.BASE_URL}/portfolio"
-            params = {"clientId": self.client_id, "includePositions": "true"}
+            params = {
+                "ClientId": self.client_id,
+                "clientId": self.client_id,
+                "Content.IncludePositions": "true"
+            }
             resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
             if resp.status_code == 200:
-                data = resp.json().get("data", {})
+                raw_text = resp.text.strip() if resp.text else ""
+                if not raw_text:
+                    logger.warning("⚠️ [Финам Adapter] Сервер Финам вернул пустой ответ (HTTP 200, 0 байт) при запросе позиций")
+                    return None
+                try:
+                    resp_json = resp.json()
+                except Exception as json_err:
+                    logger.error(f"[Финам Adapter] Не удалось распарсить JSON позиций: {json_err}. Ответ: {raw_text[:200]}")
+                    return None
+
+                data = resp_json.get("data", {}) if isinstance(resp_json, dict) else (resp_json if isinstance(resp_json, dict) else {})
+                positions_raw = data.get("positions", []) if isinstance(data, dict) else []
                 positions = []
-                for pos in data.get("positions", []):
-                    ticker = str(pos.get("securityCode") or "").strip().upper()
+                for pos in (positions_raw if isinstance(positions_raw, list) else []):
+                    if not isinstance(pos, dict):
+                        continue
+                    ticker = str(pos.get("securityCode") or pos.get("ticker") or "").strip().upper()
                     if not ticker:
                         continue
-                    qty = float(pos.get("balance", 0.0))
-                    avg_p = float(pos.get("averagePrice", 0.0))
-                    cur_p = float(pos.get("currentPrice", 0.0))
+                    qty = float(pos.get("balance", pos.get("quantity", 0.0)))
+                    avg_p = float(pos.get("averagePrice", pos.get("avgPrice", 0.0)))
+                    cur_p = float(pos.get("currentPrice", avg_p))
                     pnl = float(pos.get("unrealizedProfit", 0.0))
                     positions.append(Position(
                         ticker=ticker,
@@ -139,9 +240,12 @@ class FinamAdapter(BaseExchangeAdapter):
                         broker=self._broker_id
                     ))
                 return positions
+            else:
+                logger.error(f"[Финам Adapter] Ошибка получения позиций (HTTP {resp.status_code}): {resp.text[:300]}")
+                return None
         except Exception as e:
             logger.error(f"[Финам Adapter] Ошибка получения позиций: {e}")
-        return []
+            return None
 
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
@@ -281,7 +385,13 @@ class FinamAdapter(BaseExchangeAdapter):
             url = f"{self.BASE_URL}/orders"
             resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
             if resp.status_code == 200:
-                res = resp.json().get("data", {})
+                raw_text = resp.text.strip() if resp.text else ""
+                res = {}
+                if raw_text:
+                    try:
+                        res = resp.json().get("data", {})
+                    except Exception:
+                        pass
                 oid = str(res.get("transactionId") or cid)
                 logger.info(f"⚡ [Финам Adapter] Заявка {side.value} {quantity} {clean} отправлена! [ID: {oid}]")
                 return OrderResult(
@@ -320,7 +430,7 @@ class FinamAdapter(BaseExchangeAdapter):
             return False
         try:
             url = f"{self.BASE_URL}/orders/{order_id}"
-            params = {"clientId": self.client_id}
+            params = {"ClientId": self.client_id, "clientId": self.client_id}
             resp = self.session.delete(url, headers=self._headers(), params=params, timeout=10)
             return resp.status_code == 200
         except Exception:
@@ -334,10 +444,16 @@ class FinamAdapter(BaseExchangeAdapter):
             return []
         try:
             url = f"{self.BASE_URL}/orders"
-            params = {"clientId": self.client_id}
+            params = {"ClientId": self.client_id, "clientId": self.client_id}
             resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
             if resp.status_code == 200:
-                data = resp.json()
+                raw_text = resp.text.strip() if resp.text else ""
+                if not raw_text:
+                    return []
+                try:
+                    data = resp.json()
+                except Exception:
+                    return []
                 orders = data.get("data", {}).get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
                 clean = (ticker or "").strip().upper()
                 results = []
