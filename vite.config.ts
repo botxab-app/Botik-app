@@ -38,9 +38,13 @@ function expressApiPlugin(): Plugin {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
   return {
-    plugins: [react(), tailwindcss(), expressApiPlugin()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      ...(command === 'serve' ? [expressApiPlugin()] : []),
+    ],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
