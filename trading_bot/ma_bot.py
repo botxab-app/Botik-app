@@ -576,10 +576,12 @@ class MABot(BCSBaseBot):
                                 f"⚠️ Торговый сигнал {signal} обнаружен, но выставление ордера отложено: ожидание готовности WS-потоков брокера"
                             )
                             self._last_recovery_warn = time_module.time()
-                    elif signal == 'BUY' and self.trade_mode in ('long', 'both'):
+                    elif signal == 'BUY':
                         if self.short_position_open:
+                            logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
                             self.close_short()
-                        if not self.position_open:
+                            self.last_signal = 'BUY'
+                        if not self.position_open and self.trade_mode in ('long', 'both'):
                             if self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
                                     logger.warning(
@@ -589,10 +591,12 @@ class MABot(BCSBaseBot):
                             elif self.can_open_new_position():
                                 self.open_long(self.max_position_percent)
                                 self.last_signal = 'BUY'
-                    elif signal == 'SELL' and self.trade_mode in ('short', 'both'):
+                    elif signal == 'SELL':
                         if self.position_open:
+                            logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
                             self.close_long()
-                        if not self.short_position_open:
+                            self.last_signal = 'SELL'
+                        if not self.short_position_open and self.trade_mode in ('short', 'both'):
                             if self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
                                     logger.warning(
