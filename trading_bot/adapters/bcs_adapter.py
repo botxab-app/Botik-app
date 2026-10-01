@@ -241,23 +241,7 @@ class BcsAdapter(BaseExchangeAdapter):
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
-        # 1. Приоритет: официальная цена последней сделки биржи (LAST)
-        try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
-            resp = requests.get(url, timeout=4)
-            if resp.status_code == 200:
-                data = resp.json()
-                md = data.get("marketdata", {}).get("data", [])
-                cols = data.get("marketdata", {}).get("columns", [])
-                if md and cols:
-                    row = dict(zip(cols, md[0]))
-                    price = row.get("LAST") or row.get("LCURRENTPRICE")
-                    if price and float(price) > 0:
-                        return float(price)
-        except Exception:
-            pass
-
-        # 2. Fallback к стакану БКС (если MOEX ISS недоступен)
+        # Стакан БКС (Market Data Trade API, 0 сек задержки) через авторизованный токен
         if self.authenticate():
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}

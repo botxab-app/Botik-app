@@ -1405,11 +1405,20 @@ class BCSBaseBot:
 
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
         now = time_module.time()
+        # 1. Если цена уже получена из WebSocket и свежая, возвращаем её
         if self.cached_price is not None and not force_update:
             if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 5:
                 return self.cached_price
 
-        # 1. Приоритет при запросе актуальной котировки: опрашиваем живую рыночную цену через адаптер
+        # 2. Если есть свечи из БКС и не требуется принудительный опрос стакана:
+        if self.candles and len(self.candles) > 0 and not force_update:
+            c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
+            if c_p > 0:
+                self.cached_price = c_p
+                self.last_price_fetch = now
+                return c_p
+
+        # 3. При force_update или если нет свечей: опрашиваем стакан БКС через адаптер
         if hasattr(self, 'adapter') and self.adapter:
             p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
@@ -1428,7 +1437,7 @@ class BCSBaseBot:
             self.last_price_fetch = now
             return self.cached_price
 
-        # 2. Запасной fallback: последняя свеча из хранилища (если биржа/стакан недоступны)
+        # 4. Запасной fallback: последняя свеча из хранилища
         if self.candles and len(self.candles) > 0:
             c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
             if c_p > 0:
