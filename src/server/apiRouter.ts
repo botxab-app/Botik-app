@@ -520,6 +520,44 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
   }
 });
 
+// 2.1 Internal bot state sync (Python -> PostgreSQL)
+apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) => {
+  try {
+    const botId = req.params.id;
+    const state = req.body;
+    if (!botId || !state || typeof state !== 'object') {
+      return res.status(400).json({ success: false, error: 'Invalid payload' });
+    }
+
+    await userStore.updateBotStateInPostgres(botId, state);
+
+    // Also mirror to isolated workdir state.json as local buffer
+    const workdir = path.join(process.cwd(), 'bot_data', botId);
+    if (fs.existsSync(workdir)) {
+      try {
+        fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
+      } catch (_) {}
+    }
+
+    return res.json({ success: true, persisted: 'postgresql' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+apiRouter.get('/internal/bots/:id/state', async (req: Request, res: Response) => {
+  try {
+    const botId = req.params.id;
+    const state = await userStore.getBotStateFromPostgres(botId);
+    if (state) {
+      return res.json({ success: true, state });
+    }
+    return res.status(404).json({ success: false, error: 'State not found in database' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 3. Start bot process
 apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
   try {

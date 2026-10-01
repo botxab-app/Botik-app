@@ -1027,10 +1027,22 @@ class BotProcessManager {
     }
 
     let state: any = undefined;
+    // 1. Проверяем состояние в PostgreSQL / кэше userStore
+    const userBot = userStore.findBotById(botId);
+    if (userBot && userBot.state && typeof userBot.state === 'object' && Object.keys(userBot.state).length > 0) {
+      state = userBot.state;
+    }
+
+    // 2. Проверяем локальный state.json
     const statePath = this.getBotStatePath(botId);
     if (fs.existsSync(statePath)) {
       try {
-        state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+        const diskState = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+        if (diskState && typeof diskState === 'object') {
+          state = { ...(state || {}), ...diskState };
+          // Асинхронно сохраняем в PostgreSQL
+          userStore.updateBotStateInPostgres(botId, state).catch(() => {});
+        }
         // Если в state есть PID и процесс живой в ОС, но не числился в processes Map
         if (!isRunning && state.pid && this.isPidAlive(state.pid)) {
           isRunning = true;
@@ -1042,6 +1054,12 @@ class BotProcessManager {
           });
           this.saveActiveBots();
         }
+      } catch (_) {}
+    } else if (state) {
+      // Восстанавливаем локальный state.json из базы данных PostgreSQL
+      try {
+        const workdir = this.getBotWorkdir(botId);
+        fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
       } catch (_) {}
     }
 

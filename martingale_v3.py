@@ -1915,18 +1915,38 @@ class LongBot:
         legacy_state = f"state/bot_{self.bot_id}_state.json"
 
         state_file = None
+        saved = None
         if os.path.exists(workdir_state):
             state_file = workdir_state
         elif os.path.exists(legacy_state):
             state_file = legacy_state
 
-        if not state_file:
+        if state_file:
+            try:
+                with open(state_file, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+            except Exception:
+                saved = None
+
+        if not saved:
+            # Попытка восстановить состояние из PostgreSQL через локальный API
+            try:
+                import urllib.request
+                req_url = f"http://127.0.0.1:3000/api/internal/bots/{self.bot_id}/state"
+                req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0'})
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode('utf-8'))
+                        if data.get('success') and data.get('state'):
+                            saved = data.get('state')
+                            state_file = "PostgreSQL (База данных)"
+            except Exception:
+                pass
+
+        if not saved:
             return
 
         try:
-            with open(state_file, 'r', encoding='utf-8') as f:
-                saved = json.load(f)
-
             if saved.get('ticker') == self.ticker and saved.get('position_open'):
                 self.position_open = True
                 self.current_step = int(saved.get('current_step', self.current_step))
@@ -3086,6 +3106,21 @@ class LongBot:
                 try:
                     os.chmod(legacy_state, 0o600)
                 except Exception:
+                    pass
+            except Exception:
+                pass
+
+            # 3. Синхронизация состояния напрямую в PostgreSQL через локальный серверный API
+            try:
+                import urllib.request
+                req_url = f"http://127.0.0.1:3000/api/internal/bots/{self.bot_id}/state"
+                req_data = json.dumps(state_data).encode('utf-8')
+                req = urllib.request.Request(
+                    req_url,
+                    data=req_data,
+                    headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0'}
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
                     pass
             except Exception:
                 pass

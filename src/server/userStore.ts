@@ -443,6 +443,9 @@ class UserStore {
         for (const b of botsRes.rows) {
           const list = botsByUserId.get(b.user_id) || [];
           const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
+          if (b.state) {
+            cfg.state = typeof b.state === 'object' ? b.state : JSON.parse(b.state || '{}');
+          }
           list.push(cfg);
           botsByUserId.set(b.user_id, list);
         }
@@ -468,6 +471,9 @@ class UserStore {
         this.usersCache = loadedUsers;
         this.atomicWriteJsonSync(this.usersFilePath, loadedUsers);
         console.log(`[UserStore] Authoritative state loaded from PostgreSQL: ${loadedUsers.length} user(s), ${botsRes.rows.length} bot(s).`);
+
+        // Migrate any unmigrated states from disk to PostgreSQL
+        this.syncDiskStatesToPostgres().catch(() => {});
       }
 
       this.isPgActive = true;
@@ -476,6 +482,98 @@ class UserStore {
       console.error('[UserStore] Error initializing PostgreSQL sync:', err.message);
       return false;
     }
+  }
+
+  /**
+   * Миграция существующих файлов state.json с диска в базу данных PostgreSQL
+   */
+  public async syncDiskStatesToPostgres(): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      const botDataDir = path.join(process.cwd(), 'bot_data');
+      if (fs.existsSync(botDataDir)) {
+        const dirs = fs.readdirSync(botDataDir);
+        for (const botId of dirs) {
+          const statePath = path.join(botDataDir, botId, 'state.json');
+          if (fs.existsSync(statePath)) {
+            try {
+              const state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+              if (state && typeof state === 'object' && Object.keys(state).length > 0) {
+                await query(
+                  `UPDATE bots SET state = $1, updated_at = NOW() WHERE id = $2 AND (state = '{}'::jsonb OR state IS NULL)`,
+                  [JSON.stringify(state), botId]
+                );
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (e: any) {
+      console.warn('[UserStore] Disk states migration to PostgreSQL notice:', e.message);
+    }
+  }
+
+  /**
+   * Находит бота по его ID среди всех пользователей
+   */
+  public findBotById(botId: string): any | undefined {
+    for (const u of this.getUsers()) {
+      if (Array.isArray(u.bots)) {
+        const b = u.bots.find((bot: any) => bot.id === botId);
+        if (b) return b;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Обновляет и сохраняет состояние бота напрямую в PostgreSQL
+   */
+  public async updateBotStateInPostgres(botId: string, state: any): Promise<boolean> {
+    if (!state || typeof state !== 'object') return false;
+
+    // Обновляем в локальном кэше памяти
+    for (const u of this.getUsers()) {
+      if (Array.isArray(u.bots)) {
+        const b = u.bots.find((bot: any) => bot.id === botId);
+        if (b) {
+          b.state = { ...(b.state || {}), ...state, updated_at: new Date().toISOString() };
+          break;
+        }
+      }
+    }
+
+    if (isPostgresConfigured()) {
+      try {
+        await query(
+          `UPDATE bots SET state = $1, updated_at = NOW() WHERE id = $2`,
+          [JSON.stringify(state), botId]
+        );
+        return true;
+      } catch (err: any) {
+        console.error(`[UserStore] Ошибка сохранения состояния бота в PostgreSQL (${botId}):`, err.message);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Получает актуальное состояние бота из PostgreSQL
+   */
+  public async getBotStateFromPostgres(botId: string): Promise<any> {
+    if (isPostgresConfigured()) {
+      try {
+        const res = await query<any>('SELECT state FROM bots WHERE id = $1', [botId]);
+        if (res.rows.length > 0 && res.rows[0].state) {
+          const s = res.rows[0].state;
+          return typeof s === 'object' ? s : JSON.parse(s);
+        }
+      } catch (err: any) {
+        console.error(`[UserStore] Ошибка чтения состояния бота из PostgreSQL (${botId}):`, err.message);
+      }
+    }
+    const b = this.findBotById(botId);
+    return b?.state || null;
   }
 
   public async syncUserToPostgres(user: StoredUser): Promise<void> {
@@ -532,13 +630,16 @@ class UserStore {
       const createdAt = bot.createdAt ? new Date(bot.createdAt) : new Date();
       const updatedAt = bot.updatedAt ? new Date(bot.updatedAt) : new Date();
 
+      const botState = bot.state || {};
+
       await query(
-        `INSERT INTO bots (id, user_id, name, ticker, config, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO bots (id, user_id, name, ticker, config, state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (id) DO UPDATE SET
            name = EXCLUDED.name,
            ticker = EXCLUDED.ticker,
            config = EXCLUDED.config,
+           state = CASE WHEN EXCLUDED.state != '{}'::jsonb THEN EXCLUDED.state ELSE bots.state END,
            updated_at = EXCLUDED.updated_at`,
         [
           botId,
@@ -546,6 +647,7 @@ class UserStore {
           name,
           ticker,
           JSON.stringify(bot),
+          JSON.stringify(botState),
           createdAt,
           updatedAt
         ]
