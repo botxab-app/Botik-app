@@ -1408,27 +1408,34 @@ class BCSBaseBot:
         if self.cached_price is not None and not force_update:
             if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 5:
                 return self.cached_price
-        if self.candles and len(self.candles) > 0:
-            c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
-            if c_p > 0:
-                self.cached_price = c_p
-                self.last_price_fetch = now
-                return c_p
+
+        # 1. Приоритет при запросе актуальной котировки: опрашиваем живую рыночную цену через адаптер
         if hasattr(self, 'adapter') and self.adapter:
             p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
                 self.cached_price = p
                 self.last_price_fetch = now
                 return p
+
         p = self._get_price_rest()
         if p and p > 0:
             self.cached_price = p
             self.last_price_fetch = now
             return p
+
         if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
             self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
             self.last_price_fetch = now
             return self.cached_price
+
+        # 2. Запасной fallback: последняя свеча из хранилища (если биржа/стакан недоступны)
+        if self.candles and len(self.candles) > 0:
+            c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
+            if c_p > 0:
+                self.cached_price = c_p
+                self.last_price_fetch = now
+                return c_p
+
         return self.cached_price
 
     def _get_price_rest(self) -> Optional[float]:

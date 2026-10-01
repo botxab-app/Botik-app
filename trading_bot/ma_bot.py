@@ -255,6 +255,17 @@ class MABot(BCSBaseBot):
             stats = self.store.stats()
             if self.candles:
                 self.cached_price = float(self.candles[-1].get('close', 0.0))
+                # Инициализируем текущую формирующуюся свечу реальной котировкой биржи при старте
+                try:
+                    live_p = None
+                    if hasattr(self, 'adapter') and self.adapter:
+                        live_p = self.adapter.get_ticker_price(self.ticker)
+                    if live_p and live_p > 0:
+                        self.cached_price = live_p
+                        self._update_live_candle(live_p)
+                except Exception as e:
+                    logger.debug(f"[Multik] Ошибка синхронизации live-цены при старте: {e}")
+
                 logger.info(
                     f"[Multik] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
                     f"всего={stats['total']}, отфильтровано={stats['filtered_out']}): "
@@ -375,10 +386,9 @@ class MABot(BCSBaseBot):
             if price and price > 0:
                 old_p = self.cached_price
                 self.cached_price = price
-                # Если подписка на live-свечи выключена (fallback режим), обновляем виртуальную свечу
-                if not self.use_candle_subscription:
-                    self._update_live_candle(price)
-                    self.update_indicators()
+                # Обновляем текущую формирующуюся свечу и пересчитываем индикаторы в реальном времени
+                self._update_live_candle(price)
+                self.update_indicators()
                 if old_p != price:
                     self.save_state()
         except Exception as e:

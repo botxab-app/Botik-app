@@ -292,36 +292,72 @@ class BcsAdapter(BaseExchangeAdapter):
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
-        # Учитываем, что на бирже MOEX торги идут ~9-14 часов в день и 5 дней в неделю (плюс выходные).
-        # Календарный охват должен быть с запасом, чтобы получить полное запрошенное число баров count.
-        trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-        needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+        
+        # Рассчитываем адекватный охват дней в зависимости от таймфрейма,
+        # чтобы запрос не упирался в жесткий лимит БКС 500 свечей в прошлом
+        if interval_minutes <= 1:
+            needed_calendar_days = max(1, min(3, int(count / (14 * 60) * 1.5) + 1))
+        elif interval_minutes <= 5:
+            needed_calendar_days = max(2, min(5, int(count * 5 / (14 * 60) * 1.5) + 1))
+        elif interval_minutes <= 15:
+            needed_calendar_days = max(4, min(14, int(count * 15 / (14 * 60) * 1.5) + 2))
+        else:
+            trading_hours_per_day = 9 if interval_minutes >= 60 else 14
+            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+
         start_date = end_date - timedelta(days=needed_calendar_days)
 
         if self.authenticate():
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
-                params = {
-                    "classCode": "TQBR",
-                    "ticker": clean,
-                    "startDate": start_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "endDate": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "timeFrame": tf
-                }
-                resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
-                if resp.status_code == 200:
+                all_bars = []
+                cur_start = start_date
+
+                # Выполняем пагинацию (до 3 страниц), если выборка уперлась в лимит 500 свечей,
+                # чтобы гарантированно дойти до текущего момента (now)
+                for _ in range(3):
+                    params = {
+                        "classCode": "TQBR",
+                        "ticker": clean,
+                        "startDate": cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "endDate": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "timeFrame": tf
+                    }
+                    resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
+                    if resp.status_code != 200:
+                        break
                     bars = resp.json().get("bars", [])
-                    result = [{
-                        "time": b.get("time"),
-                        "open": float(b.get("open", 0)),
-                        "high": float(b.get("high", 0)),
-                        "low": float(b.get("low", 0)),
-                        "close": float(b.get("close", 0)),
-                        "volume": int(b.get("volume", 0))
-                    } for b in bars if b.get("open") is not None]
+                    if not bars:
+                        break
+                    all_bars.extend(bars)
+                    if len(bars) < 500:
+                        break
+                    last_time = bars[-1].get("time")
+                    if not last_time:
+                        break
+                    try:
+                        dt_last = datetime.fromisoformat(str(last_time).replace("Z", "+00:00"))
+                        if dt_last >= end_date - timedelta(minutes=interval_minutes):
+                            break
+                        cur_start = dt_last + timedelta(seconds=1)
+                    except Exception:
+                        break
+
+                if all_bars:
+                    by_time = {}
+                    for b in all_bars:
+                        t = b.get("time")
+                        if t and b.get("open") is not None:
+                            by_time[t] = {
+                                "time": t,
+                                "open": float(b.get("open", 0)),
+                                "high": float(b.get("high", 0)),
+                                "low": float(b.get("low", 0)),
+                                "close": float(b.get("close", 0)),
+                                "volume": int(b.get("volume", 0))
+                            }
+                    result = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
                     if result:
-                        # Гарантируем строгий хронологический порядок (от старых к новым)
-                        result.sort(key=lambda b: str(b.get("time") or ""))
                         return result[-count:] if len(result) > count else result
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")
