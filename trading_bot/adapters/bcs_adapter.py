@@ -277,17 +277,22 @@ class BcsAdapter(BaseExchangeAdapter):
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
         
-        # Рассчитываем адекватный охват дней в зависимости от таймфрейма,
-        # чтобы запрос не упирался в жесткий лимит БКС 500 свечей в прошлом
+        # Точный расчет охвата дней под плотность каждого таймфрейма,
+        # чтобы запрос забирал нужную историю и гарантированно дотягивался до текущего момента
         if interval_minutes <= 1:
             needed_calendar_days = max(1, min(3, int(count / (14 * 60) * 1.5) + 1))
         elif interval_minutes <= 5:
-            needed_calendar_days = max(2, min(5, int(count * 5 / (14 * 60) * 1.5) + 1))
+            needed_calendar_days = max(2, min(6, int(count * 5 / (14 * 60) * 1.5) + 1))
         elif interval_minutes <= 15:
-            needed_calendar_days = max(4, min(14, int(count * 15 / (14 * 60) * 1.5) + 2))
+            needed_calendar_days = max(4, min(16, int(count * 15 / (14 * 60) * 1.5) + 2))
+        elif interval_minutes <= 30:
+            needed_calendar_days = max(8, min(30, int(count * 30 / (14 * 60) * 1.5) + 3))
+        elif interval_minutes <= 60:
+            needed_calendar_days = max(20, min(65, int(count * 60 / (14 * 60) * 1.5) + 5))
+        elif interval_minutes <= 240:
+            needed_calendar_days = max(40, min(180, int(count * 240 / (14 * 60) * 1.5) + 10))
         else:
-            trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+            needed_calendar_days = max(120, int(count * 1.5) + 30)
 
         start_date = end_date - timedelta(days=needed_calendar_days)
 
@@ -297,9 +302,9 @@ class BcsAdapter(BaseExchangeAdapter):
                 all_bars = []
                 cur_start = start_date
 
-                # Выполняем пагинацию (до 3 страниц), если выборка уперлась в лимит 500 свечей,
+                # Выполняем пагинацию (до 4 страниц по 500 свечей), если выборка уперлась в лимит 500,
                 # чтобы гарантированно дойти до текущего момента (now)
-                for _ in range(3):
+                for _ in range(4):
                     params = {
                         "classCode": "TQBR",
                         "ticker": clean,
@@ -320,10 +325,13 @@ class BcsAdapter(BaseExchangeAdapter):
                     if not last_time:
                         break
                     try:
-                        dt_last = datetime.fromisoformat(str(last_time).replace("Z", "+00:00"))
+                        clean_time = str(last_time).replace("Z", "+00:00")
+                        dt_last = datetime.fromisoformat(clean_time)
                         if dt_last >= end_date - timedelta(minutes=interval_minutes):
                             break
-                        cur_start = dt_last + timedelta(seconds=1)
+                        # Сдвигаем на 1 таймфрейм вперед, чтобы точно попадать в сетку следующей свечи
+                        step = max(1, interval_minutes)
+                        cur_start = dt_last + timedelta(minutes=step)
                     except Exception:
                         break
 
