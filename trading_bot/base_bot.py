@@ -1422,6 +1422,8 @@ class BCSBaseBot:
             pass
         return None
 
+    get_ticker_info = get_instrument_info
+
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
         now = time_module.time()
         # 1. Если цена уже получена из WebSocket/стрима и свежая, возвращаем её

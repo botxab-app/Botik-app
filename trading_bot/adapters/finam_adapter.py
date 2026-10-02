@@ -570,33 +570,26 @@ class FinamAdapter(BaseExchangeAdapter):
 
         if needs_resampling or interval_minutes <= 1:
             moex_interval = 1
-            # Запас дней назад для надежной загрузки свечей с учетом выходных и вечерних сессий
-            needed_bars = count * target_interval if needs_resampling else count
-            lookback_days = max(4, int(needed_bars / 400) + 3)
+            needed_raw = min(count * target_interval if needs_resampling else count, 3500)
         elif interval_minutes == 10:
             moex_interval = 10
-            lookback_days = max(5, int(count / 70) + 3)
+            needed_raw = min(count, 1000)
         elif interval_minutes == 60:
             moex_interval = 60
-            lookback_days = max(10, int(count / 14) + 4)
+            needed_raw = min(count, 1000)
         else:
             moex_interval = 24
-            lookback_days = max(30, count * 2)
-
-        end_date = datetime.now(timezone.utc)
-        start_date = end_date - timedelta(days=lookback_days)
-        from_str = start_date.strftime("%Y-%m-%d")
+            needed_raw = min(count, 500)
 
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
             all_raw_bars: List[Dict[str, Any]] = []
             start_offset = 0
 
-            # Пагинация для загрузки свечей до текущего момента
-            target_needed = count * target_interval if needs_resampling else count
-            max_fetches = 8
-            for _ in range(max_fetches):
-                resp = requests.get(url, params={"interval": moex_interval, "from": from_str, "start": start_offset}, timeout=10)
+            # Используем iss.reverse=true, чтобы ВСЕГДА гарантированно начинать с текущей минуты
+            while len(all_raw_bars) < needed_raw:
+                params = {"interval": moex_interval, "iss.reverse": "true", "start": start_offset}
+                resp = requests.get(url, params=params, timeout=10)
                 if not resp or resp.status_code != 200:
                     break
                 data = resp.json()
@@ -730,10 +723,17 @@ class FinamAdapter(BaseExchangeAdapter):
 
         info = self.get_ticker_info(clean)
         scale = info.price_scale if info else 2
+        lot_sz = max(1, int(info.lot_size or 1)) if info else 1
+
+        # Гарантируем кратность объёма лоту биржи (например, для SGZH 1 лот = 100 шт.)
+        if quantity < lot_sz:
+            adj_quantity = lot_sz
+        else:
+            adj_quantity = max(lot_sz, (quantity // lot_sz) * lot_sz)
 
         payload: Dict[str, Any] = {
             "symbol": symbol,
-            "quantity": {"value": str(quantity)},
+            "quantity": {"value": str(adj_quantity)},
             "side": side_val,
             "type": type_val,
             "time_in_force": "TIME_IN_FORCE_DAY",
@@ -776,7 +776,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     except Exception:
                         pass
                 oid = str(res.get("order_id") or res.get("orderId") or cid)
-                logger.info(f"⚡ [Финам Adapter] Заявка {side.value} {quantity} {clean} отправлена! [ID: {oid}]")
+                logger.info(f"⚡ [Финам Adapter] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
                 return OrderResult(
                     success=True,
                     order_id=oid,

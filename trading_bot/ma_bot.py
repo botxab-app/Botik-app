@@ -152,9 +152,14 @@ class MABot(BCSBaseBot):
 
         if self.ticker:
             try:
-                self.get_ticker_info(self.ticker)
-            except Exception:
-                pass
+                info = self.get_instrument_info(self.ticker)
+                if info:
+                    logger.info(
+                        f"📋 [Multik] Параметры инструмента {self.ticker}: "
+                        f"размер лота = {self.lot_size}, шаг цены = {self.price_step}, шкала = {self.price_scale}"
+                    )
+            except Exception as e:
+                logger.debug(f"[Multik] Ошибка загрузки параметров {self.ticker}: {e}")
 
         self._load_historical_candles()
         self.update_indicators()
