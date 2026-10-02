@@ -38,6 +38,49 @@ from .base import (
 logger = logging.getLogger("FinamAdapter")
 
 
+KNOWN_LOT_SIZES: Dict[str, int] = {
+    "SBER": 10,
+    "SBERP": 10,
+    "GAZP": 10,
+    "VTBR": 10000,
+    "LKOH": 1,
+    "ROSN": 1,
+    "GMKN": 1,
+    "YNDX": 1,
+    "YDEX": 1,
+    "MOEX": 10,
+    "ALRS": 10,
+    "NLMK": 10,
+    "CHMF": 1,
+    "TATN": 1,
+    "TATNP": 1,
+    "NVTK": 1,
+    "MGNT": 1,
+    "PLZL": 1,
+    "GLRX": 1,
+    "FLOT": 10,
+    "MAGN": 10,
+    "MTSS": 10,
+    "AFLT": 10,
+    "IRAO": 100,
+    "FEES": 10000,
+    "HYDR": 1000,
+    "RUAL": 10,
+    "SELG": 10,
+    "PIKK": 1,
+    "OZON": 1,
+    "VKCO": 1,
+    "POSI": 1,
+    "T": 1,
+    "TCSG": 1,
+    "SVCB": 100,
+    "SOFL": 1,
+    "BSPB": 10,
+    "CBOM": 100,
+    "TRNFP": 1,
+}
+
+
 def _extract_jwt_expiry(token: str) -> float:
     """Извлекает unix timestamp окончания действия (exp) из полезной нагрузки JWT.
     Если не удается распарсить — по умолчанию отводит 15 минут (900 сек).
@@ -94,11 +137,22 @@ class FinamAdapter(BaseExchangeAdapter):
         self.jwt_expiry: float = 0.0
         self._auth_verified: bool = False
         self.workdir = workdir
+        self._last_error: Optional[str] = None
 
         self.session = requests.Session()
-        retries = HTTPAdapter(max_retries=3)
+        retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+    def _reset_session(self) -> None:
+        """Пересоздает HTTP сессию requests для сброса разорванных или подвисших сокетов Envoy."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session = requests.Session()
+        retries = HTTPAdapter(max_retries=2)
+        self.session.mount("https://", retries)
 
     @property
     def broker_id(self) -> str:
@@ -203,24 +257,52 @@ class FinamAdapter(BaseExchangeAdapter):
         except Exception as det_err:
             logger.debug(f"[Финам Adapter] Запрос деталей сессии: {det_err}")
 
-    def _request_api(self, method: str, path: str, json_data: Any = None, timeout: int = 10) -> Optional[requests.Response]:
+    def _request_api(
+        self,
+        method: str,
+        path: str,
+        json_data: Any = None,
+        timeout: int = 10,
+        extra_headers: Optional[Dict[str, str]] = None
+    ) -> Optional[requests.Response]:
         """
-        Выполняет HTTP запрос к API Финам с автоматической проверкой актуальности токена
-        и автоматическим повтором при HTTP 401 Unauthorized (истечение срока жизни JWT).
+        Выполняет HTTP запрос к API Финам с автоматической проверкой актуальности токена,
+        защитой от сброса Keep-Alive сокетов балансировщиком Envoy и повтором при HTTP 401.
         """
+        self._last_error = None
         if not self.authenticate():
+            self._last_error = "Не удалось подтвердить JWT авторизацию в Финам"
             return None
         url = f"{self.BASE_URL}/{path.lstrip('/')}"
-        try:
-            resp = self.session.request(method, url, json=json_data, headers=self._headers(), timeout=timeout)
-            if resp.status_code == 401:
-                logger.warning("⚠️ [Финам Adapter] Получен HTTP 401 Unauthorized (JWT истек), выполняем принудительное обновление токена...")
-                if self.authenticate(force=True):
-                    resp = self.session.request(method, url, json=json_data, headers=self._headers(), timeout=timeout)
-            return resp
-        except Exception as e:
-            logger.error(f"[Финам Adapter] Ошибка сети при запросе {method} {url}: {e}")
-            return None
+        headers = self._headers()
+        if extra_headers:
+            headers.update(extra_headers)
+
+        for attempt in range(2):
+            try:
+                resp = self.session.request(method, url, json=json_data, headers=headers, timeout=timeout)
+                if resp.status_code == 401:
+                    logger.warning("⚠️ [Финам Adapter] Получен HTTP 401 Unauthorized (JWT истек), выполняем принудительное обновление токена...")
+                    if self.authenticate(force=True):
+                        headers = self._headers()
+                        if extra_headers:
+                            headers.update(extra_headers)
+                        resp = self.session.request(method, url, json=json_data, headers=headers, timeout=timeout)
+                return resp
+            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as conn_err:
+                err_msg = f"{type(conn_err).__name__}: {conn_err}"
+                self._last_error = err_msg
+                logger.warning(f"⚠️ [Финам Adapter] Сброс сокета Envoy ({method} {url}, попытка {attempt + 1}): {err_msg}. Переподключение...")
+                self._reset_session()
+                if attempt == 1:
+                    logger.error(f"[Финам Adapter] Повторный сбой соединения {method} {url}: {err_msg}")
+                    return None
+            except Exception as e:
+                err_msg = f"{type(e).__name__}: {e}"
+                self._last_error = err_msg
+                logger.error(f"[Финам Adapter] Ошибка сети при запросе {method} {url}: {err_msg}")
+                return None
+        return None
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
         """
@@ -361,6 +443,8 @@ class FinamAdapter(BaseExchangeAdapter):
         if clean in self._ticker_info_cache:
             return self._ticker_info_cache[clean]
 
+        known_lot = KNOWN_LOT_SIZES.get(clean)
+
         if self.authenticate():
             try:
                 symbol = f"{clean}@MISX"
@@ -372,9 +456,12 @@ class FinamAdapter(BaseExchangeAdapter):
                     raw_text = resp.text.strip() if resp.text else ""
                     if raw_text:
                         item = resp.json()
+                        lot_val = max(1, int(_to_decimal(item.get("lot_size") or item.get("lotSize") or 1)))
+                        if lot_val <= 1 and known_lot:
+                            lot_val = known_lot
                         info = TickerInfo(
                             ticker=clean,
-                            lot_size=max(1, int(_to_decimal(item.get("lot_size") or item.get("lotSize") or 1))),
+                            lot_size=lot_val,
                             price_step=float(_to_decimal(item.get("min_step") or item.get("minStep") or 0.01)),
                             price_scale=int(_to_decimal(item.get("decimals") or item.get("scale") or 2)),
                             can_short=bool(item.get("short_enabled", True)),
@@ -397,6 +484,8 @@ class FinamAdapter(BaseExchangeAdapter):
                 if sec and cols:
                     row = dict(zip(cols, sec[0]))
                     lot = int(row.get("LOTSIZE", 1))
+                    if lot <= 1 and known_lot:
+                        lot = known_lot
                     step = float(row.get("MINSTEP", 0.01))
                     scale = int(row.get("DECIMALS", 2))
                     short_name = str(row.get("SHORTNAME") or clean)
@@ -414,7 +503,7 @@ class FinamAdapter(BaseExchangeAdapter):
         except Exception:
             pass
 
-        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+        default_info = TickerInfo(ticker=clean, lot_size=known_lot or 1, price_step=0.01, price_scale=2, class_code="TQBR")
         self._ticker_info_cache[clean] = default_info
         return default_info
 
@@ -533,18 +622,31 @@ class FinamAdapter(BaseExchangeAdapter):
             "time_in_force": "TIME_IN_FORCE_DAY",
             "client_order_id": cid
         }
-        if order_type == OrderType.LIMIT and price is not None:
-            payload["limit_price"] = {"value": f"{price:.{scale}f}"}
+        if order_type == OrderType.LIMIT:
+            if price is None or price <= 0:
+                cur_p = self.get_ticker_price(clean)
+                if cur_p and cur_p > 0:
+                    price = cur_p
+            if price is not None and price > 0:
+                payload["limit_price"] = {"value": f"{price:.{scale}f}"}
 
         try:
-            resp = self._request_api("POST", f"accounts/{self.client_id}/orders", json_data=payload, timeout=10)
+            resp = self._request_api(
+                "POST",
+                f"accounts/{self.client_id}/orders",
+                json_data=payload,
+                timeout=10,
+                extra_headers={"Connection": "close"}
+            )
             if not resp:
+                network_err = f"Ошибка сети Финам: {self._last_error or 'разрыв соединения / таймаут сокета'}"
+                logger.error(f"❌ [Финам Adapter] {network_err}")
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message="Ошибка сети при отправке заявки в Финам",
+                    error_message=network_err,
                     broker=self._broker_id
                 )
 
@@ -569,14 +671,23 @@ class FinamAdapter(BaseExchangeAdapter):
                     raw_data=res
                 )
             else:
-                err_text = resp.text[:300]
-                logger.error(f"❌ [Финам Adapter] Ошибка создания заявки (HTTP {resp.status_code}): {err_text}")
+                err_msg = ""
+                try:
+                    err_json = resp.json()
+                    if isinstance(err_json, dict):
+                        err_msg = err_json.get("message") or err_json.get("error") or str(err_json)
+                except Exception:
+                    err_msg = resp.text[:300] if resp.text else f"status {resp.status_code}"
+                if not err_msg:
+                    err_msg = f"HTTP {resp.status_code}"
+
+                logger.error(f"❌ [Финам Adapter] Ошибка создания заявки (HTTP {resp.status_code}): {err_msg}")
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка Финам: {err_text}",
+                    error_message=f"Ошибка Финам: {err_msg}",
                     broker=self._broker_id
                 )
         except Exception as e:
