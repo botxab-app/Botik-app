@@ -196,7 +196,7 @@ class FinamAdapter(BaseExchangeAdapter):
             )
             if det_resp.status_code == 200:
                 det_data = det_resp.json()
-                accounts = det_data.get("accounts", [])
+                accounts = det_data.get("account_ids") or det_data.get("accountIds") or det_data.get("accounts") or []
                 if accounts and not self.client_id:
                     self.client_id = str(accounts[0]).strip()
                     logger.info(f"📋 [Финам Adapter] Автоматически определен счет клиента: {self.client_id}")
