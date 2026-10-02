@@ -416,7 +416,7 @@ export const KnowledgeView: React.FC = () => {
                   <ol className="space-y-1.5 text-xs text-gray-700 dark:text-slate-300 list-decimal list-inside leading-relaxed">
                     <li>Войдите в личный кабинет Финам (<strong className="text-gray-900 dark:text-white">finam.ru</strong>) или сервис автоследования Comon.</li>
                     <li>Перейдите в раздел управления торговым доступом <strong className="text-gray-900 dark:text-white">«Trade API»</strong>.</li>
-                    <li>Сгенерируйте секретный торговый ключ (<strong className="text-indigo-600 dark:text-indigo-400">X-Api-Key</strong>) с правами на отправку торговых поручений.</li>
+                    <li>Сгенерируйте секретный торговый ключ (<strong className="text-indigo-600 dark:text-indigo-400">Secret Key / tapi_sk_...</strong>) с правами на отправку торговых поручений.</li>
                     <li>Скопируйте ключ и вставьте во вкладке <strong className="text-gray-900 dark:text-white">«Мои токены»</strong> для брокера Финам.</li>
                   </ol>
                 </div>

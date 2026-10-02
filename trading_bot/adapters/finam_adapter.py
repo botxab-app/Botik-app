@@ -3,12 +3,14 @@
 Finam Trade API Adapter
 Реализация адаптера для брокера Финам на базе официального Finam Invest API (api.finam.ru/v1).
 Спецификация: https://api.finam.ru/docs/rest/
-Поддерживает двухэтапную JWT авторизацию через /v1/sessions,
+Поддерживает двухэтапную JWT авторизацию через /v1/sessions, периодическое обновление JWT (срок жизни 15 мин),
 управление портфелями (/v1/accounts/{id}), подачу и отмену заявок (/v1/accounts/{id}/orders).
 """
 
+import base64
 import json
 import logging
+import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -34,6 +36,26 @@ from .base import (
 )
 
 logger = logging.getLogger("FinamAdapter")
+
+
+def _extract_jwt_expiry(token: str) -> float:
+    """Извлекает unix timestamp окончания действия (exp) из полезной нагрузки JWT.
+    Если не удается распарсить — по умолчанию отводит 15 минут (900 сек).
+    """
+    try:
+        parts = token.split(".")
+        if len(parts) >= 2:
+            payload_b64 = parts[1]
+            pad = len(payload_b64) % 4
+            if pad:
+                payload_b64 += "=" * (4 - pad)
+            payload_bytes = base64.urlsafe_b64decode(payload_b64.encode("utf-8"))
+            payload = json.loads(payload_bytes.decode("utf-8"))
+            if "exp" in payload and isinstance(payload["exp"], (int, float)):
+                return float(payload["exp"])
+    except Exception:
+        pass
+    return time_module.time() + 900.0
 
 
 def _to_decimal(val: Any, default: float = 0.0) -> float:
@@ -69,6 +91,7 @@ class FinamAdapter(BaseExchangeAdapter):
         self.api_token = (api_token or "").strip()
         self.client_id = (client_id or "").strip()
         self.jwt_token: Optional[str] = None
+        self.jwt_expiry: float = 0.0
         self._auth_verified: bool = False
         self.workdir = workdir
 
@@ -93,31 +116,37 @@ class FinamAdapter(BaseExchangeAdapter):
             "User-Agent": "Botik-Trade/1.0"
         }
         if token:
-            headers["Authorization"] = token
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
         return headers
 
-    def authenticate(self) -> bool:
+    def authenticate(self, force: bool = False) -> bool:
         """
         Выполняет авторизацию в Finam Invest API (https://api.finam.ru/docs/rest/#authservice_auth).
-        1. Если переданный токен уже JWT (начинается с ey...) - использует напрямую.
-        2. Если передан Secret Key - обменивает его через POST /v1/sessions на сессионный JWT токен.
-        3. Если client_id не был указан, пытается автоматически получить его через /v1/sessions/details.
+        1. Если force=False и JWT еще действует (с запасом 120 сек) — использует текущий токен.
+        2. Если передан Secret Key (или токен истек) — запрашивает новый JWT через POST /v1/sessions.
+        3. Если передан готовый JWT токен (начинается с ey...) — использует его, вычисляя срок жизни exp.
+        4. Если client_id не указан — запрашивает детали сессии через /v1/sessions/details для автоопределения счета.
         """
         if not self.api_token:
-            logger.error("❌ [Финам Adapter] API токен Финам не указан!")
+            logger.error("❌ [Финам Adapter] API токен Финам / Secret Key не указан!")
             return False
 
-        if self.jwt_token and self._auth_verified:
+        now = time_module.time()
+        # Проверяем срок жизни токена: если до конца действия больше 120 секунд — повторный обмен не требуется
+        if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
             return True
 
-        # Случай 1: Передан уже готовый JWT токен
+        # Случай 1: Передан уже готовый JWT токен (начинается с ey...)
         if self.api_token.startswith("ey"):
             self.jwt_token = self.api_token
+            self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
             self._auth_verified = True
-            logger.info("🔑 [Финам Adapter] Использован JWT токен сессии Финам")
+            exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
+            logger.info(f"🔑 [Финам Adapter] Использован прямой JWT токен Финам (действителен до {exp_str})")
+            self._fetch_account_details_if_needed()
             return True
 
-        # Случай 2: Секретный ключ (Secret Key) -> запрос сессии POST /v1/sessions
+        # Случай 2: Секретный ключ (Secret Key / tapi_sk_...) -> запрос сессии POST /v1/sessions
         try:
             url = f"{self.BASE_URL}/sessions"
             payload = {"secret": self.api_token}
@@ -135,38 +164,63 @@ class FinamAdapter(BaseExchangeAdapter):
                     token = data.get("token")
                     if token:
                         self.jwt_token = str(token).strip()
+                        self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
                         self._auth_verified = True
-                        logger.info("🟢 [Финам Adapter] Сессионный JWT токен Финам успешно получен!")
+                        exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
+                        logger.info(f"🟢 [Финам Adapter] Сессионный JWT токен Финам успешно получен/обновлен! Действует до {exp_str}")
 
-                        # Запрашиваем детали сессии для валидации и авто-определения счета
-                        try:
-                            det_url = f"{self.BASE_URL}/sessions/details"
-                            det_resp = self.session.post(
-                                det_url,
-                                json={"token": self.jwt_token},
-                                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                                timeout=10
-                            )
-                            if det_resp.status_code == 200:
-                                det_data = det_resp.json()
-                                accounts = det_data.get("accounts", [])
-                                if accounts and not self.client_id:
-                                    self.client_id = str(accounts[0]).strip()
-                                    logger.info(f"📋 [Финам Adapter] Автоматически определен счет клиента: {self.client_id}")
-                        except Exception as det_err:
-                            logger.debug(f"[Финам Adapter] Запрос деталей сессии: {det_err}")
-
+                        self._fetch_account_details_if_needed()
                         return True
-            else:
-                err_text = resp.text[:300]
-                logger.error(f"❌ [Финам Adapter] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
-                return False
+
+            err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
+            logger.error(f"❌ [Финам Adapter] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
         except Exception as e:
             logger.error(f"❌ [Финам Adapter] Исключение при подключении к sessions: {e}")
 
-        if not self.jwt_token:
-            self.jwt_token = self.api_token
-        return bool(self.jwt_token)
+        # Сброс токена при неудачной попытке обмена
+        self.jwt_token = None
+        self._auth_verified = False
+        return False
+
+    def _fetch_account_details_if_needed(self) -> None:
+        """Запрашивает детали сессии для автоопределения торгового счета, если client_id не указан."""
+        if self.client_id or not self.jwt_token:
+            return
+        try:
+            det_url = f"{self.BASE_URL}/sessions/details"
+            det_resp = self.session.post(
+                det_url,
+                json={"token": self.jwt_token},
+                headers=self._headers(),
+                timeout=10
+            )
+            if det_resp.status_code == 200:
+                det_data = det_resp.json()
+                accounts = det_data.get("accounts", [])
+                if accounts and not self.client_id:
+                    self.client_id = str(accounts[0]).strip()
+                    logger.info(f"📋 [Финам Adapter] Автоматически определен счет клиента: {self.client_id}")
+        except Exception as det_err:
+            logger.debug(f"[Финам Adapter] Запрос деталей сессии: {det_err}")
+
+    def _request_api(self, method: str, path: str, json_data: Any = None, timeout: int = 10) -> Optional[requests.Response]:
+        """
+        Выполняет HTTP запрос к API Финам с автоматической проверкой актуальности токена
+        и автоматическим повтором при HTTP 401 Unauthorized (истечение срока жизни JWT).
+        """
+        if not self.authenticate():
+            return None
+        url = f"{self.BASE_URL}/{path.lstrip('/')}"
+        try:
+            resp = self.session.request(method, url, json=json_data, headers=self._headers(), timeout=timeout)
+            if resp.status_code == 401:
+                logger.warning("⚠️ [Финам Adapter] Получен HTTP 401 Unauthorized (JWT истек), выполняем принудительное обновление токена...")
+                if self.authenticate(force=True):
+                    resp = self.session.request(method, url, json=json_data, headers=self._headers(), timeout=timeout)
+            return resp
+        except Exception as e:
+            logger.error(f"[Финам Adapter] Ошибка сети при запросе {method} {url}: {e}")
+            return None
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
         """
@@ -180,8 +234,9 @@ class FinamAdapter(BaseExchangeAdapter):
             return None
 
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}"
-            resp = self.session.get(url, headers=self._headers(), timeout=10)
+            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
+            if not resp:
+                return None
 
             if resp.status_code == 200:
                 raw_text = resp.text.strip() if resp.text else ""
@@ -256,8 +311,9 @@ class FinamAdapter(BaseExchangeAdapter):
             return None
 
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}"
-            resp = self.session.get(url, headers=self._headers(), timeout=10)
+            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
+            if not resp:
+                return None
 
             if resp.status_code == 200:
                 raw_text = resp.text.strip() if resp.text else ""
@@ -308,17 +364,19 @@ class FinamAdapter(BaseExchangeAdapter):
         if self.authenticate():
             try:
                 symbol = f"{clean}@MISX"
-                url = f"{self.BASE_URL}/assets/{symbol}"
-                resp = self.session.get(url, headers=self._headers(), timeout=10)
-                if resp.status_code == 200:
+                # Пробуем эндпоинты instruments / assets
+                resp = self._request_api("GET", f"instruments/{symbol}", timeout=5)
+                if not resp or resp.status_code != 200:
+                    resp = self._request_api("GET", f"assets/{symbol}", timeout=5)
+                if resp and resp.status_code == 200:
                     raw_text = resp.text.strip() if resp.text else ""
                     if raw_text:
                         item = resp.json()
                         info = TickerInfo(
                             ticker=clean,
-                            lot_size=max(1, int(_to_decimal(item.get("lot_size") or 1))),
-                            price_step=float(_to_decimal(item.get("min_step") or 0.01)),
-                            price_scale=int(_to_decimal(item.get("decimals") or 2)),
+                            lot_size=max(1, int(_to_decimal(item.get("lot_size") or item.get("lotSize") or 1))),
+                            price_step=float(_to_decimal(item.get("min_step") or item.get("minStep") or 0.01)),
+                            price_scale=int(_to_decimal(item.get("decimals") or item.get("scale") or 2)),
                             can_short=bool(item.get("short_enabled", True)),
                             class_code="TQBR",
                             name=str(item.get("name") or clean)
@@ -479,8 +537,16 @@ class FinamAdapter(BaseExchangeAdapter):
             payload["limit_price"] = {"value": f"{price:.{scale}f}"}
 
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}/orders"
-            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+            resp = self._request_api("POST", f"accounts/{self.client_id}/orders", json_data=payload, timeout=10)
+            if not resp:
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message="Ошибка сети при отправке заявки в Финам",
+                    broker=self._broker_id
+                )
 
             if resp.status_code == 200:
                 raw_text = resp.text.strip() if resp.text else ""
@@ -531,9 +597,8 @@ class FinamAdapter(BaseExchangeAdapter):
         if not self.authenticate() or not self.client_id:
             return False
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}/orders/{order_id}"
-            resp = self.session.delete(url, headers=self._headers(), timeout=10)
-            return resp.status_code == 200
+            resp = self._request_api("DELETE", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
+            return bool(resp and resp.status_code == 200)
         except Exception:
             return False
 
@@ -545,39 +610,39 @@ class FinamAdapter(BaseExchangeAdapter):
         if not self.authenticate() or not self.client_id or not order_id:
             return None
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}/orders/{order_id}"
-            resp = self.session.get(url, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                if not raw_text:
-                    return None
-                data = resp.json()
-                raw_status = str(data.get("status") or "").upper()
-                status = OrderStatus.UNKNOWN
-                if "FILLED" in raw_status and "PARTIAL" not in raw_status:
-                    status = OrderStatus.FILLED
-                elif "PARTIAL" in raw_status:
-                    status = OrderStatus.PARTIALLY_FILLED
-                elif "CANCEL" in raw_status:
-                    status = OrderStatus.CANCELLED
-                elif "REJECT" in raw_status:
-                    status = OrderStatus.REJECTED
-                elif "NEW" in raw_status or "ACTIVE" in raw_status or "PLACED" in raw_status:
-                    status = OrderStatus.NEW
+            resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
+            if not resp or resp.status_code != 200:
+                return None
+            raw_text = resp.text.strip() if resp.text else ""
+            if not raw_text:
+                return None
+            data = resp.json()
+            raw_status = str(data.get("status") or "").upper()
+            status = OrderStatus.UNKNOWN
+            if "FILLED" in raw_status and "PARTIAL" not in raw_status:
+                status = OrderStatus.FILLED
+            elif "PARTIAL" in raw_status:
+                status = OrderStatus.PARTIALLY_FILLED
+            elif "CANCEL" in raw_status:
+                status = OrderStatus.CANCELLED
+            elif "REJECT" in raw_status:
+                status = OrderStatus.REJECTED
+            elif "NEW" in raw_status or "ACTIVE" in raw_status or "PLACED" in raw_status:
+                status = OrderStatus.NEW
 
-                exec_qty = _to_decimal(data.get("executed_quantity") or data.get("filled_quantity") or 0.0)
-                avg_p = _to_decimal(data.get("average_price") or data.get("price") or 0.0)
+            exec_qty = _to_decimal(data.get("executed_quantity") or data.get("filled_quantity") or 0.0)
+            avg_p = _to_decimal(data.get("average_price") or data.get("price") or 0.0)
 
-                return OrderResult(
-                    success=True,
-                    order_id=str(order_id),
-                    client_order_id=str(client_order_id or data.get("client_order_id") or order_id),
-                    status=status,
-                    executed_qty=exec_qty,
-                    avg_price=avg_p,
-                    broker=self._broker_id,
-                    raw_data=data
-                )
+            return OrderResult(
+                success=True,
+                order_id=str(order_id),
+                client_order_id=str(client_order_id or data.get("client_order_id") or order_id),
+                status=status,
+                executed_qty=exec_qty,
+                avg_price=avg_p,
+                broker=self._broker_id,
+                raw_data=data
+            )
         except Exception as e:
             logger.debug(f"[Финам Adapter] Ошибка проверки статуса заявки {order_id}: {e}")
         return None
@@ -590,33 +655,33 @@ class FinamAdapter(BaseExchangeAdapter):
         if not self.authenticate() or not self.client_id:
             return []
         try:
-            url = f"{self.BASE_URL}/accounts/{self.client_id}/orders"
-            resp = self.session.get(url, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                if not raw_text:
-                    return []
-                try:
-                    data = resp.json()
-                except Exception:
-                    return []
-                orders = data.get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                clean = (ticker or "").split("@")[0].strip().upper()
-                results = []
-                for o in (orders if isinstance(orders, list) else []):
-                    sym = str(o.get("symbol") or "").split("@")[0].strip().upper()
-                    if clean and sym != clean:
-                        continue
-                    oid = str(o.get("order_id") or o.get("orderId") or "")
-                    results.append(OrderResult(
-                        success=True,
-                        order_id=oid,
-                        client_order_id=str(o.get("client_order_id") or oid),
-                        status=OrderStatus.NEW,
-                        broker=self._broker_id,
-                        raw_data=o
-                    ))
-                return results
+            resp = self._request_api("GET", f"accounts/{self.client_id}/orders", timeout=10)
+            if not resp or resp.status_code != 200:
+                return []
+            raw_text = resp.text.strip() if resp.text else ""
+            if not raw_text:
+                return []
+            try:
+                data = resp.json()
+            except Exception:
+                return []
+            orders = data.get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            clean = (ticker or "").split("@")[0].strip().upper()
+            results = []
+            for o in (orders if isinstance(orders, list) else []):
+                sym = str(o.get("symbol") or "").split("@")[0].strip().upper()
+                if clean and sym != clean:
+                    continue
+                oid = str(o.get("order_id") or o.get("orderId") or "")
+                results.append(OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=str(o.get("client_order_id") or oid),
+                    status=OrderStatus.NEW,
+                    broker=self._broker_id,
+                    raw_data=o
+                ))
+            return results
         except Exception as e:
             logger.debug(f"[Финам Adapter] Ошибка запроса активных заявок: {e}")
         return []

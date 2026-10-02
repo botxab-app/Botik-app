@@ -40,10 +40,10 @@ export const SUPPORTED_BROKERS: Record<BrokerType, BrokerInfo> = {
     name: 'Финам',
     shortName: 'Финам',
     badgeColor: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
-    description: 'Шлюз Finam Trade API v1 с авторизацией по ключу',
-    tokenPlaceholder: 'X-Api-Key токен Финам',
+    description: 'Шлюз Finam Trade API v1 с автоматическим обновлением JWT',
+    tokenPlaceholder: 'Secret Key (tapi_sk_...) или API-токен Финам',
     hasAccountId: true,
-    accountIdLabel: 'Client ID счёта (например, 123456)',
+    accountIdLabel: 'Номер счёта (например, 123456)',
   },
   alor: {
     id: 'alor',
