@@ -234,6 +234,15 @@ export function simulateMartingaleGrid(
   }
 
   const maxDropAllowedPct = steps.length > 1 ? steps[steps.length - 1].totalDropPct : 0;
+  const firstCostPct = E > 0 ? (firstCost / E) * 100 : 0;
+  const minSafeBudget = Math.ceil(minLotCost / 0.20);
+
+  let warning: string | undefined;
+  if (steps.length < 2) {
+    warning = 'Бюджета E хватит только на 1 покупку без усреднений. Рекомендуем увеличить кошелек E.';
+  } else if (firstCostPct > 20) {
+    warning = `Внимание: 1 лот (${firstCost.toFixed(2)} ₽) составляет ${firstCostPct.toFixed(1)}% от бюджета ${E.toLocaleString('ru-RU')} ₽ (лимит 20%). Доступно шагов усреднения: ${steps.length - 1}. Для безопасной сетки рекомендуется бюджет от ${minSafeBudget.toLocaleString('ru-RU')} ₽.`;
+  }
 
   return {
     maxSteps: steps.length - 1,
@@ -243,9 +252,6 @@ export function simulateMartingaleGrid(
     firstCost,
     steps,
     isViable: steps.length >= 2,
-    warning:
-      steps.length < 2
-        ? 'Бюджета E хватит только на 1 покупку без усреднений. Рекомендуем увеличить кошелек E или уменьшить P/C.'
-        : undefined,
+    warning,
   };
 }

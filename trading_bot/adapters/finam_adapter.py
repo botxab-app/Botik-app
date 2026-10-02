@@ -39,8 +39,8 @@ logger = logging.getLogger("FinamAdapter")
 
 
 KNOWN_LOT_SIZES: Dict[str, int] = {
-    "SBER": 10,
-    "SBERP": 10,
+    "SBER": 1,
+    "SBERP": 1,
     "GAZP": 10,
     "VTBR": 10000,
     "LKOH": 1,
@@ -445,35 +445,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
         known_lot = KNOWN_LOT_SIZES.get(clean)
 
-        if self.authenticate():
-            try:
-                symbol = f"{clean}@MISX"
-                # Пробуем эндпоинты instruments / assets
-                resp = self._request_api("GET", f"instruments/{symbol}", timeout=5)
-                if not resp or resp.status_code != 200:
-                    resp = self._request_api("GET", f"assets/{symbol}", timeout=5)
-                if resp and resp.status_code == 200:
-                    raw_text = resp.text.strip() if resp.text else ""
-                    if raw_text:
-                        item = resp.json()
-                        lot_val = max(1, int(_to_decimal(item.get("lot_size") or item.get("lotSize") or 1)))
-                        if lot_val <= 1 and known_lot:
-                            lot_val = known_lot
-                        info = TickerInfo(
-                            ticker=clean,
-                            lot_size=lot_val,
-                            price_step=float(_to_decimal(item.get("min_step") or item.get("minStep") or 0.01)),
-                            price_scale=int(_to_decimal(item.get("decimals") or item.get("scale") or 2)),
-                            can_short=bool(item.get("short_enabled", True)),
-                            class_code="TQBR",
-                            name=str(item.get("name") or clean)
-                        )
-                        self._ticker_info_cache[clean] = info
-                        return info
-            except Exception:
-                pass
-
-        # Резервное получение спецификации через MOEX ISS
+        # 1. Приоритетный источник актуальной спецификации — официальный MOEX ISS API
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -483,9 +455,8 @@ class FinamAdapter(BaseExchangeAdapter):
                 cols = data.get("securities", {}).get("columns", [])
                 if sec and cols:
                     row = dict(zip(cols, sec[0]))
-                    lot = int(row.get("LOTSIZE", 1))
-                    if lot <= 1 and known_lot:
-                        lot = known_lot
+                    raw_lot = row.get("LOTSIZE")
+                    lot = int(raw_lot) if raw_lot is not None and int(raw_lot) > 0 else (known_lot or 1)
                     step = float(row.get("MINSTEP", 0.01))
                     scale = int(row.get("DECIMALS", 2))
                     short_name = str(row.get("SHORTNAME") or clean)
@@ -500,8 +471,38 @@ class FinamAdapter(BaseExchangeAdapter):
                     )
                     self._ticker_info_cache[clean] = info
                     return info
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Финам Adapter] Ошибка запроса MOEX ISS для {clean}: {e}")
+
+        # 2. Резервное получение через API Финам
+        if self.authenticate():
+            try:
+                symbol = f"{clean}@MISX"
+                # Пробуем эндпоинты instruments / assets
+                resp = self._request_api("GET", f"instruments/{symbol}", timeout=5)
+                if not resp or resp.status_code != 200:
+                    resp = self._request_api("GET", f"assets/{symbol}", timeout=5)
+                if resp and resp.status_code == 200:
+                    raw_text = resp.text.strip() if resp.text else ""
+                    if raw_text:
+                        item = resp.json()
+                        raw_lot = item.get("lot_size") or item.get("lotSize")
+                        lot_val = int(_to_decimal(raw_lot)) if raw_lot else (known_lot or 1)
+                        if lot_val <= 0:
+                            lot_val = known_lot or 1
+                        info = TickerInfo(
+                            ticker=clean,
+                            lot_size=lot_val,
+                            price_step=float(_to_decimal(item.get("min_step") or item.get("minStep") or 0.01)),
+                            price_scale=int(_to_decimal(item.get("decimals") or item.get("scale") or 2)),
+                            can_short=bool(item.get("short_enabled", True)),
+                            class_code="TQBR",
+                            name=str(item.get("name") or clean)
+                        )
+                        self._ticker_info_cache[clean] = info
+                        return info
+            except Exception:
+                pass
 
         default_info = TickerInfo(ticker=clean, lot_size=known_lot or 1, price_step=0.01, price_scale=2, class_code="TQBR")
         self._ticker_info_cache[clean] = default_info

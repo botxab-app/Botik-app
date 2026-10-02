@@ -2621,7 +2621,17 @@ class LongBot:
         one_lot_cost = self.lot_size * price
         if one_lot_cost <= 0:
             return 0.0
+        if one_lot_cost > self.E:
+            logger.error(
+                f"❌ [{self.name}] Бюджет кошелька E ({self.E:,.2f} ₽) меньше стоимости 1 лота "
+                f"({one_lot_cost:,.2f} ₽). Торговля невозможна."
+            )
+            return 0.0
         lots = max(1, round(target / one_lot_cost))
+        if lots * one_lot_cost > self.E:
+            lots = int(self.E // one_lot_cost)
+            if lots <= 0:
+                return 0.0
         return lots * one_lot_cost
 
     def _check_cash_available(self, required_cost: float, operation_name: str = "усреднения") -> bool:
@@ -2732,9 +2742,31 @@ class LongBot:
                 return
 
         m_cost = self.calculate_initial_m(price)
-        lots = max(1, int(m_cost / (self.lot_size * price)))
+        if m_cost <= 0:
+            return
+
+        one_lot_val = self.lot_size * price
+        lots = max(1, int(m_cost / one_lot_val)) if one_lot_val > 0 else 1
         qty = lots * self.lot_size
         cost = qty * price
+
+        if cost > self.E:
+            logger.error(
+                f"❌ [{self.name}] Стоимость стартовой заявки ({cost:,.2f} ₽) превышает бюджет кошелька E ({self.E:,.2f} ₽). "
+                f"Запуск отменен."
+            )
+            return
+
+        cost_pct = (cost / self.E) * 100.0 if self.E > 0 else 100.0
+        if cost_pct > 20.0 and not getattr(self, '_start_budget_warned', False):
+            self._start_budget_warned = True
+            approx_steps = max(0, int((self.E - cost) // one_lot_val)) if one_lot_val > 0 else 0
+            min_rec_e = one_lot_val / 0.20 if one_lot_val > 0 else 0
+            logger.warning(
+                f"⚠️ [{self.name}] Стартовая покупка ({cost:,.2f} ₽) составляет {cost_pct:.1f}% от бюджета E ({self.E:,.2f} ₽). "
+                f"Лимит первого входа (20%) превышен из-за неделимости лота ({self.lot_size} шт.). "
+                f"Доступно шагов усреднения: всего ~{approx_steps}. Рекомендуемый бюджет: от {min_rec_e:,.0f} ₽."
+            )
 
         # Проверка реального баланса T365 на счете БКС
         if not self._check_cash_available(cost, operation_name=f"старта ({lots} лот, {qty} шт.)"):
