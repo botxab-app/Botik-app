@@ -49,6 +49,7 @@ interface StepWizardProps {
   onSave: (config: BotConfig, autoStart: boolean) => void;
   onCancel: () => void;
   globalRefreshToken: string;
+  brokerTokens?: BrokerTokensMap;
   onSaveToken?: (token: string, broker?: BrokerType) => void;
   onNavigateToToken?: () => void;
   userId?: string;
@@ -61,6 +62,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   onSave,
   onCancel,
   globalRefreshToken,
+  brokerTokens: incomingBrokerTokens,
   onSaveToken,
   onNavigateToToken,
   userId,
@@ -214,17 +216,36 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   });
   const [brokerAccountId, setBrokerAccountId] = useState<string>(initialConfig?.brokerAccountId || '');
 
-  // Broker-specific tokens map loaded from storage
+  // Broker-specific tokens map loaded from storage or props
   const [brokerTokens, setBrokerTokens] = useState<BrokerTokensMap>(() => {
     const loaded = loadBrokerTokens(userId);
-    if (globalRefreshToken && !loaded.bcs) {
-      loaded.bcs = globalRefreshToken;
+    const combined = { ...loaded, ...(incomingBrokerTokens || {}) };
+    if (globalRefreshToken && !combined.bcs) {
+      combined.bcs = globalRefreshToken;
     }
     if (initialConfig?.broker && initialConfig.broker !== 'paper' && initialConfig?.refreshToken) {
-      loaded[initialConfig.broker] = initialConfig.refreshToken;
+      combined[initialConfig.broker] = initialConfig.refreshToken;
     }
-    return loaded;
+    return combined;
   });
+
+  // Keep in sync with incomingBrokerTokens prop
+  useEffect(() => {
+    if (incomingBrokerTokens && Object.keys(incomingBrokerTokens).length > 0) {
+      setBrokerTokens((prev) => ({ ...prev, ...incomingBrokerTokens }));
+    }
+  }, [incomingBrokerTokens]);
+
+  // Load server-vault broker tokens to ensure fresh state upon opening wizard
+  useEffect(() => {
+    if (userId) {
+      botApiService.getBrokerTokens(userId).then((serverTokens) => {
+        if (serverTokens && Object.keys(serverTokens).length > 0) {
+          setBrokerTokens((prev) => ({ ...prev, ...serverTokens }));
+        }
+      });
+    }
+  }, [userId]);
 
   // Helper to get saved token strictly for a specific broker
   const getSavedTokenForBroker = (b: BrokerType): string => {
@@ -253,6 +274,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [inlineTokenSaved, setInlineTokenSaved] = useState<boolean>(false);
   const [showInlineToken, setShowInlineToken] = useState<boolean>(false);
   const [tradingModeError, setTradingModeError] = useState<string | null>(null);
+
+  // Update inlineTokenInput if brokerTokens load after initial render and input is empty
+  useEffect(() => {
+    const saved = getSavedTokenForBroker(broker);
+    if (saved && !inlineTokenInput) {
+      setInlineTokenInput(saved);
+    }
+  }, [brokerTokens, broker]);
 
   // Check if current selected broker has a valid token in persistent storage
   const currentBrokerSavedToken = getSavedTokenForBroker(broker);
@@ -1548,7 +1577,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       const bInfo = SUPPORTED_BROKERS[bKey];
                       const isSelected = broker === bKey;
                       const bToken = getSavedTokenForBroker(bKey);
-                      const bHasToken = Boolean(bToken && bToken.length > 15);
+                      const bHasToken = Boolean(bToken && (bToken.length > 15 || bToken.includes('••••') || bToken.includes('***')));
                       return (
                         <button
                           key={bKey}

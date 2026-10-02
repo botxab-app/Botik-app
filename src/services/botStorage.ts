@@ -215,6 +215,16 @@ export function saveGlobalRefreshToken(_token: string, _userId?: string): void {
 
 export type BrokerTokensMap = Partial<Record<BrokerType, string>>;
 
+export function setBrokerTokensMap(tokens: BrokerTokensMap, userId?: string): void {
+  const key = userId || 'default';
+  if (!inMemoryMaskedTokens[key]) inMemoryMaskedTokens[key] = {};
+  for (const [broker, token] of Object.entries(tokens)) {
+    if (token) {
+      inMemoryMaskedTokens[key]![broker as BrokerType] = token.includes('••••') ? token : (token.length > 4 ? `••••••••${token.slice(-4)}` : '••••••••');
+    }
+  }
+}
+
 export function loadBrokerTokens(userId?: string): BrokerTokensMap {
   const key = userId || 'default';
   return inMemoryMaskedTokens[key] || {};

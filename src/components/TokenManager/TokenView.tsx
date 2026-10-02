@@ -15,11 +15,12 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
-import { loadBrokerTokens, saveBrokerToken, loadBrokerToken, BrokerTokensMap } from '../../services/botStorage';
+import { loadBrokerTokens, saveBrokerToken, loadBrokerToken, setBrokerTokensMap, BrokerTokensMap } from '../../services/botStorage';
 import { botApiService } from '../../services/botApiService';
 
 interface TokenViewProps {
   token?: string;
+  brokerTokens?: BrokerTokensMap;
   onSaveToken?: (token: string) => void;
   onSaveBrokerToken?: (token: string, broker: BrokerType) => void;
   userId?: string;
@@ -71,6 +72,7 @@ const BROKER_GUIDES: Record<BrokerType, { title: string; steps: string[]; lifesp
 
 export const TokenView: React.FC<TokenViewProps> = ({ 
   token: globalBcsToken = '', 
+  brokerTokens,
   onSaveToken,
   onSaveBrokerToken,
   userId 
@@ -78,11 +80,19 @@ export const TokenView: React.FC<TokenViewProps> = ({
   const [selectedBroker, setSelectedBroker] = useState<BrokerType>('bcs');
   const [tokensMap, setTokensMap] = useState<BrokerTokensMap>(() => {
     const loaded = loadBrokerTokens(userId);
-    if (globalBcsToken && !loaded.bcs) {
-      loaded.bcs = globalBcsToken;
+    const initialMap = { ...loaded, ...(brokerTokens || {}) };
+    if (globalBcsToken && !initialMap.bcs) {
+      initialMap.bcs = globalBcsToken;
     }
-    return loaded;
+    return initialMap;
   });
+
+  // Sync if brokerTokens prop updates
+  useEffect(() => {
+    if (brokerTokens && Object.keys(brokerTokens).length > 0) {
+      setTokensMap((prev) => ({ ...prev, ...brokerTokens }));
+    }
+  }, [brokerTokens]);
 
   const currentToken = (tokensMap[selectedBroker] || (selectedBroker === 'bcs' ? globalBcsToken : '') || '').trim();
   const [inputToken, setInputToken] = useState(currentToken);
@@ -101,7 +111,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
     setShowToken(false);
     setIsSaved(false);
     setTestResult(t && (t.includes('••••') || t.length > 10) ? { valid: true, message: `Токен для ${SUPPORTED_BROKERS[selectedBroker].shortName} сохранён в защищенном хранилище и готов к работе` } : null);
-  }, [selectedBroker, globalBcsToken]);
+  }, [selectedBroker, globalBcsToken, tokensMap]);
 
   // Sync masked tokens from server vault
   useEffect(() => {
@@ -109,6 +119,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
       botApiService.getBrokerTokens(userId).then((serverTokens) => {
         if (serverTokens && Object.keys(serverTokens).length > 0) {
           setTokensMap((prev) => ({ ...prev, ...serverTokens }));
+          setBrokerTokensMap(serverTokens, userId);
         }
       });
     }

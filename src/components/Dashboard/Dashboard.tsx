@@ -233,7 +233,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 Роботы работают в режиме симуляции (демо)
               </div>
               <p className="text-gray-600 dark:text-slate-300 mt-0.5 text-[11px] sm:text-xs">
-                Refresh Token БКС не подключен. Запущенные алгоритмы тренируются на реальных котировках MOEX без риска деньгами.
+                API-токен брокера не подключен. Запущенные алгоритмы тренируются на реальных котировках MOEX без риска деньгами.
               </p>
             </div>
           </div>
@@ -243,7 +243,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onClick={onNavigateToToken}
               className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
             >
-              <span>Подключить токен БКС</span>
+              <span>Подключить токен брокера</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}

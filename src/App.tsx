@@ -21,7 +21,10 @@ import {
   loadCustomPresets,
   saveCustomPresets,
   loadBrokerToken,
-  saveBrokerToken
+  saveBrokerToken,
+  loadBrokerTokens,
+  setBrokerTokensMap,
+  BrokerTokensMap
 } from './services/botStorage';
 import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
@@ -72,6 +75,10 @@ export default function App() {
   const [globalRefreshToken, setGlobalRefreshToken] = useState<string>(() => {
     const user = authService.getCurrentUser();
     return loadGlobalRefreshToken(user?.id);
+  });
+  const [brokerTokens, setBrokerTokens] = useState<BrokerTokensMap>(() => {
+    const user = authService.getCurrentUser();
+    return loadBrokerTokens(user?.id);
   });
   
   // Bot execution states & Server background processes
@@ -173,6 +180,10 @@ export default function App() {
       if (typeof data.globalRefreshToken === 'string' || data.hasToken) {
         setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
       }
+      if (data.maskedBrokerTokens && typeof data.maskedBrokerTokens === 'object') {
+        setBrokerTokensMap(data.maskedBrokerTokens, currentUser.id);
+        setBrokerTokens((prev) => ({ ...prev, ...data.maskedBrokerTokens }));
+      }
       if (data.user) {
         setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
       }
@@ -181,6 +192,14 @@ export default function App() {
         saveCustomPresets(data.customPresets, currentUser.id);
       }
       setIsLoadedFromServer(true);
+    });
+
+    // Also fetch fresh masked broker tokens directly from vault
+    botApiService.getBrokerTokens(currentUser.id).then((bTokens) => {
+      if (!isCancelled && bTokens && Object.keys(bTokens).length > 0) {
+        setBrokerTokensMap(bTokens, currentUser.id);
+        setBrokerTokens((prev) => ({ ...prev, ...bTokens }));
+      }
     });
 
     return () => {
@@ -428,10 +447,10 @@ export default function App() {
     addLog(configId, 'action', `Отправка команды запуска Python процесса для ${cfg.name}...`);
 
     // Resolve token specifically for the bot's broker
-    const botBroker = cfg.broker || 'bcs';
+    const botBroker = (cfg.broker || 'bcs') as BrokerType;
     let botToken = cfg.refreshToken?.trim() || '';
     if (!botToken && botBroker !== 'paper') {
-      botToken = loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
+      botToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
     }
 
     // Call server API with user ID for role limits enforcement
@@ -491,11 +510,13 @@ export default function App() {
       return;
     }
 
+    const botBroker = (cfg.broker || 'bcs') as BrokerType;
+    const currentBrokerToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
     const hasToken = Boolean(
+      botBroker === 'paper' ||
       (cfg.refreshToken && cfg.refreshToken.trim().length > 5) ||
-      (globalRefreshToken && globalRefreshToken.trim().length > 5) ||
-      currentUser?.hasToken ||
-      currentUser?.bcsConnected
+      (currentBrokerToken && (currentBrokerToken.trim().length > 5 || currentBrokerToken.includes('••••'))) ||
+      (botBroker === 'bcs' && (currentUser?.hasToken || currentUser?.bcsConnected))
     );
 
     if (!hasToken && !skipTokenCheck) {
@@ -548,10 +569,11 @@ export default function App() {
   const executeStartAll = async () => {
     const enrichedConfigs = configs.map((c) => {
       if (c.refreshToken) return c;
-      const bToken = loadBrokerToken(c.broker || 'bcs', currentUser?.id);
+      const bKey = (c.broker || 'bcs') as BrokerType;
+      const bToken = brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id);
       return {
         ...c,
-        refreshToken: bToken || (c.broker === 'bcs' || !c.broker ? globalRefreshToken : '') || undefined
+        refreshToken: bToken || (bKey === 'bcs' || !bKey ? globalRefreshToken : '') || undefined
       };
     });
     const res = await botApiService.startAllBots(enrichedConfigs, globalRefreshToken, currentUser?.id);
@@ -589,12 +611,15 @@ export default function App() {
       return;
     }
 
-    const hasToken = Boolean(
-      (globalRefreshToken && globalRefreshToken.trim().length > 5) ||
-      currentUser?.hasToken ||
-      currentUser?.bcsConnected
-    );
-    if (!hasToken && !skipTokenCheck && configs.length > 0) {
+    const hasAnyMissingToken = configs.some((c) => {
+      const bKey = (c.broker || 'bcs') as BrokerType;
+      if (bKey === 'paper') return false;
+      const bTok = c.refreshToken || brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' ? globalRefreshToken : '');
+      const ok = Boolean(bTok && (bTok.trim().length > 5 || bTok.includes('••••'))) || (bKey === 'bcs' && Boolean(currentUser?.hasToken || currentUser?.bcsConnected));
+      return !ok;
+    });
+
+    if (hasAnyMissingToken && !skipTokenCheck && configs.length > 0) {
       setSimulationWarningTarget({ isAll: true });
       return;
     }
@@ -857,6 +882,7 @@ export default function App() {
   // Save Broker Token (BCS, Tinkoff, Finam, Alor, etc.)
   const handleSaveBrokerToken = (token: string, broker: BrokerType = 'bcs') => {
     saveBrokerToken(broker, token, currentUser?.id);
+    setBrokerTokens((prev) => ({ ...prev, [broker]: token }));
     if (currentUser?.id && !token.includes('••••') && !token.includes('***')) {
       botApiService.saveBrokerToken(broker, token, currentUser.id);
     }
@@ -901,6 +927,24 @@ export default function App() {
     return (s?.status === 'running' || s?.status === 'take_profit' || proc?.status === 'running');
   }).length;
 
+  const hasAnyBrokerToken = Boolean(
+    (Object.values(brokerTokens || {}) as (string | undefined)[]).some(
+      (t) => typeof t === 'string' && (t.trim().length > 5 || t.includes('••••'))
+    ) ||
+    (globalRefreshToken && globalRefreshToken.trim().length > 5) ||
+    currentUser?.hasToken ||
+    currentUser?.bcsConnected
+  );
+
+  const allConfigsHaveTokens = configs.length === 0 || configs.every((c) => {
+    const bKey = (c.broker || 'bcs') as BrokerType;
+    if (bKey === 'paper') return true;
+    const t = c.refreshToken || brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' ? globalRefreshToken : '');
+    return Boolean(t && (t.trim().length > 5 || t.includes('••••'))) || (bKey === 'bcs' && Boolean(currentUser?.hasToken || currentUser?.bcsConnected));
+  });
+
+  const hasValidGlobalToken = hasAnyBrokerToken && allConfigsHaveTokens;
+
   // Render Colorful Auth Landing Page if not authenticated
   if (!currentUser) {
     return (
@@ -922,9 +966,19 @@ export default function App() {
             if (data && (typeof data.globalRefreshToken === 'string' || data.hasToken)) {
               setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
             }
+            if (data?.maskedBrokerTokens && typeof data.maskedBrokerTokens === 'object') {
+              setBrokerTokensMap(data.maskedBrokerTokens, user.id);
+              setBrokerTokens((prev) => ({ ...prev, ...data.maskedBrokerTokens }));
+            }
             if (data?.user) {
               setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
             }
+            botApiService.getBrokerTokens(user.id).then((bTokens) => {
+              if (bTokens && Object.keys(bTokens).length > 0) {
+                setBrokerTokensMap(bTokens, user.id);
+                setBrokerTokens((prev) => ({ ...prev, ...bTokens }));
+              }
+            });
             setIsLoadedFromServer(true);
           });
         }}
@@ -941,13 +995,14 @@ export default function App() {
         setActiveTab={setActiveTab}
         activeBotsCount={activeBotsCount}
         totalBotsCount={configs.length}
-        hasValidToken={Boolean(currentUser?.hasToken || (globalRefreshToken && globalRefreshToken.length > 5))}
+        hasValidToken={hasAnyBrokerToken}
         currentUser={currentUser}
         onLogout={() => {
           authService.logout();
           setCurrentUser(null);
           setIsLoadedFromServer(false);
           setConfigs([]);
+          setBrokerTokens({});
         }}
         onOpenCreateModal={() => {
           setEditingConfig(null);
@@ -964,7 +1019,7 @@ export default function App() {
             serverInfo={serverInfo}
             processStatuses={processStatuses}
             currentUser={currentUser}
-            hasValidToken={Boolean(currentUser?.hasToken || (globalRefreshToken && globalRefreshToken.trim().length > 5))}
+            hasValidToken={hasValidGlobalToken}
             onNavigateToToken={() => setActiveTab('token')}
             onStart={handleStartBot}
             onStop={handleStopBot}
@@ -1007,6 +1062,7 @@ export default function App() {
                   setActiveTab('dashboard');
                 }}
                 globalRefreshToken={globalRefreshToken}
+                brokerTokens={brokerTokens}
                 onSaveToken={handleSaveBrokerToken}
                 onNavigateToToken={() => setActiveTab('token')}
                 userId={currentUser?.id}
@@ -1052,6 +1108,7 @@ export default function App() {
             {activeTab === 'token' && (
               <TokenView
                 token={globalRefreshToken}
+                brokerTokens={brokerTokens}
                 onSaveToken={handleSaveGlobalToken}
                 onSaveBrokerToken={handleSaveBrokerToken}
                 userId={currentUser?.id}
