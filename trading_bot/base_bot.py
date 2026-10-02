@@ -1498,10 +1498,11 @@ class BCSBaseBot:
                 bars.sort(key=lambda x: str(x.get("time") or ""))
                 return bars[-count:] if len(bars) > count else bars
         if not ticker or not self.ensure_valid_token():
-            # Fallback к MOEX ISS с iss.reverse=true для получения самых свежих свечей
+            # Fallback к MOEX ISS с корректным ресемплингом в M5/M15
             try:
                 clean = (t or "").strip().upper()
-                interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+                needs_resampling = interval_minutes in (2, 3, 5, 15, 30) or (interval_minutes > 1 and interval_minutes not in (10, 60, 1440))
+                interval_code = 1 if (needs_resampling or interval_minutes <= 1) else (10 if interval_minutes == 10 else (24 if interval_minutes >= 1440 else 60))
                 url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
                 params = {"interval": interval_code, "iss.reverse": "true"}
                 resp = requests.get(url, params=params, timeout=10)
@@ -1520,6 +1521,28 @@ class BCSBaseBot:
                         } for row in cd]
                         if moex_bars:
                             moex_bars.sort(key=lambda b: str(b.get("time") or ""))
+                            if needs_resampling:
+                                buckets = {}
+                                for c in moex_bars:
+                                    t_s = c.get("time")
+                                    if not t_s:
+                                        continue
+                                    try:
+                                        dt = datetime.strptime(str(t_s)[:19], "%Y-%m-%d %H:%M:%S")
+                                        m = (dt.minute // interval_minutes) * interval_minutes
+                                        b_key = dt.replace(minute=m, second=0).strftime("%Y-%m-%d %H:%M:%S")
+                                        if b_key not in buckets:
+                                            buckets[b_key] = {"time": b_key, "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"], "volume": c["volume"]}
+                                        else:
+                                            buckets[b_key]["high"] = max(buckets[b_key]["high"], c["high"])
+                                            buckets[b_key]["low"] = min(buckets[b_key]["low"], c["low"])
+                                            buckets[b_key]["close"] = c["close"]
+                                            buckets[b_key]["volume"] += c["volume"]
+                                    except Exception:
+                                        continue
+                                res = list(buckets.values())
+                                res.sort(key=lambda b: str(b.get("time") or ""))
+                                return res[-count:] if len(res) > count else res
                             return moex_bars[-count:] if len(moex_bars) > count else moex_bars
             except Exception:
                 pass
