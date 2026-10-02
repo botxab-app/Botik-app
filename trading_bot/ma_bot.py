@@ -266,6 +266,12 @@ class MABot(BCSBaseBot):
                     f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}, "
                     f"стартовая цена C={self.cached_price}"
                 )
+                try:
+                    cur_p = self.get_current_price(force_update=True)
+                    if cur_p and cur_p > 0:
+                        self._update_live_candle(cur_p)
+                except Exception:
+                    pass
             return bool(self.candles)
         return False
 
@@ -308,7 +314,31 @@ class MABot(BCSBaseBot):
                 c_dict['volume'] = max(1, vol)
                 self.store.upsert(c_dict)
             elif last_key < bucket_key:
-                # Наступил новый период — фиксируем закрытие предыдущего и открываем новый бар
+                # Наступил новый период — закрываем предыдущий(ие) и открываем новый бар.
+                # Если прошло несколько периодов (например, задержка истории MOEX ISS при старте),
+                # последовательно доформировываем промежуточные бары, чтобы устранить разрыв
+                try:
+                    last_dt = datetime.fromisoformat(last_key.replace("Z", "+00:00"))
+                    bucket_dt = datetime.fromisoformat(bucket_key.replace("Z", "+00:00"))
+                    step = timedelta(minutes=max(1, self.interval_minutes))
+                    curr_dt = last_dt + step
+                    last_close = float(last_c.get('close', curr_p))
+                    prev_c = last_close
+                    while curr_dt < bucket_dt:
+                        inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        self.store.upsert({
+                            'time': inter_time,
+                            'open': prev_c,
+                            'high': max(prev_c, curr_p),
+                            'low': min(prev_c, curr_p),
+                            'close': curr_p,
+                            'volume': 1
+                        })
+                        prev_c = curr_p
+                        curr_dt += step
+                except Exception as e:
+                    logger.debug(f"[Multik] Ошибка заполнения пропущенных баров: {e}")
+
                 new_c = {
                     'time': bucket_time,
                     'open': curr_p,

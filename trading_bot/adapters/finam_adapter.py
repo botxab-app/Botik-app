@@ -599,8 +599,20 @@ class FinamAdapter(BaseExchangeAdapter):
                     break
                 for row in cd:
                     d_row = dict(zip(cols, row))
+                    t_val = d_row.get("begin")
+                    iso_time = ""
+                    if t_val:
+                        try:
+                            # MOEX ISSbegin format is 'YYYY-MM-DD HH:MM:SS' in Moscow Time (UTC+3)
+                            # Конвертируем в единый UTC ISO формат (YYYY-MM-DDTHH:MM:SSZ)
+                            dt_msk = datetime.strptime(str(t_val)[:19], "%Y-%m-%d %H:%M:%S")
+                            dt_utc = dt_msk - timedelta(hours=3)
+                            iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        except Exception:
+                            iso_time = str(t_val)
+
                     all_raw_bars.append({
-                        "time": d_row.get("begin"),
+                        "time": iso_time,
                         "open": float(d_row.get("open", 0) or 0),
                         "high": float(d_row.get("high", 0) or 0),
                         "low": float(d_row.get("low", 0) or 0),
@@ -623,10 +635,11 @@ class FinamAdapter(BaseExchangeAdapter):
                     if not t_str:
                         continue
                     try:
-                        dt = datetime.strptime(str(t_str)[:19], "%Y-%m-%d %H:%M:%S")
+                        clean_t = str(t_str).replace("Z", "").replace("T", " ")
+                        dt = datetime.strptime(clean_t[:19], "%Y-%m-%d %H:%M:%S")
                         m = (dt.minute // target_interval) * target_interval
                         b_dt = dt.replace(minute=m, second=0)
-                        b_key = b_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        b_key = b_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
                         o = c["open"]
                         h = c["high"]
