@@ -317,7 +317,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if not resp:
+            if resp is None:
                 return None
 
             if resp.status_code == 200:
@@ -394,7 +394,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if not resp:
+            if resp is None:
                 return None
 
             if resp.status_code == 200:
@@ -638,7 +638,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 timeout=10,
                 extra_headers={"Connection": "close"}
             )
-            if not resp:
+            if resp is None:
                 network_err = f"Ошибка сети Финам: {self._last_error or 'разрыв соединения / таймаут сокета'}"
                 logger.error(f"❌ [Финам Adapter] {network_err}")
                 return OrderResult(
@@ -675,7 +675,12 @@ class FinamAdapter(BaseExchangeAdapter):
                 try:
                     err_json = resp.json()
                     if isinstance(err_json, dict):
-                        err_msg = err_json.get("message") or err_json.get("error") or str(err_json)
+                        msg = err_json.get("message") or err_json.get("error") or err_json.get("description")
+                        code = err_json.get("code")
+                        if msg:
+                            err_msg = f"{msg} (код {code})" if code is not None else str(msg)
+                        else:
+                            err_msg = json.dumps(err_json, ensure_ascii=False)
                 except Exception:
                     err_msg = resp.text[:300] if resp.text else f"status {resp.status_code}"
                 if not err_msg:
@@ -687,7 +692,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка Финам: {err_msg}",
+                    error_message=f"Ошибка Финам (HTTP {resp.status_code}): {err_msg}",
                     broker=self._broker_id
                 )
         except Exception as e:
@@ -722,7 +727,7 @@ class FinamAdapter(BaseExchangeAdapter):
             return None
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
-            if not resp or resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return None
             raw_text = resp.text.strip() if resp.text else ""
             if not raw_text:
@@ -767,7 +772,7 @@ class FinamAdapter(BaseExchangeAdapter):
             return []
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}/orders", timeout=10)
-            if not resp or resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             raw_text = resp.text.strip() if resp.text else ""
             if not raw_text:
