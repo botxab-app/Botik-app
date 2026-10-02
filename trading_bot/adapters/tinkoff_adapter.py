@@ -263,60 +263,132 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 interval_map = {1: "CANDLE_INTERVAL_1_MIN", 5: "CANDLE_INTERVAL_5_MIN", 15: "CANDLE_INTERVAL_15_MIN", 60: "CANDLE_INTERVAL_HOUR", 1440: "CANDLE_INTERVAL_DAY"}
                 tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
 
-                now = datetime.now(timezone.utc)
-                # Учитываем, что на бирже MOEX торги идут ~9-14 часов в день и 5 дней в неделю (плюс выходные).
-                trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-                needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
-                from_time = now - timedelta(days=needed_calendar_days)
+                # Лимиты T-Bank Invest API для GetCandles:
+                # 1m, 5m, 15m - максимум 1 день на запрос.
+                # 1h - максимум 7 дней на запрос.
+                # 1d - максимум 365 дней на запрос.
+                chunk_days = 1 if interval_minutes <= 15 else (7 if interval_minutes <= 60 else 30)
+
                 url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles"
-                payload = {
-                    "figi": figi,
-                    "from": from_time.isoformat(),
-                    "to": now.isoformat(),
-                    "interval": tf
-                }
-                resp = self.session.post(url, json=payload, headers=self._headers(), timeout=15)
-                if resp.status_code == 200:
-                    candles = resp.json().get("candles", [])
-                    result = [{
-                        "time": c.get("time"),
-                        "open": quotation_to_float(c.get("open")),
-                        "high": quotation_to_float(c.get("high")),
-                        "low": quotation_to_float(c.get("low")),
-                        "close": quotation_to_float(c.get("close")),
-                        "volume": int(c.get("volume", 0))
-                    } for c in candles]
-                    if result:
-                        result.sort(key=lambda b: str(b.get("time") or ""))
-                        return result[-count:] if len(result) > count else result
+                all_candles: List[Dict[str, Any]] = []
+                seen_times = set()
+
+                current_to = datetime.now(timezone.utc)
+                max_iterations = 35  # До 35 дней назад для набора необходимого числа свечей
+
+                for _ in range(max_iterations):
+                    if len(all_candles) >= count:
+                        break
+                    current_from = current_to - timedelta(days=chunk_days)
+                    payload = {
+                        "figi": figi,
+                        "from": current_from.isoformat(),
+                        "to": current_to.isoformat(),
+                        "interval": tf
+                    }
+                    try:
+                        resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+                        if resp.status_code == 200:
+                            chunk = resp.json().get("candles", [])
+                            for c in chunk:
+                                t = c.get("time")
+                                if t and t not in seen_times:
+                                    seen_times.add(t)
+                                    all_candles.append({
+                                        "time": t,
+                                        "open": quotation_to_float(c.get("open")),
+                                        "high": quotation_to_float(c.get("high")),
+                                        "low": quotation_to_float(c.get("low")),
+                                        "close": quotation_to_float(c.get("close")),
+                                        "volume": int(c.get("volume", 0))
+                                    })
+                    except Exception as chunk_err:
+                        logger.debug(f"[Т-Банк Adapter] Ошибка чанка свечей: {chunk_err}")
+                    current_to = current_from
+
+                if all_candles:
+                    all_candles.sort(key=lambda b: str(b.get("time") or ""))
+                    return all_candles[-count:] if len(all_candles) > count else all_candles
             except Exception as e:
                 logger.error(f"[Т-Банк Adapter] Ошибка запроса свечей: {e}")
 
         # Fallback to MOEX ISS with iss.reverse=true to always get the most recent candles
         try:
-            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            params = {
-                "interval": interval_code,
-                "iss.reverse": "true"
-            }
-            resp = requests.get(url, params=params, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                cd = data.get("candles", {}).get("data", [])
-                cols = data.get("candles", {}).get("columns", [])
-                if cd and cols:
-                    moex_bars = [{
-                        "time": dict(zip(cols, row)).get("begin"),
-                        "open": float(dict(zip(cols, row)).get("open", 0)),
-                        "high": float(dict(zip(cols, row)).get("high", 0)),
-                        "low": float(dict(zip(cols, row)).get("low", 0)),
-                        "close": float(dict(zip(cols, row)).get("close", 0)),
-                        "volume": int(dict(zip(cols, row)).get("volume", 0))
-                    } for row in cd]
-                    if moex_bars:
-                        moex_bars.sort(key=lambda b: str(b.get("time") or ""))
-                        return moex_bars[-count:] if len(moex_bars) > count else moex_bars
+            if interval_minutes == 5:
+                # На MOEX нет 5-минутных свечей, берем 1-минутные и корректно агрегируем в M5
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+                params = {"interval": 1, "iss.reverse": "true"}
+                resp = requests.get(url, params=params, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    cd = data.get("candles", {}).get("data", [])
+                    cols = data.get("candles", {}).get("columns", [])
+                    if cd and cols:
+                        raw_1m = [{
+                            "time": dict(zip(cols, row)).get("begin"),
+                            "open": float(dict(zip(cols, row)).get("open", 0)),
+                            "high": float(dict(zip(cols, row)).get("high", 0)),
+                            "low": float(dict(zip(cols, row)).get("low", 0)),
+                            "close": float(dict(zip(cols, row)).get("close", 0)),
+                            "volume": int(dict(zip(cols, row)).get("volume", 0))
+                        } for row in cd]
+                        raw_1m.sort(key=lambda b: str(b.get("time") or ""))
+                        m5_bars = []
+                        current_bucket = None
+                        b_open, b_high, b_low, b_close, b_vol = 0.0, 0.0, 0.0, 0.0, 0
+                        for bar in raw_1m:
+                            t_str = bar["time"]
+                            try:
+                                dt = datetime.strptime(t_str, "%Y-%m-%d %H:%M:%S")
+                                bucket_dt = dt.replace(minute=(dt.minute // 5) * 5, second=0)
+                                bucket_str = bucket_dt.strftime("%Y-%m-%d %H:%M:%S")
+                            except Exception:
+                                bucket_str = t_str
+                            if bucket_str != current_bucket:
+                                if current_bucket is not None:
+                                    m5_bars.append({
+                                        "time": current_bucket,
+                                        "open": b_open, "high": b_high, "low": b_low, "close": b_close, "volume": b_vol
+                                    })
+                                current_bucket = bucket_str
+                                b_open = bar["open"]
+                                b_high = bar["high"]
+                                b_low = bar["low"]
+                                b_close = bar["close"]
+                                b_vol = bar["volume"]
+                            else:
+                                b_high = max(b_high, bar["high"])
+                                b_low = min(b_low, bar["low"])
+                                b_close = bar["close"]
+                                b_vol += bar["volume"]
+                        if current_bucket is not None:
+                            m5_bars.append({
+                                "time": current_bucket,
+                                "open": b_open, "high": b_high, "low": b_low, "close": b_close, "volume": b_vol
+                            })
+                        if m5_bars:
+                            return m5_bars[-count:] if len(m5_bars) > count else m5_bars
+            else:
+                interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+                params = {"interval": interval_code, "iss.reverse": "true"}
+                resp = requests.get(url, params=params, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    cd = data.get("candles", {}).get("data", [])
+                    cols = data.get("candles", {}).get("columns", [])
+                    if cd and cols:
+                        moex_bars = [{
+                            "time": dict(zip(cols, row)).get("begin"),
+                            "open": float(dict(zip(cols, row)).get("open", 0)),
+                            "high": float(dict(zip(cols, row)).get("high", 0)),
+                            "low": float(dict(zip(cols, row)).get("low", 0)),
+                            "close": float(dict(zip(cols, row)).get("close", 0)),
+                            "volume": int(dict(zip(cols, row)).get("volume", 0))
+                        } for row in cd]
+                        if moex_bars:
+                            moex_bars.sort(key=lambda b: str(b.get("time") or ""))
+                            return moex_bars[-count:] if len(moex_bars) > count else moex_bars
         except Exception:
             pass
         return None

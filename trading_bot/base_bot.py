@@ -42,6 +42,7 @@ from dataclasses import dataclass, asdict
 try:
     from .common import logger, clean_emoji
     from .candle_subscriber import LastCandleSubscriber
+    from .tinkoff_subscriber import TinkoffStreamSubscriber
     from .utils import is_empty_candle, check_ticker_exists
     from .adapters import (
         BaseExchangeAdapter,
@@ -57,6 +58,10 @@ try:
 except ImportError:
     from common import logger, clean_emoji
     from candle_subscriber import LastCandleSubscriber
+    try:
+        from tinkoff_subscriber import TinkoffStreamSubscriber
+    except ImportError:
+        TinkoffStreamSubscriber = None
     from utils import is_empty_candle, check_ticker_exists
     from adapters import (
         BaseExchangeAdapter,
@@ -747,6 +752,20 @@ class BCSBaseBot:
 
     def start_candle_subscription(self, instruments: List[Dict[str, str]], time_frame: str = "M1", callback: Optional[Callable] = None):
         self.last_candle_callback = callback
+        if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank"):
+            if TinkoffStreamSubscriber is not None:
+                token = getattr(self.adapter, "api_token", "") or self.refresh_token
+                self.candle_subscriber = TinkoffStreamSubscriber(
+                    token=token,
+                    on_candle_update=self._on_candle_update,
+                    on_price_update=self._on_price_update,
+                    on_orderbook_update=self._on_orderbook_update
+                )
+                self.candle_subscriber.start(instruments, time_frame)
+                self.ws_connected = True
+                logger.info(f"🚀 [T-Bank] Bidirectional MarketDataStream успешно подключен для {instruments}")
+                return
+
         self.candle_subscriber = LastCandleSubscriber(
             refresh_token=self.refresh_token,
             on_candle_update=self._on_candle_update,
@@ -1405,20 +1424,12 @@ class BCSBaseBot:
 
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
         now = time_module.time()
-        # 1. Если цена уже получена из WebSocket и свежая, возвращаем её
+        # 1. Если цена уже получена из WebSocket/стрима и свежая, возвращаем её
         if self.cached_price is not None and not force_update:
-            if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 5:
+            if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 15:
                 return self.cached_price
 
-        # 2. Если есть свечи из БКС и не требуется принудительный опрос стакана:
-        if self.candles and len(self.candles) > 0 and not force_update:
-            c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
-            if c_p > 0:
-                self.cached_price = c_p
-                self.last_price_fetch = now
-                return c_p
-
-        # 3. При force_update или если нет свечей: опрашиваем стакан БКС через адаптер
+        # 2. Опрашиваем актуальную цену у адаптера брокера (Т-Банк, БКС и т.д.)
         if hasattr(self, 'adapter') and self.adapter:
             p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
@@ -1426,6 +1437,7 @@ class BCSBaseBot:
                 self.last_price_fetch = now
                 return p
 
+        # 3. REST БКС / стакан
         p = self._get_price_rest()
         if p and p > 0:
             self.cached_price = p
@@ -1437,7 +1449,7 @@ class BCSBaseBot:
             self.last_price_fetch = now
             return self.cached_price
 
-        # 4. Запасной fallback: последняя свеча из хранилища
+        # 4. Запасной fallback: последняя свеча из хранилища (только если адаптеры недоступны)
         if self.candles and len(self.candles) > 0:
             c_p = float(self.candles[-1].get('close', 0.0) or 0.0)
             if c_p > 0:

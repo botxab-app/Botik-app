@@ -375,10 +375,9 @@ class MABot(BCSBaseBot):
             if price and price > 0:
                 old_p = self.cached_price
                 self.cached_price = price
-                # Если подписка на live-свечи выключена (fallback режим), обновляем виртуальную свечу
-                if not self.use_candle_subscription:
-                    self._update_live_candle(price)
-                    self.update_indicators()
+                # Обновляем формирующуюся свечу последней котировкой сделки
+                self._update_live_candle(price)
+                self.update_indicators()
                 if old_p != price:
                     self.save_state()
         except Exception as e:
@@ -547,7 +546,7 @@ class MABot(BCSBaseBot):
     def run(self):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
-        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") == "bcs":
+        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank"):
             self.start_candle_subscription(
                 [{"ticker": self.ticker, "classCode": self.class_code}], 
                 time_frame=self.candle_timeframe,
@@ -563,7 +562,7 @@ class MABot(BCSBaseBot):
 
                 # Котировка, формирование live-бара и индикаторы обновляются ВСЕГДА
                 curr_p = self.get_current_price(force_update=False) or self._get_price_safe(max_age=5)
-                if curr_p and not self.use_candle_subscription:
+                if curr_p:
                     self._update_live_candle(curr_p)
 
                 self.update_indicators()
