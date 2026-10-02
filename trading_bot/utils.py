@@ -132,25 +132,42 @@ def validate_ticker(ticker: str) -> bool:
     return True
 
 
-def is_market_open() -> bool:
-    from datetime import datetime, time as dt_time
+def is_market_open(target_dt: Optional[datetime] = None) -> bool:
+    """
+    Проверяет, открыта ли торговая сессия на Московской бирже (фондовый рынок, TQBR).
+    Расписание (строго по Московскому времени MSK = UTC+3):
+      - Понедельник - Пятница:
+        * 09:50 - 18:40 МСК (основная торговая сессия)
+        * 19:05 - 23:50 МСК (вечерняя торговая сессия)
+      - Выходные (Сб, Вс), вечерний клиринг (18:40-19:05) и ночь (23:50-09:50 МСК) — торги закрыты!
+    """
+    from datetime import datetime, time as dt_time, timezone, timedelta
 
-    msk_time = datetime.now().astimezone()
-    current_time = msk_time.time()
+    msk_tz = timezone(timedelta(hours=3))
+    if target_dt is not None:
+        if target_dt.tzinfo is None:
+            msk_time = target_dt.replace(tzinfo=timezone.utc).astimezone(msk_tz)
+        else:
+            msk_time = target_dt.astimezone(msk_tz)
+    else:
+        msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
+
     weekday = msk_time.weekday()
-
-    if weekday >= 5:
+    if weekday >= 5:  # Суббота (5) или Воскресенье (6)
         return False
 
+    current_time = msk_time.time()
     if dt_time(9, 50) <= current_time <= dt_time(18, 40):
         return True
-    if dt_time(19, 0) <= current_time <= dt_time(23, 50):
+    if dt_time(19, 5) <= current_time <= dt_time(23, 50):
         return True
     return False
 
 
 def get_current_moscow_time() -> str:
-    msk_time = datetime.now().astimezone()
+    from datetime import datetime, timezone, timedelta
+    msk_tz = timezone(timedelta(hours=3))
+    msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
     return msk_time.strftime("%H:%M:%S")
 
 

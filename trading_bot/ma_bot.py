@@ -14,7 +14,7 @@ try:
     from .common import logger
     from .base_bot import BCSBaseBot
     from .strategies import SignalCombiner, DivergenceTrackerPrice
-    from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
+    from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
     from .candle_store import (
         CandleStore,
         candle_key,
@@ -28,7 +28,7 @@ except ImportError:
     from common import logger
     from base_bot import BCSBaseBot
     from strategies import SignalCombiner, DivergenceTrackerPrice
-    from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers
+    from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
     from candle_store import (
         CandleStore,
         candle_key,
@@ -299,6 +299,13 @@ class MABot(BCSBaseBot):
             return
 
         self.cached_price = curr_p
+
+        # Если торговая сессия закрыта (ночь, выходные, клиринг), не генерируем искусственные бары в будущее!
+        if not is_market_open():
+            self.candles = self.store.valid_candles()
+            self.update_indicators()
+            return
+
         bucket_time = self._get_current_bucket_time()
         bucket_key = candle_key({'time': bucket_time})
         last_c = self.store.last_candle()
@@ -316,7 +323,7 @@ class MABot(BCSBaseBot):
             elif last_key < bucket_key:
                 # Наступил новый период — закрываем предыдущий(ие) и открываем новый бар.
                 # Если прошло несколько периодов (например, задержка истории MOEX ISS при старте),
-                # последовательно доформировываем промежуточные бары, чтобы устранить разрыв
+                # последовательно доформировываем промежуточные бары, если они попадают в часы торгов
                 try:
                     last_dt = datetime.fromisoformat(last_key.replace("Z", "+00:00"))
                     bucket_dt = datetime.fromisoformat(bucket_key.replace("Z", "+00:00"))
@@ -325,16 +332,17 @@ class MABot(BCSBaseBot):
                     last_close = float(last_c.get('close', curr_p))
                     prev_c = last_close
                     while curr_dt < bucket_dt:
-                        inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                        self.store.upsert({
-                            'time': inter_time,
-                            'open': prev_c,
-                            'high': max(prev_c, curr_p),
-                            'low': min(prev_c, curr_p),
-                            'close': curr_p,
-                            'volume': 1
-                        })
-                        prev_c = curr_p
+                        if is_market_open(curr_dt):
+                            inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                            self.store.upsert({
+                                'time': inter_time,
+                                'open': prev_c,
+                                'high': max(prev_c, curr_p),
+                                'low': min(prev_c, curr_p),
+                                'close': curr_p,
+                                'volume': 1
+                            })
+                            prev_c = curr_p
                         curr_dt += step
                 except Exception as e:
                     logger.debug(f"[Multik] Ошибка заполнения пропущенных баров: {e}")
