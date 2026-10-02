@@ -62,6 +62,22 @@ class BcsAdapter(BaseExchangeAdapter):
         8: OrderStatus.REJECTED,
         9: OrderStatus.PENDING,
         10: OrderStatus.NEW,
+        "0": OrderStatus.NEW,
+        "1": OrderStatus.PARTIALLY_FILLED,
+        "2": OrderStatus.FILLED,
+        "4": OrderStatus.CANCELLED,
+        "5": OrderStatus.CANCELLED,
+        "6": OrderStatus.PENDING,
+        "8": OrderStatus.REJECTED,
+        "9": OrderStatus.PENDING,
+        "10": OrderStatus.NEW,
+        "NEW": OrderStatus.NEW,
+        "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+        "FILLED": OrderStatus.FILLED,
+        "CANCELLED": OrderStatus.CANCELLED,
+        "CANCELED": OrderStatus.CANCELLED,
+        "REJECTED": OrderStatus.REJECTED,
+        "PENDING": OrderStatus.PENDING,
     }
 
     def __init__(self, refresh_token: str, workdir: str = "."):
@@ -510,16 +526,38 @@ class BcsAdapter(BaseExchangeAdapter):
             url = self.ORDER_STATUS_URL.format(order_id)
             resp = self.session.get(url, headers=headers, timeout=5)
             if resp.status_code == 200:
-                data = resp.json()
+                raw_json = resp.json()
+                # BCS returns order data either directly or under {"data": {...}}
+                data = raw_json.get("data") if isinstance(raw_json, dict) and isinstance(raw_json.get("data"), dict) else raw_json
                 raw_status = data.get("status")
-                st = self.STATUS_MAP.get(raw_status, OrderStatus.UNKNOWN)
+                if raw_status is None:
+                    raw_status = data.get("orderStatus")
+                
+                # Check normalized status
+                st = self.STATUS_MAP.get(raw_status)
+                if st is None and raw_status is not None:
+                    try:
+                        st = self.STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
+                    except (TypeError, ValueError):
+                        st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.UNKNOWN)
+                if st is None:
+                    st = OrderStatus.UNKNOWN
+
+                executed_qty = float(data.get("executedQuantity") or data.get("filledQuantity") or 0.0)
+                avg_price = float(data.get("averagePrice") or data.get("price") or 0.0)
+
+                # Fallback: if executed quantity > 0 and status was unknown/new, treat as filled/partially filled
+                if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW):
+                    order_qty = float(data.get("orderQuantity") or data.get("quantity") or executed_qty)
+                    st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
+
                 return OrderResult(
                     success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
                     order_id=str(data.get("orderId") or order_id),
                     client_order_id=client_order_id or str(data.get("clientOrderId") or ""),
                     status=st,
-                    executed_qty=float(data.get("executedQuantity") or 0.0),
-                    avg_price=float(data.get("averagePrice") or 0.0),
+                    executed_qty=executed_qty,
+                    avg_price=avg_price,
                     commission=float(data.get("commission") or 0.0),
                     broker=self._broker_id,
                     raw_data=data

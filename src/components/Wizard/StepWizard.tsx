@@ -507,6 +507,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
+      startAmountM: simulation.initialM || undefined,
+      startLots: simulation.firstQuantity || undefined,
       refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' && !currentEffectiveToken.includes('••••') ? currentEffectiveToken : '',
       color,
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : `Коннектор: ${SUPPORTED_BROKERS[effectiveBroker]?.name || 'Live'}`),

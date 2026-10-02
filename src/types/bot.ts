@@ -79,6 +79,8 @@ export interface BotConfig {
   P: number; // Процент падения для докупки (0.1 - 50.0%)
   Z: number; // Процент тейк-профита (0.1 - 100.0%)
   orderType: 'market' | 'limit';
+  startAmountM?: number; // Стартовая сумма первого шага M (RUB)
+  startLots?: number; // Стартовое количество лотов первой покупки
   refreshToken?: string;
   color?: string;
   notes?: string;

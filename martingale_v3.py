@@ -1777,9 +1777,13 @@ class LongBot:
         self.pending_start_client_order_id: Optional[str] = None
         self.network_error_count: int = 0
 
+        # Стартовая сумма M и количество лотов из мастера/конфигурации:
+        self.start_amount: float = float(config.get('startAmount', 0.0) or config.get('start_amount', 0.0) or 0.0)
+        self.start_lots: int = int(config.get('startLots', 0) or config.get('start_lots', 0) or 0)
+
         # Защита от проскальзывания при открытии первой позиции (Шаг 0)
         self.max_start_price_deviation: float = float(config.get('maxStartPriceDeviation', 0.005))
-        self.start_order_timeout: float = float(config.get('startOrderTimeout', 15.0))
+        self.start_order_timeout: float = float(config.get('startOrderTimeout', 30.0))
 
         self.is_running = True
         self.cached_price = 0.0
@@ -2154,43 +2158,58 @@ class LongBot:
                 if code in (4, 8):
                     return False, executed_qty, executed_avg, f"ордер отменен/отклонен брокером (код {code})"
 
-            # 2. Проверяем девиацию цены (защита от проскальзывания вверх)
-            curr_price = self.get_current_price()
-            if curr_price and curr_price > 0 and initial_price > 0:
-                deviation = (curr_price - initial_price) / initial_price
-                if deviation > max_price_deviation:
-                    logger.warning(
-                        f"🛡️ [{self.name}] [SLIPPAGE PROTECTION] Цена ушла выше допустимого порога "
-                        f"(рыночная {curr_price:.2f} ₽ против цены заявки {initial_price:.2f} ₽, "
-                        f"отклонение +{deviation * 100:.2f}% > {max_price_deviation * 100:.1f}%). "
-                        f"Снимаем лимитную заявку #{target_id} для защиты от входа на пике..."
-                    )
-                    self._broker_cancel_order(target_id)
-                    time_module.sleep(0.5)
+            # 2. Проверяем девиацию цены (защита от проскальзывания вверх для лимитных заявок)
+            if self.order_type != "market":
+                curr_price = self.get_current_price()
+                if curr_price and curr_price > 0 and initial_price > 0:
+                    deviation = (curr_price - initial_price) / initial_price
+                    if deviation > max_price_deviation:
+                        logger.warning(
+                            f"🛡️ [{self.name}] [SLIPPAGE PROTECTION] Цена ушла выше допустимого порога "
+                            f"(рыночная {curr_price:.2f} ₽ против цены заявки {initial_price:.2f} ₽, "
+                            f"отклонение +{deviation * 100:.2f}% > {max_price_deviation * 100:.1f}%). "
+                            f"Снимаем лимитную заявку #{target_id} для защиты от входа на пике..."
+                        )
+                        self._broker_cancel_order(target_id)
+                        time_module.sleep(0.5)
 
-                    # Контрольная проверка: не свелась ли сделка прямо перед отменой
-                    final_check = self._broker_get_order_status(target_id)
-                    if final_check and final_check.get("status_code") == 2:
-                        final_qty = int(final_check.get("executedQuantity", 0) or quantity)
-                        final_avg = float(final_check.get("averagePrice", 0) or initial_price)
-                        return True, final_qty, final_avg, "filled_before_cancel"
+                        # Контрольная проверка: не свелась ли сделка прямо перед отменой
+                        final_check = self._broker_get_order_status(target_id)
+                        if final_check and final_check.get("status_code") == 2:
+                            final_qty = int(final_check.get("executedQuantity", 0) or quantity)
+                            final_avg = float(final_check.get("averagePrice", 0) or initial_price)
+                            return True, final_qty, final_avg, "filled_before_cancel"
 
-                    return False, executed_qty, executed_avg, f"превышена девиация цены (+{deviation * 100:.2f}%)"
+                        return False, executed_qty, executed_avg, f"превышена девиация цены (+{deviation * 100:.2f}%)"
 
         # Таймаут ожидания исполнения истек
+        order_kind = "рыночная" if self.order_type == "market" else "лимитная"
         logger.warning(
-            f"⏱️ [{self.name}] [TIMEOUT] Стартовая лимитная заявка #{target_id} не исполнилась в стакане {broker_name} "
-            f"за {timeout:.0f} сек. Снимаем ордер для предотвращения зависания..."
+            f"⏱️ [{self.name}] [TIMEOUT] Стартовая {order_kind} заявка #{target_id} не подтверждена стаканом {broker_name} "
+            f"за {timeout:.0f} сек. Запрашиваем отмену и сверку с портфелем..."
         )
         self._broker_cancel_order(target_id)
-        time_module.sleep(0.5)
+        time_module.sleep(1.0)
 
-        # Контрольная проверка после таймаута
+        # Контрольная проверка после таймаута:
+        # 1. По статусу самого ордера
         final_check = self._broker_get_order_status(target_id)
-        if final_check and final_check.get("status_code") == 2:
+        if final_check and (final_check.get("status_code") == 2 or (float(final_check.get("executedQuantity", 0.0) or 0.0) >= quantity)):
             final_qty = int(final_check.get("executedQuantity", 0) or quantity)
             final_avg = float(final_check.get("averagePrice", 0) or initial_price)
             return True, final_qty, final_avg, "filled_before_cancel"
+
+        # 2. По реальному портфелю брокера (сделка могла пройти на бирже перед отменой)
+        if (self.adapter or self.bcs_client) and not self.paper_mode:
+            port_qty, port_avg = self._broker_get_position(force_refresh=True)
+            if port_qty is not None and port_qty > 0:
+                final_qty = int(port_qty)
+                final_avg = float(port_avg) if port_avg and port_avg > 0 else initial_price
+                logger.info(
+                    f"✅ [{self.name}] [RECOVERY AFTER TIMEOUT] Позиция {final_qty} шт. подтверждена в реальном портфеле {broker_name}! "
+                    f"Заявка #{target_id} фактически исполнена."
+                )
+                return True, final_qty, final_avg, "filled_confirmed_by_portfolio"
 
         if executed_qty > 0:
             return True, executed_qty, executed_avg, "partially_filled"
@@ -2585,16 +2604,33 @@ class LongBot:
             self.price_source = "bcs_ws"
 
     def calculate_initial_m(self, price: float) -> float:
-        if self.E >= 50000:
-            pct = 0.05
-        elif self.E >= 10000:
-            pct = 0.10
-        else:
-            pct = 0.20
-        target = self.E * pct
         one_lot_cost = self.lot_size * price
-        lots = max(1, round(target / one_lot_cost))
-        return lots * one_lot_cost
+        if one_lot_cost <= 0:
+            return 0.0
+
+        # 1. Если передана стартовая сумма из мастера/конфигурации:
+        start_amt = getattr(self, 'start_amount', 0.0) or 0.0
+        if start_amt > 0:
+            lots = max(1, int(start_amt // one_lot_cost))
+            return lots * one_lot_cost
+
+        # 2. Если передано явное стартовое количество лотов:
+        start_lots = getattr(self, 'start_lots', 0) or 0
+        if start_lots > 0:
+            return start_lots * one_lot_cost
+
+        # 3. Синхронизированный с мастером интерфейса расчет:
+        # Перебираем процент от 5% до max_pct с шагом 1%, выбирая минимальный капитал для покупки 1 лота
+        max_pct = 5.0 if self.E >= 50000 else (10.0 if self.E >= 5000 else 20.0)
+        p = min(5.0, max_pct)
+        while p <= max_pct + 0.001:
+            candidate = self.E * (p / 100.0)
+            if candidate >= one_lot_cost:
+                lots = max(1, int(candidate // one_lot_cost))
+                return lots * one_lot_cost
+            p += 1.0
+
+        return one_lot_cost
 
     def _check_cash_available(self, required_cost: float, operation_name: str = "усреднения") -> bool:
         """
@@ -2762,15 +2798,27 @@ class LongBot:
                     timeout=self.start_order_timeout,
                 )
                 if not filled:
-                    logger.warning(
-                        f"⏳ [{self.name}] Стартовая позиция НЕ открыта ({reason}). "
-                        f"Повторная оценка точки входа через 10 секунд..."
-                    )
-                    self.pending_start_client_order_id = None
-                    self._reset_network_failure()
-                    self.next_order_retry_time = now + 10.0
-                    self.save_state()
-                    return
+                    # Защитная контрольная проверка: возможно, акции уже зачислены в портфель брокера
+                    time_module.sleep(1.5)
+                    chk_qty, chk_avg = self._broker_get_position(force_refresh=True)
+                    if chk_qty is not None and chk_qty > 0:
+                        filled = True
+                        fact_qty = int(chk_qty)
+                        fact_price = float(chk_avg) if chk_avg and chk_avg > 0 else price
+                        logger.info(
+                            f"🛡️ [{self.name}] [DOUBLE-CHECK RECOVERY] Позиция {fact_qty} шт. обнаружена в портфеле брокера! "
+                            f"Стартовая покупка подтверждена, отмена повторного входа."
+                        )
+                    else:
+                        logger.warning(
+                            f"⏳ [{self.name}] Стартовая позиция НЕ открыта ({reason}). "
+                            f"Повторная оценка точки входа через 15 секунд..."
+                        )
+                        self.pending_start_client_order_id = None
+                        self._reset_network_failure()
+                        self.next_order_retry_time = now + 15.0
+                        self.save_state()
+                        return
 
                 qty = int(fact_qty)
                 lots = max(1, qty // self.lot_size)
@@ -3239,6 +3287,8 @@ def main():
     parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%%)")
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
+    parser.add_argument("--start-amount", type=float, default=0.0, help="Стартовая сумма покупки M (₽)")
+    parser.add_argument("--start-lots", type=int, default=0, help="Стартовое количество лотов для покупки")
     parser.add_argument("--token", type=str, default="", help="Refresh Token БКС или API-токен брокера")
     parser.add_argument("--broker", type=str, default="bcs", help="Биржевой адаптер (bcs, tinkoff, tbank, finam, alor, paper)")
     parser.add_argument("--account-id", type=str, default="", help="Идентификатор брокерского счета или портфеля")
@@ -3295,6 +3345,8 @@ def main():
         "Z": args.tp,
         "C": args.multiplier,
         "orderType": args.order_type,
+        "startAmount": args.start_amount,
+        "startLots": args.start_lots,
         "workdir": workdir,
         "broker": broker,
         "accountId": args.account_id,
