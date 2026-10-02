@@ -605,7 +605,10 @@ class FinamAdapter(BaseExchangeAdapter):
                 broker=self._broker_id
             )
 
-        cid = client_order_id or str(uuid.uuid4())
+        # Финам строго требует: длина client_order_id не должна превышать 20 символов
+        raw_cid = client_order_id or uuid.uuid4().hex[:16]
+        cid = raw_cid.replace("-", "")[:20]
+
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX" if "@" not in ticker else ticker
         side_val = "SIDE_BUY" if side.is_buy() else "SIDE_SELL"
