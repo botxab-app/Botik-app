@@ -507,8 +507,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
-      startAmountM: simulation.initialM || undefined,
-      startLots: simulation.firstQuantity || undefined,
       refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' && !currentEffectiveToken.includes('••••') ? currentEffectiveToken : '',
       color,
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : `Коннектор: ${SUPPORTED_BROKERS[effectiveBroker]?.name || 'Live'}`),
@@ -1084,7 +1082,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {simulation.initialM ? `${simulation.initialM.toFixed(2)} ₽` : 'Рассчитывается...'}
                   </div>
                   <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
-                    {E >= 50000 ? '5% от кошелька E' : E >= 5000 ? '5-10% от E' : 'до 20% от E'}
+                    {E >= 50000 ? '5% от кошелька E' : E >= 10000 ? '10% от кошелька E' : '20% от кошелька E'}
                   </div>
                 </div>
 

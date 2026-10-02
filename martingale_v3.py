@@ -2604,33 +2604,25 @@ class LongBot:
             self.price_source = "bcs_ws"
 
     def calculate_initial_m(self, price: float) -> float:
+        """
+        Внутренняя математика Мартингейла (Antigeil):
+        Расчет стартового капитала первого шага в зависимости от бюджета E:
+        - E >= 50 000 ₽: 5% (широкий запас на длинную сетку усреднений)
+        - 10 000 <= E < 50 000 ₽: 10%
+        - E < 10 000 ₽: 20% (достаточный стартовый объем в лотах для геометрического сжатия сетки C=0.8)
+        """
+        if self.E >= 50000:
+            pct = 0.05
+        elif self.E >= 10000:
+            pct = 0.10
+        else:
+            pct = 0.20
+        target = self.E * pct
         one_lot_cost = self.lot_size * price
         if one_lot_cost <= 0:
             return 0.0
-
-        # 1. Если передана стартовая сумма из мастера/конфигурации:
-        start_amt = getattr(self, 'start_amount', 0.0) or 0.0
-        if start_amt > 0:
-            lots = max(1, int(start_amt // one_lot_cost))
-            return lots * one_lot_cost
-
-        # 2. Если передано явное стартовое количество лотов:
-        start_lots = getattr(self, 'start_lots', 0) or 0
-        if start_lots > 0:
-            return start_lots * one_lot_cost
-
-        # 3. Синхронизированный с мастером интерфейса расчет:
-        # Перебираем процент от 5% до max_pct с шагом 1%, выбирая минимальный капитал для покупки 1 лота
-        max_pct = 5.0 if self.E >= 50000 else (10.0 if self.E >= 5000 else 20.0)
-        p = min(5.0, max_pct)
-        while p <= max_pct + 0.001:
-            candidate = self.E * (p / 100.0)
-            if candidate >= one_lot_cost:
-                lots = max(1, int(candidate // one_lot_cost))
-                return lots * one_lot_cost
-            p += 1.0
-
-        return one_lot_cost
+        lots = max(1, round(target / one_lot_cost))
+        return lots * one_lot_cost
 
     def _check_cash_available(self, required_cost: float, operation_name: str = "усреднения") -> bool:
         """

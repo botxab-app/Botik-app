@@ -780,12 +780,6 @@ class BotProcessManager {
         if (config.brokerAccountId) {
           args.push('--account-id', config.brokerAccountId);
         }
-        if (config.startAmountM || config.startAmount) {
-          args.push('--start-amount', String(config.startAmountM || config.startAmount));
-        }
-        if (config.startLots) {
-          args.push('--start-lots', String(config.startLots));
-        }
         if (config.ignoreSchedule) {
           args.push('--ignore-schedule');
         }

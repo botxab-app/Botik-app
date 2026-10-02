@@ -2,7 +2,7 @@ import { GridProjectionStep, SimulationResult } from '../types/bot';
 
 /**
  * Calculates initial capital M in rubles based on wallet E, price, and lot size.
- * Matches Python LongBot.calculate_initial_capital()
+ * Matches Python LongBot.calculate_initial_m() internal Martingale mathematics.
  */
 export function calculateInitialCapital(
   E: number,
@@ -11,29 +11,27 @@ export function calculateInitialCapital(
 ): number | null {
   if (E <= 0 || currentPrice <= 0 || lotSize <= 0) return null;
 
-  let maxPercent = 5;
+  let pct = 0.20;
   if (E >= 50000) {
-    maxPercent = 5;
-  } else if (E >= 5000 && E < 50000) {
-    maxPercent = 10;
+    pct = 0.05;
+  } else if (E >= 10000) {
+    pct = 0.10;
   } else {
-    maxPercent = 20;
+    pct = 0.20;
   }
 
-  const startPercent = Math.min(5, maxPercent);
-  for (let p = startPercent; p <= maxPercent; p++) {
-    const candidate = E * (p / 100.0);
-    if (candidate >= lotSize * currentPrice) {
-      return candidate;
-    }
-  }
+  const target = E * pct;
+  const oneLotCost = lotSize * currentPrice;
+  if (oneLotCost <= 0) return null;
+  if (oneLotCost > E) return null;
 
-  return null;
+  const lots = Math.max(1, Math.round(target / oneLotCost));
+  return lots * oneLotCost;
 }
 
 /**
  * Calculates the exact minimum wallet budget E required to purchase at least 1 lot
- * within the strategy's risk rules (5% for E >= 50k, 10% for 5k <= E < 50k, 20% for E < 5k).
+ * within the strategy's risk rules (5% for E >= 50k, 10% for 10k <= E < 50k, 20% for E < 10k).
  */
 export function calculateMinRequiredBudget(
   currentPrice: number,
@@ -42,19 +40,19 @@ export function calculateMinRequiredBudget(
   const minLotCost = currentPrice * lotSize;
   if (minLotCost <= 0) return 0;
 
-  // Tier 1: E < 5000, max limit is 20% -> requires E >= minLotCost / 0.20
+  // Tier 1: E < 10000, 20% limit -> requires E >= minLotCost / 0.20
   const reqTier1 = minLotCost / 0.20;
-  if (reqTier1 < 5000) {
+  if (reqTier1 < 10000) {
     return Math.ceil(reqTier1);
   }
 
-  // Tier 2: 5000 <= E < 50000, max limit is 10% -> requires E >= minLotCost / 0.10
+  // Tier 2: 10000 <= E < 50000, 10% limit -> requires E >= minLotCost / 0.10
   const reqTier2 = minLotCost / 0.10;
   if (reqTier2 < 50000) {
     return Math.ceil(reqTier2);
   }
 
-  // Tier 3: E >= 50000, max limit is 5% -> requires E >= minLotCost / 0.05
+  // Tier 3: E >= 50000, 5% limit -> requires E >= minLotCost / 0.05
   const reqTier3 = minLotCost / 0.05;
   return Math.ceil(reqTier3);
 }
@@ -86,13 +84,7 @@ export function simulateMartingaleGrid(
   }
 
   const minLotCost = lotSize * currentPrice;
-  const initialM = calculateInitialCapital(E, currentPrice, lotSize);
-
-  if (!initialM) {
-    const currentMaxPct = E >= 50000 ? 5 : E >= 5000 ? 10 : 20;
-    const currentMaxAllowed = (E * currentMaxPct) / 100;
-    const minRequiredBudget = calculateMinRequiredBudget(currentPrice, lotSize);
-
+  if (minLotCost > E) {
     return {
       maxSteps: 0,
       maxDropAllowedPct: 0,
@@ -100,14 +92,25 @@ export function simulateMartingaleGrid(
       firstQuantity: 0,
       firstCost: 0,
       steps: [],
-      warning: `Бюджета ${E.toLocaleString('ru-RU')} ₽ недостаточно для покупки 1 лота (${lotSize} шт. = ${minLotCost.toFixed(2)} ₽) при стартовом лимите ${currentMaxPct}% (макс. ${currentMaxAllowed.toLocaleString('ru-RU')} ₽). Увеличьте бюджет минимум до ${minRequiredBudget.toLocaleString('ru-RU')} ₽ либо выберите акцию с меньшей стоимостью лота.`,
+      warning: `Бюджета ${E.toLocaleString('ru-RU')} ₽ недостаточно для покупки 1 лота (${lotSize} шт. = ${minLotCost.toFixed(2)} ₽).`,
       isViable: false,
     };
   }
 
-  const firstLots = Math.floor(initialM / minLotCost);
+  let pct = 0.20;
+  if (E >= 50000) {
+    pct = 0.05;
+  } else if (E >= 10000) {
+    pct = 0.10;
+  } else {
+    pct = 0.20;
+  }
+
+  const target = E * pct;
+  const firstLots = Math.max(1, Math.round(target / minLotCost));
   const firstQuantity = firstLots * lotSize;
   const firstCost = firstQuantity * currentPrice;
+  const initialM = firstCost;
 
   if (firstQuantity <= 0 || firstCost > E) {
     return {
