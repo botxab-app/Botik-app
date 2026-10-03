@@ -1363,13 +1363,32 @@ class UserStore {
   }
 
   /**
-   * Admin: Delete user account
+   * Admin: Delete user account from memory, users.json, and PostgreSQL
    */
-  public deleteUser(userId: string): boolean {
+  public async deleteUser(userId: string): Promise<boolean> {
     const users = this.getUsers();
+    const userToDelete = users.find((u) => u.id === userId);
+    if (!userToDelete) return false;
+
+    // Safety guard: prevent deleting the master owner account
+    if (userToDelete.email.toLowerCase() === 'kravkin3@gmail.com') {
+      throw new Error('Удаление основного аккаунта владельца запрещено');
+    }
+
     const filtered = users.filter((u) => u.id !== userId);
-    if (filtered.length === users.length) return false;
     this.saveUsers(filtered);
+
+    // Delete bots and user record from PostgreSQL
+    if (isPostgresConfigured()) {
+      try {
+        await query('DELETE FROM bots WHERE user_id = $1', [userId]);
+        await query('DELETE FROM users WHERE id = $1', [userId]);
+        console.log(`[UserStore] Пользователь ${userToDelete.email} (ID: ${userId}) и его боты удалены из PostgreSQL.`);
+      } catch (err: any) {
+        console.error(`[UserStore] Ошибка удаления пользователя из PostgreSQL (${userId}):`, err.message);
+      }
+    }
+
     return true;
   }
 

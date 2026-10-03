@@ -2275,20 +2275,23 @@ apiRouter.post('/admin/users/:id/balance', (req: Request, res: Response) => {
 });
 
 // 34. Admin: Delete User
-apiRouter.delete('/admin/users/:id', (req: Request, res: Response) => {
+apiRouter.delete('/admin/users/:id', async (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
 
   try {
     const userId = req.params.id;
-    // Also stop all bots belonging to this user
+    // Also stop all bots belonging to this user and clean their workdirs
     const user = userStore.findById(userId);
     if (user && Array.isArray(user.bots)) {
       for (const b of user.bots) {
-        botProcessManager.stopBot(b.id);
+        if (b && b.id) {
+          botProcessManager.stopBot(b.id);
+          botProcessManager.deleteBotData(b.id);
+        }
       }
     }
 
-    const deleted = userStore.deleteUser(userId);
+    const deleted = await userStore.deleteUser(userId);
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Пользователь не найден' });
     }
