@@ -256,6 +256,19 @@ class AdminApiService {
     return data;
   }
 
+  public async cleanGhostBots(adminUserId: string): Promise<{ deletedCount: number; message: string }> {
+    const res = await fetch(`${this.baseUrl}/fleet/clean-ghosts`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+      credentials: 'include',
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка очистки неактивных ботов');
+    }
+    return data;
+  }
+
   public async getUsers(adminUserId: string): Promise<AdminUserItem[]> {
     const res = await fetch(`${this.baseUrl}/users`, {
       headers: this.getHeaders(adminUserId),

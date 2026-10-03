@@ -206,13 +206,24 @@ class BotProcessManager {
   }
 
   /**
-   * Удаляет изолированные файлы секретов робота при удалении бота
+   * Удаляет изолированные файлы секретов и конфигурацию робота при удалении бота
    */
   public deleteBotData(botId: string): void {
     try {
-      const secretsPath = this.getBotSecretsPath(botId);
-      if (fs.existsSync(secretsPath)) {
-        fs.unlinkSync(secretsPath);
+      const workdir = path.join(process.cwd(), 'bot_data', botId);
+      if (fs.existsSync(workdir)) {
+        const secretsPath = this.getBotSecretsPath(botId);
+        if (fs.existsSync(secretsPath)) {
+          try { fs.unlinkSync(secretsPath); } catch (_) {}
+        }
+        const cfgPath = path.join(workdir, 'config.json');
+        if (fs.existsSync(cfgPath)) {
+          try { fs.unlinkSync(cfgPath); } catch (_) {}
+        }
+        const pidPath = path.join(workdir, 'bot.pid');
+        if (fs.existsSync(pidPath)) {
+          try { fs.unlinkSync(pidPath); } catch (_) {}
+        }
       }
     } catch (_) {}
   }

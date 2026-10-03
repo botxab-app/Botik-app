@@ -476,25 +476,37 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       }
     }
 
-    // Also check bot_data directory for isolated bot workdirs (Идея №4)
+    // Also check bot_data directory ONLY for active running processes
     const botDataDir = path.join(process.cwd(), 'bot_data');
     if (fs.existsSync(botDataDir)) {
       try {
         const dirs = fs.readdirSync(botDataDir);
         for (const d of dirs) {
           if (!knownBotIds.has(d)) {
-            let ticker = 'TQBR';
-            let name = `Робот ${d}`;
-            const cfgPath = path.join(botDataDir, d, 'config.json');
-            if (fs.existsSync(cfgPath)) {
+            const pidPath = path.join(botDataDir, d, 'bot.pid');
+            let isAlive = false;
+            if (fs.existsSync(pidPath)) {
               try {
-                const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-                if (cfg.ticker) ticker = cfg.ticker;
-                if (cfg.name) name = cfg.name;
+                const p = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
+                if (p && botProcessManager.isPidAlive(p)) isAlive = true;
               } catch (_) {}
             }
-            knownBotIds.add(d);
-            configs.push({ id: d, ticker, name });
+
+            // Only add if process is actively running in the OS
+            if (isAlive) {
+              let ticker = 'TQBR';
+              let name = `Робот ${d}`;
+              const cfgPath = path.join(botDataDir, d, 'config.json');
+              if (fs.existsSync(cfgPath)) {
+                try {
+                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+                  if (cfg.ticker) ticker = cfg.ticker;
+                  if (cfg.name) name = cfg.name;
+                } catch (_) {}
+              }
+              knownBotIds.add(d);
+              configs.push({ id: d, ticker, name });
+            }
           }
         }
       } catch (_) {}
@@ -2137,6 +2149,23 @@ apiRouter.post('/admin/fleet/:id/stop', (req: Request, res: Response) => {
     const botId = req.params.id;
     const result = botProcessManager.stopBot(botId);
     res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 28b. Admin: Clean Ghost Bots
+apiRouter.post('/admin/fleet/clean-ghosts', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const result = await userStore.cleanGhostBots();
+    res.json({
+      success: true,
+      message: `Успешно очищено ${result.deletedCount} призрачных/неактивных ботов`,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

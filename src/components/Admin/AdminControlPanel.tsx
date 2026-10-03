@@ -175,6 +175,20 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     }
   };
 
+  const handleCleanGhostBots = async () => {
+    if (!currentUser) return;
+    setActionLoading('clean-ghosts');
+    try {
+      const res = await adminApiService.cleanGhostBots(currentUser.id);
+      showNotification(res.message);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка очистки неактивных ботов');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   // User management controls
   const handleChangeRole = async (targetUserId: string, newRole: 'trader' | 'plus' | 'pro' | 'admin') => {
     if (!currentUser) return;
@@ -842,6 +856,18 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   Стоп ({fleet.filter(f => !f.isRunning).length})
                 </button>
               </div>
+
+              {fleet.filter(f => !f.isRunning).length > 2 && (
+                <button
+                  onClick={handleCleanGhostBots}
+                  disabled={actionLoading === 'clean-ghosts'}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 border border-amber-200 dark:border-amber-800 rounded-xl transition-colors cursor-pointer"
+                  title="Удалить неактивные архивные конфигурации ботов, оставив только работающие процессы и шаблоны"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>{actionLoading === 'clean-ghosts' ? 'Очистка...' : 'Очистить неактивных'}</span>
+                </button>
+              )}
             </div>
           </div>
 
