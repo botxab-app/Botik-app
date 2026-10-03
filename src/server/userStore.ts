@@ -439,6 +439,13 @@ class UserStore {
         const usersRes = await query<any>('SELECT * FROM users ORDER BY created_at ASC');
         const botsRes = await query<any>('SELECT * FROM bots ORDER BY created_at ASC');
 
+        const currentInMemoryUsers = this.getUsers();
+        const memoryUserMap = new Map<string, StoredUser>();
+        for (const mu of currentInMemoryUsers) {
+          memoryUserMap.set(mu.id, mu);
+          if (mu.email) memoryUserMap.set(mu.email.toLowerCase(), mu);
+        }
+
         const botsByUserId = new Map<string, any[]>();
         for (const b of botsRes.rows) {
           const list = botsByUserId.get(b.user_id) || [];
@@ -450,23 +457,71 @@ class UserStore {
           botsByUserId.set(b.user_id, list);
         }
 
-        const loadedUsers: StoredUser[] = usersRes.rows.map((row) => ({
-          id: row.id,
-          email: row.email,
-          name: row.name,
-          avatar: row.avatar || '',
-          passwordHash: row.password_hash,
-          createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-          role: row.role,
-          demoBalance: parseFloat(row.demo_balance) || 0,
-          bcsConnected: !!row.bcs_connected,
-          emailVerified: !!row.email_verified,
-          bots: botsByUserId.get(row.id) || [],
-          globalRefreshToken: row.global_refresh_token || '',
-          brokerTokens: typeof row.broker_tokens === 'object' && row.broker_tokens !== null ? row.broker_tokens : JSON.parse(row.broker_tokens || '{}'),
-          customPresets: Array.isArray(row.custom_presets) ? row.custom_presets : (typeof row.custom_presets === 'string' ? JSON.parse(row.custom_presets) : []),
-          tokenVersion: row.token_version || 0
-        }));
+        // Auto-healing: Discover any bots in bot_data that are not yet in PostgreSQL
+        const botDataDir = path.join(process.cwd(), 'bot_data');
+        if (fs.existsSync(botDataDir)) {
+          try {
+            const dirs = fs.readdirSync(botDataDir);
+            for (const d of dirs) {
+              const cfgPath = path.join(botDataDir, d, 'config.json');
+              if (fs.existsSync(cfgPath)) {
+                try {
+                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+                  if (cfg && cfg.id && !botsRes.rows.some((r: any) => r.id === cfg.id)) {
+                    let ownerId = cfg.userId;
+                    if (!ownerId && cfg.userEmail) {
+                      const u = usersRes.rows.find((r: any) => r.email.toLowerCase() === cfg.userEmail.toLowerCase());
+                      if (u) ownerId = u.id;
+                    }
+                    if (!ownerId) {
+                      const kravkin = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
+                      ownerId = kravkin ? kravkin.id : usersRes.rows[0]?.id;
+                    }
+                    if (ownerId) {
+                      console.log(`[UserStore] Auto-healing bot ${cfg.id} (${cfg.name || cfg.ticker}) into PostgreSQL...`);
+                      const list = botsByUserId.get(ownerId) || [];
+                      list.push(cfg);
+                      botsByUserId.set(ownerId, list);
+                      this.syncBotToPostgres(ownerId, cfg).catch(() => {});
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        }
+
+        const loadedUsers: StoredUser[] = usersRes.rows.map((row) => {
+          const mem = memoryUserMap.get(row.id) || memoryUserMap.get(row.email.toLowerCase());
+          const pgBrokerTokens = typeof row.broker_tokens === 'object' && row.broker_tokens !== null
+            ? row.broker_tokens
+            : JSON.parse(row.broker_tokens || '{}');
+          // Preserve tokens from disk/memory if PostgreSQL lacked them
+          const mergedTokens = { ...(mem?.brokerTokens || {}), ...pgBrokerTokens };
+
+          return {
+            id: row.id,
+            email: row.email,
+            name: row.name,
+            avatar: row.avatar || '',
+            passwordHash: row.password_hash,
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            role: row.role,
+            demoBalance: parseFloat(row.demo_balance) || 0,
+            bcsConnected: !!row.bcs_connected,
+            emailVerified: !!row.email_verified,
+            bots: botsByUserId.get(row.id) || [],
+            globalRefreshToken: row.global_refresh_token || mem?.globalRefreshToken || '',
+            brokerTokens: mergedTokens,
+            customPresets: Array.isArray(row.custom_presets) ? row.custom_presets : (typeof row.custom_presets === 'string' ? JSON.parse(row.custom_presets) : []),
+            tokenVersion: row.token_version || 0
+          };
+        });
+
+        // Ensure newly merged tokens or healed bots are persisted back to PostgreSQL
+        for (const lu of loadedUsers) {
+          this.syncUserToPostgres(lu).catch(() => {});
+        }
 
         this.usersCache = loadedUsers;
         this.atomicWriteJsonSync(this.usersFilePath, loadedUsers);
@@ -574,6 +629,21 @@ class UserStore {
     }
     const b = this.findBotById(botId);
     return b?.state || null;
+  }
+
+  /**
+   * Обновляет статус выполнения и PID бота напрямую в PostgreSQL
+   */
+  public async updateBotStatusInPostgres(botId: string, status: 'running' | 'stopped', pid: number | null): Promise<void> {
+    if (!isPostgresConfigured()) return;
+    try {
+      await query(
+        `UPDATE bots SET status = $1, pid = $2, updated_at = NOW() WHERE id = $3`,
+        [status, pid, botId]
+      );
+    } catch (err: any) {
+      console.error(`[UserStore] Ошибка обновления статуса бота в PostgreSQL (${botId}):`, err.message);
+    }
   }
 
   public async syncUserToPostgres(user: StoredUser): Promise<void> {
@@ -856,6 +926,9 @@ class UserStore {
     }
 
     this.saveUsers(users);
+    this.syncUserToPostgres(users[idx]).catch((err) => {
+      console.error(`[UserStore] Ошибка синхронизации токенов в PostgreSQL (${users[idx].email}):`, err.message);
+    });
     return true;
   }
 
@@ -905,6 +978,12 @@ class UserStore {
     users[idx].bots = currentBots;
     this.saveUsers(users);
 
+    // Direct PostgreSQL persistence
+    this.syncBotToPostgres(users[idx].id, sanitizedBot).catch((err) => {
+      console.error(`[UserStore] Ошибка сохранения бота в PostgreSQL (${sanitizedBot.id}):`, err.message);
+    });
+    this.syncUserToPostgres(users[idx]).catch(() => {});
+
     return {
       success: true,
       bot: sanitizedBot,
@@ -929,6 +1008,12 @@ class UserStore {
 
     users[idx].bots = nextBots;
     this.saveUsers(users);
+
+    // Direct PostgreSQL deletion
+    this.deleteBotFromPostgres(botId).catch((err) => {
+      console.error(`[UserStore] Ошибка удаления бота из PostgreSQL (${botId}):`, err.message);
+    });
+    this.syncUserToPostgres(users[idx]).catch(() => {});
 
     return {
       success: true,
@@ -986,6 +1071,19 @@ class UserStore {
     }
 
     this.saveUsers(users);
+
+    // Direct PostgreSQL sync
+    this.syncUserToPostgres(users[idx]).catch((err) => {
+      console.error(`[UserStore] Ошибка сохранения данных пользователя в PostgreSQL:`, err.message);
+    });
+    if (Array.isArray(data.bots)) {
+      for (const b of data.bots) {
+        if (b && b.id) {
+          this.syncBotToPostgres(users[idx].id, b).catch(() => {});
+        }
+      }
+    }
+
     return users[idx];
   }
 

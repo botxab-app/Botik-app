@@ -218,12 +218,23 @@ class BotProcessManager {
   }
 
   /**
-   * Проверяет живой ли процесс ОС по PID
+   * Проверяет живой ли процесс ОС по PID и принадлежит ли он торговому роботу Python
    */
   public isPidAlive(pid: number): boolean {
     try {
       // Отправка сигнала 0 проверяет существование процесса без его остановки
       process.kill(pid, 0);
+
+      // На Linux дополнительно проверяем /proc/<pid>/cmdline для исключения переиспользованных чужих PID
+      if (process.platform === 'linux') {
+        const cmdlinePath = `/proc/${pid}/cmdline`;
+        if (fs.existsSync(cmdlinePath)) {
+          try {
+            const cmd = fs.readFileSync(cmdlinePath, 'utf-8');
+            return cmd.includes('multik_runner.py') || cmd.includes('martingale_v3.py') || cmd.includes('python');
+          } catch (_) {}
+        }
+      }
       return true;
     } catch {
       return false;
@@ -440,6 +451,21 @@ class BotProcessManager {
                   bId,
                   `🔄 [Workdir] Обнаружен активный процесс робота в ${pidPath} (PID: ${p}). Сервер восстановил подключение.`
                 );
+
+                // Auto-heal into userStore and PostgreSQL
+                try {
+                  const botExists = userStore.findBotById(bId);
+                  if (!botExists && cfg && cfg.id) {
+                    const ownerId = cfg.userId || 'user-admin-kravkin';
+                    userStore.addOrUpdateBot(ownerId, cfg);
+                  }
+                  userStore.updateBotStatusInPostgres(bId, 'running', p).catch(() => {});
+                } catch (_) {}
+              } else if (p && !this.isPidAlive(p)) {
+                // Очищаем устаревший PID-файл мертвого процесса
+                try {
+                  fs.unlinkSync(pidPath);
+                } catch (_) {}
               }
             } catch (_) {}
           }
@@ -871,6 +897,7 @@ class BotProcessManager {
         desiredState: 'running'
       });
       this.saveActiveBots();
+      userStore.updateBotStatusInPostgres(botId, 'running', pid).catch(() => {});
 
       // Сброс счетчика аварий после 60 секунд непрерывной стабильной работы
       const stabilityTimer = setTimeout(() => {
@@ -888,6 +915,7 @@ class BotProcessManager {
         this.appendLog(botId, `Процесс завершился с кодом: ${code ?? 0}, сигнал: ${signal || 'none'}`);
         this.processes.delete(botId);
         this.saveActiveBots();
+        userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
 
         // Supervisor Exponential Backoff Recovery:
         // Если бот должен был работать (desiredState === 'running') и завершился аварийно (code !== 0):
@@ -976,6 +1004,7 @@ class BotProcessManager {
     // Фиксируем намерение пользователя остановить бота
     this.processes.delete(botId);
     this.saveActiveBots();
+    userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
 
     // Удаляем PID lock-файл
     try {

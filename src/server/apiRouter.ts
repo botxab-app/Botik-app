@@ -509,6 +509,23 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
     let filteredStatuses = statuses;
     if (caller.user && caller.user.role !== 'admin') {
       const allowedIds = new Set(Array.isArray(caller.user.bots) ? caller.user.bots.map((b: any) => b.id) : []);
+
+      // Auto-include any process running in OS that belongs to this user
+      for (const st of statuses) {
+        if (!allowedIds.has(st.botId) && st.status === 'running') {
+          const cfgPath = path.join(process.cwd(), 'bot_data', st.botId, 'config.json');
+          if (fs.existsSync(cfgPath)) {
+            try {
+              const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+              if (cfg.userId === caller.user.id || cfg.userEmail?.toLowerCase() === caller.user.email?.toLowerCase()) {
+                allowedIds.add(st.botId);
+                userStore.addOrUpdateBot(caller.user.id, cfg);
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
       filteredStatuses = statuses.filter((s) => allowedIds.has(s.botId));
     } else if (!caller.user) {
       filteredStatuses = [];
@@ -983,9 +1000,27 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Пользователь не найден' });
     }
 
+    // Auto-heal: Ensure all active running processes belonging to this user are present in bots array
+    const userBots = [...(userData.bots || [])];
+    const fleet = botProcessManager.getAllFleetProcesses();
+    for (const fp of fleet) {
+      if (!userBots.some((b: any) => b.id === fp.botId)) {
+        const cfgPath = path.join(process.cwd(), 'bot_data', fp.botId, 'config.json');
+        if (fs.existsSync(cfgPath)) {
+          try {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            if (cfg.userId === userId || (!cfg.userId && (caller.user.role === 'admin' || caller.user.email === 'kravkin3@gmail.com'))) {
+              userBots.push(cfg);
+              userStore.addOrUpdateBot(userId, cfg);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
     res.json({
       success: true,
-      bots: userData.bots || [],
+      bots: userBots,
       // For security against XSS: return safe status and masked token ••••••••abcd
       hasToken: userData.hasToken,
       maskedToken: userData.maskedToken,
@@ -2055,6 +2090,34 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           lastLog: live.lastLog || '',
           cpuPercent: resources.cpuPercent,
           memoryRssMb: resources.memoryRssMb,
+          state: live.state || null
+        });
+      }
+    }
+
+    // Include any active orphan processes running in OS that were not mapped to user bots
+    const mappedBotIds = new Set(allFleetItems.map((item) => item.botId));
+    for (const [activeBotId, live] of activeFleetMap.entries()) {
+      if (!mappedBotIds.has(activeBotId)) {
+        allFleetItems.unshift({
+          botId: activeBotId,
+          userId: 'system-orphan',
+          userEmail: 'Активный процесс ОС (сирота)',
+          userName: 'Фоновый процесс Python',
+          name: live.name || `Робот ${live.ticker || activeBotId}`,
+          ticker: live.ticker || 'UNKNOWN',
+          E: 0,
+          P: 0,
+          Z: 0,
+          C: 0,
+          orderType: 'market',
+          isRunning: true,
+          pid: live.pid || null,
+          uptimeSeconds: live.uptimeSeconds || 0,
+          startedAt: live.startedAt || null,
+          lastLog: live.lastLog || '',
+          cpuPercent: live.cpuPercent || 0,
+          memoryRssMb: live.memoryRssMb || 0,
           state: live.state || null
         });
       }

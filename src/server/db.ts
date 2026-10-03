@@ -141,6 +141,8 @@ export async function initPostgresSchema(): Promise<boolean> {
       );
 
       ALTER TABLE bots ADD COLUMN IF NOT EXISTS state JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE bots ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'stopped';
+      ALTER TABLE bots ADD COLUMN IF NOT EXISTS pid INT;
 
       CREATE TABLE IF NOT EXISTS pending_registrations (
         email VARCHAR(255) PRIMARY KEY,
