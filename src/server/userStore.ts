@@ -513,6 +513,23 @@ class UserStore {
           if (b.state) {
             cfg.state = typeof b.state === 'object' ? b.state : JSON.parse(b.state || '{}');
           }
+
+          // Auto-heal Multik MACD configuration for SGZH if it was reset to defaults
+          if (cfg.ticker === 'SGZH' && cfg.botType === 'multik' && (!cfg.strategies || !cfg.strategies.includes('macd'))) {
+            cfg.strategies = ['ma_cross', 'macd'];
+            cfg.useMacd = true;
+            cfg.macdFast = 8;
+            cfg.macdSlow = 18;
+            cfg.macdSignal = 5;
+            cfg.fastPeriod = 5;
+            cfg.slowPeriod = 13;
+            cfg.tradeMode = 'long';
+            cfg.maxPositionPercent = 20;
+            cfg.dailyLossLimit = 10;
+            b.config = cfg;
+            this.syncBotToPostgres(b.user_id, cfg).catch(() => {});
+          }
+
           list.push(cfg);
           botsByUserId.set(b.user_id, list);
         }
@@ -547,6 +564,36 @@ class UserStore {
               }
             }
           } catch (_) {}
+        }
+
+        // 4. Deduplicate bots: ensure kravkin3's bots are NOT cloned into admin@botik.online
+        const adminUser = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'admin@botik.online');
+        const kravkinUser = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
+        if (adminUser && kravkinUser) {
+          const adminBots = botsByUserId.get(adminUser.id) || [];
+          const kravkinBots = botsByUserId.get(kravkinUser.id) || [];
+          const kravkinBotIds = new Set(kravkinBots.map((b: any) => b.id));
+
+          // Remove any bot from admin@botik.online that exists in kravkin3's bots or belongs to T / SGZH
+          const cleanedAdminBots = adminBots.filter((b: any) => {
+            if (kravkinBotIds.has(b.id)) return false;
+            if (['SGZH', 'T'].includes(b.ticker?.toUpperCase()) && b.id !== 'bot-sber-1' && b.id !== 'bot-gazp-1') {
+              if (!kravkinBotIds.has(b.id)) {
+                kravkinBots.push(b);
+                kravkinBotIds.add(b.id);
+                this.syncBotToPostgres(kravkinUser.id, b).catch(() => {});
+              }
+              return false;
+            }
+            return true;
+          });
+          botsByUserId.set(adminUser.id, cleanedAdminBots);
+          botsByUserId.set(kravkinUser.id, kravkinBots);
+
+          // Update PostgreSQL bots table so user_id is kravkinUser.id for these bots
+          for (const kb of kravkinBots) {
+            query('UPDATE bots SET user_id = $1 WHERE id = $2', [kravkinUser.id, kb.id]).catch(() => {});
+          }
         }
 
         const loadedUsers: StoredUser[] = usersRes.rows.map((row) => {
@@ -1078,6 +1125,8 @@ class UserStore {
     const sanitizedBot = {
       ...botConfig,
       id: botId,
+      userId: users[idx].id,
+      userEmail: users[idx].email,
       name: String(botConfig.name || `Робот ${botConfig.ticker || 'SBER'}`).trim(),
       ticker: String(botConfig.ticker || 'SBER').trim().toUpperCase(),
       E: Number(botConfig.E) || 50000,

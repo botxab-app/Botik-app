@@ -673,6 +673,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       id: botId,
       ...body,
       userId: user?.id,
+      userEmail: user?.email,
       ticker: body.ticker || 'SBER',
       name: body.name || `Робот ${body.ticker || 'SBER'}`,
       E: body.E,
@@ -1021,7 +1022,13 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
         if (fs.existsSync(cfgPath)) {
           try {
             const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-            if (cfg.userId === userId || (!cfg.userId && (caller.user.role === 'admin' || caller.user.email === 'kravkin3@gmail.com'))) {
+            // Strict ownership matching: never steal bots to another admin
+            const isOwner =
+              (cfg.userId && cfg.userId === userId) ||
+              (cfg.userEmail && cfg.userEmail.toLowerCase() === caller.user.email.toLowerCase()) ||
+              (!cfg.userId && !cfg.userEmail && caller.user.email.toLowerCase() === 'kravkin3@gmail.com');
+
+            if (isOwner) {
               userBots.push(cfg);
               userStore.addOrUpdateBot(userId, cfg);
             }

@@ -706,6 +706,8 @@ class BotProcessManager {
       try {
         const sanitizedConfig = { ...config };
         delete (sanitizedConfig as any).token;
+        if (!sanitizedConfig.userId && (config as any).userId) sanitizedConfig.userId = (config as any).userId;
+        if (!sanitizedConfig.userEmail && (config as any).userEmail) sanitizedConfig.userEmail = (config as any).userEmail;
         fs.writeFileSync(
           path.join(workdir, 'config.json'),
           JSON.stringify(sanitizedConfig, null, 2),
@@ -887,24 +889,19 @@ class BotProcessManager {
       // Отвязываем процесс от event-loop Node.js, чтобы перезапуск Node/PM2 не блокировался
       pyProcess.unref();
 
+      // Сохраняем 100% параметров конфигурации (включая Multik/MACD), исключая только секретный токен
+      const safeConfig: ActiveBotConfig = {
+        ...config,
+        userId: (config as any).userId,
+        userEmail: (config as any).userEmail
+      };
+      delete (safeConfig as any).token;
+
       this.processes.set(botId, {
         process: pyProcess,
         pid,
         startedAt: new Date(),
-        config: {
-          id: config.id,
-          ticker: config.ticker,
-          name: config.name,
-          broker: config.broker || 'bcs',
-          brokerAccountId: config.brokerAccountId,
-          botType: config.botType,
-          E: config.E,
-          P: config.P,
-          Z: config.Z,
-          C: config.C,
-          orderType: config.orderType,
-          ignoreSchedule: config.ignoreSchedule
-        },
+        config: safeConfig,
         desiredState: 'running'
       });
       this.saveActiveBots();
