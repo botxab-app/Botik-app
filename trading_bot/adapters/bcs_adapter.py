@@ -83,7 +83,14 @@ class BcsAdapter(BaseExchangeAdapter):
     def __init__(self, refresh_token: str, workdir: str = "."):
         self._broker_id = "bcs"
         self._broker_name = "БКС Мир Инвестиций (Trade API)"
-        self.refresh_token = (refresh_token or "").strip()
+        token = (refresh_token or "").strip()
+        if token.startswith("enc:v1:"):
+            env_tok = os.environ.get("BCS_TOKEN") or os.environ.get("TOKEN") or os.environ.get("REFRESH_TOKEN") or ""
+            if env_tok and not env_tok.startswith("enc:v1:"):
+                token = env_tok.strip()
+            else:
+                token = ""
+        self.refresh_token = token
         self.workdir = workdir
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0
@@ -104,8 +111,12 @@ class BcsAdapter(BaseExchangeAdapter):
         return self._broker_name
 
     def authenticate(self) -> bool:
-        if not self.refresh_token:
-            return False
+        if not self.refresh_token or self.refresh_token.startswith("enc:v1:"):
+            env_tok = os.environ.get("BCS_TOKEN") or os.environ.get("TOKEN") or os.environ.get("REFRESH_TOKEN") or ""
+            if env_tok and not env_tok.startswith("enc:v1:"):
+                self.refresh_token = env_tok.strip()
+            else:
+                return False
         with self._lock:
             now = time_module.time()
             if self.access_token and now < self.token_expiry - 60:
@@ -120,6 +131,9 @@ class BcsAdapter(BaseExchangeAdapter):
                 if resp.status_code == 200:
                     res = resp.json()
                     self.access_token = res.get("access_token")
+                    new_refresh = res.get("refresh_token")
+                    if new_refresh and isinstance(new_refresh, str):
+                        self.refresh_token = new_refresh.strip()
                     expires_in = int(res.get("expires_in", 3600))
                     self.token_expiry = now + expires_in
                     logger.info(f"🔑 [BCS Adapter] Успешная авторизация в БКС Trade API (токен на {expires_in} с)")

@@ -307,6 +307,19 @@ console_formatter.converter = time_module.gmtime
 console_handler.setFormatter(console_formatter)
 logger.addHandler(console_handler)
 
+# Единый форматтер для корневого логгера и логгеров брокерских адаптеров (BCSAdapter, FinamAdapter и др.)
+root_logger = logging.getLogger()
+if not root_logger.handlers:
+    root_logger.addHandler(console_handler)
+    root_logger.setLevel(logging.INFO)
+
+for adapter_name in ("BCSAdapter", "TinkoffAdapter", "FinamAdapter", "AlorAdapter", "PaperAdapter", "ExchangeAdapterFactory"):
+    ad_log = logging.getLogger(adapter_name)
+    ad_log.setLevel(logging.INFO)
+    if not ad_log.handlers:
+        ad_log.addHandler(console_handler)
+    ad_log.propagate = False
+
 token_masking_filter = TokenMaskingFilter()
 logger.addFilter(token_masking_filter)
 
@@ -645,7 +658,15 @@ class BcsApiClient:
     TERMINAL_FAILED = {4, 5, 8}
 
     def __init__(self, refresh_token: str):
-        self.refresh_token = refresh_token.strip()
+        token = refresh_token.strip()
+        if token.startswith("enc:v1:"):
+            # Токен в .secrets.json был зашифрован Node.js (AES-256-GCM) — берем расшифрованный из окружения
+            env_tok = os.environ.get('BCS_TOKEN') or os.environ.get('TOKEN') or os.environ.get('REFRESH_TOKEN') or ''
+            if env_tok and not env_tok.startswith('enc:v1:'):
+                token = env_tok.strip()
+            else:
+                token = ''
+        self.refresh_token = token
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0
         self._lock = threading.Lock()
@@ -673,6 +694,9 @@ class BcsApiClient:
                 with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     res = json.loads(resp.read().decode('utf-8'))
                     self.access_token = res.get('access_token')
+                    new_refresh = res.get('refresh_token')
+                    if new_refresh and isinstance(new_refresh, str):
+                        self.refresh_token = new_refresh.strip()
                     expires_in = int(res.get('expires_in', 3600))
                     self.token_expiry = now + expires_in
                     logger.info(f"🔑 [BCS API] Успешная авторизация в БКС Trade API! Срок действия токена: {expires_in} сек.")
@@ -3328,6 +3352,9 @@ def main():
 
     # Попытка извлечь токен: CLI аргумент -> изолированный .secrets.json -> переменные окружения
     token = (args.token or "").strip()
+    if token.startswith("enc:v1:"):
+        token = ""
+
     if not token and workdir:
         secrets_path = os.path.join(workdir, ".secrets.json")
         if os.path.exists(secrets_path):
@@ -3344,17 +3371,21 @@ def main():
             except Exception:
                 pass
 
+    if token.startswith("enc:v1:"):
+        # Если в .secrets.json зашифрованная строка Node.js AES-256-GCM — сбрасываем и берем открытый токен из env
+        token = ""
+
     if not token:
         env_map = {
-            "bcs": ["BCS_TOKEN", "REFRESH_TOKEN"],
-            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
-            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
-            "finam": ["FINAM_TOKEN"],
-            "alor": ["ALOR_TOKEN"],
+            "bcs": ["BCS_TOKEN", "TOKEN", "REFRESH_TOKEN"],
+            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN", "TOKEN"],
+            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN", "TOKEN"],
+            "finam": ["FINAM_TOKEN", "TOKEN"],
+            "alor": ["ALOR_TOKEN", "TOKEN"],
         }
-        for env_var in env_map.get(broker, []):
+        for env_var in env_map.get(broker, ["TOKEN"]):
             val = os.environ.get(env_var, "").strip()
-            if val:
+            if val and not val.startswith("enc:v1:"):
                 token = val
                 break
 

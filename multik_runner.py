@@ -55,6 +55,9 @@ def main():
     # Determine broker and token: CLI flag > .secrets.json > env
     broker = args.broker.strip().lower()
     token = args.token.strip()
+    if token.startswith("enc:v1:"):
+        token = ""
+
     if not token:
         secrets_path = os.path.join(args.workdir, ".secrets.json")
         if os.path.exists(secrets_path):
@@ -70,17 +73,23 @@ def main():
                             token = (sec.get("bcs_refresh_token") or sec.get("token") or "").strip()
             except Exception:
                 pass
+
+    if token.startswith("enc:v1:"):
+        # Если в .secrets.json зашифрованная строка Node.js (AES-GCM) — сбрасываем и берем открытый токен из env
+        token = ""
+
     if not token:
         env_map = {
-            "bcs": ["BCS_TOKEN", "REFRESH_TOKEN"],
-            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
-            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN"],
-            "finam": ["FINAM_TOKEN"],
-            "alor": ["ALOR_TOKEN"],
+            "bcs": ["BCS_TOKEN", "TOKEN", "REFRESH_TOKEN"],
+            "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN", "TOKEN"],
+            "tbank": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN", "TOKEN"],
+            "finam": ["FINAM_TOKEN", "TOKEN"],
+            "alor": ["ALOR_TOKEN", "TOKEN"],
         }
-        for env_var in env_map.get(broker, []):
-            token = os.environ.get(env_var, "").strip()
-            if token:
+        for env_var in env_map.get(broker, ["TOKEN"]):
+            val = os.environ.get(env_var, "").strip()
+            if val and not val.startswith("enc:v1:"):
+                token = val
                 break
 
     # Инициализация единого коннектора (Adapter / Facade)

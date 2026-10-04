@@ -635,6 +635,14 @@ class BotProcessManager {
       const lines = content.split('\n').filter((l) => l.trim().length > 0);
       const recentLines = lines.slice(-limit);
 
+      // Определяем стабильное базовое время для строк без таймстемпа (не тикает каждые 1.5 сек)
+      let lastKnownTime = '';
+      try {
+        lastKnownTime = new Date(stat.mtimeMs).toISOString().substring(11, 19);
+      } catch (_) {
+        lastKnownTime = '00:00:00';
+      }
+
       return recentLines.map((line, idx) => {
         const cleanedLine = this.sanitizeLogMessage(line.trim());
         let level: 'info' | 'warn' | 'error' | 'trade' | 'action' = 'info';
@@ -663,7 +671,14 @@ class BotProcessManager {
         }
 
         const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
-        const rawTime = timeMatch ? timeMatch[0] : new Date().toISOString().substring(11, 19);
+        let rawTime: string;
+        if (timeMatch) {
+          rawTime = timeMatch[0];
+          lastKnownTime = rawTime;
+        } else {
+          // Строка без времени (например, стектрейс или лог адаптера) наследует время соседней записи
+          rawTime = lastKnownTime;
+        }
         const timestamp = `${rawTime} UTC`;
 
         return {
