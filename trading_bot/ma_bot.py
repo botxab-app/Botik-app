@@ -571,7 +571,7 @@ class MABot(BCSBaseBot):
             sig = None
             if strategy == 'ma_cross':
                 sig = self.check_signal_ma_cross()
-            elif strategy == 'ma_divergence_v2_price':
+            elif strategy in ('ma_divergence_v2_price', 'ma_divergence'):
                 sig = self.check_signal_divergence_v2_price()
             elif strategy == 'macd':
                 sig = self.check_signal_macd()

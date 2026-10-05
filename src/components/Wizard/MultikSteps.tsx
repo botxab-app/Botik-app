@@ -271,7 +271,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
               setUseMa(next);
               if (next) {
                 if (!strategies.some(s => s.startsWith('ma_'))) {
-                  const stratToAdd = maStrategy === 'cross' ? 'ma_cross' : maStrategy === 'divergence' ? 'ma_divergence' : 'ma_divergence_v2_price';
+                  const stratToAdd = maStrategy === 'cross' ? 'ma_cross' : 'ma_divergence_v2_price';
                   setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), stratToAdd]);
                 }
               } else {
@@ -291,37 +291,30 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         {useMa && (
           <div className="space-y-4 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
             {/* MA Strategy Mode */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => {
                   setMaStrategy('cross');
                   if (!strategies.includes('ma_cross')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_cross']);
                 }}
-                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                className={`p-3.5 rounded-xl border text-left cursor-pointer transition-all ${
                   maStrategy === 'cross'
-                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+                    ? 'bg-white dark:bg-slate-800 border-indigo-500 ring-1 ring-indigo-500/20 text-indigo-950 dark:text-indigo-200 shadow-2xs'
+                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50 dark:hover:bg-slate-800/50'
                 }`}
               >
-                <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Cross</span>
-                <span className="text-[11px] text-gray-500 dark:text-slate-400">Пересечение быстрой и медленной MA</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setMaStrategy('divergence');
-                  if (!strategies.includes('ma_divergence')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence']);
-                }}
-                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-                  maStrategy === 'divergence'
-                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
-                }`}
-              >
-                <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Divergence</span>
-                <span className="text-[11px] text-gray-500 dark:text-slate-400">Расхождение спреда средних в %</span>
+                <div className="flex items-center gap-1.5 mb-1">
+                  <span className="font-bold text-xs text-gray-900 dark:text-white">MA Cross (Пересечение)</span>
+                  {maStrategy === 'cross' && (
+                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold">
+                      Активен
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400 block leading-tight">
+                  Вход на пересечении быстрой и медленной MA (Golden / Death Cross)
+                </span>
               </button>
 
               <button
@@ -330,14 +323,23 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   setMaStrategy('divergence_v2_price');
                   if (!strategies.includes('ma_divergence_v2_price')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence_v2_price']);
                 }}
-                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-                  maStrategy === 'divergence_v2_price'
-                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+                className={`p-3.5 rounded-xl border text-left cursor-pointer transition-all ${
+                  maStrategy === 'divergence_v2_price' || maStrategy === 'divergence'
+                    ? 'bg-white dark:bg-slate-800 border-indigo-500 ring-1 ring-indigo-500/20 text-indigo-950 dark:text-indigo-200 shadow-2xs'
+                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50 dark:hover:bg-slate-800/50'
                 }`}
               >
-                <span className="font-bold text-xs block text-gray-900 dark:text-white">Divergence V2 (Рубли)</span>
-                <span className="text-[11px] text-gray-500 dark:text-slate-400">Вход по расстоянию спреда в рублях</span>
+                <div className="flex items-center gap-1.5 mb-1">
+                  <span className="font-bold text-xs text-gray-900 dark:text-white">MA Divergence (Схождение спреда)</span>
+                  {(maStrategy === 'divergence_v2_price' || maStrategy === 'divergence') && (
+                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold">
+                      Активен
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400 block leading-tight">
+                  Вход при сужении спреда средних после пика расхождения (дистанция в ₽)
+                </span>
               </button>
             </div>
 
@@ -365,7 +367,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
                 />
               </div>
-              {maStrategy === 'divergence_v2_price' && (
+              {(maStrategy === 'divergence_v2_price' || maStrategy === 'divergence') && (
                 <div>
                   <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Дистанция входа (₽):</label>
                   <input
@@ -646,7 +648,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   const getStrategyMeta = (strat: string) => {
     if (strat.startsWith('ma_')) {
       return {
-        name: strat === 'ma_cross' ? 'MA Cross (Пересечение)' : strat === 'ma_divergence' ? 'MA Divergence (%)' : 'MA Divergence (₽)',
+        name: strat === 'ma_cross' ? 'MA Cross (Пересечение)' : 'MA Divergence (Дистанция в ₽)',
         category: 'Скользящие средние',
         icon: Sliders,
         color: 'text-indigo-600 dark:text-indigo-400',

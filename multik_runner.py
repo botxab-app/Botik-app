@@ -113,7 +113,7 @@ def main():
     interval_map = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
     interval_minutes = interval_map.get(args.timeframe.upper(), 5)
 
-    strategy_list = [s.strip() for s in args.strategies.split(",") if s.strip()]
+    strategy_list = [('ma_divergence_v2_price' if s.strip() == 'ma_divergence' else s.strip()) for s in args.strategies.split(",") if s.strip()]
     if not strategy_list:
         strategy_list = ["ma_cross"]
 
@@ -144,7 +144,7 @@ def main():
         strategies=strategy_list,
         signal_combine_mode=args.signal_combine_mode,
         strategy_weights=strategy_weights,
-        ma_strategy=args.ma_strategy,
+        ma_strategy="divergence_v2_price" if args.ma_strategy == "divergence" else args.ma_strategy,
         divergence_percent=args.divergence_percent,
         divergence_entry_distance=args.divergence_distance,
         use_ma=args.use_ma if args.use_ma is not None else any(s.startswith("ma_") for s in strategy_list),

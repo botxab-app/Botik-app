@@ -89,19 +89,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [timeframe, setTimeframe] = useState<string>(
     initialConfig?.timeframe || 'M5'
   );
-  const [strategies, setStrategies] = useState<string[]>(
-    initialConfig?.strategies || ['ma_cross']
-  );
-  const [strategyWeights, setStrategyWeights] = useState<Record<string, number>>(
-    initialConfig?.strategyWeights || {
+  const [strategies, setStrategies] = useState<string[]>(() => {
+    const raw = initialConfig?.strategies || ['ma_cross'];
+    return raw.map(s => s === 'ma_divergence' ? 'ma_divergence_v2_price' : s);
+  });
+  const [strategyWeights, setStrategyWeights] = useState<Record<string, number>>(() => {
+    const base = { ...(initialConfig?.strategyWeights || {
       ma_cross: 1,
-      ma_divergence: 1,
       ma_divergence_v2_price: 1,
       macd: 1,
       macd_hist: 1,
       rsi: 1,
+    }) };
+    if (base.ma_divergence && !base.ma_divergence_v2_price) {
+      base.ma_divergence_v2_price = base.ma_divergence;
     }
-  );
+    return base;
+  });
   const [useMa, setUseMa] = useState<boolean>(() => {
     if (initialConfig?.useMa !== undefined) return initialConfig.useMa;
     if (initialConfig?.strategies) {
@@ -118,9 +122,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [slowPeriod, setSlowPeriod] = useState<number>(
     initialConfig?.slowPeriod || 21
   );
-  const [maStrategy, setMaStrategy] = useState<'cross' | 'divergence' | 'divergence_v2_price'>(
-    initialConfig?.maStrategy || 'cross'
-  );
+  const [maStrategy, setMaStrategy] = useState<'cross' | 'divergence' | 'divergence_v2_price'>(() => {
+    if (initialConfig?.maStrategy === 'divergence') return 'divergence_v2_price';
+    return initialConfig?.maStrategy || 'cross';
+  });
   const [divergencePercent, setDivergencePercent] = useState<number>(
     initialConfig?.divergencePercent || 0.5
   );
