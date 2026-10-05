@@ -128,6 +128,11 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           </span>
           <span className="text-[10px] font-mono text-purple-700 dark:text-purple-400 uppercase">
             Комбинатор: {config.signalCombineMode?.toUpperCase() || 'ANY'}
+            {config.signalCombineMode === 'weighted' && config.strategyWeights && Object.keys(config.strategyWeights).length > 0 && (
+              <span className="ml-1 text-[9px] lowercase font-sans text-purple-600 dark:text-purple-300 font-semibold">
+                ({Object.entries(config.strategyWeights).map(([k, v]) => `${k.replace('ma_', '')}:${v}`).join(', ')})
+              </span>
+            )}
           </span>
         </div>
 

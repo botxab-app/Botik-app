@@ -29,6 +29,7 @@ def main():
     parser.add_argument("--timeframe", default="M5", help="Candle timeframe (M1, M5, M15, M30, H1, D)")
     parser.add_argument("--strategies", default="ma_cross", help="Comma-separated strategies")
     parser.add_argument("--signal-combine-mode", default="any", choices=["any", "all", "majority", "weighted"])
+    parser.add_argument("--strategy-weights", default="", help="JSON string or comma-separated pairs (e.g. '{\"ma_cross\": 1, \"macd\": 2}')")
     parser.add_argument("--fast-period", type=int, default=9)
     parser.add_argument("--slow-period", type=int, default=21)
     parser.add_argument("--ma-strategy", default="cross", choices=["cross", "divergence", "divergence_v2_price"])
@@ -116,6 +117,19 @@ def main():
     if not strategy_list:
         strategy_list = ["ma_cross"]
 
+    strategy_weights = {}
+    if args.strategy_weights:
+        try:
+            strategy_weights = json.loads(args.strategy_weights)
+        except Exception:
+            for part in args.strategy_weights.split(","):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    try:
+                        strategy_weights[k.strip()] = float(v.strip())
+                    except ValueError:
+                        pass
+
     bot = MABot(
         refresh_token=token,
         ticker=args.ticker,
@@ -129,6 +143,7 @@ def main():
         open_test_position=args.open_test_position,
         strategies=strategy_list,
         signal_combine_mode=args.signal_combine_mode,
+        strategy_weights=strategy_weights,
         ma_strategy=args.ma_strategy,
         divergence_percent=args.divergence_percent,
         divergence_entry_distance=args.divergence_distance,

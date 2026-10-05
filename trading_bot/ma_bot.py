@@ -58,6 +58,7 @@ class MABot(BCSBaseBot):
                  open_test_position: bool = False,
                  strategies: Optional[List[str]] = None,
                  signal_combine_mode: str = 'any',
+                 strategy_weights: Optional[Dict[str, float]] = None,
                  ma_strategy: str = "cross", 
                  divergence_percent: float = 0.5,
                  divergence_entry_distance: float = 0.01,
@@ -102,7 +103,8 @@ class MABot(BCSBaseBot):
 
         self.strategies = strategies or ['ma_cross']
         self.signal_combine_mode = signal_combine_mode
-        self.signal_combiner = SignalCombiner(mode=signal_combine_mode)
+        self.strategy_weights = {k: float(v) for k, v in (strategy_weights or {}).items()}
+        self.signal_combiner = SignalCombiner(mode=signal_combine_mode, weights=self.strategy_weights)
 
         self.ma_strategy = ma_strategy.lower()
         self.divergence_percent = divergence_percent
@@ -237,6 +239,7 @@ class MABot(BCSBaseBot):
                     "rsi_value": round(self.rsi_value, 2) if self.rsi_value is not None else None,
                     "last_signal": self.last_signal,
                     "signal_combine_mode": self.signal_combine_mode,
+                    "strategy_weights": getattr(self, "strategy_weights", {}),
                     "daily_realized_pl": round(self.daily_realized_pl, 2),
                     "daily_loss_limit": self.daily_loss_limit,
                     "daily_loss_exceeded": bool(self.daily_loss_exceeded)

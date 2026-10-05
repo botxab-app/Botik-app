@@ -94,6 +94,7 @@ export interface BotConfig {
   dailyLossLimit?: number;
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
+  strategyWeights?: Record<string, number>;
   useMa?: boolean;
   fastPeriod?: number;
   slowPeriod?: number;

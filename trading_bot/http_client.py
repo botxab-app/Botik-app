@@ -98,6 +98,7 @@ except ImportError:
 
     class RequestsModuleShim:
         Session = UrllibRequestsShim
+        Response = MockResponse
 
         @staticmethod
         def get(url: str, **kwargs: Any) -> MockResponse:

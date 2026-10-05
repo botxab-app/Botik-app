@@ -92,6 +92,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [strategies, setStrategies] = useState<string[]>(
     initialConfig?.strategies || ['ma_cross']
   );
+  const [strategyWeights, setStrategyWeights] = useState<Record<string, number>>(
+    initialConfig?.strategyWeights || {
+      ma_cross: 1,
+      ma_divergence: 1,
+      ma_divergence_v2_price: 1,
+      macd: 1,
+      macd_hist: 1,
+      rsi: 1,
+    }
+  );
   const [useMa, setUseMa] = useState<boolean>(() => {
     if (initialConfig?.useMa !== undefined) return initialConfig.useMa;
     if (initialConfig?.strategies) {
@@ -533,6 +543,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         tradeMode,
         timeframe: timeframe as any,
         strategies,
+        strategyWeights,
         signalCombineMode,
         useMa,
         fastPeriod,
@@ -1301,6 +1312,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {/* STEP 4: MULTIK (SIGNALS COMBINATION & RISK) */}
         {currentStep === 4 && botType === 'multik' && (
           <MultikStep4SignalsRisk
+            strategies={strategies}
+            strategyWeights={strategyWeights}
+            setStrategyWeights={setStrategyWeights}
             signalCombineMode={signalCombineMode}
             setSignalCombineMode={setSignalCombineMode}
             maxPositionPercent={maxPositionPercent}
@@ -1784,6 +1798,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Макс. позиция:</span>
                     <strong className="text-emerald-600 dark:text-emerald-400 text-sm">{maxPositionPercent}%</strong>
                   </div>
+                </div>
+                <div className="mt-2 pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center justify-between text-[11px]">
+                  <span className="text-gray-500 dark:text-slate-400">
+                    Режим объединения сигналов: <strong className="text-purple-700 dark:text-purple-300 uppercase">{signalCombineMode}</strong>
+                    {signalCombineMode === 'weighted' && (
+                      <span className="text-gray-400 dark:text-slate-400 ml-1.5 font-mono">
+                        ({strategies.map(s => `${s}: ${strategyWeights[s] || 1}`).join(', ')})
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-gray-400 dark:text-slate-500 font-mono">ТФ: {timeframe}</span>
                 </div>
               </div>
             ) : (

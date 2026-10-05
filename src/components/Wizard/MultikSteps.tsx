@@ -12,7 +12,8 @@ import {
   Info,
   Clock,
   ArrowUpDown,
-  Zap
+  Zap,
+  Scale
 } from 'lucide-react';
 
 interface MultikStepProps {
@@ -25,6 +26,8 @@ interface MultikStepProps {
   
   strategies: string[];
   setStrategies: React.Dispatch<React.SetStateAction<string[]>>;
+  strategyWeights: Record<string, number>;
+  setStrategyWeights: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   useMa: boolean;
   setUseMa: (v: boolean) => void;
   fastPeriod: number;
@@ -619,8 +622,11 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
 };
 
 export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
-  'signalCombineMode' | 'setSignalCombineMode' | 'maxPositionPercent' | 'setMaxPositionPercent' |
-  'dailyLossLimit' | 'setDailyLossLimit' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
+  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  strategies = [],
+  strategyWeights = {},
+  setStrategyWeights,
   signalCombineMode,
   setSignalCombineMode,
   maxPositionPercent,
@@ -636,6 +642,51 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
     { id: 'majority', label: 'MAJORITY (Большинство)', desc: 'Большинство индикаторов голосуют за вход' },
     { id: 'weighted', label: 'WEIGHTED (Взвешенный)', desc: 'Сумма весов активных стратегий превышает порог уверенности' },
   ];
+
+  const getStrategyMeta = (strat: string) => {
+    if (strat.startsWith('ma_')) {
+      return {
+        name: strat === 'ma_cross' ? 'MA Cross (Пересечение)' : strat === 'ma_divergence' ? 'MA Divergence (%)' : 'MA Divergence (₽)',
+        category: 'Скользящие средние',
+        icon: Sliders,
+        color: 'text-indigo-600 dark:text-indigo-400',
+      };
+    }
+    if (strat === 'macd') {
+      return {
+        name: 'MACD (Линии тренда)',
+        category: 'Схождение / Расхождение',
+        icon: BarChart2,
+        color: 'text-purple-600 dark:text-purple-400',
+      };
+    }
+    if (strat === 'macd_hist') {
+      return {
+        name: 'MACD Histogram (Гистограмма)',
+        category: 'Импульс разворота',
+        icon: Layers,
+        color: 'text-cyan-600 dark:text-cyan-400',
+      };
+    }
+    if (strat === 'rsi') {
+      return {
+        name: 'RSI (Осциллятор)',
+        category: 'Зоны перекупленности',
+        icon: Activity,
+        color: 'text-emerald-600 dark:text-emerald-400',
+      };
+    }
+    return {
+      name: strat,
+      category: 'Индикатор',
+      icon: Scale,
+      color: 'text-gray-600 dark:text-slate-400',
+    };
+  };
+
+  const activeStrategies = Array.isArray(strategies) ? strategies : [];
+  const safeWeights = strategyWeights || {};
+  const totalWeight = activeStrategies.reduce((sum, s) => sum + (safeWeights[s] !== undefined ? safeWeights[s] : 1), 0);
 
   return (
     <div className="space-y-6">
@@ -675,6 +726,113 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           })}
         </div>
       </div>
+
+      {/* WEIGHTED SETTINGS BLOCK */}
+      {signalCombineMode === 'weighted' && (
+        <div className="p-4 rounded-2xl bg-purple-50/60 dark:bg-purple-950/30 border border-purple-200/80 dark:border-purple-900/50 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Scale className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
+              <div>
+                <h3 className="font-bold text-sm text-gray-900 dark:text-white">
+                  Веса активных стратегий (Strategy Weights)
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400">
+                  Задайте относительную важность (вес от 1 до 5) для каждого активного индикатора. Сигнал с большим весом имеет решающий голос.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 shrink-0">
+              Сумма весов: {totalWeight}
+            </span>
+          </div>
+
+          {activeStrategies.length === 0 ? (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block">На Шаге 3 не включен ни один индикатор!</span>
+                Вернитесь назад на Шаг 3 и включите хотя бы один индикатор (Скользящие средние MA, MACD, Гистограмму MACD или RSI), чтобы настроить их веса.
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2.5 pt-1">
+              {activeStrategies.map((strat) => {
+                const meta = getStrategyMeta(strat);
+                const currentWeight = safeWeights[strat] !== undefined ? safeWeights[strat] : 1;
+                const weightPct = totalWeight > 0 ? Math.round((currentWeight / totalWeight) * 100) : 0;
+                const IconComp = meta.icon;
+
+                return (
+                  <div
+                    key={strat}
+                    className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-purple-200/60 dark:border-slate-800 shadow-2xs space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <IconComp className={`w-4 h-4 ${meta.color}`} />
+                        <div>
+                          <span className="font-bold text-xs text-gray-900 dark:text-white block">
+                            {meta.name}
+                          </span>
+                          <span className="text-[10px] text-gray-400 dark:text-slate-400">
+                            {meta.category}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                          Вес: {currentWeight}
+                        </span>
+                        <span className="text-[11px] font-mono font-bold text-purple-600 dark:text-purple-400 w-12 text-right">
+                          {weightPct}%
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={1}
+                        max={5}
+                        step={1}
+                        value={currentWeight}
+                        onChange={(e) => {
+                          const val = Math.max(1, Math.min(5, parseInt(e.target.value) || 1));
+                          setStrategyWeights?.((prev) => ({ ...(prev || {}), [strat]: val }));
+                        }}
+                        className="flex-1 h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-purple-600"
+                      />
+                      <div className="flex items-center gap-1 shrink-0">
+                        {[1, 2, 3, 4, 5].map((w) => (
+                          <button
+                            key={w}
+                            type="button"
+                            onClick={() => setStrategyWeights?.((prev) => ({ ...(prev || {}), [strat]: w }))}
+                            className={`w-6 h-6 rounded-md text-[11px] font-bold font-mono transition-all cursor-pointer ${
+                              currentWeight === w
+                                ? 'bg-purple-600 text-white shadow-xs'
+                                : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 hover:bg-purple-100 dark:hover:bg-purple-950/50'
+                            }`}
+                          >
+                            {w}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {activeStrategies.length === 1 && (
+                <p className="text-[11px] text-gray-500 dark:text-slate-400 italic pt-1">
+                  💡 Совет: Сейчас включен только один индикатор (100% голоса). Для взвешенного голосования включите 2 или более индикаторов на Шаге 3.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Position size & Daily Loss Limit */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

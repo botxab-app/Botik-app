@@ -820,6 +820,9 @@ class BotProcessManager {
         if (config.useMacd || config.strategies?.includes('macd')) args.push('--use-macd');
         if (config.useMacdHist || config.strategies?.includes('macd_hist')) args.push('--use-macd-hist');
         if (config.useRsi || config.strategies?.includes('rsi')) args.push('--use-rsi');
+        if (config.strategyWeights && Object.keys(config.strategyWeights).length > 0) {
+          args.push('--strategy-weights', JSON.stringify(config.strategyWeights));
+        }
         if (config.openTestPosition) args.push('--open-test-position');
       } else {
         // Antigeil (default)

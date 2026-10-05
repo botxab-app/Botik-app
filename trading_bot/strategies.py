@@ -30,12 +30,15 @@ class SignalCombiner:
     - 'weighted': взвешенное голосование
     """
     
-    def __init__(self, mode: str = 'any'):
+    def __init__(self, mode: str = 'any', weights: Optional[Dict[str, float]] = None):
         self.mode = mode
-        self.weights = {}
+        self.weights = dict(weights) if weights else {}
         
     def add_strategy_weight(self, strategy_name: str, weight: float):
-        self.weights[strategy_name] = weight
+        self.weights[strategy_name] = float(weight)
+        
+    def set_weights(self, weights: Dict[str, float]):
+        self.weights = {k: float(v) for k, v in weights.items()}
     
     def combine(self, signals: Dict[str, Optional[str]]) -> Optional[str]:
         if not signals:
