@@ -178,7 +178,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-gray-600 dark:text-slate-300 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-blue-500 inline-block"></span>
-                    MACD ({config.macdFast || 8}, {config.macdSlow || 18}, {config.macdSignal || 5}):
+                    MACD ({config.macdFast || 12}, {config.macdSlow || 26}, {config.macdSignal || 9}):
                     {(config.useMacdHist || config.strategies?.includes('macd_hist')) && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 font-semibold">
                         Hist ({config.histBarsThreshold || 3}б)

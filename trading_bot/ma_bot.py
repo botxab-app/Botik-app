@@ -65,7 +65,7 @@ class MABot(BCSBaseBot):
                  use_ma: bool = True,
                  use_macd: bool = False,
                  use_macd_hist: bool = False,
-                 macd_fast: int = 8, macd_slow: int = 18, macd_signal: int = 5,
+                 macd_fast: int = 12, macd_slow: int = 26, macd_signal: int = 9,
                  hist_bars_threshold: int = 3,
                  adverse_exit_percent: float = 1.5,
                  use_rsi: bool = False,
