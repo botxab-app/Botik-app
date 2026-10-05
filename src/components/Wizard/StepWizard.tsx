@@ -130,7 +130,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     initialConfig?.divergencePercent || 0.5
   );
   const [divergenceEntryDistance, setDivergenceEntryDistance] = useState<number>(
-    initialConfig?.divergenceEntryDistance || 0.01
+    initialConfig?.divergenceEntryDistance !== undefined ? initialConfig.divergenceEntryDistance : 0.01
   );
   const [useMacd, setUseMacd] = useState<boolean>(
     initialConfig?.useMacd ?? false

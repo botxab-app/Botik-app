@@ -369,15 +369,36 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
               </div>
               {(maStrategy === 'divergence_v2_price' || maStrategy === 'divergence') && (
                 <div>
-                  <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Дистанция входа (₽):</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                      Дистанция входа (₽):
+                    </label>
+                    <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono font-medium">
+                      до 6 знаков
+                    </span>
+                  </div>
                   <input
                     type="number"
-                    step="0.001"
-                    min={0.0001}
+                    step="0.000001"
+                    min="0.000001"
+                    placeholder="0.000010"
                     value={divergenceEntryDistance}
-                    onChange={(e) => setDivergenceEntryDistance(Math.max(0.0001, parseFloat(e.target.value) || 0.01))}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (!isNaN(val)) {
+                        setDivergenceEntryDistance(val);
+                      } else if (e.target.value === '') {
+                        setDivergenceEntryDistance(0);
+                      }
+                    }}
+                    onBlur={() => {
+                      setDivergenceEntryDistance(prev => Math.max(0.000001, prev || 0.000001));
+                    }}
                     className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
                   />
+                  <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block">
+                    Микрошаг до 0.000001 ₽ (актуально для недорогих акций MOEX: VTBR, FEES)
+                  </span>
                 </div>
               )}
             </div>

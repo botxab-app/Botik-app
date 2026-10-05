@@ -796,7 +796,7 @@ class BotProcessManager {
           '--slow-period', String(config.slowPeriod || 21),
           '--ma-strategy', config.maStrategy || 'cross',
           '--divergence-percent', String(config.divergencePercent || 0.5),
-          '--divergence-distance', String(config.divergenceEntryDistance || 0.01),
+          '--divergence-distance', String(config.divergenceEntryDistance !== undefined ? config.divergenceEntryDistance : 0.01),
           '--macd-fast', String(config.macdFast || 8),
           '--macd-slow', String(config.macdSlow || 18),
           '--macd-signal', String(config.macdSignal || 5),
