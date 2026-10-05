@@ -122,6 +122,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [macdSignal, setMacdSignal] = useState<number>(
     initialConfig?.macdSignal || 5
   );
+  const [useMacdHist, setUseMacdHist] = useState<boolean>(
+    initialConfig?.useMacdHist ?? Boolean(initialConfig?.strategies?.includes('macd_hist')) ?? false
+  );
+  const [histBarsThreshold, setHistBarsThreshold] = useState<number>(
+    initialConfig?.histBarsThreshold || 3
+  );
   const [useRsi, setUseRsi] = useState<boolean>(
     initialConfig?.useRsi ?? false
   );
@@ -527,6 +533,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         macdFast,
         macdSlow,
         macdSignal,
+        useMacdHist,
+        histBarsThreshold,
         useRsi,
         rsiPeriod,
         rsiOverbought,
@@ -1139,6 +1147,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setMacdSlow={setMacdSlow}
             macdSignal={macdSignal}
             setMacdSignal={setMacdSignal}
+            useMacdHist={useMacdHist}
+            setUseMacdHist={setUseMacdHist}
+            histBarsThreshold={histBarsThreshold}
+            setHistBarsThreshold={setHistBarsThreshold}
             useRsi={useRsi}
             setUseRsi={setUseRsi}
             rsiPeriod={rsiPeriod}

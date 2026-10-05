@@ -62,6 +62,7 @@ class MABot(BCSBaseBot):
                  divergence_percent: float = 0.5,
                  divergence_entry_distance: float = 0.01,
                  use_macd: bool = False,
+                 use_macd_hist: bool = False,
                  macd_fast: int = 8, macd_slow: int = 18, macd_signal: int = 5,
                  hist_bars_threshold: int = 3,
                  adverse_exit_percent: float = 1.5,
@@ -109,11 +110,14 @@ class MABot(BCSBaseBot):
         self._divergence_v2_result = None
         self._last_signals: Dict[str, Optional[str]] = {}
 
-        self.use_macd = use_macd
+        self.use_macd = use_macd or any('macd' in s for s in (strategies or []))
+        self.use_macd_hist = use_macd_hist or any('macd_hist' in s for s in (strategies or []))
+        if self.use_macd_hist:
+            self.use_macd = True
         self.macd_fast = macd_fast
         self.macd_slow = macd_slow
         self.macd_signal = macd_signal
-        self.hist_bars_threshold = max(1, min(5, hist_bars_threshold))
+        self.hist_bars_threshold = max(1, min(10, hist_bars_threshold))
 
         self.use_rsi = use_rsi
         self.rsi_period = rsi_period
@@ -453,11 +457,18 @@ class MABot(BCSBaseBot):
             self.fast_ma = self.calculate_sma(valid, self.fast_period)
             self.slow_ma = self.calculate_sma(valid, self.slow_period)
 
-            if self.use_macd:
+            if self.use_macd or getattr(self, 'use_macd_hist', False):
                 macd_data = self.calculate_macd_optimized(valid, self.macd_fast, self.macd_slow, self.macd_signal)
                 self.macd_line = macd_data['macd_line']
                 self.signal_line = macd_data['signal_line']
                 self.histogram = macd_data['histogram']
+                if self.histogram is not None:
+                    if not hasattr(self, 'hist_history') or self.hist_history is None:
+                        self.hist_history = []
+                    if not self.hist_history or abs(self.hist_history[-1] - self.histogram) > 1e-9:
+                        self.hist_history.append(self.histogram)
+                        if len(self.hist_history) > 100:
+                            self.hist_history.pop(0)
 
             if self.use_rsi:
                 self.rsi_value = self.calculate_rsi_wilders(valid, self.rsi_period)
@@ -498,6 +509,43 @@ class MABot(BCSBaseBot):
             return 'SELL'
         return None
 
+    def check_signal_macd_hist(self) -> Optional[str]:
+        """
+        Сигнал разворота импульса по гистограмме MACD:
+        - BUY: гистограмма ниже 0 и растет threshold баров подряд (затухание давления медведей)
+               либо пересекает нулевой уровень снизу вверх.
+        - SELL: гистограмма выше 0 и снижается threshold баров подряд (затухание давления быков)
+               либо пересекает нулевой уровень сверху вниз.
+        """
+        if not hasattr(self, 'hist_history') or not self.hist_history:
+            return None
+        threshold = max(1, getattr(self, 'hist_bars_threshold', 3))
+        if len(self.hist_history) < threshold + 1:
+            return None
+
+        recent = self.hist_history[-(threshold + 1):]
+        curr = recent[-1]
+        prev = recent[-2]
+
+        is_rising = all(recent[i] > recent[i - 1] for i in range(1, len(recent)))
+        is_falling = all(recent[i] < recent[i - 1] for i in range(1, len(recent)))
+
+        # Переход через ноль
+        if prev <= 0 and curr > 0:
+            return 'BUY'
+        if prev >= 0 and curr < 0:
+            return 'SELL'
+
+        # Разворот в отрицательной зоне (затухание снижения)
+        if is_rising and curr < 0:
+            return 'BUY'
+
+        # Разворот в положительной зоне (затухание роста)
+        if is_falling and curr > 0:
+            return 'SELL'
+
+        return None
+
     def check_signal_rsi(self) -> Optional[str]:
         if self.rsi_value is None:
             return None
@@ -517,6 +565,8 @@ class MABot(BCSBaseBot):
                 sig = self.check_signal_divergence_v2_price()
             elif strategy == 'macd':
                 sig = self.check_signal_macd()
+            elif strategy == 'macd_hist':
+                sig = self.check_signal_macd_hist()
             elif strategy == 'rsi':
                 sig = self.check_signal_rsi()
             if sig:

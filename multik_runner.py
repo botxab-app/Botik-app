@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--divergence-percent", type=float, default=0.5)
     parser.add_argument("--divergence-distance", type=float, default=0.01)
     parser.add_argument("--use-macd", action="store_true")
+    parser.add_argument("--use-macd-hist", action="store_true", help="Enable MACD histogram reversal strategy")
     parser.add_argument("--macd-fast", type=int, default=8)
     parser.add_argument("--macd-slow", type=int, default=18)
     parser.add_argument("--macd-signal", type=int, default=5)
@@ -130,6 +131,7 @@ def main():
         divergence_percent=args.divergence_percent,
         divergence_entry_distance=args.divergence_distance,
         use_macd=args.use_macd or any("macd" in s for s in strategy_list),
+        use_macd_hist=args.use_macd_hist or any("macd_hist" in s for s in strategy_list),
         macd_fast=args.macd_fast,
         macd_slow=args.macd_slow,
         macd_signal=args.macd_signal,

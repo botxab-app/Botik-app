@@ -43,6 +43,11 @@ interface MultikStepProps {
   macdSignal: number;
   setMacdSignal: (v: number) => void;
   
+  useMacdHist: boolean;
+  setUseMacdHist: (v: boolean) => void;
+  histBarsThreshold: number;
+  setHistBarsThreshold: (v: number) => void;
+  
   useRsi: boolean;
   setUseRsi: (v: boolean) => void;
   rsiPeriod: number;
@@ -186,6 +191,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   'strategies' | 'setStrategies' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
   'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' |
   'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' |
+  'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
   'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
   strategies,
   setStrategies,
@@ -205,6 +211,10 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   setMacdSlow,
   macdSignal,
   setMacdSignal,
+  useMacdHist,
+  setUseMacdHist,
+  histBarsThreshold,
+  setHistBarsThreshold,
   useRsi,
   setUseRsi,
   rsiPeriod,
@@ -402,7 +412,93 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         )}
       </div>
 
-      {/* 3. RSI */}
+      {/* 3. MACD HISTOGRAM */}
+      <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Layers className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-base text-gray-900 dark:text-white">Гистограмма MACD (Histogram)</h3>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 font-semibold">
+                  Импульс
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400">Сигналы по затуханию импульса и развороту столбиков гистограммы</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useMacdHist;
+              setUseMacdHist(next);
+              if (next) {
+                // Гистограмма вычисляется из MACD: автоматически активируем расчет MACD
+                if (!useMacd) {
+                  setUseMacd(true);
+                }
+                if (!strategies.includes('macd_hist')) {
+                  setStrategies(prev => [...prev, 'macd_hist']);
+                }
+              } else {
+                setStrategies(prev => prev.filter(s => s !== 'macd_hist'));
+              }
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+              useMacdHist
+                ? 'bg-cyan-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useMacdHist ? '✓ Включена' : '+ Включить гистограмму'}
+          </button>
+        </div>
+
+        {useMacdHist && (
+          <div className="space-y-3 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
+            <div>
+              <label className="text-xs text-gray-700 dark:text-slate-300 font-semibold block mb-1">
+                Порог баров подтверждения разворота (Threshold):
+              </label>
+              <div className="flex items-center gap-3">
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={histBarsThreshold}
+                  onChange={(e) => setHistBarsThreshold(Math.max(1, Math.min(10, parseInt(e.target.value) || 3)))}
+                  className="w-32 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+                />
+                <span className="text-xs text-gray-500 dark:text-slate-400">
+                  баров подряд (рекомендуется: 2–3 бара для надёжности)
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-900/40 text-xs">
+                <span className="font-bold text-emerald-800 dark:text-emerald-300 block mb-0.5">
+                  🟢 Сигнал BUY (Покупка / Выход из шорта)
+                </span>
+                <span className="text-emerald-700 dark:text-emerald-400 text-[11px] leading-relaxed">
+                  Гистограмма ниже 0. После падения столбики начинают расти {histBarsThreshold} бара(ов) подряд или пересекают нулевой уровень снизу вверх.
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/60 dark:border-rose-900/40 text-xs">
+                <span className="font-bold text-rose-800 dark:text-rose-300 block mb-0.5">
+                  🔴 Сигнал SELL (Шорт / Выход из лонга)
+                </span>
+                <span className="text-rose-700 dark:text-rose-400 text-[11px] leading-relaxed">
+                  Гистограмма выше 0. После роста столбики начинают снижаться {histBarsThreshold} бара(ов) подряд или пересекают нулевой уровень сверху вниз.
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 4. RSI */}
       <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
