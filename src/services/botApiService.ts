@@ -1,4 +1,4 @@
-import { BotConfig } from '../types/bot';
+import { BotConfig, BrokerApiKeyProfile, BrokerType } from '../types/bot';
 
 export interface ServerSystemInfo {
   nodeVersion: string;
@@ -273,6 +273,7 @@ export const botApiService = {
     hasToken?: boolean;
     maskedToken?: string;
     maskedBrokerTokens?: Record<string, string>;
+    brokerKeys?: BrokerApiKeyProfile[];
     customPresets?: any[];
     user?: any;
   } | null> {
@@ -291,6 +292,7 @@ export const botApiService = {
           hasToken: json.hasToken || false,
           maskedToken: json.maskedToken || '',
           maskedBrokerTokens: json.maskedBrokerTokens || {},
+          brokerKeys: json.brokerKeys || [],
           customPresets: json.customPresets || [],
           user: json.user
         };
@@ -354,6 +356,99 @@ export const botApiService = {
       return res.ok;
     } catch (_) {
       return false;
+    }
+  },
+
+  // 12d. Get multiple named broker keys (masked)
+  async getBrokerKeys(userId?: string): Promise<BrokerApiKeyProfile[]> {
+    try {
+      const url = userId ? `/api/user/broker-keys?userId=${encodeURIComponent(userId)}` : '/api/user/broker-keys';
+      const res = await fetch(url, {
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      if (!res.ok) return [];
+      const json = await res.json();
+      return json.success && Array.isArray(json.data) ? json.data : [];
+    } catch (_) {
+      return [];
+    }
+  },
+
+  // 12e. Save or update named broker key
+  async saveBrokerKey(key: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string }, userId?: string): Promise<{
+    success: boolean;
+    key?: BrokerApiKeyProfile;
+    data?: BrokerApiKeyProfile[];
+    message?: string;
+  }> {
+    try {
+      const res = await fetch('/api/user/broker-keys', {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
+        body: JSON.stringify({
+          ...key,
+          userId
+        })
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        key: json.key,
+        data: json.data,
+        message: json.message || json.error
+      };
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Ошибка сохранения ключа' };
+    }
+  },
+
+  // 12f. Delete named broker key
+  async deleteBrokerKey(keyId: string, userId?: string): Promise<{
+    success: boolean;
+    data?: BrokerApiKeyProfile[];
+    message?: string;
+  }> {
+    try {
+      const url = `/api/user/broker-keys/${encodeURIComponent(keyId)}${userId ? `?userId=${encodeURIComponent(userId)}` : ''}`;
+      const res = await fetch(url, {
+        method: 'DELETE',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        data: json.data,
+        message: json.message || json.error
+      };
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Ошибка удаления ключа' };
+    }
+  },
+
+  // 12g. Set named broker key as default
+  async setDefaultBrokerKey(keyId: string, userId?: string): Promise<{
+    success: boolean;
+    data?: BrokerApiKeyProfile[];
+    message?: string;
+  }> {
+    try {
+      const res = await fetch(`/api/user/broker-keys/${encodeURIComponent(keyId)}/default`, {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
+        body: JSON.stringify({ userId })
+      });
+      const json = await res.json();
+      return {
+        success: res.ok && json.success,
+        data: json.data,
+        message: json.message || json.error
+      };
+    } catch (e: any) {
+      return { success: false, message: e.message || 'Ошибка назначения ключа по умолчанию' };
     }
   },
 

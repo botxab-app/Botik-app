@@ -256,15 +256,21 @@ class BotProcessManager {
    * Поиск токена для автоматического восстановления робота после перезагрузки ОС.
    * Строго изолирован по брокерам — токен БКС ни в коем случае не используется для Т-Банка, Финама или Алора!
    */
-  private getAvailableToken(botId?: string, broker?: string, userId?: string): string {
+  private getAvailableToken(botId?: string, broker?: string, userId?: string, keyId?: string): string {
     const normalizedBroker = (broker || 'bcs').toLowerCase();
     const brokerKey = `${normalizedBroker}_token`;
 
     // 0. ПРИОРИТЕТ 1: Проверяем защищенное хранилище пользователя на бэкенде
     if (userId) {
+      if (keyId) {
+        const resolved = userStore.getDecryptedBrokerKey(userId, keyId);
+        if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+          return resolved.decryptedToken.trim();
+        }
+      }
       const userToken = (normalizedBroker === 'bcs' || !normalizedBroker)
         ? userStore.getDecryptedToken(userId)
-        : userStore.getDecryptedBrokerToken(userId, normalizedBroker);
+        : userStore.getDecryptedBrokerToken(userId, normalizedBroker, keyId);
       if (userToken && userToken.trim().length > 10) {
         return userToken.trim();
       }
@@ -275,9 +281,17 @@ class BotProcessManager {
       const allUsers = userStore.getUsers();
       const owner = allUsers.find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId));
       if (owner && owner.id) {
+        const botObj = owner.bots?.find(b => b.id === botId);
+        const effectiveKeyId = keyId || botObj?.keyId;
+        if (effectiveKeyId) {
+          const resolved = userStore.getDecryptedBrokerKey(owner.id, effectiveKeyId);
+          if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+            return resolved.decryptedToken.trim();
+          }
+        }
         const ownerToken = (normalizedBroker === 'bcs' || !normalizedBroker)
           ? userStore.getDecryptedToken(owner.id)
-          : userStore.getDecryptedBrokerToken(owner.id, normalizedBroker);
+          : userStore.getDecryptedBrokerToken(owner.id, normalizedBroker, effectiveKeyId);
         if (ownerToken && ownerToken.trim().length > 10) {
           return ownerToken.trim();
         }
@@ -769,9 +783,33 @@ class BotProcessManager {
         }
         var effectiveToken = decryptedToken;
       } else {
-        // Если токен не передан напрямую, восстанавливаем из хранилища пользователя или .secrets.json
-        var effectiveToken = this.getAvailableToken(botId, broker, (config as any).userId);
+        // Если токен не передан напрямую, проверяем keyId и хранилище пользователя
+        let resolvedKeyToken = '';
+        let effectiveAccountId = config.brokerAccountId || '';
+
+        const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
+
+        if (config.keyId && ownerId) {
+          const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
+          if (resolved && resolved.decryptedToken) {
+            resolvedKeyToken = resolved.decryptedToken.trim();
+            if (!effectiveAccountId && resolved.key.accountId) {
+              effectiveAccountId = resolved.key.accountId.trim();
+            }
+          }
+        }
+
+        var effectiveToken = resolvedKeyToken || this.getAvailableToken(botId, broker, ownerId, config.keyId);
       }
+
+      const activeAccountId = config.brokerAccountId || (config.keyId ? (() => {
+        const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
+        if (ownerId && config.keyId) {
+          const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
+          return resolved?.key?.accountId || '';
+        }
+        return '';
+      })() : '');
 
       // Build safe CLI arguments based on bot type
       let args: string[] = [];
@@ -809,8 +847,8 @@ class BotProcessManager {
           '--broker', broker,
         ];
 
-        if (config.brokerAccountId) {
-          args.push('--account-id', config.brokerAccountId);
+        if (activeAccountId) {
+          args.push('--account-id', activeAccountId);
         }
         if (config.useMa === false || (config.strategies && !config.strategies.some(s => s.startsWith('ma_')))) {
           args.push('--no-use-ma');
@@ -840,8 +878,8 @@ class BotProcessManager {
           '--broker', broker,
         ];
 
-        if (config.brokerAccountId) {
-          args.push('--account-id', config.brokerAccountId);
+        if (activeAccountId) {
+          args.push('--account-id', activeAccountId);
         }
         if (config.ignoreSchedule) {
           args.push('--ignore-schedule');

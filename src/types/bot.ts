@@ -4,6 +4,17 @@
 
 export type BrokerType = 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper';
 
+export interface BrokerApiKeyProfile {
+  id: string;
+  broker: BrokerType;
+  name: string;
+  token: string; // masked in UI ('••••••••1234'), encrypted in DB
+  accountId?: string;
+  isDefault?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface BrokerInfo {
   id: BrokerType;
   name: string;
@@ -71,6 +82,7 @@ export interface BotConfig {
   name: string;
   ticker: string;
   broker?: BrokerType; // 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper'
+  keyId?: string; // ID привязанного именованного ключа (BrokerApiKeyProfile.id)
   brokerAccountId?: string;
   brokerToken?: string;
   botType?: 'antigeil' | 'multik'; // 'antigeil' (default) или 'multik' (мультистратегия MA/MACD/RSI)

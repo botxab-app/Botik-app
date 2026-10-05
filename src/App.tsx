@@ -10,7 +10,8 @@ import {
   BotState, 
   PresetConfig, 
   LogMessage,
-  BrokerType
+  BrokerType,
+  BrokerApiKeyProfile
 } from './types/bot';
 import { 
   loadSavedConfigs, 
@@ -24,7 +25,9 @@ import {
   saveBrokerToken,
   loadBrokerTokens,
   setBrokerTokensMap,
-  BrokerTokensMap
+  BrokerTokensMap,
+  loadBrokerKeysCache,
+  setBrokerKeysCache
 } from './services/botStorage';
 import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
@@ -79,6 +82,10 @@ export default function App() {
   const [brokerTokens, setBrokerTokens] = useState<BrokerTokensMap>(() => {
     const user = authService.getCurrentUser();
     return loadBrokerTokens(user?.id);
+  });
+  const [brokerKeys, setBrokerKeys] = useState<BrokerApiKeyProfile[]>(() => {
+    const user = authService.getCurrentUser();
+    return loadBrokerKeysCache(user?.id);
   });
   
   // Bot execution states & Server background processes
@@ -184,6 +191,10 @@ export default function App() {
         setBrokerTokensMap(data.maskedBrokerTokens, currentUser.id);
         setBrokerTokens((prev) => ({ ...prev, ...data.maskedBrokerTokens }));
       }
+      if (Array.isArray(data.brokerKeys)) {
+        setBrokerKeys(data.brokerKeys);
+        setBrokerKeysCache(data.brokerKeys, currentUser.id);
+      }
       if (data.user) {
         setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
       }
@@ -194,11 +205,18 @@ export default function App() {
       setIsLoadedFromServer(true);
     });
 
-    // Also fetch fresh masked broker tokens directly from vault
+    // Also fetch fresh masked broker tokens & keys directly from vault
     botApiService.getBrokerTokens(currentUser.id).then((bTokens) => {
       if (!isCancelled && bTokens && Object.keys(bTokens).length > 0) {
         setBrokerTokensMap(bTokens, currentUser.id);
         setBrokerTokens((prev) => ({ ...prev, ...bTokens }));
+      }
+    });
+
+    botApiService.getBrokerKeys(currentUser.id).then((bKeys) => {
+      if (!isCancelled && Array.isArray(bKeys) && bKeys.length > 0) {
+        setBrokerKeys(bKeys);
+        setBrokerKeysCache(bKeys, currentUser.id);
       }
     });
 
@@ -1063,6 +1081,7 @@ export default function App() {
                 }}
                 globalRefreshToken={globalRefreshToken}
                 brokerTokens={brokerTokens}
+                brokerKeys={brokerKeys}
                 onSaveToken={handleSaveBrokerToken}
                 onNavigateToToken={() => setActiveTab('token')}
                 userId={currentUser?.id}
@@ -1109,9 +1128,15 @@ export default function App() {
               <TokenView
                 token={globalRefreshToken}
                 brokerTokens={brokerTokens}
+                brokerKeys={brokerKeys}
                 onSaveToken={handleSaveGlobalToken}
                 onSaveBrokerToken={handleSaveBrokerToken}
+                onBrokerKeysUpdate={(keys) => {
+                  setBrokerKeys(keys);
+                  setBrokerKeysCache(keys, currentUser?.id);
+                }}
                 userId={currentUser?.id}
+                bots={configs}
               />
             )}
 

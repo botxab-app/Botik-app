@@ -4,6 +4,17 @@ import bcrypt from 'bcryptjs';
 import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 
+export interface BrokerApiKeyRecord {
+  id: string;
+  broker: 'bcs' | 'tinkoff' | 'finam' | 'alor';
+  name: string;
+  token: string;
+  accountId?: string;
+  isDefault?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface StoredUser {
   id: string;
   email: string;
@@ -18,6 +29,7 @@ export interface StoredUser {
   bots?: any[];
   globalRefreshToken?: string;
   brokerTokens?: Record<string, string>;
+  brokerKeys?: BrokerApiKeyRecord[];
   customPresets?: any[];
   tokenVersion?: number;
 }
@@ -604,6 +616,11 @@ class UserStore {
           // Preserve tokens from disk/memory if PostgreSQL lacked them
           const mergedTokens = { ...(mem?.brokerTokens || {}), ...pgBrokerTokens };
 
+          const pgBrokerKeys = Array.isArray(row.broker_keys)
+            ? row.broker_keys
+            : (typeof row.broker_keys === 'string' ? JSON.parse(row.broker_keys || '[]') : []);
+          const mergedKeys = (pgBrokerKeys && pgBrokerKeys.length > 0) ? pgBrokerKeys : (mem?.brokerKeys || []);
+
           return {
             id: row.id,
             email: row.email,
@@ -618,6 +635,7 @@ class UserStore {
             bots: botsByUserId.get(row.id) || [],
             globalRefreshToken: row.global_refresh_token || mem?.globalRefreshToken || '',
             brokerTokens: mergedTokens,
+            brokerKeys: mergedKeys,
             customPresets: Array.isArray(row.custom_presets) ? row.custom_presets : (typeof row.custom_presets === 'string' ? JSON.parse(row.custom_presets) : []),
             tokenVersion: row.token_version || 0
           };
@@ -823,8 +841,8 @@ class UserStore {
         `INSERT INTO users (
           id, email, name, avatar, password_hash, role, demo_balance,
           bcs_connected, email_verified, global_refresh_token, broker_tokens,
-          custom_presets, token_version, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+          broker_keys, custom_presets, token_version, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
         ON CONFLICT (id) DO UPDATE SET
           email = EXCLUDED.email,
           name = EXCLUDED.name,
@@ -836,6 +854,7 @@ class UserStore {
           email_verified = EXCLUDED.email_verified,
           global_refresh_token = EXCLUDED.global_refresh_token,
           broker_tokens = EXCLUDED.broker_tokens,
+          broker_keys = EXCLUDED.broker_keys,
           custom_presets = EXCLUDED.custom_presets,
           token_version = EXCLUDED.token_version,
           updated_at = NOW()`,
@@ -851,6 +870,7 @@ class UserStore {
           user.emailVerified !== false,
           user.globalRefreshToken || '',
           JSON.stringify(user.brokerTokens || {}),
+          JSON.stringify(user.brokerKeys || []),
           JSON.stringify(user.customPresets || []),
           user.tokenVersion || 0,
           user.createdAt ? new Date(user.createdAt) : new Date()
@@ -992,6 +1012,7 @@ class UserStore {
     hasToken: boolean;
     maskedToken: string;
     maskedBrokerTokens: Record<string, string>;
+    brokerKeys: BrokerApiKeyRecord[];
   } | null {
     const user = this.findByEmailOrId(identifier);
     if (!user) {
@@ -1008,6 +1029,8 @@ class UserStore {
       maskedBrokerTokens.bcs = masked;
     }
 
+    const brokerKeys = this.getUserBrokerKeys(user.id);
+
     return {
       bots,
       // For security against XSS: NEVER return the raw plaintext token over the API!
@@ -1015,6 +1038,7 @@ class UserStore {
       hasToken,
       maskedToken: masked,
       maskedBrokerTokens,
+      brokerKeys,
       customPresets: user.customPresets || [],
       user: this.sanitize(user)
     };
@@ -1031,12 +1055,132 @@ class UserStore {
   }
 
   /**
-   * Internal server-only method: gets the raw decrypted broker token
+   * Auto-migrates flat legacy broker tokens into named BrokerApiKeyRecord profiles
    */
-  public getDecryptedBrokerToken(identifier: string, broker: string): string {
+  public ensureBrokerKeysMigrated(user: StoredUser): BrokerApiKeyRecord[] {
+    if (Array.isArray(user.brokerKeys) && user.brokerKeys.length > 0) {
+      return user.brokerKeys;
+    }
+
+    const keys: BrokerApiKeyRecord[] = [];
+    const now = new Date().toISOString();
+
+    // 1. BCS
+    const bcsToken = user.brokerTokens?.bcs || user.globalRefreshToken;
+    if (bcsToken && bcsToken.trim().length > 10) {
+      keys.push({
+        id: `key-bcs-${user.id.substring(0, 8)}`,
+        broker: 'bcs',
+        name: 'Основной БКС',
+        token: bcsToken.trim(),
+        isDefault: true,
+        createdAt: user.createdAt || now,
+        updatedAt: now
+      });
+    }
+
+    // 2. Tinkoff
+    if (user.brokerTokens?.tinkoff && user.brokerTokens.tinkoff.trim().length > 10) {
+      keys.push({
+        id: `key-tinkoff-${user.id.substring(0, 8)}`,
+        broker: 'tinkoff',
+        name: 'Основной Т-Банк',
+        token: user.brokerTokens.tinkoff.trim(),
+        isDefault: true,
+        createdAt: user.createdAt || now,
+        updatedAt: now
+      });
+    }
+
+    // 3. Finam
+    if (user.brokerTokens?.finam && user.brokerTokens.finam.trim().length > 10) {
+      keys.push({
+        id: `key-finam-${user.id.substring(0, 8)}`,
+        broker: 'finam',
+        name: 'Основной Финам',
+        token: user.brokerTokens.finam.trim(),
+        isDefault: true,
+        createdAt: user.createdAt || now,
+        updatedAt: now
+      });
+    }
+
+    // 4. Alor
+    if (user.brokerTokens?.alor && user.brokerTokens.alor.trim().length > 10) {
+      keys.push({
+        id: `key-alor-${user.id.substring(0, 8)}`,
+        broker: 'alor',
+        name: 'Основной Алор',
+        token: user.brokerTokens.alor.trim(),
+        isDefault: true,
+        createdAt: user.createdAt || now,
+        updatedAt: now
+      });
+    }
+
+    user.brokerKeys = keys;
+    return keys;
+  }
+
+  /**
+   * Returns masked broker keys for client UI display
+   */
+  public getUserBrokerKeys(identifier: string): BrokerApiKeyRecord[] {
+    const user = this.findByEmailOrId(identifier);
+    if (!user) return [];
+    const keys = this.ensureBrokerKeysMigrated(user);
+
+    return keys.map((k) => {
+      const dec = decryptSensitive(k.token) || k.token;
+      return {
+        ...k,
+        token: maskToken(dec)
+      };
+    });
+  }
+
+  /**
+   * Internal server-only method: gets a specific key with decrypted token
+   */
+  public getDecryptedBrokerKey(identifier: string, keyId: string): { key: BrokerApiKeyRecord; decryptedToken: string } | null {
+    const user = this.findByEmailOrId(identifier);
+    if (!user) return null;
+    const keys = this.ensureBrokerKeysMigrated(user);
+    const found = keys.find((k) => k.id === keyId);
+    if (!found) return null;
+
+    const dec = decryptSensitive(found.token) || found.token;
+    return {
+      key: { ...found },
+      decryptedToken: dec
+    };
+  }
+
+  /**
+   * Internal server-only method: gets raw decrypted broker token by broker or optional keyId
+   */
+  public getDecryptedBrokerToken(identifier: string, broker: string, keyId?: string): string {
     const user = this.findByEmailOrId(identifier);
     if (!user) return '';
-    const bKey = broker.toLowerCase().trim();
+    const bKey = (broker || 'bcs').toLowerCase().trim();
+
+    // 1. If keyId specified, retrieve by keyId
+    if (keyId) {
+      const resolved = this.getDecryptedBrokerKey(identifier, keyId);
+      if (resolved && resolved.decryptedToken) {
+        return resolved.decryptedToken;
+      }
+    }
+
+    // 2. Check brokerKeys: look for default key for this broker
+    const keys = this.ensureBrokerKeysMigrated(user);
+    const defaultKey = keys.find((k) => k.broker === bKey && k.isDefault) || keys.find((k) => k.broker === bKey);
+    if (defaultKey && defaultKey.token) {
+      const dec = decryptSensitive(defaultKey.token) || defaultKey.token;
+      if (dec) return dec.trim();
+    }
+
+    // 3. Fallback to legacy
     if (bKey === 'bcs') {
       return this.getDecryptedToken(identifier);
     }
@@ -1045,6 +1189,194 @@ class UserStore {
       return decryptSensitive(clean) || clean;
     }
     return '';
+  }
+
+  /**
+   * Saves or updates a named broker key
+   */
+  public saveBrokerKey(identifier: string, data: {
+    id?: string;
+    broker: 'bcs' | 'tinkoff' | 'finam' | 'alor';
+    name: string;
+    token?: string;
+    accountId?: string;
+    isDefault?: boolean;
+  }): { success: boolean; key?: BrokerApiKeyRecord; keys: BrokerApiKeyRecord[]; error?: string } {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return { success: false, error: 'Пользователь не найден', keys: [] };
+
+    const user = users[idx];
+    this.ensureBrokerKeysMigrated(user);
+    if (!user.brokerKeys) user.brokerKeys = [];
+
+    const now = new Date().toISOString();
+    const bKey = (data.broker || 'bcs').toLowerCase() as 'bcs' | 'tinkoff' | 'finam' | 'alor';
+    const cleanName = (data.name || '').trim() || `Ключ ${bKey.toUpperCase()}`;
+    const cleanAccountId = (data.accountId || '').trim();
+
+    let targetId = data.id;
+    let existingKey = targetId ? user.brokerKeys.find((k) => k.id === targetId) : undefined;
+
+    let encryptedToken = existingKey ? existingKey.token : '';
+
+    if (data.token) {
+      const raw = data.token.trim();
+      if (!raw.includes('••••') && !raw.includes('***') && raw.length > 5) {
+        encryptedToken = encryptSensitive(raw);
+      }
+    }
+
+    if (!encryptedToken) {
+      return { success: false, error: 'Необходимо указать действующий токен', keys: this.getUserBrokerKeys(user.id) };
+    }
+
+    // Determine if this key should be default
+    const brokerKeysForThisBroker = user.brokerKeys.filter((k) => k.broker === bKey);
+    const shouldBeDefault = data.isDefault !== undefined
+      ? Boolean(data.isDefault)
+      : (brokerKeysForThisBroker.length === 0 || (existingKey && existingKey.isDefault));
+
+    if (shouldBeDefault) {
+      for (const k of user.brokerKeys) {
+        if (k.broker === bKey) {
+          k.isDefault = false;
+        }
+      }
+    }
+
+    let finalKey: BrokerApiKeyRecord;
+
+    if (existingKey) {
+      existingKey.name = cleanName;
+      existingKey.broker = bKey;
+      existingKey.token = encryptedToken;
+      existingKey.accountId = cleanAccountId;
+      existingKey.isDefault = shouldBeDefault;
+      existingKey.updatedAt = now;
+      finalKey = existingKey;
+    } else {
+      targetId = targetId || `key-${bKey}-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+      finalKey = {
+        id: targetId,
+        broker: bKey,
+        name: cleanName,
+        token: encryptedToken,
+        accountId: cleanAccountId,
+        isDefault: shouldBeDefault,
+        createdAt: now,
+        updatedAt: now
+      };
+      user.brokerKeys.push(finalKey);
+    }
+
+    // If this key is default, also sync to legacy brokerTokens/globalRefreshToken for backward compatibility
+    if (shouldBeDefault) {
+      if (!user.brokerTokens) user.brokerTokens = {};
+      user.brokerTokens[bKey] = encryptedToken;
+      if (bKey === 'bcs') {
+        user.globalRefreshToken = encryptedToken;
+        user.bcsConnected = true;
+      }
+    }
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(user).catch((err) => {
+      console.error(`[UserStore] Ошибка синхронизации ключей в PostgreSQL (${user.email}):`, err.message);
+    });
+
+    return {
+      success: true,
+      key: { ...finalKey, token: maskToken(decryptSensitive(finalKey.token) || finalKey.token) },
+      keys: this.getUserBrokerKeys(user.id)
+    };
+  }
+
+  /**
+   * Deletes a named broker key
+   */
+  public deleteBrokerKey(identifier: string, keyId: string): { success: boolean; keys: BrokerApiKeyRecord[]; error?: string } {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return { success: false, error: 'Пользователь не найден', keys: [] };
+
+    const user = users[idx];
+    this.ensureBrokerKeysMigrated(user);
+    if (!user.brokerKeys) user.brokerKeys = [];
+
+    const keyIndex = user.brokerKeys.findIndex((k) => k.id === keyId);
+    if (keyIndex === -1) {
+      return { success: false, error: 'Ключ не найден', keys: this.getUserBrokerKeys(user.id) };
+    }
+
+    const deleted = user.brokerKeys.splice(keyIndex, 1)[0];
+
+    // If deleted key was default, promote next key of same broker if exists
+    if (deleted.isDefault) {
+      const remainingForBroker = user.brokerKeys.filter((k) => k.broker === deleted.broker);
+      if (remainingForBroker.length > 0) {
+        remainingForBroker[0].isDefault = true;
+        if (user.brokerTokens) {
+          user.brokerTokens[deleted.broker] = remainingForBroker[0].token;
+        }
+        if (deleted.broker === 'bcs') {
+          user.globalRefreshToken = remainingForBroker[0].token;
+        }
+      } else {
+        if (user.brokerTokens) {
+          delete user.brokerTokens[deleted.broker];
+        }
+        if (deleted.broker === 'bcs') {
+          user.globalRefreshToken = '';
+          user.bcsConnected = false;
+        }
+      }
+    }
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(user).catch(() => {});
+
+    return {
+      success: true,
+      keys: this.getUserBrokerKeys(user.id)
+    };
+  }
+
+  /**
+   * Sets a key as default for its broker
+   */
+  public setDefaultBrokerKey(identifier: string, keyId: string): { success: boolean; keys: BrokerApiKeyRecord[]; error?: string } {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return { success: false, error: 'Пользователь не найден', keys: [] };
+
+    const user = users[idx];
+    this.ensureBrokerKeysMigrated(user);
+    if (!user.brokerKeys) return { success: false, error: 'Ключи отсутствуют', keys: [] };
+
+    const target = user.brokerKeys.find((k) => k.id === keyId);
+    if (!target) return { success: false, error: 'Ключ не найден', keys: this.getUserBrokerKeys(user.id) };
+
+    for (const k of user.brokerKeys) {
+      if (k.broker === target.broker) {
+        k.isDefault = (k.id === keyId);
+      }
+    }
+
+    if (!user.brokerTokens) user.brokerTokens = {};
+    user.brokerTokens[target.broker] = target.token;
+    if (target.broker === 'bcs') {
+      user.globalRefreshToken = target.token;
+      user.bcsConnected = true;
+    }
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(user).catch(() => {});
+
+    return {
+      success: true,
+      keys: this.getUserBrokerKeys(user.id)
+    };
   }
 
   /**

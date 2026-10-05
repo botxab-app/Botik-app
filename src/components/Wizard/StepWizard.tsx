@@ -31,12 +31,12 @@ import {
   Crown
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
+import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
 import { User } from '../../types/auth';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
-import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap } from '../../services/botStorage';
+import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
 import { botApiService } from '../../services/botApiService';
 import { 
   MultikStep2ModeTimeframe, 
@@ -50,6 +50,7 @@ interface StepWizardProps {
   onCancel: () => void;
   globalRefreshToken: string;
   brokerTokens?: BrokerTokensMap;
+  brokerKeys?: BrokerApiKeyProfile[];
   onSaveToken?: (token: string, broker?: BrokerType) => void;
   onNavigateToToken?: () => void;
   userId?: string;
@@ -63,6 +64,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   onCancel,
   globalRefreshToken,
   brokerTokens: incomingBrokerTokens,
+  brokerKeys: incomingBrokerKeys,
   onSaveToken,
   onNavigateToToken,
   userId,
@@ -237,12 +239,32 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [color, setColor] = useState<string>(initialConfig?.color || '#10b981');
   const [notes, setNotes] = useState<string>(initialConfig?.notes || '');
 
+  // Named Broker Keys list (multiple keys per broker)
+  const [keysList, setKeysList] = useState<BrokerApiKeyProfile[]>(() => {
+    if (incomingBrokerKeys && incomingBrokerKeys.length > 0) return incomingBrokerKeys;
+    return loadBrokerKeysCache(userId);
+  });
+
   // Trading Mode and Broker Adapter state (Unified Connector)
   const [broker, setBroker] = useState<BrokerType>(() => {
     if (initialConfig?.broker && initialConfig.broker !== 'paper') return initialConfig.broker;
     return 'bcs';
   });
-  const [brokerAccountId, setBrokerAccountId] = useState<string>(initialConfig?.brokerAccountId || '');
+
+  const [selectedKeyId, setSelectedKeyId] = useState<string>(() => {
+    if (initialConfig?.keyId) return initialConfig.keyId;
+    const initBroker = (initialConfig?.broker && initialConfig.broker !== 'paper') ? initialConfig.broker : 'bcs';
+    const initialKeys = incomingBrokerKeys && incomingBrokerKeys.length > 0 ? incomingBrokerKeys : loadBrokerKeysCache(userId);
+    const def = initialKeys.find(k => k.broker === initBroker && k.isDefault) || initialKeys.find(k => k.broker === initBroker);
+    return def ? def.id : '';
+  });
+
+  const [brokerAccountId, setBrokerAccountId] = useState<string>(() => {
+    if (initialConfig?.brokerAccountId) return initialConfig.brokerAccountId;
+    const initialKeys = incomingBrokerKeys && incomingBrokerKeys.length > 0 ? incomingBrokerKeys : loadBrokerKeysCache(userId);
+    const key = initialKeys.find(k => k.id === initialConfig?.keyId) || initialKeys.find(k => k.broker === (initialConfig?.broker || 'bcs') && k.isDefault);
+    return key?.accountId || '';
+  });
 
   // Broker-specific tokens map loaded from storage or props
   const [brokerTokens, setBrokerTokens] = useState<BrokerTokensMap>(() => {
@@ -257,19 +279,40 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     return combined;
   });
 
-  // Keep in sync with incomingBrokerTokens prop
+  // Keep in sync with incomingBrokerTokens & incomingBrokerKeys prop
   useEffect(() => {
     if (incomingBrokerTokens && Object.keys(incomingBrokerTokens).length > 0) {
       setBrokerTokens((prev) => ({ ...prev, ...incomingBrokerTokens }));
     }
   }, [incomingBrokerTokens]);
 
-  // Load server-vault broker tokens to ensure fresh state upon opening wizard
+  useEffect(() => {
+    if (incomingBrokerKeys && incomingBrokerKeys.length > 0) {
+      setKeysList(incomingBrokerKeys);
+    }
+  }, [incomingBrokerKeys]);
+
+  // Load server-vault broker tokens & keys to ensure fresh state upon opening wizard
   useEffect(() => {
     if (userId) {
       botApiService.getBrokerTokens(userId).then((serverTokens) => {
         if (serverTokens && Object.keys(serverTokens).length > 0) {
           setBrokerTokens((prev) => ({ ...prev, ...serverTokens }));
+        }
+      });
+
+      botApiService.getBrokerKeys(userId).then((keys) => {
+        if (Array.isArray(keys) && keys.length > 0) {
+          setKeysList(keys);
+          if (!selectedKeyId) {
+            const def = keys.find(k => k.broker === broker && k.isDefault) || keys.find(k => k.broker === broker);
+            if (def) {
+              setSelectedKeyId(def.id);
+              if (!brokerAccountId && def.accountId) {
+                setBrokerAccountId(def.accountId);
+              }
+            }
+          }
         }
       });
     }
@@ -334,9 +377,34 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setBroker(bKey);
     setTradingModeError(null);
     setInlineTokenSaved(false);
-    // Explicitly load the token that belongs ONLY to this selected broker:
-    const saved = getSavedTokenForBroker(bKey);
-    setInlineTokenInput(saved);
+
+    // Look for matching named key
+    const matchingKey = keysList.find(k => k.broker === bKey && k.isDefault) || keysList.find(k => k.broker === bKey);
+    if (matchingKey) {
+      setSelectedKeyId(matchingKey.id);
+      if (matchingKey.accountId) {
+        setBrokerAccountId(matchingKey.accountId);
+      }
+      setInlineTokenInput(matchingKey.token);
+    } else {
+      setSelectedKeyId('');
+      const saved = getSavedTokenForBroker(bKey);
+      setInlineTokenInput(saved);
+    }
+  };
+
+  const handleSelectNamedKey = (keyId: string) => {
+    setSelectedKeyId(keyId);
+    setTradingModeError(null);
+    const key = keysList.find(k => k.id === keyId);
+    if (key) {
+      setBroker(key.broker);
+      if (key.accountId) {
+        setBrokerAccountId(key.accountId);
+      }
+      setInlineTokenInput(key.token);
+      setInlineTokenSaved(false);
+    }
   };
 
   const handleSaveInlineToken = () => {
@@ -532,6 +600,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       ticker,
       botType,
       broker: effectiveBroker,
+      keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : undefined,
       brokerAccountId: brokerAccountId.trim() || undefined,
       E,
       C,
@@ -1610,10 +1679,68 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               {/* BROKER CONNECTOR SELECTION (When Live is selected) */}
               {tradingMode === 'live' && (
                 <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-slate-700 space-y-4">
+                  
+                  {/* Named Keys Selector if user has saved keys */}
+                  {keysList.length > 0 && (
+                    <div className="space-y-2.5 pb-3 border-b border-gray-200 dark:border-slate-700">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-gray-900 dark:text-white uppercase tracking-wider flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>Выберите профиль подключения / счёт:</span>
+                        </div>
+                        {onNavigateToToken && (
+                          <button
+                            type="button"
+                            onClick={onNavigateToToken}
+                            className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+                          >
+                            <span>Менеджер ключей</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {keysList.map((k) => {
+                          const isCurrent = selectedKeyId === k.id;
+                          const bInfo = SUPPORTED_BROKERS[k.broker];
+                          return (
+                            <button
+                              key={k.id}
+                              type="button"
+                              onClick={() => handleSelectNamedKey(k.id)}
+                              className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between ${
+                                isCurrent
+                                  ? 'bg-white dark:bg-slate-700 border-indigo-600 dark:border-indigo-400 ring-2 ring-indigo-500/20 shadow-xs'
+                                  : 'bg-white/70 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-700'
+                              }`}
+                            >
+                              <div className="min-w-0 pr-2">
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${bInfo?.badgeColor}`}>
+                                    {bInfo?.shortName}
+                                  </span>
+                                  <span className="font-bold text-xs text-gray-900 dark:text-white truncate">
+                                    {k.name}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-1 font-mono truncate">
+                                  {k.accountId ? `Счёт: ${k.accountId} • ` : ''}{k.token}
+                                </div>
+                              </div>
+                              {isCurrent && (
+                                <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 stroke-[3]" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-xs font-bold text-gray-900 dark:text-white uppercase tracking-wider">
-                        Выберите брокера (Адаптер единого коннектора):
+                        {keysList.length > 0 ? 'Или переключите брокера вручную:' : 'Выберите брокера (Адаптер единого коннектора):'}
                       </div>
                       <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
                         Ядро бота автоматически транслирует команды через соответствующий изолированный микромодуль

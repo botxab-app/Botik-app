@@ -1,4 +1,4 @@
-import { BotConfig, BotState, PresetConfig, BrokerType } from '../types/bot';
+import { BotConfig, BotState, PresetConfig, BrokerType, BrokerApiKeyProfile } from '../types/bot';
 
 export const DEFAULT_PRESETS: PresetConfig[] = [
   {
@@ -244,6 +244,18 @@ export function saveBrokerToken(broker: BrokerType, token: string, userId?: stri
 export function loadBrokerToken(broker: BrokerType, userId?: string): string {
   const map = loadBrokerTokens(userId);
   return map[broker] || '';
+}
+
+const inMemoryMaskedKeys: Record<string, BrokerApiKeyProfile[]> = {};
+
+export function setBrokerKeysCache(keys: BrokerApiKeyProfile[], userId?: string): void {
+  const key = userId || 'default';
+  inMemoryMaskedKeys[key] = keys || [];
+}
+
+export function loadBrokerKeysCache(userId?: string): BrokerApiKeyProfile[] {
+  const key = userId || 'default';
+  return inMemoryMaskedKeys[key] || [];
 }
 
 export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {

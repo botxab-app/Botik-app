@@ -15,6 +15,7 @@ import { UserRole } from '../../types/auth';
 import { BotProcessStatus } from '../../services/botApiService';
 import { AntigeilCardBody } from './AntigeilCardBody';
 import { MultikCardBody } from './MultikCardBody';
+import { loadBrokerKeysCache } from '../../services/botStorage';
 
 interface BotCardProps {
   config: BotConfig;
@@ -133,14 +134,27 @@ export const BotCard: React.FC<BotCardProps> = ({
             {(() => {
               const brokerId = (processInfo?.state?.broker || config.broker || (processInfo?.state?.is_live_broker ? 'bcs' : 'paper')) as BrokerType;
               const brokerInfo = SUPPORTED_BROKERS[brokerId] || SUPPORTED_BROKERS.bcs;
+              const cachedKeys = loadBrokerKeysCache();
+              const assignedKey = config.keyId ? cachedKeys.find(k => k.id === config.keyId) : undefined;
+
               return (
-                <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${brokerInfo.badgeColor}`}
-                  title={`Коннектор адаптера: ${brokerInfo.name}`}
-                >
-                  <span className="text-[11px] leading-none">{brokerId === 'paper' ? '🎮' : '⚡'}</span>
-                  <span>{brokerInfo.shortName}</span>
-                </span>
+                <div className="flex items-center gap-1">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${brokerInfo.badgeColor}`}
+                    title={`Коннектор адаптера: ${brokerInfo.name}`}
+                  >
+                    <span className="text-[11px] leading-none">{brokerId === 'paper' ? '🎮' : '⚡'}</span>
+                    <span>{brokerInfo.shortName}</span>
+                  </span>
+                  {assignedKey && (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border border-gray-200 dark:border-slate-700 max-w-[120px] truncate"
+                      title={`Привязан ключ: «${assignedKey.name}»${assignedKey.accountId ? ` (Счёт: ${assignedKey.accountId})` : ''}`}
+                    >
+                      <span className="truncate">🔑 {assignedKey.name}</span>
+                    </span>
+                  )}
+                </div>
               );
             })()}
           </div>

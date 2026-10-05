@@ -1269,6 +1269,131 @@ apiRouter.get('/user/broker-tokens', (req: Request, res: Response) => {
   }
 });
 
+// 9f2. Get multiple named broker keys (masked) for authenticated user
+apiRouter.get('/user/broker-keys', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const requestedId = req.query.userId as string;
+    if (caller.user.role !== 'admin' && requestedId && requestedId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Доступ к ключам другого пользователя запрещен (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && requestedId) ? requestedId : caller.user.id;
+    const keys = userStore.getUserBrokerKeys(userId);
+    res.json({ success: true, data: keys });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9f3. Save or update named broker key (AES-256-GCM encrypted on server)
+apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const { id, broker, name, token, accountId, isDefault, userId: targetId } = req.body || {};
+    if (caller.user.role !== 'admin' && targetId && targetId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено изменять ключи другого пользователя (BOLA/IDOR protection)' });
+    }
+
+    const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
+    if (!broker || typeof broker !== 'string') {
+      return res.status(400).json({ success: false, error: 'Укажите наименование брокера' });
+    }
+
+    const result = userStore.saveBrokerKey(userId, {
+      id,
+      broker: broker.toLowerCase() as any,
+      name: name || `Ключ ${broker.toUpperCase()}`,
+      token,
+      accountId,
+      isDefault
+    });
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    res.json({
+      success: true,
+      message: `Ключ «${result.key?.name}» успешно сохранен в защищенном хранилище`,
+      key: result.key,
+      data: result.keys
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9f4. Delete named broker key
+apiRouter.delete('/user/broker-keys/:id', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const keyId = req.params.id;
+    const requestedId = req.query.userId as string;
+    if (caller.user.role !== 'admin' && requestedId && requestedId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено удалять ключи другого пользователя' });
+    }
+
+    const userId = (caller.user.role === 'admin' && requestedId) ? requestedId : caller.user.id;
+    const result = userStore.deleteBrokerKey(userId, keyId);
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    res.json({
+      success: true,
+      message: 'Ключ брокера успешно удален',
+      data: result.keys
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9f5. Set key as default for its broker
+apiRouter.post('/user/broker-keys/:id/default', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const keyId = req.params.id;
+    const { userId: targetId } = req.body || {};
+    if (caller.user.role !== 'admin' && targetId && targetId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Запрещено изменять настройки другого пользователя' });
+    }
+
+    const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
+    const result = userStore.setDefaultBrokerKey(userId, keyId);
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    res.json({
+      success: true,
+      message: 'Ключ назначен основным по умолчанию',
+      data: result.keys
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 9g. Save broker token (AES-256-GCM encrypted on server)
 apiRouter.post('/user/broker-tokens', (req: Request, res: Response) => {
   try {
