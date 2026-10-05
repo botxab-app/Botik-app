@@ -58,6 +58,9 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   const rsiValue = multikState.rsi_value !== undefined && multikState.rsi_value !== null ? multikState.rsi_value : null;
 
   // Indicator usages configured
+  const hasMa = Boolean(
+    config.useMa !== false && (config.useMa || config.strategies?.some(s => s.toLowerCase().startsWith('ma_')) || (fastMa !== null && slowMa !== null))
+  );
   const hasMacd = Boolean(
     config.useMacd || 
     config.strategies?.some(s => s.toLowerCase().includes('macd')) ||
@@ -129,32 +132,38 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         </div>
 
         {/* MA row */}
-        <div className="grid grid-cols-3 gap-2 text-center text-xs">
-          <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
-            <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Fast MA ({config.fastPeriod || 9})</span>
-            <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
-              {fastMa !== null ? formatMoexPrice(fastMa, scale) : '—'}
-            </span>
+        {hasMa ? (
+          <div className="grid grid-cols-3 gap-2 text-center text-xs">
+            <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
+              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Fast MA ({config.fastPeriod || 9})</span>
+              <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
+                {fastMa !== null ? formatMoexPrice(fastMa, scale) : '—'}
+              </span>
+            </div>
+            <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
+              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Slow MA ({config.slowPeriod || 21})</span>
+              <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
+                {slowMa !== null ? formatMoexPrice(slowMa, scale) : '—'}
+              </span>
+            </div>
+            <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
+              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Спред MA</span>
+              <span className={`font-mono font-bold text-xs ${
+                maSpread !== null && maSpread > 0 
+                  ? 'text-emerald-600 dark:text-emerald-400' 
+                  : maSpread !== null && maSpread < 0 
+                  ? 'text-rose-600 dark:text-rose-400' 
+                  : 'text-gray-700 dark:text-slate-300'
+              }`}>
+                {maSpread !== null ? `${maSpread > 0 ? '+' : ''}${formatIndicatorValue(maSpread, price)} ₽` : '—'}
+              </span>
+            </div>
           </div>
-          <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
-            <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Slow MA ({config.slowPeriod || 21})</span>
-            <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
-              {slowMa !== null ? formatMoexPrice(slowMa, scale) : '—'}
-            </span>
+        ) : (
+          <div className="bg-white/60 dark:bg-slate-900/60 py-1.5 px-2.5 rounded-lg border border-dashed border-gray-300 dark:border-slate-700 text-center text-[11px] text-gray-500 dark:text-slate-400">
+            Скользящие средние (MA) отключены • Сигналы формируются по осцилляторам
           </div>
-          <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
-            <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Спред MA</span>
-            <span className={`font-mono font-bold text-xs ${
-              maSpread !== null && maSpread > 0 
-                ? 'text-emerald-600 dark:text-emerald-400' 
-                : maSpread !== null && maSpread < 0 
-                ? 'text-rose-600 dark:text-rose-400' 
-                : 'text-gray-700 dark:text-slate-300'
-            }`}>
-              {maSpread !== null ? `${maSpread > 0 ? '+' : ''}${formatIndicatorValue(maSpread, price)} ₽` : '—'}
-            </span>
-          </div>
-        </div>
+        )}
 
         {/* Optional MACD / RSI Sub-metrics */}
         {(hasMacd || hasRsi) && (

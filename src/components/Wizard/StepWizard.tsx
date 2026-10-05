@@ -92,6 +92,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [strategies, setStrategies] = useState<string[]>(
     initialConfig?.strategies || ['ma_cross']
   );
+  const [useMa, setUseMa] = useState<boolean>(() => {
+    if (initialConfig?.useMa !== undefined) return initialConfig.useMa;
+    if (initialConfig?.strategies) {
+      return initialConfig.strategies.some(s => s.startsWith('ma_'));
+    }
+    return true;
+  });
   const [signalCombineMode, setSignalCombineMode] = useState<'any' | 'all' | 'majority' | 'weighted'>(
     initialConfig?.signalCombineMode || 'any'
   );
@@ -469,6 +476,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     if (currentStep === 2) {
       handleEInputBlur();
     }
+    if (botType === 'multik' && currentStep === 3 && strategies.length === 0) {
+      return;
+    }
     setCurrentStep((prev) => Math.min(5, prev + 1));
   };
 
@@ -524,6 +534,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         timeframe: timeframe as any,
         strategies,
         signalCombineMode,
+        useMa,
         fastPeriod,
         slowPeriod,
         maStrategy,
@@ -621,7 +632,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               return (
                 <button
                   key={step.num}
-                  onClick={() => setCurrentStep(step.num)}
+                  onClick={() => {
+                    if (botType === 'multik' && currentStep === 3 && strategies.length === 0 && step.num > 3) {
+                      return;
+                    }
+                    setCurrentStep(step.num);
+                  }}
                   className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                     isActive
                       ? botType === 'multik'
@@ -1131,6 +1147,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           <MultikStep3Indicators
             strategies={strategies}
             setStrategies={setStrategies}
+            useMa={useMa}
+            setUseMa={setUseMa}
             fastPeriod={fastPeriod}
             setFastPeriod={setFastPeriod}
             slowPeriod={slowPeriod}
@@ -1877,9 +1895,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <button
                 type="button"
                 onClick={handleNextStep}
-                className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium text-white shadow-sm transition-all cursor-pointer ${
-                  botType === 'multik' ? 'bg-purple-600 hover:bg-purple-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                disabled={botType === 'multik' && currentStep === 3 && strategies.length === 0}
+                className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium transition-all ${
+                  botType === 'multik' && currentStep === 3 && strategies.length === 0
+                    ? 'bg-gray-300 dark:bg-slate-700 text-gray-500 dark:text-slate-400 cursor-not-allowed'
+                    : botType === 'multik'
+                    ? 'bg-purple-600 hover:bg-purple-700 text-white shadow-sm cursor-pointer'
+                    : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer'
                 }`}
+                title={botType === 'multik' && currentStep === 3 && strategies.length === 0 ? 'Включите хотя бы один индикатор для продолжения' : undefined}
               >
                 <span>Далее</span>
                 <ChevronRight className="w-4 h-4" />

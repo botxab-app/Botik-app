@@ -61,6 +61,7 @@ class MABot(BCSBaseBot):
                  ma_strategy: str = "cross", 
                  divergence_percent: float = 0.5,
                  divergence_entry_distance: float = 0.01,
+                 use_ma: bool = True,
                  use_macd: bool = False,
                  use_macd_hist: bool = False,
                  macd_fast: int = 8, macd_slow: int = 18, macd_signal: int = 5,
@@ -110,6 +111,7 @@ class MABot(BCSBaseBot):
         self._divergence_v2_result = None
         self._last_signals: Dict[str, Optional[str]] = {}
 
+        self.use_ma = use_ma and (any(s.startswith('ma_') for s in (strategies or [])) if strategies is not None else True)
         self.use_macd = use_macd or any('macd' in s for s in (strategies or []))
         self.use_macd_hist = use_macd_hist or any('macd_hist' in s for s in (strategies or []))
         if self.use_macd_hist:
@@ -222,6 +224,7 @@ class MABot(BCSBaseBot):
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "multik_state": {
                     "trade_mode": self.trade_mode,
+                    "use_ma": getattr(self, "use_ma", True),
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
                     "strategies": self.strategies,
                     "timeframe": self.candle_timeframe,
@@ -454,8 +457,12 @@ class MABot(BCSBaseBot):
         self.prev_rsi_value = self.rsi_value
 
         try:
-            self.fast_ma = self.calculate_sma(valid, self.fast_period)
-            self.slow_ma = self.calculate_sma(valid, self.slow_period)
+            if getattr(self, 'use_ma', True):
+                self.fast_ma = self.calculate_sma(valid, self.fast_period)
+                self.slow_ma = self.calculate_sma(valid, self.slow_period)
+            else:
+                self.fast_ma = None
+                self.slow_ma = None
 
             if self.use_macd or getattr(self, 'use_macd_hist', False):
                 macd_data = self.calculate_macd_optimized(valid, self.macd_fast, self.macd_slow, self.macd_signal)

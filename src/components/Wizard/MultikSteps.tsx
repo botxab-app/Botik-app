@@ -25,6 +25,8 @@ interface MultikStepProps {
   
   strategies: string[];
   setStrategies: React.Dispatch<React.SetStateAction<string[]>>;
+  useMa: boolean;
+  setUseMa: (v: boolean) => void;
   fastPeriod: number;
   setFastPeriod: (v: number) => void;
   slowPeriod: number;
@@ -188,13 +190,15 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
 };
 
 export const MultikStep3Indicators: React.FC<Pick<MultikStepProps, 
-  'strategies' | 'setStrategies' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
+  'strategies' | 'setStrategies' | 'useMa' | 'setUseMa' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
   'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' |
   'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' |
   'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
   'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
   strategies,
   setStrategies,
+  useMa,
+  setUseMa,
   fastPeriod,
   setFastPeriod,
   slowPeriod,
@@ -247,102 +251,133 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Sliders className="w-5 h-5 text-indigo-600" />
-            <h3 className="font-bold text-base text-gray-900 dark:text-white">Скользящие средние (MA)</h3>
-          </div>
-          <span className="text-xs px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold">
-            Базовый индикатор
-          </span>
-        </div>
-
-        {/* MA Strategy Mode */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setMaStrategy('cross');
-              if (!strategies.includes('ma_cross')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_cross']);
-            }}
-            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-              maStrategy === 'cross'
-                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
-            }`}
-          >
-            <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Cross</span>
-            <span className="text-[11px] text-gray-500 dark:text-slate-400">Пересечение быстрой и медленной MA</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMaStrategy('divergence');
-              if (!strategies.includes('ma_divergence')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence']);
-            }}
-            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-              maStrategy === 'divergence'
-                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
-            }`}
-          >
-            <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Divergence</span>
-            <span className="text-[11px] text-gray-500 dark:text-slate-400">Расхождение спреда средних в %</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMaStrategy('divergence_v2_price');
-              if (!strategies.includes('ma_divergence_v2_price')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence_v2_price']);
-            }}
-            className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-              maStrategy === 'divergence_v2_price'
-                ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
-                : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
-            }`}
-          >
-            <span className="font-bold text-xs block text-gray-900 dark:text-white">Divergence V2 (Рубли)</span>
-            <span className="text-[11px] text-gray-500 dark:text-slate-400">Вход по расстоянию спреда в рублях</span>
-          </button>
-        </div>
-
-        {/* Periods */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Быстрая MA (период):</label>
-            <input
-              type="number"
-              min={2}
-              max={100}
-              value={fastPeriod}
-              onChange={(e) => setFastPeriod(Math.max(2, parseInt(e.target.value) || 2))}
-              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
-            />
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Медленная MA (период):</label>
-            <input
-              type="number"
-              min={3}
-              max={300}
-              value={slowPeriod}
-              onChange={(e) => setSlowPeriod(Math.max(3, parseInt(e.target.value) || 3))}
-              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
-            />
-          </div>
-          {maStrategy === 'divergence_v2_price' && (
             <div>
-              <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Дистанция входа (₽):</label>
-              <input
-                type="number"
-                step="0.001"
-                min={0.0001}
-                value={divergenceEntryDistance}
-                onChange={(e) => setDivergenceEntryDistance(Math.max(0.0001, parseFloat(e.target.value) || 0.01))}
-                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
-              />
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-base text-gray-900 dark:text-white">Скользящие средние (MA)</h3>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold">
+                  Тренд
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400">Трендовый фильтр и вход по пересечению или дивергенции скользящих</p>
             </div>
-          )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useMa;
+              setUseMa(next);
+              if (next) {
+                if (!strategies.some(s => s.startsWith('ma_'))) {
+                  const stratToAdd = maStrategy === 'cross' ? 'ma_cross' : maStrategy === 'divergence' ? 'ma_divergence' : 'ma_divergence_v2_price';
+                  setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), stratToAdd]);
+                }
+              } else {
+                setStrategies(prev => prev.filter(s => !s.startsWith('ma_')));
+              }
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+              useMa
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useMa ? '✓ Включен' : '+ Включить MA'}
+          </button>
         </div>
+
+        {useMa && (
+          <div className="space-y-4 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
+            {/* MA Strategy Mode */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMaStrategy('cross');
+                  if (!strategies.includes('ma_cross')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_cross']);
+                }}
+                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                  maStrategy === 'cross'
+                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+                }`}
+              >
+                <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Cross</span>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400">Пересечение быстрой и медленной MA</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMaStrategy('divergence');
+                  if (!strategies.includes('ma_divergence')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence']);
+                }}
+                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                  maStrategy === 'divergence'
+                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+                }`}
+              >
+                <span className="font-bold text-xs block text-gray-900 dark:text-white">MA Divergence</span>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400">Расхождение спреда средних в %</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMaStrategy('divergence_v2_price');
+                  if (!strategies.includes('ma_divergence_v2_price')) setStrategies(prev => [...prev.filter(s => !s.startsWith('ma_')), 'ma_divergence_v2_price']);
+                }}
+                className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                  maStrategy === 'divergence_v2_price'
+                    ? 'bg-white dark:bg-slate-800 border-indigo-500 text-indigo-900 dark:text-indigo-200 shadow-2xs'
+                    : 'bg-transparent border-gray-200 dark:border-slate-700 hover:bg-white/50'
+                }`}
+              >
+                <span className="font-bold text-xs block text-gray-900 dark:text-white">Divergence V2 (Рубли)</span>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400">Вход по расстоянию спреда в рублях</span>
+              </button>
+            </div>
+
+            {/* Periods */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Быстрая MA (период):</label>
+                <input
+                  type="number"
+                  min={2}
+                  max={100}
+                  value={fastPeriod}
+                  onChange={(e) => setFastPeriod(Math.max(2, parseInt(e.target.value) || 2))}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Медленная MA (период):</label>
+                <input
+                  type="number"
+                  min={3}
+                  max={300}
+                  value={slowPeriod}
+                  onChange={(e) => setSlowPeriod(Math.max(3, parseInt(e.target.value) || 3))}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+                />
+              </div>
+              {maStrategy === 'divergence_v2_price' && (
+                <div>
+                  <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Дистанция входа (₽):</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min={0.0001}
+                    value={divergenceEntryDistance}
+                    onChange={(e) => setDivergenceEntryDistance(Math.max(0.0001, parseFloat(e.target.value) || 0.01))}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 2. MACD */}
@@ -564,6 +599,21 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
           </div>
         )}
       </div>
+
+      {/* Warning when no indicators are active */}
+      {strategies.length === 0 && (
+        <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-3 shadow-xs">
+          <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <span className="font-bold text-sm block text-amber-900 dark:text-amber-100">
+              Внимание: Все индикаторы отключены
+            </span>
+            <p className="text-amber-800 dark:text-amber-300">
+              Для генерации торговых сигналов включите хотя бы один индикатор (Скользящие средние MA, MACD, Гистограмму MACD или RSI). Без активных индикаторов робот не сможет совершать сделки.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

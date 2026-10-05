@@ -812,6 +812,11 @@ class BotProcessManager {
         if (config.brokerAccountId) {
           args.push('--account-id', config.brokerAccountId);
         }
+        if (config.useMa === false || (config.strategies && !config.strategies.some(s => s.startsWith('ma_')))) {
+          args.push('--no-use-ma');
+        } else {
+          args.push('--use-ma');
+        }
         if (config.useMacd || config.strategies?.includes('macd')) args.push('--use-macd');
         if (config.useMacdHist || config.strategies?.includes('macd_hist')) args.push('--use-macd-hist');
         if (config.useRsi || config.strategies?.includes('rsi')) args.push('--use-rsi');

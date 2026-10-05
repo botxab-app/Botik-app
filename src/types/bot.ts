@@ -94,6 +94,7 @@ export interface BotConfig {
   dailyLossLimit?: number;
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
+  useMa?: boolean;
   fastPeriod?: number;
   slowPeriod?: number;
   maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
