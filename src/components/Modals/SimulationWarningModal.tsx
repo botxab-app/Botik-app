@@ -8,11 +8,13 @@ import {
   CheckCircle2, 
   Info 
 } from 'lucide-react';
+import { BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
 
 interface SimulationWarningModalProps {
   isOpen: boolean;
   onClose: () => void;
   botName?: string;
+  broker?: BrokerType;
   isAll?: boolean;
   onConfirmSimulation: () => void;
   onNavigateToToken: () => void;
@@ -22,10 +24,16 @@ export const SimulationWarningModal: React.FC<SimulationWarningModalProps> = ({
   isOpen,
   onClose,
   botName,
+  broker,
   isAll,
   onConfirmSimulation,
   onNavigateToToken,
 }) => {
+  const brokerKey = (broker || 'bcs') as BrokerType;
+  const brokerMeta = SUPPORTED_BROKERS[brokerKey] || SUPPORTED_BROKERS.bcs;
+  const brokerName = brokerMeta.name;
+  const brokerShortName = brokerMeta.shortName;
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
@@ -58,7 +66,7 @@ export const SimulationWarningModal: React.FC<SimulationWarningModalProps> = ({
             </div>
             <div>
               <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400 block">
-                Токен БКС не подключен
+                {isAll ? 'Токен брокера не подключен' : `Токен ${brokerShortName} не подключен`}
               </span>
               <h3 className="text-lg font-bold text-gray-900 dark:text-white leading-snug">
                 Запуск в режиме «Демо-симуляция»?
@@ -79,11 +87,11 @@ export const SimulationWarningModal: React.FC<SimulationWarningModalProps> = ({
           <p>
             {isAll ? (
               <>
-                Вы запускаете <strong className="text-gray-900 dark:text-white">всех роботов</strong>, но в приложении еще не сохранен Refresh Token брокера БКС.
+                Вы запускаете <strong className="text-gray-900 dark:text-white">всех роботов</strong>, но в приложении еще не сохранены API-токены для подключения к брокерам.
               </>
             ) : (
               <>
-                Вы запускаете робота <strong className="text-gray-900 dark:text-white">«{botName || 'Без названия'}»</strong> без привязанного Refresh Token брокера БКС.
+                Вы запускаете робота <strong className="text-gray-900 dark:text-white">«{botName || 'Без названия'}»</strong> без привязанного API-токена брокера <strong className="text-gray-900 dark:text-white">{brokerName}</strong>.
               </>
             )}
           </p>
@@ -103,7 +111,7 @@ export const SimulationWarningModal: React.FC<SimulationWarningModalProps> = ({
           <div className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-800 text-xs text-gray-500 dark:text-slate-400 flex items-center gap-2">
             <Info className="w-4 h-4 text-gray-400 dark:text-slate-400 shrink-0" />
             <span>
-              Если вы хотите торговать на реальные деньги, добавьте токен БКС перед запуском.
+              Если вы хотите торговать на реальные деньги, добавьте токен {brokerShortName} перед запуском.
             </span>
           </div>
         </div>
@@ -116,7 +124,7 @@ export const SimulationWarningModal: React.FC<SimulationWarningModalProps> = ({
             onClick={onNavigateToToken}
             className="flex-1 py-3 px-5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
           >
-            <span>Подключить токен БКС</span>
+            <span>{isAll ? 'Подключить токен брокера' : `Подключить токен ${brokerShortName}`}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
 

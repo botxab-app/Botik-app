@@ -448,6 +448,45 @@ export default function App() {
     });
   };
 
+  // Check if a specific robot configuration has an active token/key
+  const checkConfigHasToken = (cfg: BotConfig): boolean => {
+    const bKey = (cfg.broker || 'bcs') as BrokerType;
+    if (bKey === 'paper') return true;
+
+    // 1. Direct unmasked token on robot
+    if (cfg.refreshToken && cfg.refreshToken.trim().length > 5 && !cfg.refreshToken.includes('••••')) {
+      return true;
+    }
+
+    // 2. Attached named broker key profile (keyId)
+    if (cfg.keyId) {
+      const matchingKey = (brokerKeys || []).find((k) => k.id === cfg.keyId) || loadBrokerKeysCache(currentUser?.id).find((k) => k.id === cfg.keyId);
+      if (matchingKey && matchingKey.token && (matchingKey.token.length > 5 || matchingKey.token.includes('••••'))) {
+        return true;
+      }
+    }
+
+    // 3. Any saved broker key profile for this broker
+    const anyKeyForBroker = (brokerKeys || []).find((k) => k.broker === bKey) || loadBrokerKeysCache(currentUser?.id).find((k) => k.broker === bKey);
+    if (anyKeyForBroker && anyKeyForBroker.token && (anyKeyForBroker.token.length > 5 || anyKeyForBroker.token.includes('••••'))) {
+      return true;
+    }
+
+    // 4. Broker token in brokerTokens map or storage
+    const bToken = brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id);
+    if (bToken && (bToken.trim().length > 5 || bToken.includes('••••'))) {
+      return true;
+    }
+
+    // 5. BCS fallback
+    if (bKey === 'bcs') {
+      if (globalRefreshToken && (globalRefreshToken.trim().length > 5 || globalRefreshToken.includes('••••'))) return true;
+      if (currentUser?.hasToken || currentUser?.bcsConnected) return true;
+    }
+
+    return false;
+  };
+
   // Bot Lifecycle: START (Initiates Python process on server)
   const executeStartBot = async (cfg: BotConfig) => {
     const configId = cfg.id;
@@ -468,7 +507,15 @@ export default function App() {
     const botBroker = (cfg.broker || 'bcs') as BrokerType;
     let botToken = cfg.refreshToken?.trim() || '';
     if (!botToken && botBroker !== 'paper') {
-      botToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
+      if (cfg.keyId) {
+        const assignedKey = (brokerKeys || []).find((k) => k.id === cfg.keyId) || loadBrokerKeysCache(currentUser?.id).find((k) => k.id === cfg.keyId);
+        if (assignedKey && assignedKey.token && !assignedKey.token.includes('••••')) {
+          botToken = assignedKey.token.trim();
+        }
+      }
+      if (!botToken) {
+        botToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
+      }
     }
 
     // Call server API with user ID for role limits enforcement
@@ -529,13 +576,7 @@ export default function App() {
     }
 
     const botBroker = (cfg.broker || 'bcs') as BrokerType;
-    const currentBrokerToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
-    const hasToken = Boolean(
-      botBroker === 'paper' ||
-      (cfg.refreshToken && cfg.refreshToken.trim().length > 5) ||
-      (currentBrokerToken && (currentBrokerToken.trim().length > 5 || currentBrokerToken.includes('••••'))) ||
-      (botBroker === 'bcs' && (currentUser?.hasToken || currentUser?.bcsConnected))
-    );
+    const hasToken = checkConfigHasToken(cfg);
 
     if (!hasToken && !skipTokenCheck) {
       setSimulationWarningTarget({ config: cfg });
@@ -586,12 +627,21 @@ export default function App() {
   // Batch START ALL on server
   const executeStartAll = async () => {
     const enrichedConfigs = configs.map((c) => {
-      if (c.refreshToken) return c;
+      if (c.refreshToken && !c.refreshToken.includes('••••')) return c;
       const bKey = (c.broker || 'bcs') as BrokerType;
-      const bToken = brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id);
+      let bToken = '';
+      if (c.keyId) {
+        const assignedKey = (brokerKeys || []).find((k) => k.id === c.keyId) || loadBrokerKeysCache(currentUser?.id).find((k) => k.id === c.keyId);
+        if (assignedKey && assignedKey.token && !assignedKey.token.includes('••••')) {
+          bToken = assignedKey.token.trim();
+        }
+      }
+      if (!bToken) {
+        bToken = brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' || !bKey ? globalRefreshToken : '') || '';
+      }
       return {
         ...c,
-        refreshToken: bToken || (bKey === 'bcs' || !bKey ? globalRefreshToken : '') || undefined
+        refreshToken: bToken || undefined
       };
     });
     const res = await botApiService.startAllBots(enrichedConfigs, globalRefreshToken, currentUser?.id);
@@ -629,13 +679,7 @@ export default function App() {
       return;
     }
 
-    const hasAnyMissingToken = configs.some((c) => {
-      const bKey = (c.broker || 'bcs') as BrokerType;
-      if (bKey === 'paper') return false;
-      const bTok = c.refreshToken || brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' ? globalRefreshToken : '');
-      const ok = Boolean(bTok && (bTok.trim().length > 5 || bTok.includes('••••'))) || (bKey === 'bcs' && Boolean(currentUser?.hasToken || currentUser?.bcsConnected));
-      return !ok;
-    });
+    const hasAnyMissingToken = configs.some((c) => !checkConfigHasToken(c));
 
     if (hasAnyMissingToken && !skipTokenCheck && configs.length > 0) {
       setSimulationWarningTarget({ isAll: true });
@@ -946,6 +990,7 @@ export default function App() {
   }).length;
 
   const hasAnyBrokerToken = Boolean(
+    (brokerKeys && brokerKeys.length > 0 && brokerKeys.some((k) => k.token && (k.token.length > 5 || k.token.includes('••••')))) ||
     (Object.values(brokerTokens || {}) as (string | undefined)[]).some(
       (t) => typeof t === 'string' && (t.trim().length > 5 || t.includes('••••'))
     ) ||
@@ -954,12 +999,7 @@ export default function App() {
     currentUser?.bcsConnected
   );
 
-  const allConfigsHaveTokens = configs.length === 0 || configs.every((c) => {
-    const bKey = (c.broker || 'bcs') as BrokerType;
-    if (bKey === 'paper') return true;
-    const t = c.refreshToken || brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' ? globalRefreshToken : '');
-    return Boolean(t && (t.trim().length > 5 || t.includes('••••'))) || (bKey === 'bcs' && Boolean(currentUser?.hasToken || currentUser?.bcsConnected));
-  });
+  const allConfigsHaveTokens = configs.length === 0 || configs.every((c) => checkConfigHasToken(c));
 
   const hasValidGlobalToken = hasAnyBrokerToken && allConfigsHaveTokens;
 
@@ -1134,6 +1174,14 @@ export default function App() {
                 onBrokerKeysUpdate={(keys) => {
                   setBrokerKeys(keys);
                   setBrokerKeysCache(keys, currentUser?.id);
+                  const updatedMap: BrokerTokensMap = { ...brokerTokens };
+                  keys.forEach((k) => {
+                    if (k.isDefault || !updatedMap[k.broker]) {
+                      updatedMap[k.broker] = k.token;
+                    }
+                  });
+                  setBrokerTokens(updatedMap);
+                  setBrokerTokensMap(updatedMap, currentUser?.id);
                 }}
                 userId={currentUser?.id}
                 bots={configs}
@@ -1271,6 +1319,7 @@ export default function App() {
           isOpen={Boolean(simulationWarningTarget)}
           onClose={() => setSimulationWarningTarget(null)}
           botName={simulationWarningTarget?.config?.name}
+          broker={simulationWarningTarget?.config?.broker}
           isAll={simulationWarningTarget?.isAll}
           onConfirmSimulation={() => {
             const target = simulationWarningTarget;

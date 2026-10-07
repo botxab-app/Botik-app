@@ -1044,6 +1044,8 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
       hasToken: userData.hasToken,
       maskedToken: userData.maskedToken,
       globalRefreshToken: userData.maskedToken,
+      maskedBrokerTokens: userData.maskedBrokerTokens,
+      brokerKeys: userData.brokerKeys,
       customPresets: userData.customPresets || [],
       user: userData.user
     });
