@@ -410,9 +410,12 @@ class BotProcessManager {
           );
         } else if (record.desiredState === 'running' && record.config) {
           // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
-          const token = this.getAvailableToken(record.botId);
+          const broker = record.config.broker || 'bcs';
+          const userId = (record.config as any).userId;
+          const keyId = record.config.keyId;
+          const token = this.getAvailableToken(record.botId, broker, userId, keyId);
           if (token) {
-            console.log(`[BotProcessManager] Автозапуск робота ${record.botId} после перезагрузки системы...`);
+            console.log(`[BotProcessManager] Автозапуск робота ${record.botId} (${broker}) после перезагрузки системы...`);
             setTimeout(() => {
               this.startBot({
                 ...record.config!,
@@ -426,7 +429,7 @@ class BotProcessManager {
           } else {
             this.appendLog(
               record.botId,
-              `⚠️ [Автозапуск] Сервер перезагружен, но токен БКС не найден для робота ${record.botId}. Требуется ручной запуск.`
+              `⚠️ [Автозапуск] Сервер перезагружен, но токен ${broker.toUpperCase()} не найден для робота ${record.botId}. Требуется ручной запуск.`
             );
           }
         }
@@ -1003,7 +1006,10 @@ class BotProcessManager {
 
           if (stats.timer) clearTimeout(stats.timer);
           stats.timer = setTimeout(() => {
-            const token = this.getAvailableToken(botId);
+            const broker = configSnapshot?.broker || 'bcs';
+            const userId = (configSnapshot as any)?.userId;
+            const keyId = configSnapshot?.keyId;
+            const token = this.getAvailableToken(botId, broker, userId, keyId);
             if (token && configSnapshot) {
               this.appendLog(botId, `🔄 [Supervisor] Автоматический перезапуск бота после сбоя (попытка #${stats.count})...`);
               this.startBot({
