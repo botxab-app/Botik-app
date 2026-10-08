@@ -213,10 +213,15 @@ class MABot(BCSBaseBot):
                 "total_realized_profit": round(self.realized_pl, 2),
                 "cycles_completed": len(self.execution_history),
                 "last_price": round(self.cached_price or 0.0, eff_scale),
-                "price_source": "unified_adapter" if getattr(self, "broker_id", "bcs") != "bcs" else "bcs_ws",
+                "price_source": "alor_ws" if (getattr(self, "broker_id", "bcs") == "alor" and getattr(self.candle_subscriber, "is_connected", False)) else ("tbank_ws" if (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and getattr(self.candle_subscriber, "is_connected", False)) else ("bcs_ws" if getattr(self, "broker_id", "bcs") == "bcs" else "unified_adapter")),
                 "broker": getattr(self, "broker_id", "bcs"),
                 "broker_name": getattr(self, "broker_name", "БКС Мир Инвестиций"),
-                "bcs_ws_connected": bool(self.ws_connected or (hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, '_is_running', False)) or getattr(self, 'orderbook_ws_connected', False)),
+                "bcs_ws_connected": bool(
+                    (getattr(self, "broker_id", "bcs") == "bcs" and self.ws_connected) or
+                    (getattr(self, "broker_id", "bcs") == "alor" and hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, 'is_connected', False)) or
+                    (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, 'is_connected', False)) or
+                    getattr(self, 'orderbook_ws_connected', False)
+                ),
                 "scale": eff_scale,
                 "last_order_id": self.active_orders[-1] if self.active_orders else None,
                 "is_live_broker": getattr(self, "broker_id", "bcs") != "paper",
@@ -230,6 +235,12 @@ class MABot(BCSBaseBot):
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
                     "strategies": self.strategies,
                     "timeframe": self.candle_timeframe,
+                    "fast_period": self.fast_period,
+                    "slow_period": self.slow_period,
+                    "macd_fast": self.macd_fast,
+                    "macd_slow": self.macd_slow,
+                    "macd_signal": self.macd_signal,
+                    "rsi_period": self.rsi_period,
                     "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
                     "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
                     "ma_spread": round(self.get_ma_spread() or 0.0, eff_scale) if self.get_ma_spread() is not None else None,
@@ -649,7 +660,7 @@ class MABot(BCSBaseBot):
     def run(self):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
-        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank"):
+        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "alor"):
             self.start_candle_subscription(
                 [{"ticker": self.ticker, "classCode": self.class_code}], 
                 time_frame=self.candle_timeframe,

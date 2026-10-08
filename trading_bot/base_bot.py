@@ -43,6 +43,10 @@ try:
     from .common import logger, clean_emoji
     from .candle_subscriber import LastCandleSubscriber
     from .tinkoff_subscriber import TinkoffStreamSubscriber
+    try:
+        from .alor_subscriber import AlorStreamSubscriber
+    except ImportError:
+        AlorStreamSubscriber = None
     from .utils import is_empty_candle, check_ticker_exists
     from .adapters import (
         BaseExchangeAdapter,
@@ -62,6 +66,10 @@ except ImportError:
         from tinkoff_subscriber import TinkoffStreamSubscriber
     except ImportError:
         TinkoffStreamSubscriber = None
+    try:
+        from alor_subscriber import AlorStreamSubscriber
+    except ImportError:
+        AlorStreamSubscriber = None
     from utils import is_empty_candle, check_ticker_exists
     from adapters import (
         BaseExchangeAdapter,
@@ -386,7 +394,7 @@ class BCSBaseBot:
             self._start_orderbook_websocket()
             logger.info("BCSBaseBot инициализирован: BCS schedule/status + streams")
         else:
-            self.ws_connected = True
+            self.ws_connected = False
             self.orders_stream_connected = True
             self.execution_stream_connected = True
             logger.info(f"Unified Connector инициализирован: брокер {self.broker_name} (ID: {self.broker_id})")
@@ -766,6 +774,22 @@ class BCSBaseBot:
                 logger.info(f"🚀 [T-Bank] Bidirectional MarketDataStream успешно подключен для {instruments}")
                 return
 
+        if getattr(self, "broker_id", "bcs") == "alor":
+            if AlorStreamSubscriber is not None:
+                token_provider = getattr(self.adapter, "get_jwt_token", None) or (lambda: getattr(self.adapter, "jwt_token", "") or self.refresh_token)
+                self.candle_subscriber = AlorStreamSubscriber(
+                    token_provider=token_provider,
+                    on_candle_update=self._on_candle_update,
+                    on_price_update=self._on_price_update,
+                    on_orderbook_update=self._on_orderbook_update
+                )
+                self.candle_subscriber.start(instruments, time_frame)
+                self.ws_connected = True
+                if hasattr(self.adapter, 'stream_subscriber'):
+                    self.adapter.stream_subscriber = self.candle_subscriber
+                logger.info(f"🚀 [Алор] WebSocket Market Data Stream успешно запущен для {instruments} (ТФ: {time_frame})")
+                return
+
         self.candle_subscriber = LastCandleSubscriber(
             refresh_token=self.refresh_token,
             on_candle_update=self._on_candle_update,
@@ -784,6 +808,8 @@ class BCSBaseBot:
         if price and price > 0:
             self.cached_price = price
             self.last_price_fetch = time_module.time()
+            if hasattr(self, 'adapter') and hasattr(self.adapter, 'update_cached_stream_price'):
+                self.adapter.update_cached_stream_price(price)
 
     def _on_candle_update(self, candle):
         if self.last_candle_callback:

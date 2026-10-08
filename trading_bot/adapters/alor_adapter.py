@@ -52,6 +52,9 @@ class AlorAdapter(BaseExchangeAdapter):
         retries = HTTPAdapter(max_retries=3)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self.stream_subscriber: Optional[Any] = None
+        self._cached_stream_price: Optional[float] = None
+        self._cached_stream_price_time: float = 0.0
 
     @property
     def broker_id(self) -> str:
@@ -81,6 +84,18 @@ class AlorAdapter(BaseExchangeAdapter):
         except Exception as e:
             logger.error(f"[Алор Adapter] Сетевая ошибка авторизации: {e}")
         return False
+
+    def get_jwt_token(self) -> Optional[str]:
+        """Возвращает актуальный JWT токен, при необходимости обновляя его."""
+        if self.authenticate():
+            return self.jwt_token
+        return None
+
+    def update_cached_stream_price(self, price: float):
+        """Обновляет тиковую цену, полученную из WebSocket стрима."""
+        if price and price > 0:
+            self._cached_stream_price = price
+            self._cached_stream_price_time = time_module.time()
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -160,6 +175,26 @@ class AlorAdapter(BaseExchangeAdapter):
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
+        # 1. Если подключен WebSocket стрим, используем свежую тиковую цену
+        now = time_module.time()
+        if self._cached_stream_price and self._cached_stream_price > 0:
+            if (now - self._cached_stream_price_time) < 15:
+                return self._cached_stream_price
+
+        # 2. Опрашиваем Alor Securities REST API (в реальном времени при наличии JWT)
+        if self.authenticate():
+            try:
+                url = f"{self.BASE_URL}/md/v2/Securities/MOEX/{clean}"
+                resp = self.session.get(url, headers=self._headers(), timeout=5)
+                if resp.status_code == 200:
+                    sec_data = resp.json()
+                    p = sec_data.get("lastPrice") or sec_data.get("prevClosePrice")
+                    if p and float(p) > 0:
+                        return float(p)
+            except Exception:
+                pass
+
+        # 3. Резервный опрос MOEX ISS
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -178,6 +213,58 @@ class AlorAdapter(BaseExchangeAdapter):
 
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
+
+        # 1. Загрузка через официальный Alor History API (/md/v2/history) с точным таймфреймом
+        if self.authenticate():
+            try:
+                tf_map = {1: "60", 5: "300", 15: "900", 30: "1800", 60: "3600", 240: "14400", 1440: "D"}
+                tf = tf_map.get(interval_minutes, str(interval_minutes * 60))
+                now_ts = int(time_module.time())
+                # Рассчитываем временной интервал с запасом на выходные и клиринг
+                seconds_span = count * interval_minutes * 60 * 3 + 86400 * 4
+                from_ts = now_ts - seconds_span
+                url = f"{self.BASE_URL}/md/v2/history"
+                params = {
+                    "symbol": clean,
+                    "exchange": "MOEX",
+                    "tf": tf,
+                    "from": from_ts,
+                    "to": now_ts,
+                    "format": "Simple"
+                }
+                resp = self.session.get(url, params=params, headers=self._headers(), timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    history = data.get("history") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                    if history and isinstance(history, list):
+                        candles = []
+                        for item in history:
+                            t = item.get("time")
+                            if not t:
+                                continue
+                            if isinstance(t, (int, float)):
+                                dt_str = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            else:
+                                dt_str = str(t)
+                            c = float(item.get("close") or item.get("c") or 0.0)
+                            if c <= 0:
+                                continue
+                            candles.append({
+                                "time": dt_str,
+                                "open": float(item.get("open") or item.get("o") or c),
+                                "high": float(item.get("high") or item.get("h") or c),
+                                "low": float(item.get("low") or item.get("l") or c),
+                                "close": c,
+                                "volume": int(item.get("volume") or item.get("v") or 0)
+                            })
+                        if candles:
+                            candles.sort(key=lambda b: str(b.get("time") or ""))
+                            logger.info(f"📊 [Алор Adapter] Успешно загружено {len(candles)} свечей из Alor History API (tf={tf})")
+                            return candles[-count:] if len(candles) > count else candles
+            except Exception as e:
+                logger.debug(f"[Алор Adapter] Ошибка загрузки из Alor History API: {e}")
+
+        # 2. Резервный источник: MOEX ISS
         try:
             interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
             end_date = datetime.now(timezone.utc)

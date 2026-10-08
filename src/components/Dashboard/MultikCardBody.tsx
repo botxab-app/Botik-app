@@ -84,7 +84,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           </div>
           <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
             {isServerProcessRunning
-              ? (processInfo?.state?.price_source === 'bcs_ws' || processInfo?.state?.bcs_ws_connected
+              ? (processInfo?.state?.bcs_ws_connected || ['bcs_ws', 'tbank_ws', 'alor_ws'].includes(processInfo?.state?.price_source || '')
                   ? '🟢 WebSocket онлайн'
                   : '🟢 Python Daemon')
               : state?.wsConnected ? '🟢 WebSocket онлайн' : '🔵 MOEX ISS'}
@@ -124,7 +124,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-purple-900 dark:text-purple-300 flex items-center gap-1.5 text-[11px]">
             <Activity className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
-            Индикаторы ({config.timeframe || 'M5'}):
+            Индикаторы ({multikState.timeframe || config.timeframe || 'M5'}):
           </span>
           <span className="text-[10px] font-mono text-purple-700 dark:text-purple-400 uppercase">
             Комбинатор: {config.signalCombineMode?.toUpperCase() || 'ANY'}
@@ -140,13 +140,13 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         {hasMa ? (
           <div className="grid grid-cols-3 gap-2 text-center text-xs">
             <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
-              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Fast MA ({config.fastPeriod || 9})</span>
+              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Fast MA ({multikState.fast_period || config.fastPeriod || 9})</span>
               <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
                 {fastMa !== null ? formatMoexPrice(fastMa, scale) : '—'}
               </span>
             </div>
             <div className="bg-white/80 dark:bg-slate-900/80 p-1.5 rounded-lg border border-purple-100 dark:border-slate-800">
-              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Slow MA ({config.slowPeriod || 21})</span>
+              <span className="text-[10px] text-gray-400 dark:text-slate-400 block">Slow MA ({multikState.slow_period || config.slowPeriod || 21})</span>
               <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
                 {slowMa !== null ? formatMoexPrice(slowMa, scale) : '—'}
               </span>
@@ -172,13 +172,13 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
 
         {/* Optional MACD / RSI Sub-metrics */}
         {(hasMacd || hasRsi) && (
-          <div className="space-y-2 pt-1 border-t border-purple-100/80 dark:border-purple-900/30 text-xs">
+          <div className="space-y-2 pt-1 border-t border-purple-100/80 dark:purple-900/30 text-xs">
             {hasMacd && (
               <div className="bg-white/80 dark:bg-slate-900/80 p-2 rounded-lg border border-purple-100 dark:border-slate-800 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-gray-600 dark:text-slate-300 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-blue-500 inline-block"></span>
-                    MACD ({config.macdFast || 12}, {config.macdSlow || 26}, {config.macdSignal || 9}):
+                    MACD ({multikState.macd_fast || config.macdFast || 12}, {multikState.macd_slow || config.macdSlow || 26}, {multikState.macd_signal || config.macdSignal || 9}):
                     {(config.useMacdHist || config.strategies?.includes('macd_hist')) && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 font-semibold">
                         Hist ({config.histBarsThreshold || 3}б)
