@@ -111,16 +111,26 @@ class AlorAdapter(BaseExchangeAdapter):
             resp = self.session.get(url, headers=self._headers(), timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
-                buying_power = float(data.get("buyingPowerAtMorning", 0.0) or data.get("portfolioEvaluation", 0.0))
-                free_money = float(data.get("freeMoney", 0.0))
+                # В Alor Open API v2 доступные средства для покупок передаются в buyingPower (или buyingPowerAtMorning)
+                buying_power = float(
+                    data.get("buyingPower")
+                    or data.get("buyingPowerAtMorning")
+                    or data.get("portfolioEvaluation")
+                    or data.get("portfolioLiquidationValue")
+                    or 0.0
+                )
+                raw_free = data.get("freeMoney") or data.get("moneyFree")
+                free_money = float(raw_free) if raw_free is not None and float(raw_free) > 0 else buying_power
                 return AccountBalance(
                     currency="RUB",
                     available=free_money,
                     blocked=max(0.0, buying_power - free_money),
-                    total=buying_power,
+                    total=max(buying_power, free_money),
                     settle_terms={"T1": free_money},
                     broker=self._broker_id
                 )
+            else:
+                logger.warning(f"[Алор Adapter] Ответ баланса HTTP {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
             logger.error(f"[Алор Adapter] Ошибка баланса: {e}")
         return None
