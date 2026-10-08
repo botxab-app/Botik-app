@@ -97,11 +97,14 @@ class AlorAdapter(BaseExchangeAdapter):
             self._cached_stream_price = price
             self._cached_stream_price_time = time_module.time()
 
-    def _headers(self) -> Dict[str, str]:
-        return {
+    def _headers(self, req_id: Optional[str] = None) -> Dict[str, str]:
+        headers = {
             "Authorization": f"Bearer {self.jwt_token}",
             "Content-Type": "application/json"
         }
+        if req_id:
+            headers["X-REQID"] = str(req_id)
+        return headers
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
         if not self.authenticate() or not self.portfolio:
@@ -357,8 +360,9 @@ class AlorAdapter(BaseExchangeAdapter):
         if order_type == OrderType.LIMIT and price is not None:
             payload["price"] = price
 
+        req_id = str(uuid.uuid4())
         try:
-            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
+            resp = self.session.post(url, json=payload, headers=self._headers(req_id=req_id), timeout=10)
             if resp.status_code == 200:
                 res = resp.json()
                 oid = str(res.get("orderNumber") or cid)
@@ -399,7 +403,8 @@ class AlorAdapter(BaseExchangeAdapter):
             return False
         try:
             url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/{order_id}?portfolio={self.portfolio}&exchange=MOEX"
-            resp = self.session.delete(url, headers=self._headers(), timeout=10)
+            req_id = str(uuid.uuid4())
+            resp = self.session.delete(url, headers=self._headers(req_id=req_id), timeout=10)
             return resp.status_code == 200
         except Exception:
             return False
