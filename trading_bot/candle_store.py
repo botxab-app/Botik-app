@@ -262,6 +262,7 @@ def calculate_macd_indicator(
             "macd_line": float(macd.iloc[-1]),
             "signal_line": float(signal_series.iloc[-1]),
             "histogram": float(hist.iloc[-1]),
+            "histogram_series": [float(x) for x in hist.iloc[-100:].tolist()],
         }
 
     # 100% эквивалентная чистая реализация recursive EMA (adjust=False)
@@ -287,10 +288,12 @@ def calculate_macd_indicator(
     curr_macd = macd_series[-1]
     curr_sig = sig_series[-1]
     hist = curr_macd - curr_sig
+    hist_series = [float(m - s) for m, s in zip(macd_series[-100:], sig_series[-100:])]
     return {
         "macd_line": curr_macd,
         "signal_line": curr_sig,
         "histogram": hist,
+        "histogram_series": hist_series,
     }
 
 

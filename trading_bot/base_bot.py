@@ -1739,6 +1739,21 @@ class BCSBaseBot:
             pass
         return False
 
+    def cancel_all_orders(self) -> int:
+        """Отменяет все активные заявки по текущему инструменту для предотвращения встречных ордеров."""
+        with self._active_order_lock:
+            orders = list(self.active_orders)
+        if not orders:
+            return 0
+        cancelled = 0
+        for order_id in orders:
+            try:
+                if self.cancel_order(order_id):
+                    cancelled += 1
+            except Exception as e:
+                logger.debug(f"Ошибка отмены заявки {order_id}: {e}")
+        return cancelled
+
     def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:
         if self.order_type == "limit":
             p = limit_price or self.get_current_price()
@@ -1766,19 +1781,27 @@ class BCSBaseBot:
         }
 
     def close_long(self) -> bool:
+        self.cancel_all_orders()
         if self.current_quantity > 0:
-            self.execute_trade('sell', int(self.current_quantity), is_short=False, is_closing=True)
-            self.current_quantity = 0.0
-            self.position_open = False
-            return True
+            qty = int(self.current_quantity)
+            success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
+            if success:
+                self.current_quantity = 0.0
+                self.position_open = False
+                return True
+            return False
         return True
 
     def close_short(self) -> bool:
+        self.cancel_all_orders()
         if self.short_quantity > 0:
-            self.execute_trade('buy', int(self.short_quantity), is_short=False, is_closing=True)
-            self.short_quantity = 0.0
-            self.short_position_open = False
-            return True
+            qty = int(self.short_quantity)
+            success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
+            if success:
+                self.short_quantity = 0.0
+                self.short_position_open = False
+                return True
+            return False
         return True
 
     def stop(self):

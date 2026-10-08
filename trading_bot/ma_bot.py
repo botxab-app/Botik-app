@@ -484,12 +484,16 @@ class MABot(BCSBaseBot):
                 self.signal_line = macd_data['signal_line']
                 self.histogram = macd_data['histogram']
                 if self.histogram is not None:
-                    if not hasattr(self, 'hist_history') or self.hist_history is None:
-                        self.hist_history = []
-                    if not self.hist_history or abs(self.hist_history[-1] - self.histogram) > 1e-9:
-                        self.hist_history.append(self.histogram)
-                        if len(self.hist_history) > 100:
-                            self.hist_history.pop(0)
+                    hist_series = macd_data.get('histogram_series')
+                    if hist_series:
+                        self.hist_history = list(hist_series[-100:])
+                    else:
+                        if not hasattr(self, 'hist_history') or self.hist_history is None:
+                            self.hist_history = []
+                        if not self.hist_history:
+                            self.hist_history.append(self.histogram)
+                        else:
+                            self.hist_history[-1] = self.histogram
 
             if self.use_rsi:
                 self.rsi_value = self.calculate_rsi_wilders(valid, self.rsi_period)
@@ -599,6 +603,27 @@ class MABot(BCSBaseBot):
         signals = self.get_all_signals()
         return self.signal_combiner.combine(signals)
 
+    def get_effective_spread(self) -> float:
+        """
+        Возвращает эффективный спред инструмента.
+        Базируется на данных стакана (cached_spread) либо шаге цены (price_step).
+        Ограничивает аномальные всплески спреда в моменты паники.
+        """
+        base_step = float(self.price_step or 0.01)
+        if base_step <= 0:
+            base_step = 0.01
+
+        spread = getattr(self, 'cached_spread', None)
+        if spread is not None and spread > 0:
+            # Ограничиваем сверху 10 шагами цены или 2% от цены, чтобы при расширении спреда порог не улетал
+            max_allowed = max(base_step * 10, (self.cached_price or 1.0) * 0.02)
+            return max(base_step, min(float(spread), max_allowed))
+        return base_step
+
+    def get_three_spreads_distance(self) -> float:
+        """Размер 3 спредов для фильтрации микрошума и критического выхода."""
+        return self.get_effective_spread() * 3.0
+
     def calculate_quantity(self, price: float, size_percent: float) -> int:
         if price <= 0:
             return 0
@@ -608,12 +633,14 @@ class MABot(BCSBaseBot):
         return max(1, lots) * self.lot_size
 
     def open_long(self, percent: float, limit_price: Optional[float] = None) -> bool:
+        self.cancel_all_orders()
         p = limit_price or self.get_current_price()
         if not p or p <= 0:
             return False
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
+        logger.info(f"🔺 [Multik] Открытие позиции LONG: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
         success = self.execute_trade('buy', qty, is_short=False, limit_price=limit_price)
         if success:
             self.current_quantity = qty
@@ -625,12 +652,14 @@ class MABot(BCSBaseBot):
         return False
 
     def open_short(self, percent: float, limit_price: Optional[float] = None) -> bool:
+        self.cancel_all_orders()
         p = limit_price or self.get_current_price()
         if not p or p <= 0:
             return False
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
+        logger.info(f"🔻 [Multik] Открытие позиции SHORT: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
         success = self.execute_trade('sell', qty, is_short=True, limit_price=limit_price)
         if success:
             self.short_quantity = qty
@@ -680,6 +709,40 @@ class MABot(BCSBaseBot):
                     self._update_live_candle(curr_p)
 
                 self.update_indicators()
+
+                # Проверка порога 3 спредов для экстренного выхода из критической ситуации
+                three_spreads = self.get_three_spreads_distance()
+                if curr_p and connection_ready:
+                    if self.position_open and self.average_price > 0:
+                        loss_delta = self.average_price - curr_p
+                        if loss_delta >= three_spreads:
+                            logger.warning(
+                                f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против LONG на {loss_delta:.4f} ₽ "
+                                f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                f"Экстренное закрытие позиции!"
+                            )
+                            self.cancel_all_orders()
+                            self.close_long()
+                            self.last_signal = 'SELL'
+                            self.save_state()
+                            time_module.sleep(2)
+                            continue
+
+                    elif self.short_position_open and self.short_average_price > 0:
+                        loss_delta = curr_p - self.short_average_price
+                        if loss_delta >= three_spreads:
+                            logger.warning(
+                                f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против SHORT на {loss_delta:.4f} ₽ "
+                                f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                f"Экстренное закрытие позиции!"
+                            )
+                            self.cancel_all_orders()
+                            self.close_short()
+                            self.last_signal = 'BUY'
+                            self.save_state()
+                            time_module.sleep(2)
+                            continue
+
                 signal = self.check_signal()
 
                 if signal and curr_p:
@@ -692,6 +755,7 @@ class MABot(BCSBaseBot):
                     elif signal == 'BUY':
                         if self.short_position_open:
                             logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
+                            self.cancel_all_orders()
                             self.close_short()
                             self.last_signal = 'BUY'
                         if not self.position_open and self.trade_mode in ('long', 'both'):
@@ -707,6 +771,7 @@ class MABot(BCSBaseBot):
                     elif signal == 'SELL':
                         if self.position_open:
                             logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
+                            self.cancel_all_orders()
                             self.close_long()
                             self.last_signal = 'SELL'
                         if not self.short_position_open and self.trade_mode in ('short', 'both'):
