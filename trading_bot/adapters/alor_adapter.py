@@ -182,9 +182,27 @@ class AlorAdapter(BaseExchangeAdapter):
         if clean in self._ticker_info_cache:
             return self._ticker_info_cache[clean]
 
-        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
-        self._ticker_info_cache[clean] = default_info
-        return default_info
+        lot_size = 1
+        price_step = 0.01
+        price_scale = 2
+        class_code = "TQBR"
+
+        if self.authenticate():
+            try:
+                url = f"{self.BASE_URL}/md/v2/Securities/MOEX/{clean}"
+                resp = self.session.get(url, headers=self._headers(), timeout=5)
+                if resp.status_code == 200:
+                    d = resp.json()
+                    lot_size = int(d.get("lotsize") or d.get("lotSize") or 1)
+                    price_step = float(d.get("minstep") or d.get("minStep") or 0.01)
+                    price_scale = int(d.get("decimals") or 2)
+                    class_code = str(d.get("board") or d.get("instrumentGroup") or "TQBR").strip().upper() or "TQBR"
+            except Exception:
+                pass
+
+        info = TickerInfo(ticker=clean, lot_size=lot_size, price_step=price_step, price_scale=price_scale, class_code=class_code)
+        self._ticker_info_cache[clean] = info
+        return info
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
@@ -349,11 +367,23 @@ class AlorAdapter(BaseExchangeAdapter):
         endpoint = "limit" if order_type == OrderType.LIMIT else "market"
         url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/actions/{endpoint}"
 
+        board = "TQBR"
+        try:
+            info = self.get_ticker_info(clean)
+            if info and getattr(info, "class_code", None):
+                board = info.class_code.strip().upper() or "TQBR"
+        except Exception:
+            pass
+
         payload: Dict[str, Any] = {
             "side": side_str,
             "type": endpoint,
             "quantity": quantity,
-            "instrument": {"symbol": clean, "exchange": "MOEX"},
+            "instrument": {
+                "symbol": clean,
+                "exchange": "MOEX",
+                "instrumentGroup": board
+            },
             "user": {"portfolio": self.portfolio},
             "comment": cid
         }
@@ -366,7 +396,7 @@ class AlorAdapter(BaseExchangeAdapter):
             if resp.status_code == 200:
                 res = resp.json()
                 oid = str(res.get("orderNumber") or cid)
-                logger.info(f"⚡ [Алор Adapter] Ордер {side.value} {quantity} {clean} отправлен! [ID: {oid}]")
+                logger.info(f"⚡ [Алор Adapter] Ордер {side.value} {quantity} {clean} ({board}) отправлен! [ID: {oid}]")
                 return OrderResult(
                     success=True,
                     order_id=oid,
@@ -380,6 +410,25 @@ class AlorAdapter(BaseExchangeAdapter):
             else:
                 err_text = resp.text[:200]
                 logger.error(f"❌ [Алор Adapter] Ошибка ордера (HTTP {resp.status_code}): {err_text}")
+
+                # Если рыночная заявка отклонена биржей из-за ограничений секции (например, в вечернюю сессию или аукцион),
+                # автоматически пробуем исполнить как лимитную заявку по текущей рыночной цене
+                if order_type == OrderType.MARKET and any(kw in err_text.lower() for kw in ("секци", "приостановлен", "рыночн")):
+                    logger.warning(f"⚠️ [Алор Adapter] Рыночные заявки недоступны на секции {board} ({err_text}). Пробуем исполнить как лимитную заявку...")
+                    cur_p = self.get_ticker_price(clean)
+                    if cur_p and cur_p > 0:
+                        step = 0.01
+                        try:
+                            t_info = self.get_ticker_info(clean)
+                            if t_info and t_info.price_step:
+                                step = t_info.price_step
+                        except Exception:
+                            pass
+                        lim_p = cur_p * 1.005 if side.is_buy() else cur_p * 0.995
+                        lim_p = round(round(lim_p / step) * step, 6)
+                        logger.info(f"⚡ [Алор Adapter] Отправка лимитной заявки-заменителя {side.value} {quantity} {clean} по цене {lim_p}")
+                        return self._send_order(clean, side, OrderType.LIMIT, quantity, price=lim_p, client_order_id=cid)
+
                 return OrderResult(
                     success=False,
                     order_id="",
