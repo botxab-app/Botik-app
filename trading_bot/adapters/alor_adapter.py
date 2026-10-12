@@ -492,3 +492,23 @@ class AlorAdapter(BaseExchangeAdapter):
             logger.debug(f"[Alor Adapter] Ошибка запроса активных заявок: {e}")
         return []
 
+    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+        """Проверяет доступность торговой сессии для инструментов Алор через MOEX ISS."""
+        clean = (ticker or "SBER").strip().upper()
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+            elif moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+
+        return True, "Сессия открыта"
+

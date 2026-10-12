@@ -121,10 +121,18 @@ class DivergenceTrackerPrice:
     """
     Отслеживает дивергенцию между быстрой и медленной MA.
     ВХОД ПО ЦЕНЕ В РУБЛЯХ (не в процентах).
+    Включает защиту от ложных сигналов в начале движения (требование раскрытия веера за пределы порога)
+    и детектирование слома тренда (обратное пересечение MA до раскрытия веера).
     """
     
-    def __init__(self, entry_distance: float = 0.01):
-        self.entry_distance = entry_distance
+    def __init__(self, entry_distance: float = 0.01, expansion_buffer_percent: float = 0.5):
+        self.entry_distance = max(0.001, float(entry_distance))
+        self.expansion_buffer_percent = max(0.0, float(expansion_buffer_percent))
+        # Порог раскрытия веера: спред обязан превысить divergence-distance минимум на expansion_buffer_percent,
+        # прежде чем начнется отслеживание конвергенции для выхода.
+        self.expansion_threshold = self.entry_distance * (1.0 + self.expansion_buffer_percent / 100.0)
+        self.fan_expanded = False
+        self.last_cross_side = None
         self.max_spread = None
         self.spread_history = []
         self.signal_generated = False
@@ -137,27 +145,59 @@ class DivergenceTrackerPrice:
         if fast_ma is None or slow_ma is None:
             return {
                 'signal': None,
+                'breakdown_cross': False,
+                'breakdown_side': None,
                 'phase': 'neutral',
                 'distance': None,
                 'entry_zone_active': False,
                 'signal_generated': False,
+                'fan_expanded': self.fan_expanded,
+                'expansion_threshold': self.expansion_threshold,
                 'spread': 0.0,
                 'max_spread': self.max_spread,
                 'fast_above': False,
                 'entry_threshold': self.entry_distance
             }
         
-        self.last_fast_ma = fast_ma
-        self.last_slow_ma = slow_ma
-        
         current_spread = abs(fast_ma - slow_ma)
         self.spread_history.append(current_spread)
-        
         fast_above = fast_ma > slow_ma
         
+        # 1. Отслеживание пересечений средних (Cross Detection)
+        breakdown_cross = False
+        breakdown_side = None
+        
+        if self.last_fast_ma is not None and self.last_slow_ma is not None:
+            prev_fast_above = self.last_fast_ma > self.last_slow_ma
+            # Произошло новое пересечение
+            if not prev_fast_above and fast_above:
+                # Быстрая пересекла медленную снизу вверх (Golden Cross)
+                if self.last_cross_side == 'below' and not self.fan_expanded:
+                    # Слом нисходящего тренда до раскрытия веера
+                    breakdown_cross = True
+                    breakdown_side = 'BUY'
+                self.fan_expanded = False
+                self.last_cross_side = 'above'
+                self.max_spread = current_spread
+                self.signal_generated = False
+                self.entry_zone_active = False
+            elif prev_fast_above and not fast_above:
+                # Быстрая пересекла медленную сверху вниз (Death Cross)
+                if self.last_cross_side == 'above' and not self.fan_expanded:
+                    # Слом восходящего тренда до раскрытия веера
+                    breakdown_cross = True
+                    breakdown_side = 'SELL'
+                self.fan_expanded = False
+                self.last_cross_side = 'below'
+                self.max_spread = current_spread
+                self.signal_generated = False
+                self.entry_zone_active = False
+        else:
+            self.last_cross_side = 'above' if fast_above else 'below'
+        
+        # 2. Фаза динамики спреда
         if len(self.spread_history) >= 2:
             prev_spread = self.spread_history[-2]
-            
             if current_spread < prev_spread:
                 phase = 'converging'
             elif current_spread > prev_spread:
@@ -166,6 +206,11 @@ class DivergenceTrackerPrice:
                 phase = 'neutral'
         else:
             phase = 'neutral'
+        
+        # 3. Проверка раскрытия веера (Fan Expansion Buffer)
+        if not self.fan_expanded:
+            if current_spread >= self.expansion_threshold:
+                self.fan_expanded = True
         
         if self.max_spread is None or current_spread > self.max_spread:
             self.max_spread = current_spread
@@ -176,7 +221,8 @@ class DivergenceTrackerPrice:
         signal = None
         distance_to_cross = current_spread
         
-        if distance_to_cross <= self.entry_distance:
+        # 4. Проверка условий конвергенции (только ПОСЛЕ раскрытия веера за пределы порога)
+        if self.fan_expanded and distance_to_cross <= self.entry_distance:
             self.entry_zone_active = True
             
             if self.entry_zone_active and not self.signal_generated and phase == 'converging':
@@ -189,12 +235,17 @@ class DivergenceTrackerPrice:
                     self.signal_generated = True
                     self.last_signal = 'BUY'
         else:
-            if phase == 'diverging':
+            if phase == 'diverging' and self.fan_expanded:
                 self.entry_zone_active = False
                 self.signal_generated = False
         
+        self.last_fast_ma = fast_ma
+        self.last_slow_ma = slow_ma
+        
         return {
             'signal': signal,
+            'breakdown_cross': breakdown_cross,
+            'breakdown_side': breakdown_side,
             'spread': current_spread,
             'max_spread': self.max_spread,
             'distance': distance_to_cross,
@@ -202,6 +253,8 @@ class DivergenceTrackerPrice:
             'fast_above': fast_above,
             'entry_zone_active': self.entry_zone_active,
             'signal_generated': self.signal_generated,
+            'fan_expanded': self.fan_expanded,
+            'expansion_threshold': self.expansion_threshold,
             'entry_threshold': self.entry_distance,
             'fast_ma': fast_ma,
             'slow_ma': slow_ma
@@ -212,6 +265,8 @@ class DivergenceTrackerPrice:
         self.spread_history = []
         self.signal_generated = False
         self.entry_zone_active = False
+        self.fan_expanded = False
+        self.last_cross_side = None
         self.last_signal = None
         self.last_fast_ma = None
         self.last_slow_ma = None
@@ -221,6 +276,8 @@ class DivergenceTrackerPrice:
             'max_spread': self.max_spread,
             'signal_generated': self.signal_generated,
             'entry_zone_active': self.entry_zone_active,
+            'fan_expanded': self.fan_expanded,
+            'expansion_threshold': self.expansion_threshold,
             'last_signal': self.last_signal,
             'entry_distance': self.entry_distance,
             'history_length': len(self.spread_history),

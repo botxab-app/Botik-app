@@ -2429,7 +2429,18 @@ class LongBot:
         weekday = trading_day_dt.weekday()
 
         if weekday >= 5:
-            return False, f"MOEX: Выходной день (день недели {weekday + 1})"
+            # Проверяем фактический статус инструмента на Мосбирже (на случай рабочей субботы/выходных торгов)
+            try:
+                from trading_bot.utils import get_moex_trading_status
+                moex_st, moex_sess = get_moex_trading_status(self.ticker, self.class_code or "TQBR")
+                if moex_st in ("T", "A"):
+                    pass  # Биржа проводит торги в выходной день! Продолжаем проверку времени сессии
+                elif moex_st == "N":
+                    return False, f"MOEX ISS: Выходной / неторговый день (статус N, день недели {weekday + 1})"
+                else:
+                    return False, f"MOEX: Выходной день (день недели {weekday + 1})"
+            except Exception:
+                return False, f"MOEX: Выходной день (день недели {weekday + 1})"
 
         is_market_order = getattr(self, 'order_type', 'market') == 'market'
 

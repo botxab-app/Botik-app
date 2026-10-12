@@ -217,8 +217,12 @@ class BaseExchangeAdapter(ABC):
         """Загружает исторические свечи для расчета индикаторов."""
         pass
 
+    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """Запрашивает официальное расписание торгов инструмента у брокера (кэшируется адаптером)."""
+        return None
+
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии на бирже."""
+        """Проверяет доступность торговой сессии на бирже для инструмента."""
         return True, "Сессия открыта"
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:

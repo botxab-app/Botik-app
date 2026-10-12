@@ -851,47 +851,74 @@ class FinamAdapter(BaseExchangeAdapter):
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
         """
         Проверка статуса заявки:
-        GET /v1/accounts/{account_id}/orders/{order_id}
+        1. Прямой запрос GET /v1/accounts/{account_id}/orders/{order_id}
+        2. Резервный поиск по списку всех заявок счета GET /v1/accounts/{account_id}/orders
         """
         if not self.authenticate() or not self.client_id or not order_id:
             return None
+        data = None
+        clean_id = str(order_id).strip()
+        c_target = str(client_order_id or clean_id).strip()
+
+        # 1. Попытка прямого запроса
         try:
-            resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
-            if resp is None or resp.status_code != 200:
-                return None
-            raw_text = resp.text.strip() if resp.text else ""
-            if not raw_text:
-                return None
-            data = resp.json()
-            raw_status = str(data.get("status") or "").upper()
-            status = OrderStatus.UNKNOWN
-            if "FILLED" in raw_status and "PARTIAL" not in raw_status:
-                status = OrderStatus.FILLED
-            elif "PARTIAL" in raw_status:
-                status = OrderStatus.PARTIALLY_FILLED
-            elif "CANCEL" in raw_status:
-                status = OrderStatus.CANCELLED
-            elif "REJECT" in raw_status:
-                status = OrderStatus.REJECTED
-            elif "NEW" in raw_status or "ACTIVE" in raw_status or "PLACED" in raw_status:
-                status = OrderStatus.NEW
+            resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{clean_id}", timeout=8)
+            if resp and resp.status_code == 200:
+                raw_text = resp.text.strip() if resp.text else ""
+                if raw_text:
+                    data = resp.json()
+        except Exception:
+            pass
 
-            exec_qty = _to_decimal(data.get("executed_quantity") or data.get("filled_quantity") or 0.0)
-            avg_p = _to_decimal(data.get("average_price") or data.get("price") or 0.0)
+        # 2. Резервный поиск по списку всех заявок счёта
+        if not data or not isinstance(data, dict):
+            try:
+                resp = self._request_api("GET", f"accounts/{self.client_id}/orders", timeout=10)
+                if resp and resp.status_code == 200:
+                    raw_text = resp.text.strip() if resp.text else ""
+                    if raw_text:
+                        raw_json = resp.json()
+                        orders = raw_json.get("orders", []) if isinstance(raw_json, dict) else (raw_json if isinstance(raw_json, list) else [])
+                        for o in (orders if isinstance(orders, list) else []):
+                            if not isinstance(o, dict):
+                                continue
+                            oid = str(o.get("order_id") or o.get("orderId") or "").strip()
+                            cid = str(o.get("client_order_id") or o.get("clientOrderId") or "").strip()
+                            if oid == clean_id or cid == clean_id or (c_target and cid == c_target):
+                                data = o
+                                break
+            except Exception:
+                pass
 
-            return OrderResult(
-                success=True,
-                order_id=str(order_id),
-                client_order_id=str(client_order_id or data.get("client_order_id") or order_id),
-                status=status,
-                executed_qty=exec_qty,
-                avg_price=avg_p,
-                broker=self._broker_id,
-                raw_data=data
-            )
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка проверки статуса заявки {order_id}: {e}")
-        return None
+        if not data or not isinstance(data, dict):
+            return None
+
+        raw_status = str(data.get("status") or "").upper()
+        status = OrderStatus.UNKNOWN
+        if "FILLED" in raw_status and "PARTIAL" not in raw_status:
+            status = OrderStatus.FILLED
+        elif "PARTIAL" in raw_status:
+            status = OrderStatus.PARTIALLY_FILLED
+        elif "CANCEL" in raw_status:
+            status = OrderStatus.CANCELLED
+        elif "REJECT" in raw_status:
+            status = OrderStatus.REJECTED
+        elif "NEW" in raw_status or "ACTIVE" in raw_status or "PLACED" in raw_status:
+            status = OrderStatus.NEW
+
+        exec_qty = _to_decimal(data.get("executed_quantity") or data.get("filled_quantity") or 0.0)
+        avg_p = _to_decimal(data.get("average_price") or data.get("price") or 0.0)
+
+        return OrderResult(
+            success=True,
+            order_id=str(data.get("order_id") or data.get("orderId") or clean_id),
+            client_order_id=str(client_order_id or data.get("client_order_id") or data.get("clientOrderId") or clean_id),
+            status=status,
+            executed_qty=exec_qty,
+            avg_price=avg_p,
+            broker=self._broker_id,
+            raw_data=data
+        )
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         """
@@ -931,3 +958,72 @@ class FinamAdapter(BaseExchangeAdapter):
         except Exception as e:
             logger.debug(f"[Финам Adapter] Ошибка запроса активных заявок: {e}")
         return []
+
+    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает расписание торгов инструмента через Finam AssetsService/Schedule (кэш 60 сек).
+        Документация: https://api.finam.ru/docs/rest/assetsservice_schedule.md
+        """
+        if not self.authenticate():
+            return None
+        clean = ticker.split("@")[0].strip().upper()
+        now_ts = time_module.time()
+        if not hasattr(self, "_schedule_cache"):
+            self._schedule_cache = {}
+
+        cached = self._schedule_cache.get(clean)
+        if cached and (now_ts - cached[0] < 60.0):
+            return cached[1]
+
+        symbol = f"{clean}@MISX"
+        try:
+            resp = self._request_api("GET", f"assets/{symbol}/schedule", timeout=6)
+            if resp and resp.status_code == 200:
+                data = resp.json()
+                self._schedule_cache[clean] = (now_ts, data)
+                return data
+        except Exception as e:
+            logger.debug(f"[Финам Adapter] Ошибка запроса расписания {symbol}: {e}")
+        return cached[1] if cached else None
+
+    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        Проверяет доступность торговой сессии через Finam AssetsService / MOEX ISS.
+        """
+        clean = (ticker or "SBER").split("@")[0].strip().upper()
+        sched = self.get_trading_schedule(clean, "TQBR")
+        if sched and isinstance(sched, dict):
+            # Проверяем сессии Финам
+            sessions = sched.get("sessions") or sched.get("schedule", [])
+            if sessions and isinstance(sessions, list):
+                now_utc = datetime.now(timezone.utc)
+                now_t = now_utc.time()
+                for s in sessions:
+                    st_str = s.get("start") or s.get("startDate")
+                    et_str = s.get("end") or s.get("endDate")
+                    if st_str and et_str:
+                        try:
+                            st_dt = datetime.fromisoformat(st_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
+                            et_dt = datetime.fromisoformat(et_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
+                            if (st_dt <= et_dt and st_dt <= now_t <= et_dt) or (st_dt > et_dt and (now_t >= st_dt or now_t <= et_dt)):
+                                return True, "Финам API: торговая сессия открыта"
+                        except Exception:
+                            pass
+
+        # Резервный источник: проверка через MOEX ISS
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+            elif moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+
+        return True, "Сессия открыта"

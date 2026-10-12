@@ -109,7 +109,10 @@ class MABot(BCSBaseBot):
         self.ma_strategy = ma_strategy.lower()
         self.divergence_percent = divergence_percent
         self.divergence_entry_distance = divergence_entry_distance
-        self.divergence_tracker_price = DivergenceTrackerPrice(entry_distance=divergence_entry_distance)
+        self.divergence_tracker_price = DivergenceTrackerPrice(
+            entry_distance=divergence_entry_distance,
+            expansion_buffer_percent=divergence_percent
+        )
         self._divergence_v2_result = None
         self._last_signals: Dict[str, Optional[str]] = {}
 
@@ -313,6 +316,16 @@ class MABot(BCSBaseBot):
             bucket = now.replace(minute=m, second=0, microsecond=0)
         return bucket.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def is_market_open(self, target_dt: Optional[datetime] = None) -> bool:
+        """
+        Динамическая проверка доступности торгов по расписанию брокера / MOEX ISS.
+        Не блокирует выходные дни (суббота/воскресенье), если биржа или брокер проводят торги.
+        """
+        if target_dt is None and hasattr(self, "is_trading_available"):
+            avail, _ = self.is_trading_available(self.ticker)
+            return bool(avail)
+        return is_market_open(target_dt, ticker=self.ticker, adapter=getattr(self, "adapter", None))
+
     def _update_live_candle(self, curr_p: float) -> None:
         """
         Обновляет текущую формирующуюся свечу либо открывает новую при переходе границы интервала.
@@ -323,8 +336,8 @@ class MABot(BCSBaseBot):
 
         self.cached_price = curr_p
 
-        # Если торговая сессия закрыта (ночь, выходные, клиринг), не генерируем искусственные бары в будущее!
-        if not is_market_open():
+        # Если торговая сессия закрыта (ночь, клиринг, нерабочий день), не генерируем искусственные бары в будущее!
+        if not self.is_market_open():
             self.candles = self.store.valid_candles()
             self.update_indicators()
             return
@@ -357,7 +370,7 @@ class MABot(BCSBaseBot):
                     gap_bars_count = int((bucket_dt - last_dt) / step)
                     if gap_bars_count <= 2:
                         while curr_dt < bucket_dt:
-                            if is_market_open(curr_dt):
+                            if self.is_market_open(curr_dt):
                                 inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                                 self.store.upsert({
                                     'time': inter_time,
@@ -714,7 +727,10 @@ class MABot(BCSBaseBot):
 
                 self.update_indicators()
 
-                # Проверка порога 3 спредов для экстренного выхода из критической ситуации
+                # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
+                self.reconcile_active_orders()
+
+                # Проверка порога 3 спредов для экстренного выхода из критической ситуации (Stop Out)
                 three_spreads = self.get_three_spreads_distance()
                 if curr_p and connection_ready:
                     if self.position_open and self.average_price > 0:
@@ -723,7 +739,7 @@ class MABot(BCSBaseBot):
                             logger.warning(
                                 f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против LONG на {loss_delta:.4f} ₽ "
                                 f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Экстренное закрытие позиции!"
+                                f"Отмена всех заявок на бирже и экстренное закрытие позиции!"
                             )
                             self.cancel_all_orders()
                             self.close_long()
@@ -738,7 +754,7 @@ class MABot(BCSBaseBot):
                             logger.warning(
                                 f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против SHORT на {loss_delta:.4f} ₽ "
                                 f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Экстренное закрытие позиции!"
+                                f"Отмена всех заявок на бирже и экстренное закрытие позиции!"
                             )
                             self.cancel_all_orders()
                             self.close_short()
@@ -748,6 +764,33 @@ class MABot(BCSBaseBot):
                             continue
 
                 signal = self.check_signal()
+
+                # Защита: Слом тренда до раскрытия веера (обратное пересечение быстрой и медленной MA)
+                div_res = getattr(self, '_divergence_v2_result', None)
+                if div_res and div_res.get('breakdown_cross') and connection_ready:
+                    b_side = div_res.get('breakdown_side')
+                    if self.position_open and b_side == 'SELL':
+                        logger.warning(
+                            f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
+                            f"(Fast MA пересекла Slow MA вниз). Отмена всех заявок на бирже и закрытие LONG!"
+                        )
+                        self.cancel_all_orders()
+                        self.close_long()
+                        self.last_signal = 'SELL'
+                        self.save_state()
+                        time_module.sleep(2)
+                        continue
+                    elif self.short_position_open and b_side == 'BUY':
+                        logger.warning(
+                            f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
+                            f"(Fast MA пересекла Slow MA вверх). Отмена всех заявок на бирже и закрытие SHORT!"
+                        )
+                        self.cancel_all_orders()
+                        self.close_short()
+                        self.last_signal = 'BUY'
+                        self.save_state()
+                        time_module.sleep(2)
+                        continue
 
                 if signal and curr_p:
                     if not connection_ready:

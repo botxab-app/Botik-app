@@ -10,6 +10,7 @@ except ImportError:
         from http_client import requests
 from typing import Optional, Dict, List, Tuple, Any
 from datetime import datetime
+import time as time_module
 
 try:
     from .common import logger
@@ -132,17 +133,84 @@ def validate_ticker(ticker: str) -> bool:
     return True
 
 
-def is_market_open(target_dt: Optional[datetime] = None) -> bool:
+_MOEX_STATUS_CACHE: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}
+_MOEX_STATUS_TTL = 30.0  # seconds
+
+
+def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> Tuple[Optional[str], Optional[str]]:
     """
-    Проверяет, открыта ли торговая сессия на Московской бирже (фондовый рынок, TQBR).
-    Расписание (строго по Московскому времени MSK = UTC+3):
-      - Понедельник - Пятница:
-        * 09:50 - 18:40 МСК (основная торговая сессия)
-        * 19:05 - 23:50 МСК (вечерняя торговая сессия)
-      - Выходные (Сб, Вс), вечерний клиринг (18:40-19:05) и ночь (23:50-09:50 МСК) — торги закрыты!
+    Запрашивает актуальный статус торгов инструмента на Московской бирже через официальный ISS API.
+    Возвращает (TRADINGSTATUS, TRADINGSESSION):
+      TRADINGSTATUS: 'T' (активно торгуется), 'N' (не торгуется), 'A' (аукцион)
+      TRADINGSESSION: '1' (основная сессия), '2' (вечерняя сессия), '0' или None (закрыта)
+    Кэшируется на 30 секунд.
+    """
+    clean_ticker = (ticker or "SBER").strip().upper()
+    clean_board = (class_code or "TQBR").strip().lower()
+    cache_key = f"{clean_ticker}_{clean_board}"
+    now_ts = time_module.time() if 'time_module' in globals() else datetime.now().timestamp()
+
+    cached = _MOEX_STATUS_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0] < _MOEX_STATUS_TTL):
+        return cached[1], cached[2]
+
+    url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/{clean_board}/securities/{clean_ticker}.json?iss.meta=off&iss.only=marketdata"
+    try:
+        resp = requests.get(url, timeout=4)
+        if resp.status_code == 200:
+            data = resp.json()
+            md = data.get("marketdata", {})
+            cols = md.get("columns", [])
+            rows = md.get("data", [])
+            if rows and cols:
+                row_dict = dict(zip(cols, rows[0]))
+                status = str(row_dict.get("TRADINGSTATUS") or "").strip().upper() or None
+                session = str(row_dict.get("TRADINGSESSION") or "").strip() or None
+                _MOEX_STATUS_CACHE[cache_key] = (now_ts, status, session)
+                return status, session
+    except Exception as e:
+        logger.debug(f"[MOEX ISS] Ошибка запроса статуса торгов {clean_ticker}: {e}")
+
+    # При сбое возвращаем ранее сохраненный кэш или None
+    if cached:
+        return cached[1], cached[2]
+    return None, None
+
+
+def is_market_open(
+    target_dt: Optional[datetime] = None,
+    ticker: Optional[str] = None,
+    class_code: str = "TQBR",
+    adapter: Optional[Any] = None
+) -> bool:
+    """
+    Проверяет доступность торгов на Московской бирже (TQBR) с использованием динамического расписания.
+    НЕ блокирует субботы и воскресенья вслепую: если биржа проводит торги в выходной день
+    (перенос праздников, рабочая суббота), статус определяется по официальному расписанию брокера / MOEX ISS.
     """
     from datetime import datetime, time as dt_time, timezone, timedelta
 
+    # 1. Если передан адаптер брокера, используем его специализированную проверку
+    if adapter is not None and hasattr(adapter, "is_trading_available"):
+        try:
+            avail, _ = adapter.is_trading_available(ticker)
+            return bool(avail)
+        except Exception as e:
+            logger.debug(f"[is_market_open] Ошибка проверки через адаптер: {e}")
+
+    # 2. Если проверяется текущий момент (real-time)
+    if target_dt is None:
+        # Проверяем официальный статус инструмента на Мосбирже через ISS API
+        moex_status, _ = get_moex_trading_status(ticker or "SBER", class_code)
+        if moex_status is not None:
+            if moex_status in ("T", "A"):
+                # 'T' = нормальные торги, 'A' = аукцион открытия/закрытия
+                return True
+            elif moex_status == "N":
+                # Биржа явно сообщает, что торги закрыты
+                return False
+
+    # 3. Вспомогательная проверка по времени торговых сессий (UTC+3)
     msk_tz = timezone(timedelta(hours=3))
     if target_dt is not None:
         if target_dt.tzinfo is None:
@@ -152,15 +220,14 @@ def is_market_open(target_dt: Optional[datetime] = None) -> bool:
     else:
         msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
 
-    weekday = msk_time.weekday()
-    if weekday >= 5:  # Суббота (5) или Воскресенье (6)
-        return False
-
     current_time = msk_time.time()
+    # Основная торговая сессия: 09:50 - 18:40 МСК
     if dt_time(9, 50) <= current_time <= dt_time(18, 40):
         return True
+    # Вечерняя торговая сессия: 19:05 - 23:50 МСК
     if dt_time(19, 5) <= current_time <= dt_time(23, 50):
         return True
+
     return False
 
 

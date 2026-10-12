@@ -597,78 +597,230 @@ class BcsAdapter(BaseExchangeAdapter):
             )
 
     def cancel_order(self, order_id: str) -> bool:
-        if not self.authenticate():
+        if not self.authenticate() or not order_id:
             return False
+        clean_id = str(order_id).strip()
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        
+        # 1. Если ID уже числовой (orderId БКС), отменяем напрямую
+        if clean_id.isdigit():
+            try:
+                url = self.CANCEL_URL.format(clean_id)
+                resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
+                if resp.status_code in (200, 403):
+                    return True
+            except Exception:
+                pass
+
+        # 2. Если ID не числовой (UUID clientOrderId) или прямой запрос не удался,
+        # запрашиваем список всех заявок дня для поиска соответствующего биржевого orderId
+        target_oid = clean_id if clean_id.isdigit() else None
+        if not target_oid:
+            try:
+                all_resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=8)
+                if all_resp.status_code == 200:
+                    items = all_resp.json()
+                    order_list = items if isinstance(items, list) else (items.get("orders") or items.get("data") or [])
+                    for it in (order_list if isinstance(order_list, list) else []):
+                        if not isinstance(it, dict):
+                            continue
+                        cid = str(it.get("clientOrderId") or "")
+                        oid = str(it.get("orderId") or "")
+                        if cid == clean_id or oid == clean_id:
+                            target_oid = oid
+                            break
+            except Exception:
+                pass
+
+        # 3. Отправляем запрос на отмену по найденному биржевому orderId
+        if target_oid:
+            try:
+                url = self.CANCEL_URL.format(target_oid)
+                resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
+                return resp.status_code in (200, 403)
+            except Exception:
+                pass
+
+        # Резервная попытка с исходным ID
         try:
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-            url = self.CANCEL_URL.format(order_id)
+            url = self.CANCEL_URL.format(clean_id)
             resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
             return resp.status_code in (200, 403)
         except Exception:
             return False
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        if not self.authenticate():
+        """
+        Проверяет актуальный статус заявки:
+        1. Пробует прямой GET /orders/{orderId}.
+        2. Если order_id не найден (или передан clientOrderId UUID), запрашивает
+           полный список заявок GET /orders (all-order-list) и находит заявку по clientOrderId / orderId.
+        """
+        if not self.authenticate() or not order_id:
             return None
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        clean_id = str(order_id).strip()
+        data = None
+
+        # 1. Попытка прямого запроса по ID
         try:
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-            url = self.ORDER_STATUS_URL.format(order_id)
+            url = self.ORDER_STATUS_URL.format(clean_id)
             resp = self.session.get(url, headers=headers, timeout=5)
             if resp.status_code == 200:
                 raw_json = resp.json()
-                # BCS returns order data either directly or under {"data": {...}}
                 data = raw_json.get("data") if isinstance(raw_json, dict) and isinstance(raw_json.get("data"), dict) else raw_json
-                raw_status = data.get("status")
-                if raw_status is None:
-                    raw_status = data.get("orderStatus")
-                
-                # Check normalized status
-                st = self.STATUS_MAP.get(raw_status)
-                if st is None and raw_status is not None:
-                    try:
-                        st = self.STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
-                    except (TypeError, ValueError):
-                        st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.UNKNOWN)
-                if st is None:
-                    st = OrderStatus.UNKNOWN
-
-                executed_qty = float(data.get("executedQuantity") or data.get("filledQuantity") or 0.0)
-                avg_price = float(data.get("averagePrice") or data.get("price") or 0.0)
-
-                # Fallback: if executed quantity > 0 and status was unknown/new, treat as filled/partially filled
-                if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW):
-                    order_qty = float(data.get("orderQuantity") or data.get("quantity") or executed_qty)
-                    st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
-
-                return OrderResult(
-                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
-                    order_id=str(data.get("orderId") or order_id),
-                    client_order_id=client_order_id or str(data.get("clientOrderId") or ""),
-                    status=st,
-                    executed_qty=executed_qty,
-                    avg_price=avg_price,
-                    commission=float(data.get("commission") or 0.0),
-                    broker=self._broker_id,
-                    raw_data=data
-                )
         except Exception:
             pass
-        return None
+
+        # 2. Если прямой запрос не дал данных, опрашиваем список всех заявок
+        if not data or not isinstance(data, dict):
+            try:
+                resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=8)
+                if resp.status_code == 200:
+                    raw_items = resp.json()
+                    order_list = raw_items if isinstance(raw_items, list) else (raw_items.get("orders") or raw_items.get("data") or [])
+                    c_target = str(client_order_id or clean_id).strip()
+                    for it in (order_list if isinstance(order_list, list) else []):
+                        if not isinstance(it, dict):
+                            continue
+                        it_cid = str(it.get("clientOrderId") or "").strip()
+                        it_oid = str(it.get("orderId") or "").strip()
+                        if it_cid == clean_id or it_oid == clean_id or (c_target and it_cid == c_target):
+                            data = it
+                            break
+            except Exception:
+                pass
+
+        if not data or not isinstance(data, dict):
+            return None
+
+        raw_status = data.get("status")
+        if raw_status is None:
+            raw_status = data.get("orderStatus")
+        
+        # Нормализация статуса
+        st = self.STATUS_MAP.get(raw_status)
+        if st is None and raw_status is not None:
+            try:
+                st = self.STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
+            except (TypeError, ValueError):
+                st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.UNKNOWN)
+        if st is None:
+            st = OrderStatus.UNKNOWN
+
+        executed_qty = float(data.get("executedQuantity") or data.get("filledQuantity") or 0.0)
+        avg_price = float(data.get("averagePrice") or data.get("price") or 0.0)
+        order_qty = float(data.get("orderQuantity") or data.get("quantity") or executed_qty)
+
+        # Fallback: если executed_qty >= order_qty, заявка исполнена
+        if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PENDING):
+            st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
+
+        return OrderResult(
+            success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+            order_id=str(data.get("orderId") or clean_id),
+            client_order_id=client_order_id or str(data.get("clientOrderId") or clean_id),
+            status=st,
+            executed_qty=executed_qty,
+            avg_price=avg_price,
+            commission=float(data.get("commission") or 0.0),
+            broker=self._broker_id,
+            raw_data=data
+        )
 
     def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
-        """Запрашивает официальное расписание торгов БКС для указанного инструмента"""
-        if not self.authenticate():
-            return None
+        """Запрашивает официальное расписание торгов БКС для указанного инструмента (кэш 60 сек)"""
         clean = ticker.strip().upper()
+        now_ts = time_module.time()
+        if not hasattr(self, "_schedule_cache"):
+            self._schedule_cache = {}
+
+        cached = self._schedule_cache.get(clean)
+        if cached and (now_ts - cached[0] < 60.0):
+            return cached[1]
+
+        if not self.authenticate():
+            return cached[1] if cached else None
         try:
             headers = {"Authorization": f"Bearer {self.access_token}"}
             params = {"classCode": class_code, "ticker": clean}
             resp = self.session.get(self.SCHEDULE_URL, headers=headers, params=params, timeout=6)
             if resp.status_code == 200:
-                return resp.json()
+                data = resp.json()
+                self._schedule_cache[clean] = (now_ts, data)
+                return data
         except Exception as e:
             logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
-        return None
+        return cached[1] if cached else None
+
+    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        Проверяет доступность торговой сессии на основе расписания БКС и MOEX ISS.
+        Не блокирует торги в выходные дни, если биржа или брокер проводят сессию.
+        """
+        clean = (ticker or "SBER").strip().upper()
+        sched = self.get_trading_schedule(clean, "TQBR")
+        if sched and isinstance(sched, dict):
+            # 1. Проверяем флаг нерабочего дня от БКС
+            is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
+            if is_work_day is False:
+                return False, "БКС API: выходной / неторговый день"
+
+            # 2. Проверяем активные сессии
+            daily_schedule = sched.get("dailySchedule", [])
+            if daily_schedule:
+                now_utc = datetime.now(timezone.utc).time()
+
+                def _parse_time(t_str: str) -> Optional[time]:
+                    if not t_str:
+                        return None
+                    try:
+                        if "T" in t_str:
+                            dt = datetime.fromisoformat(t_str.replace("Z", "+00:00"))
+                            return dt.astimezone(timezone.utc).time()
+                        parts = t_str.split(":")
+                        return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0, int(parts[2]) if len(parts) > 2 else 0)
+                    except Exception:
+                        return None
+
+                def _is_in_range(now_t: time, start_t: time, end_t: time) -> bool:
+                    if start_t <= end_t:
+                        return start_t <= now_t <= end_t
+                    return now_t >= start_t or now_t <= end_t
+
+                matched_session = None
+                for session in daily_schedule:
+                    st = _parse_time(session.get("startDate", ""))
+                    et = _parse_time(session.get("endDate", ""))
+                    if st and et and _is_in_range(now_utc, st, et):
+                        matched_session = session
+                        break
+
+                if matched_session:
+                    s_type = matched_session.get("tradingSessionType", "Сессия")
+                    s_status = str(matched_session.get("tradingSessionStatus", "")).upper()
+                    if s_status == "OPEN":
+                        return True, f"БКС API: '{s_type}' (OPEN)"
+                    else:
+                        return False, f"БКС API: '{s_type}' ({s_status})"
+
+        # Резервный источник: проверка через MOEX ISS
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+            elif moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+
+        return True, "Сессия открыта"
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         """Возвращает список активных неисполненных заявок по тикеру или всему портфелю"""

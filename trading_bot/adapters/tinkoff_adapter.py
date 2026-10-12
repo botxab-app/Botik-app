@@ -574,3 +574,108 @@ class TinkoffAdapter(BaseExchangeAdapter):
         except Exception as e:
             logger.debug(f"[Т-Банк Adapter] Ошибка запроса активных заявок: {e}")
         return []
+
+    def get_trading_status(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает актуальный торговый статус инструмента в Т-Банке (GetTradingStatus).
+        Возвращает tradingStatus, apiTradeAvailableFlag, limitOrderAvailableFlag и др.
+        Кэшируется на 30 секунд.
+        """
+        if not self.authenticate():
+            return None
+        clean = ticker.strip().upper()
+        now_ts = time_module.time()
+        if not hasattr(self, "_status_cache"):
+            self._status_cache = {}
+
+        cached = self._status_cache.get(clean)
+        if cached and (now_ts - cached[0] < 30.0):
+            return cached[1]
+
+        figi = self._resolve_figi(clean)
+        if not figi:
+            return cached[1] if cached else None
+
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetTradingStatus"
+            resp = self.session.post(url, json={"figi": figi}, headers=self._headers(), timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                self._status_cache[clean] = (now_ts, data)
+                return data
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка GetTradingStatus {clean}: {e}")
+        return cached[1] if cached else None
+
+    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """Запрашивает календарь торговых сессий Т-Банка (GetTradingSchedules, кэш 300 сек)."""
+        if not self.authenticate():
+            return None
+        now_ts = time_module.time()
+        if not hasattr(self, "_schedule_cache"):
+            self._schedule_cache = {}
+
+        cached = self._schedule_cache.get("MOEX")
+        if cached and (now_ts - cached[0] < 300.0):
+            return cached[1]
+
+        try:
+            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.InstrumentsService/GetTradingSchedules"
+            resp = self.session.post(url, json={"exchange": "MOEX"}, headers=self._headers(), timeout=6)
+            if resp.status_code == 200:
+                data = resp.json()
+                self._schedule_cache["MOEX"] = (now_ts, data)
+                return data
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка GetTradingSchedules: {e}")
+        return cached[1] if cached else None
+
+    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        Проверяет доступность торговой сессии через T-Bank GetTradingStatus.
+        Определяет статус выходных торгов и сессий в реальном времени.
+        """
+        clean = (ticker or "SBER").strip().upper()
+        status_data = self.get_trading_status(clean)
+        if status_data and isinstance(status_data, dict):
+            st = str(status_data.get("tradingStatus") or "").upper()
+            api_avail = status_data.get("apiTradeAvailableFlag", True)
+
+            if st in (
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_SESSION_OPEN"
+            ):
+                return True, f"Т-Банк API: {st} (торги активны)"
+
+            if st in (
+                "SECURITY_TRADING_STATUS_OPENING_PERIOD",
+                "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
+                "SECURITY_TRADING_STATUS_DISCRETE_AUCTION"
+            ):
+                return True, f"Т-Банк API: {st} (период аукциона)"
+
+            if st in (
+                "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
+                "SECURITY_TRADING_STATUS_SESSION_CLOSE",
+                "SECURITY_TRADING_STATUS_BREAK_IN_TRADING"
+            ) or not api_avail:
+                return False, f"Т-Банк API: {st} (торги закрыты)"
+
+        # Резервный источник: проверка через MOEX ISS
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+            elif moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+
+        return True, "Сессия открыта"

@@ -1220,11 +1220,20 @@ class BCSBaseBot:
                 self.current_quantity = 0.0
                 self.position_open = False
             else:
+                # На брокере 0 акций: проверяем, действительно ли еще висят активные ордера
+                if self.has_pending_orders():
+                    self.reconcile_active_orders(force=True)
                 if not self.has_pending_orders():
                     self.current_quantity = 0.0
                     self.position_open = False
                     self.short_quantity = 0.0
                     self.short_position_open = False
+                    # Очищаем кэшированные записи брокера, чтобы нулевая позиция не всплывала повторно
+                    if self.ticker in self.ws_positions:
+                        self.ws_positions.pop(self.ticker, None)
+                    if settle_code:
+                        self._ws_positions_by_term.pop(f'{self.ticker}_{settle_code}', None)
+                        self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
 
     def get_available_cash(self) -> float:
         return self.available_cash or self.free_cash or 0.0
@@ -1617,15 +1626,107 @@ class BCSBaseBot:
         ticks = (val_dec / step_dec).to_integral_value()
         return float(ticks * step_dec)
 
-    def _register_active_order(self, client_order_id: str) -> None:
-        if client_order_id not in self.active_orders:
-            self.active_orders.append(client_order_id)
-        self._order_creation_time[client_order_id] = time_module.time()
+    def _register_active_order(self, client_order_id: str, order_id: Optional[str] = None, meta: Optional[Dict] = None) -> None:
+        with self._active_order_lock:
+            if client_order_id not in self.active_orders:
+                self.active_orders.append(client_order_id)
+            now_ts = time_module.time()
+            self._order_creation_time[client_order_id] = now_ts
+            m = dict(meta or {})
+            if order_id:
+                m['order_id'] = str(order_id)
+            m['client_order_id'] = str(client_order_id)
+            m['registered_at'] = now_ts
+            m['status'] = OrderStatus.NEW
+            self._active_order_meta[client_order_id] = m
 
     def _remove_active_order(self, client_order_id: str) -> None:
-        if client_order_id in self.active_orders:
-            self.active_orders.remove(client_order_id)
-        self._active_order_meta.pop(client_order_id, None)
+        with self._active_order_lock:
+            if client_order_id in self.active_orders:
+                self.active_orders.remove(client_order_id)
+            meta = self._active_order_meta.pop(client_order_id, None)
+            if meta and meta.get('order_id') in self.active_orders:
+                self.active_orders.remove(meta['order_id'])
+            self._order_creation_time.pop(client_order_id, None)
+
+    def reconcile_active_orders(self, force: bool = False) -> None:
+        """
+        Фоновая двухфазная сверка (Reconciliation) активных ордеров по REST:
+        1. Проверяет ордера, находящиеся в active_orders более 2 секунд без терминального статуса из WS.
+        2. Запрашивает статус через adapter.get_order_status(id) / adapter.get_active_orders().
+        3. Защита от race condition: терминальный статус (FILLED, CANCELLED, REJECTED) монотонен
+           и не может быть перезаписан промежуточным.
+        4. Для частично исполненных (PARTIALLY_FILLED) заявок выжидает таймаут 2-3 минуты (150 сек).
+           По истечении таймаута отменяет остаток на бирже и фиксирует фактически исполненный объем.
+        5. При подтверждении FILLED / CANCELLED удаляет ордер из active_orders и актуализирует позицию.
+        """
+        with self._active_order_lock:
+            current_orders = list(self.active_orders)
+        if not current_orders:
+            return
+
+        now = time_module.time()
+        for oid in current_orders:
+            created_at = self._order_creation_time.get(oid, now)
+            meta = self._active_order_meta.get(oid, {})
+            # Не опрашиваем в первые 2 секунды (даем шанс быстрому WS), если не force
+            if not force and (now - created_at < 2.0):
+                continue
+            
+            # Проверяем статус через брокерский адаптер
+            res = None
+            if hasattr(self, 'adapter') and self.adapter:
+                alt_oid = meta.get('order_id')
+                res = self.adapter.get_order_status(oid, client_order_id=alt_oid)
+                if not res and alt_oid and alt_oid != oid:
+                    res = self.adapter.get_order_status(alt_oid, client_order_id=oid)
+            
+            if res:
+                with self._active_order_lock:
+                    prev_status = meta.get('status', OrderStatus.NEW)
+                    # Монотонность терминального статуса: если уже терминален, не понижаем
+                    if prev_status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                        self._remove_active_order(oid)
+                        continue
+
+                    if res.status == OrderStatus.FILLED:
+                        logger.info(f"✅ [Reconciliation] Ордер {oid} подтвержден как ИСПОЛНЕН (FILLED) через REST")
+                        meta['status'] = OrderStatus.FILLED
+                        self._remove_active_order(oid)
+                        self.sync_positions()
+                        self.update_balance()
+                    elif res.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                        logger.info(f"🚫 [Reconciliation] Ордер {oid} завершен со статусом {res.status.value} через REST")
+                        meta['status'] = res.status
+                        self._remove_active_order(oid)
+                        self.sync_positions()
+                    elif res.status == OrderStatus.PARTIALLY_FILLED:
+                        partial_start = meta.get('partial_fill_at')
+                        if not partial_start:
+                            meta['partial_fill_at'] = now
+                            meta['status'] = OrderStatus.PARTIALLY_FILLED
+                            logger.info(f"⏳ [Reconciliation] Ордер {oid} частично исполнен (qty={res.executed_qty}). Ожидание доисполнения по стакану (таймаут 2-3 мин)...")
+                        else:
+                            elapsed = now - partial_start
+                            if elapsed >= 150.0:  # 2.5 минуты таймаут
+                                logger.warning(f"⏱️ [Reconciliation] Таймаут частичного исполнения ордера {oid} ({elapsed:.0f} с). Отмена неисполненного остатка на бирже...")
+                                self.cancel_order(oid)
+                                self._remove_active_order(oid)
+                                self.sync_positions()
+                                self.update_balance()
+            else:
+                # Если прошло более 8 секунд, а ордер так и не найден в активных заявках брокера
+                if now - created_at > 8.0:
+                    if hasattr(self, 'adapter') and self.adapter:
+                        try:
+                            active_b_orders = self.adapter.get_active_orders(self.ticker)
+                            b_ids = {str(o.order_id) for o in active_b_orders} | {str(o.client_order_id) for o in active_b_orders}
+                            if oid not in b_ids and meta.get('order_id') not in b_ids:
+                                logger.info(f"🧹 [Reconciliation] Ордер {oid} больше не числится на бирже. Удаление из очереди активных.")
+                                self._remove_active_order(oid)
+                                self.sync_positions()
+                        except Exception:
+                            pass
 
     def has_pending_orders(self) -> bool:
         return bool(self.active_orders)
@@ -1674,7 +1775,7 @@ class BCSBaseBot:
             res = self.adapter.place_market_order(self.ticker, order_side, qty)
             if res.success:
                 cid = res.client_order_id or res.order_id
-                self._register_active_order(cid)
+                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty})
                 return cid
             return None
         return self._send_order_request(side, quantity, "1")
@@ -1687,7 +1788,7 @@ class BCSBaseBot:
             res = self.adapter.place_limit_order(self.ticker, order_side, qty, p)
             if res.success:
                 cid = res.client_order_id or res.order_id
-                self._register_active_order(cid)
+                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': p})
                 return cid
             return None
         return self._send_order_request(side, quantity, "2", price)
@@ -1740,11 +1841,9 @@ class BCSBaseBot:
         return False
 
     def cancel_all_orders(self) -> int:
-        """Отменяет все активные заявки по текущему инструменту для предотвращения встречных ордеров."""
+        """Отменяет все активные заявки по текущему инструменту на бирже для предотвращения встречных ордеров."""
         with self._active_order_lock:
             orders = list(self.active_orders)
-        if not orders:
-            return 0
         cancelled = 0
         for order_id in orders:
             try:
@@ -1752,6 +1851,17 @@ class BCSBaseBot:
                     cancelled += 1
             except Exception as e:
                 logger.debug(f"Ошибка отмены заявки {order_id}: {e}")
+        # Также проверяем активные заявки напрямую в брокере (на случай рассинхрона ID)
+        if hasattr(self, 'adapter') and self.adapter:
+            try:
+                remote_active = self.adapter.get_active_orders(self.ticker)
+                for ro in remote_active:
+                    to_cancel = ro.order_id or ro.client_order_id
+                    if to_cancel and to_cancel not in orders:
+                        if self.adapter.cancel_order(to_cancel):
+                            cancelled += 1
+            except Exception as e:
+                logger.debug(f"Ошибка отмены удаленных заявок: {e}")
         return cancelled
 
     def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:
@@ -1769,7 +1879,15 @@ class BCSBaseBot:
         return True
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        return True, "Trading session available"
+        t = ticker or getattr(self, 'ticker', None)
+        if hasattr(self, 'adapter') and self.adapter and hasattr(self.adapter, 'is_trading_available'):
+            return self.adapter.is_trading_available(t)
+        try:
+            from .utils import is_market_open
+            avail = is_market_open(ticker=t, adapter=getattr(self, 'adapter', None))
+            return (avail, "Сессия открыта" if avail else "Сессия закрыта")
+        except Exception:
+            return True, "Trading session available"
 
     def get_trading_session_status(self) -> Dict[str, Any]:
         return {
