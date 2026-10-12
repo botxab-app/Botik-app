@@ -271,9 +271,11 @@ class MABot(BCSBaseBot):
             logger.debug(f"Save state error: {e}")
 
     def _load_historical_candles(self) -> bool:
-        # Для корректного прогрева рекурсивного EMA (MACD) и точного совпадения с графиком брокера
-        # загружаем не менее 1000 исторических свечей
-        required_candles = max(1000, self.slow_period * 20 + 200)
+        # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
+        # запрашиваем оптимальный объем (250-350 свечей), чтобы гарантированно
+        # охватывать актуальную сессию и не упираться в лимиты пагинации API (500)
+        slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
+        required_candles = max(200, min(350, slow_ref * 10))
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -343,8 +345,6 @@ class MABot(BCSBaseBot):
                 self.store.upsert(c_dict)
             elif last_key < bucket_key:
                 # Наступил новый период — закрываем предыдущий(ие) и открываем новый бар.
-                # Если прошло несколько периодов (например, задержка истории MOEX ISS при старте),
-                # последовательно доформировываем промежуточные бары, если они попадают в часы торгов
                 try:
                     last_dt = datetime.fromisoformat(last_key.replace("Z", "+00:00"))
                     bucket_dt = datetime.fromisoformat(bucket_key.replace("Z", "+00:00"))
@@ -352,19 +352,23 @@ class MABot(BCSBaseBot):
                     curr_dt = last_dt + step
                     last_close = float(last_c.get('close', curr_p))
                     prev_c = last_close
-                    while curr_dt < bucket_dt:
-                        if is_market_open(curr_dt):
-                            inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                            self.store.upsert({
-                                'time': inter_time,
-                                'open': prev_c,
-                                'high': max(prev_c, curr_p),
-                                'low': min(prev_c, curr_p),
-                                'close': curr_p,
-                                'volume': 1
-                            })
-                            prev_c = curr_p
-                        curr_dt += step
+                    # Мостим только короткий пропуск (до 2 интервалов), чтобы не генерировать
+                    # длинные фиктивные цепочки плоских баров, искажающие индикаторы
+                    gap_bars_count = int((bucket_dt - last_dt) / step)
+                    if gap_bars_count <= 2:
+                        while curr_dt < bucket_dt:
+                            if is_market_open(curr_dt):
+                                inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                self.store.upsert({
+                                    'time': inter_time,
+                                    'open': prev_c,
+                                    'high': max(prev_c, curr_p),
+                                    'low': min(prev_c, curr_p),
+                                    'close': curr_p,
+                                    'volume': 1
+                                })
+                                prev_c = curr_p
+                            curr_dt += step
                 except Exception as e:
                     logger.debug(f"[Multik] Ошибка заполнения пропущенных баров: {e}")
 
