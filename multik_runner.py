@@ -49,6 +49,7 @@ def main():
     parser.add_argument("--rsi-oversold", type=int, default=30)
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
+    parser.add_argument("--adverse-exit-percent", type=float, default=0.7, help="Порог защитного выхода против тренда в процентах")
     parser.add_argument("--open-test-position", action="store_true")
     parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
     parser.add_argument("--account-id", default="", help="Идентификатор счета или портфеля")
@@ -72,9 +73,9 @@ def main():
                     if sec_broker and sec_broker != broker:
                         token = ""  # Секреты принадлежат другому брокеру!
                     else:
-                        token = (sec.get(f"{broker}_token") or "").strip()
+                        token = (sec.get("raw_token") or sec.get(f"{broker}_raw_token") or sec.get(f"{broker}_token") or "").strip()
                         if not token and broker == "bcs":
-                            token = (sec.get("bcs_refresh_token") or sec.get("token") or "").strip()
+                            token = (sec.get("bcs_raw_token") or sec.get("bcs_refresh_token") or sec.get("token") or "").strip()
             except Exception:
                 pass
 
@@ -154,6 +155,7 @@ def main():
         macd_slow=args.macd_slow,
         macd_signal=args.macd_signal,
         hist_bars_threshold=args.hist_bars_threshold,
+        adverse_exit_percent=args.adverse_exit_percent,
         use_rsi=args.use_rsi or any("rsi" in s for s in strategy_list),
         rsi_period=args.rsi_period,
         rsi_overbought=args.rsi_overbought,

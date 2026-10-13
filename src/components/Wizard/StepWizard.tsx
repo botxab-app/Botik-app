@@ -170,6 +170,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [dailyLossLimit, setDailyLossLimit] = useState<number>(
     initialConfig?.dailyLossLimit || 0
   );
+  const [adverseExitPercent, setAdverseExitPercent] = useState<number>(
+    initialConfig?.adverseExitPercent ?? 0.7
+  );
   const [openTestPosition, setOpenTestPosition] = useState<boolean>(
     initialConfig?.openTestPosition ?? false
   );
@@ -637,6 +640,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         rsiOversold,
         maxPositionPercent,
         dailyLossLimit,
+        adverseExitPercent,
         openTestPosition
       } : {})
     };
@@ -1395,6 +1399,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setMaxPositionPercent={setMaxPositionPercent}
             dailyLossLimit={dailyLossLimit}
             setDailyLossLimit={setDailyLossLimit}
+            adverseExitPercent={adverseExitPercent}
+            setAdverseExitPercent={setAdverseExitPercent}
             openTestPosition={openTestPosition}
             setOpenTestPosition={setOpenTestPosition}
           />

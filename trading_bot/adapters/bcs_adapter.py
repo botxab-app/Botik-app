@@ -80,7 +80,74 @@ class BcsAdapter(BaseExchangeAdapter):
         "PENDING": OrderStatus.PENDING,
     }
 
-    def __init__(self, refresh_token: str, workdir: str = "."):
+    # Числовые коды OrdRejReason (стандарт FIX 4.4 / шлюз MOEX / БКС)
+    REJECT_REASON_CODES: Dict[int, str] = {
+        1: "Неизвестный инструмент (тикер не найден)",
+        2: "Торговая сессия закрыта (биржа не принимает заявки)",
+        3: "Заявка превышает лимит (слишком большой объём)",
+        4: "Слишком поздно для ввода заявки",
+        5: "Неизвестная заявка (OrderID не найден)",
+        6: "Дубликат заявки (clientOrderId уже использовался)",
+        7: "Цена вне допустимого диапазона",
+        8: "Инструмент приостановлен / торги остановлены",
+        9: "Торги по инструменту запрещены",
+        10: "Неверный идентификатор пользователя / нет прав",
+        11: "Неподдерживаемая характеристика заявки (тип, TIF и т.п.)",
+        12: "Недостаточно средств / превышен лимит позиции",
+        13: "Некорректное количество (не кратно лоту, 0 или отрицательное)",
+        14: "Некорректная цена (не кратна шагу, отрицательная)",
+        15: "Неизвестный счёт / счёт заблокирован",
+        16: "Цена не соответствует текущей рыночной",
+        17: "Кросс-сделка запрещена",
+        18: "Заявка отклонена по правилам риск-менеджмента",
+        99: "Другая причина от биржи",
+    }
+
+    TEXT_REASON_HINTS: Dict[str, str] = {
+        "insufficient funds": "Недостаточно средств на счёте",
+        "insufficient position": "Недостаточно бумаг в позиции",
+        "invalid price": "Некорректная цена (не кратна шагу или вне диапазона)",
+        "invalid quantity": "Некорректное количество (не кратно лоту)",
+        "market closed": "Рынок закрыт / торговая сессия не активна",
+        "trading session closed": "Торговая сессия закрыта",
+        "transaction not available": "Биржа закрыта (вне торговой сессии MOEX TQBR)",
+        "unknown instrument": "Неизвестный инструмент",
+        "unknown ticker": "Тикер не найден на бирже",
+        "duplicate": "Дубликат заявки (clientOrderId уже использовался)",
+        "not authorized": "Нет прав на торговлю этим инструментом",
+        "risk": "Отклонено риск-менеджментом",
+        "limit exceeded": "Превышен лимит (объём или позиция)",
+        "запрещен данный тип заявки": "Рыночные заявки запрещены биржей в текущей фазе торгов/аукциона MOEX",
+        "запрещен тип заявки": "Рыночные заявки запрещены биржей в текущей фазе торгов/аукциона MOEX",
+        "auction": "Период биржевого аукциона MOEX: данный тип заявки запрещен",
+        "аукцион": "Период биржевого аукциона MOEX: данный тип заявки запрещен",
+        "order type not supported": "Тип заявки не поддерживается биржей в текущем режиме торгов",
+    }
+
+    @classmethod
+    def explain_reject_reason(cls, reason_raw: Any, order_data: Optional[Dict[str, Any]] = None) -> str:
+        if reason_raw is None or reason_raw == "" or reason_raw == 0:
+            return "Причина не указана брокером"
+        if isinstance(reason_raw, (int, float)):
+            code = int(reason_raw)
+            if code in cls.REJECT_REASON_CODES:
+                return f"{cls.REJECT_REASON_CODES[code]} (код {code})"
+            return f"Числовой код ошибки биржи: {code}"
+        if isinstance(reason_raw, str):
+            stripped = reason_raw.strip()
+            if stripped.isdigit():
+                code = int(stripped)
+                if code in cls.REJECT_REASON_CODES:
+                    return f"{cls.REJECT_REASON_CODES[code]} (код {code})"
+                return f"Числовой код ошибки биржи: {code}"
+            lower = stripped.lower()
+            for pattern, explanation in cls.TEXT_REASON_HINTS.items():
+                if pattern in lower:
+                    return f"{explanation} («{stripped}»)"
+            return f"Причина от брокера: «{stripped}»"
+        return f"Ответ брокера: {reason_raw!r}"
+
+    def __init__(self, refresh_token: str, account_id: Optional[str] = None, workdir: str = "."):
         self._broker_id = "bcs"
         self._broker_name = "БКС Мир Инвестиций (Trade API)"
         token = (refresh_token or "").strip()
@@ -91,6 +158,7 @@ class BcsAdapter(BaseExchangeAdapter):
             else:
                 token = ""
         self.refresh_token = token
+        self.account_id = (account_id or "").strip()
         self.workdir = workdir
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0
@@ -549,7 +617,13 @@ class BcsAdapter(BaseExchangeAdapter):
             "side": side_code,
             "orderType": type_code,
             "orderQuantity": int(quantity),
+            "timeInForce": "1",
         }
+        if self.account_id:
+            payload["account"] = self.account_id
+            payload["clientCode"] = self.account_id
+            payload["accountId"] = self.account_id
+
         if price is not None:
             payload["price"] = round(float(price), 4)
 
@@ -575,14 +649,29 @@ class BcsAdapter(BaseExchangeAdapter):
                     raw_data=res_data
                 )
             else:
-                err_text = resp.text[:200]
-                logger.error(f"❌ [BCS Adapter] Отклонение ордера (HTTP {resp.status_code}): {err_text}")
+                err_text = resp.text[:300]
+                human_err = err_text
+                try:
+                    err_json = resp.json()
+                    candidates = (
+                        err_json.get("rejectReason"),
+                        err_json.get("rejectMessage"),
+                        err_json.get("message"),
+                        err_json.get("error_description"),
+                        err_json.get("error"),
+                    )
+                    raw_r = next((c for c in candidates if c), None)
+                    if raw_r:
+                        human_err = self.explain_reject_reason(raw_r, err_json)
+                except Exception:
+                    pass
+                logger.error(f"❌ [BCS Adapter] Отклонение ордера (HTTP {resp.status_code}): {human_err}")
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка шлюза БКС (HTTP {resp.status_code}): {err_text}",
+                    error_message=f"Ошибка БКС (HTTP {resp.status_code}): {human_err}",
                     broker=self._broker_id
                 )
         except Exception as e:
@@ -716,6 +805,20 @@ class BcsAdapter(BaseExchangeAdapter):
         if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PENDING):
             st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
 
+        err_message = None
+        if st in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
+            candidates = (
+                data.get("rejectReason"),
+                data.get("rejectMessage"),
+                data.get("message"),
+                data.get("error_description"),
+                data.get("error"),
+                data.get("text"),
+            )
+            raw_r = next((c for c in candidates if c not in (None, "", 0)), None)
+            if raw_r:
+                err_message = self.explain_reject_reason(raw_r, data)
+
         return OrderResult(
             success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
             order_id=str(data.get("orderId") or clean_id),
@@ -724,6 +827,7 @@ class BcsAdapter(BaseExchangeAdapter):
             executed_qty=executed_qty,
             avg_price=avg_price,
             commission=float(data.get("commission") or 0.0),
+            error_message=err_message,
             broker=self._broker_id,
             raw_data=data
         )

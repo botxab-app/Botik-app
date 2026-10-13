@@ -264,7 +264,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{currentInvested.toFixed(0)} ₽</strong>
           </span>
           <span className="text-[11px] text-gray-500 dark:text-slate-400">
-            Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депозита
+            Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депозита • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong>
           </span>
         </div>
         <div className="flex items-center justify-between text-[11px] text-gray-400 dark:text-slate-400 pt-0.5">

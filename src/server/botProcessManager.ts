@@ -83,6 +83,7 @@ export interface ActiveBotConfig {
   rsiOversold?: number;
   maxPositionPercent?: number;
   dailyLossLimit?: number;
+  adverseExitPercent?: number;
   openTestPosition?: boolean;
   [key: string]: any;
 }
@@ -756,22 +757,49 @@ class BotProcessManager {
         rawEffectiveToken = '';
       }
 
-      if (rawEffectiveToken) {
-        // If incoming token was encrypted, decrypt for execution environment
-        const decryptedToken = decryptSensitive(rawEffectiveToken) || rawEffectiveToken;
+      // ПРИОРИТЕТ 1: Если у робота указан конкретный профиль ключа keyId,
+      // ВСЕГДА используем токен и accountId этого конкретного ключа!
+      let resolvedKeyToken = '';
+      let effectiveAccountId = config.brokerAccountId || '';
+      const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
+
+      if (config.keyId && ownerId) {
+        const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
+        if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+          resolvedKeyToken = resolved.decryptedToken.trim();
+          if (!effectiveAccountId && resolved.key.accountId) {
+            effectiveAccountId = resolved.key.accountId.trim();
+          }
+        }
+      }
+
+      // ПРИОРИТЕТ 2: Если keyId не задан, берем переданный открытый токен
+      let effectiveToken = resolvedKeyToken;
+      if (!effectiveToken && rawEffectiveToken) {
+        effectiveToken = decryptSensitive(rawEffectiveToken) || rawEffectiveToken;
+      }
+      // ПРИОРИТЕТ 3: Общий токен из хранилища
+      if (!effectiveToken) {
+        effectiveToken = this.getAvailableToken(botId, broker, ownerId, config.keyId);
+      }
+
+      // Изолированная запись токена в bot_data/<id>/.secrets.json (права 0600)
+      if (effectiveToken) {
         try {
           const secretsPath = this.getBotSecretsPath(botId);
           const brokerKey = `${broker}_token`;
-          const encryptedVal = encryptSensitive(decryptedToken) || decryptedToken;
+          const encryptedVal = encryptSensitive(effectiveToken) || effectiveToken;
           const secretsPayload: Record<string, any> = {
             [brokerKey]: encryptedVal,
             token: encryptedVal,
+            raw_token: effectiveToken,
             broker: broker,
-            accountId: config.brokerAccountId || '',
+            accountId: effectiveAccountId || config.brokerAccountId || '',
             updatedAt: new Date().toISOString()
           };
           if (broker === 'bcs') {
             secretsPayload.bcs_refresh_token = encryptedVal;
+            secretsPayload.bcs_raw_token = effectiveToken;
           }
           fs.writeFileSync(
             secretsPath,
@@ -784,35 +812,9 @@ class BotProcessManager {
         } catch (e) {
           console.error(`[BotProcessManager] Ошибка записи ${botId}/.secrets.json:`, e);
         }
-        var effectiveToken = decryptedToken;
-      } else {
-        // Если токен не передан напрямую, проверяем keyId и хранилище пользователя
-        let resolvedKeyToken = '';
-        let effectiveAccountId = config.brokerAccountId || '';
-
-        const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
-
-        if (config.keyId && ownerId) {
-          const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
-          if (resolved && resolved.decryptedToken) {
-            resolvedKeyToken = resolved.decryptedToken.trim();
-            if (!effectiveAccountId && resolved.key.accountId) {
-              effectiveAccountId = resolved.key.accountId.trim();
-            }
-          }
-        }
-
-        var effectiveToken = resolvedKeyToken || this.getAvailableToken(botId, broker, ownerId, config.keyId);
       }
 
-      const activeAccountId = config.brokerAccountId || (config.keyId ? (() => {
-        const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
-        if (ownerId && config.keyId) {
-          const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
-          return resolved?.key?.accountId || '';
-        }
-        return '';
-      })() : '');
+      const activeAccountId = effectiveAccountId || config.brokerAccountId || '';
 
       // Build safe CLI arguments based on bot type
       let args: string[] = [];
@@ -847,6 +849,7 @@ class BotProcessManager {
           '--rsi-oversold', String(config.rsiOversold || 30),
           '--max-pos', String(config.maxPositionPercent || 50.0),
           '--daily-loss', String(config.dailyLossLimit || 0.0),
+          '--adverse-exit-percent', String(config.adverseExitPercent !== undefined ? config.adverseExitPercent : 0.7),
           '--broker', broker,
         ];
 

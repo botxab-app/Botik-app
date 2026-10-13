@@ -146,6 +146,8 @@ class BCSBaseBot:
             )
         self.broker_id = self.adapter.broker_id
         self.broker_name = self.adapter.broker_name
+        self.account_id: Optional[str] = account_id or getattr(self.adapter, 'account_id', None)
+        self._placed_order_ids: set = set()
 
         self.access_token: Optional[str] = None
         self.token_expiry: Optional[datetime] = None
@@ -1097,6 +1099,31 @@ class BCSBaseBot:
             order_data = data.get('data')
             if not client_order_id or not isinstance(order_data, dict):
                 return
+
+            # Игнорировать ордера по чужим тикерам
+            event_ticker = str(
+                order_data.get('ticker') or
+                order_data.get('secCode') or
+                order_data.get('instrument') or
+                order_data.get('securityCode') or
+                data.get('ticker') or
+                ''
+            ).strip().upper()
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
+            # Игнорировать ордера по чужим счетам
+            event_account = str(
+                order_data.get('account') or
+                order_data.get('clientCode') or
+                order_data.get('accountId') or
+                data.get('account') or
+                ''
+            ).strip()
+            target_acc = str(getattr(self, 'account_id', '') or getattr(self.adapter, 'account_id', '') or '').strip()
+            if target_acc and event_account and event_account != target_acc:
+                return
+
             status_code = int(order_data.get('orderStatus', -1))
             with self.ws_orders_lock:
                 self.ws_orders[client_order_id] = {
@@ -1115,6 +1142,56 @@ class BCSBaseBot:
             order_data = data.get('data')
             if not isinstance(order_data, dict):
                 return
+
+            # 1. СТРОГАЯ ИЗОЛЯЦИЯ ПО ТИКЕРУ:
+            # Игнорируем сделки по другим инструментам (например, сделка по DATA не должна влиять на LKOH)
+            event_ticker = str(
+                order_data.get('ticker') or
+                order_data.get('secCode') or
+                order_data.get('instrument') or
+                order_data.get('securityCode') or
+                data.get('ticker') or
+                ''
+            ).strip().upper()
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
+            # 2. СТРОГАЯ ИЗОЛЯЦИЯ ПО СЧЕТУ:
+            # Игнорируем сделки по другим субсчетам/портфелям инвестора
+            event_account = str(
+                order_data.get('account') or
+                order_data.get('clientCode') or
+                order_data.get('accountId') or
+                data.get('account') or
+                ''
+            ).strip()
+            target_acc = str(getattr(self, 'account_id', '') or getattr(self.adapter, 'account_id', '') or '').strip()
+            if target_acc and event_account and event_account != target_acc:
+                return
+
+            # 3. ПРОВЕРКА ПРИНАДЛЕЖНОСТИ ОРДЕРА:
+            # Если бот находится ВНЕ рынка (flat) и не выставлял этот ордер,
+            # чужие сделки не должны списывать комиссию в P&L робота
+            client_order_id = str(
+                order_data.get('clientOrderId') or
+                data.get('clientOrderId') or
+                order_data.get('originalClientOrderId') or
+                ''
+            ).strip()
+            order_id = str(order_data.get('orderId') or '').strip()
+
+            has_local_orders = bool(self.active_orders or getattr(self, '_placed_order_ids', None))
+            if has_local_orders and not (self.position_open or self.short_position_open):
+                placed_ids = getattr(self, '_placed_order_ids', set())
+                known = False
+                with self.ws_orders_lock:
+                    if client_order_id and (client_order_id in self.active_orders or client_order_id in placed_ids):
+                        known = True
+                    elif order_id and (order_id in self.active_orders or order_id in placed_ids):
+                        known = True
+                if not known:
+                    return
+
             execution_id = order_data.get('executionId')
             if execution_id:
                 with self.ws_orders_lock:
@@ -1317,20 +1394,51 @@ class BCSBaseBot:
 
     def _update_realized_pl_from_execution(self, order_data: Dict, _already_deduped: bool = False):
         try:
+            # 1. Защита по тикеру: если пришла сделка по чужому инструменту, немедленно выходим
+            event_ticker = str(
+                order_data.get('ticker') or
+                order_data.get('secCode') or
+                order_data.get('instrument') or
+                order_data.get('securityCode') or
+                ''
+            ).strip().upper()
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
             side = str(order_data.get('side', '') or '')
             quantity = float(order_data.get('lastQuantity', 0) or 0)
             price = float(order_data.get('price', 0) or order_data.get('averagePrice', 0) or 0)
             commission = float(order_data.get('commission', 0) or 0)
             if quantity <= 0 or price <= 0:
                 return
-            pl = -commission
+
+            # 2. Реализованный P&L фиксируется ТОЛЬКО при закрытии позиции (тейк-профит или стоп)
+            # При открытии новой позиции сделка считается незакрытой (unrealized),
+            # и её комиссия не должна преждевременно портить суточный лимит убытка и P&L.
+            pl = 0.0
+            is_closing = False
             if side == '1' and self.short_position_open and self.short_average_price > 0:
-                pl += min(quantity, self.short_quantity) * (self.short_average_price - price)
+                closing_qty = min(quantity, self.short_quantity)
+                pl = closing_qty * (self.short_average_price - price) - commission
+                is_closing = True
             elif side == '2' and self.position_open and self.average_price > 0:
-                pl += min(quantity, self.current_quantity) * (price - self.average_price)
-            self.realized_pl += pl
-            self.daily_realized_pl += pl
-            self._save_realized_pl_state()
+                closing_qty = min(quantity, self.current_quantity)
+                pl = closing_qty * (price - self.average_price) - commission
+                is_closing = True
+
+            if is_closing:
+                self.realized_pl += pl
+                self.daily_realized_pl += pl
+                self.execution_history.append({
+                    'timestamp': datetime.now(timezone.utc).isoformat(),
+                    'side': side,
+                    'quantity': quantity,
+                    'price': price,
+                    'pl': pl,
+                    'commission': commission
+                })
+                self._save_realized_pl_state()
+                self._save_daily_loss_state()
         except Exception:
             pass
 
@@ -1630,6 +1738,11 @@ class BCSBaseBot:
         with self._active_order_lock:
             if client_order_id not in self.active_orders:
                 self.active_orders.append(client_order_id)
+            if not hasattr(self, '_placed_order_ids') or self._placed_order_ids is None:
+                self._placed_order_ids = set()
+            self._placed_order_ids.add(str(client_order_id))
+            if order_id:
+                self._placed_order_ids.add(str(order_id))
             now_ts = time_module.time()
             self._order_creation_time[client_order_id] = now_ts
             m = dict(meta or {})
@@ -1696,7 +1809,8 @@ class BCSBaseBot:
                         self.sync_positions()
                         self.update_balance()
                     elif res.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
-                        logger.info(f"🚫 [Reconciliation] Ордер {oid} завершен со статусом {res.status.value} через REST")
+                        err_text = f" ({res.error_message})" if res.error_message else ""
+                        logger.info(f"🚫 [Reconciliation] Ордер {oid} завершен со статусом {res.status.value}{err_text} через REST")
                         meta['status'] = res.status
                         self._remove_active_order(oid)
                         self.sync_positions()

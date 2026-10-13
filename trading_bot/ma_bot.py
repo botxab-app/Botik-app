@@ -67,7 +67,7 @@ class MABot(BCSBaseBot):
                  use_macd_hist: bool = False,
                  macd_fast: int = 12, macd_slow: int = 26, macd_signal: int = 9,
                  hist_bars_threshold: int = 3,
-                 adverse_exit_percent: float = 1.5,
+                 adverse_exit_percent: float = 0.7,
                  use_rsi: bool = False,
                  rsi_period: int = 14,
                  rsi_overbought: int = 70, rsi_oversold: int = 30,
@@ -256,7 +256,8 @@ class MABot(BCSBaseBot):
                     "strategy_weights": getattr(self, "strategy_weights", {}),
                     "daily_realized_pl": round(self.daily_realized_pl, 2),
                     "daily_loss_limit": self.daily_loss_limit,
-                    "daily_loss_exceeded": bool(self.daily_loss_exceeded)
+                    "daily_loss_exceeded": bool(self.daily_loss_exceeded),
+                    "adverse_exit_percent": round(self.adverse_exit_percent, 2)
                 }
             }
             state_lock = getattr(self, '_state_lock', None)
@@ -657,13 +658,10 @@ class MABot(BCSBaseBot):
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
-        logger.info(f"🔺 [Multik] Открытие позиции LONG: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
+        logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
         success = self.execute_trade('buy', qty, is_short=False, limit_price=limit_price)
         if success:
-            self.current_quantity = qty
-            self.average_price = p
-            self.current_invested = qty * p
-            self.position_open = True
+            # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
             return True
         return False
@@ -676,13 +674,10 @@ class MABot(BCSBaseBot):
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
-        logger.info(f"🔻 [Multik] Открытие позиции SHORT: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
+        logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
         success = self.execute_trade('sell', qty, is_short=True, limit_price=limit_price)
         if success:
-            self.short_quantity = qty
-            self.short_average_price = p
-            self.short_invested = qty * p
-            self.short_position_open = True
+            # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
             return True
         return False
@@ -730,16 +725,17 @@ class MABot(BCSBaseBot):
                 # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
                 self.reconcile_active_orders()
 
-                # Проверка порога 3 спредов для экстренного выхода из критической ситуации (Stop Out)
-                three_spreads = self.get_three_spreads_distance()
+                # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
+                adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
                 if curr_p and connection_ready:
                     if self.position_open and self.average_price > 0:
                         loss_delta = self.average_price - curr_p
-                        if loss_delta >= three_spreads:
+                        loss_pct = (loss_delta / self.average_price) * 100.0
+                        if loss_pct >= adverse_threshold_pct:
                             logger.warning(
-                                f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против LONG на {loss_delta:.4f} ₽ "
-                                f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена всех заявок на бирже и экстренное закрытие позиции!"
+                                f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
+                                f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                f"Отмена всех заявок на бирже и защитное закрытие LONG позиции!"
                             )
                             self.cancel_all_orders()
                             self.close_long()
@@ -750,11 +746,12 @@ class MABot(BCSBaseBot):
 
                     elif self.short_position_open and self.short_average_price > 0:
                         loss_delta = curr_p - self.short_average_price
-                        if loss_delta >= three_spreads:
+                        loss_pct = (loss_delta / self.short_average_price) * 100.0
+                        if loss_pct >= adverse_threshold_pct:
                             logger.warning(
-                                f"🚨 [CRITICAL 3-SPREADS] Пробой стакана против SHORT на {loss_delta:.4f} ₽ "
-                                f"(порог 3 спредов: {three_spreads:.4f} ₽, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена всех заявок на бирже и экстренное закрытие позиции!"
+                                f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
+                                f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                f"Отмена всех заявок на бирже и защитное закрытие SHORT позиции!"
                             )
                             self.cancel_all_orders()
                             self.close_short()
@@ -769,28 +766,36 @@ class MABot(BCSBaseBot):
                 div_res = getattr(self, '_divergence_v2_result', None)
                 if div_res and div_res.get('breakdown_cross') and connection_ready:
                     b_side = div_res.get('breakdown_side')
-                    if self.position_open and b_side == 'SELL':
-                        logger.warning(
-                            f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
-                            f"(Fast MA пересекла Slow MA вниз). Отмена всех заявок на бирже и закрытие LONG!"
-                        )
-                        self.cancel_all_orders()
-                        self.close_long()
-                        self.last_signal = 'SELL'
-                        self.save_state()
-                        time_module.sleep(2)
-                        continue
-                    elif self.short_position_open and b_side == 'BUY':
-                        logger.warning(
-                            f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
-                            f"(Fast MA пересекла Slow MA вверх). Отмена всех заявок на бирже и закрытие SHORT!"
-                        )
-                        self.cancel_all_orders()
-                        self.close_short()
-                        self.last_signal = 'BUY'
-                        self.save_state()
-                        time_module.sleep(2)
-                        continue
+                    if b_side == 'SELL':
+                        if self.position_open:
+                            logger.warning(
+                                f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
+                                f"(Fast MA пересекла Slow MA вниз). Отмена всех заявок на бирже и закрытие LONG!"
+                            )
+                            self.cancel_all_orders()
+                            self.close_long()
+                            self.last_signal = 'SELL'
+                            self.save_state()
+                            time_module.sleep(2)
+                            continue
+                        elif self.has_pending_orders():
+                            logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вниз: отмена неисполненных лимитных заявок на покупку")
+                            self.cancel_all_orders()
+                    elif b_side == 'BUY':
+                        if self.short_position_open:
+                            logger.warning(
+                                f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
+                                f"(Fast MA пересекла Slow MA вверх). Отмена всех заявок на бирже и закрытие SHORT!"
+                            )
+                            self.cancel_all_orders()
+                            self.close_short()
+                            self.last_signal = 'BUY'
+                            self.save_state()
+                            time_module.sleep(2)
+                            continue
+                        elif self.has_pending_orders():
+                            logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вверх: отмена неисполненных лимитных заявок на продажу")
+                            self.cancel_all_orders()
 
                 if signal and curr_p:
                     if not connection_ready:
@@ -805,6 +810,10 @@ class MABot(BCSBaseBot):
                             self.cancel_all_orders()
                             self.close_short()
                             self.last_signal = 'BUY'
+                        elif self.has_pending_orders():
+                            # Отменяем старые неисполненные встречные ордера перед новым входом
+                            self.cancel_all_orders()
+
                         if not self.position_open and self.trade_mode in ('long', 'both'):
                             if self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
@@ -821,6 +830,10 @@ class MABot(BCSBaseBot):
                             self.cancel_all_orders()
                             self.close_long()
                             self.last_signal = 'SELL'
+                        elif self.has_pending_orders():
+                            logger.info("🔻 Сигнал SELL: отмена неисполненных лимитных заявок на покупку при развороте тренда")
+                            self.cancel_all_orders()
+
                         if not self.short_position_open and self.trade_mode in ('short', 'both'):
                             if self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:

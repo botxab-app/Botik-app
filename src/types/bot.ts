@@ -104,6 +104,7 @@ export interface BotConfig {
   timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
   maxPositionPercent?: number;
   dailyLossLimit?: number;
+  adverseExitPercent?: number; // Порог защитного выхода против тренда (%, по умолчанию 0.7%)
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
   strategyWeights?: Record<string, number>;

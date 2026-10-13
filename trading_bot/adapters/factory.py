@@ -51,7 +51,7 @@ class ExchangeAdapterFactory:
 
         if broker_key == "bcs":
             logger.info("🔌 Инициализирован коннектор БКС Мир Инвестиций (Trade API)")
-            return BcsAdapter(refresh_token=clean_token, workdir=workdir)
+            return BcsAdapter(refresh_token=clean_token, account_id=account_id, workdir=workdir)
 
         elif broker_key in ("tinkoff", "tbank", "t-bank"):
             logger.info("🔌 Инициализирован коннектор Т-Банк (Т-Инвестиции API v2)")

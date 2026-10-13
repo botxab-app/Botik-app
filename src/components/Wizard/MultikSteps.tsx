@@ -68,6 +68,8 @@ interface MultikStepProps {
   setMaxPositionPercent: (v: number) => void;
   dailyLossLimit: number;
   setDailyLossLimit: (v: number) => void;
+  adverseExitPercent?: number;
+  setAdverseExitPercent?: (v: number) => void;
   openTestPosition: boolean;
   setOpenTestPosition: (v: boolean) => void;
 }
@@ -646,7 +648,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
 
 export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
-  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
   strategies = [],
   strategyWeights = {},
   setStrategyWeights,
@@ -656,6 +658,8 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setMaxPositionPercent,
   dailyLossLimit,
   setDailyLossLimit,
+  adverseExitPercent = 0.7,
+  setAdverseExitPercent,
   openTestPosition,
   setOpenTestPosition,
 }) => {
@@ -857,11 +861,11 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
         </div>
       )}
 
-      {/* Position size & Daily Loss Limit */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      {/* Position size, Daily Loss Limit & Adverse Exit */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
           <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
-            Макс. размер позиции (% от баланса)
+            Макс. позиция (% баланса)
           </label>
           <div className="flex items-center gap-3">
             <input
@@ -878,13 +882,13 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
             </span>
           </div>
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
-            Доля свободного депозита, выделяемая на одну открытую сделку.
+            Доля депозита на одну открытую сделку.
           </p>
         </div>
 
         <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
           <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
-            Дневной лимит убытка (₽)
+            Лимит убытка (₽)
           </label>
           <input
             type="number"
@@ -896,7 +900,30 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
             className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
           />
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
-            При достижении убытка за день робот замораживает торговлю до следующих суток.
+            Заморозка торговли до следующих суток.
+          </p>
+        </div>
+
+        <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
+              Защита против тренда (%)
+            </label>
+            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+              {adverseExitPercent}%
+            </span>
+          </div>
+          <input
+            type="number"
+            min={0.1}
+            max={10.0}
+            step={0.1}
+            value={adverseExitPercent}
+            onChange={(e) => setAdverseExitPercent?.(Math.max(0.1, parseFloat(e.target.value) || 0.7))}
+            className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+          />
+          <p className="text-[11px] text-gray-400 dark:text-slate-500">
+            Стоп-выход при развороте (0.7% для LKOH, SBER и волатильных акций).
           </p>
         </div>
       </div>

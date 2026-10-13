@@ -826,8 +826,9 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         C: b.C,
         orderType: b.orderType,
         broker: b.broker,
+        keyId: b.keyId,
         brokerAccountId: b.brokerAccountId,
-        token: b.refreshToken || b.token || req.body.token,
+        token: b.keyId ? undefined : (b.refreshToken || b.token || req.body.token),
         ignoreSchedule: b.ignoreSchedule
       });
       if (resStart.success) {

@@ -513,7 +513,8 @@ export default function App() {
           botToken = assignedKey.token.trim();
         }
       }
-      if (!botToken) {
+      // If bot has a specific keyId assigned, let backend securely resolve it from vault rather than falling back to global token
+      if (!botToken && !cfg.keyId) {
         botToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
       }
     }
