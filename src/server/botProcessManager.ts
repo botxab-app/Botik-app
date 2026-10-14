@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { decryptSensitive, encryptSensitive } from './cryptoService';
 import { userStore } from './userStore';
+import { notificationDispatcher } from './notifications/notificationDispatcher';
 
 export interface BotProcessInfo {
   botId: string;
@@ -975,6 +976,24 @@ class BotProcessManager {
       this.saveActiveBots();
       userStore.updateBotStatusInPostgres(botId, 'running', pid).catch(() => {});
 
+      // Dispatch bot start notification
+      notificationDispatcher.emitEvent({
+        botId,
+        userId: (config as any).userId,
+        botName: config.name || `Робот ${config.ticker || botId}`,
+        ticker: config.ticker || 'MOEX',
+        broker: broker,
+        category: 'system',
+        severity: 'info',
+        title: `🚀 Запуск робота: ${config.name || config.ticker || botId}`,
+        message: `Робот успешно запущен в автономном режиме на брокере ${broker.toUpperCase()} (PID: ${pid}).`,
+        details: {
+          broker: broker.toUpperCase(),
+          pid,
+          timeframe: config.timeframe || 'M5',
+        }
+      }).catch(() => {});
+
       // Сброс счетчика аварий после 60 секунд непрерывной стабильной работы
       const stabilityTimer = setTimeout(() => {
         if (this.processes.has(botId) && this.isPidAlive(pid)) {
@@ -1006,6 +1025,23 @@ class BotProcessManager {
             botId,
             `⚠️ [Supervisor] Аварийный сбой процесса бота (код: ${code}). Перезапуск через ${delayMs / 1000} сек. (сбой #${stats.count})...`
           );
+
+          notificationDispatcher.emitEvent({
+            botId,
+            userId: (configSnapshot as any)?.userId,
+            botName: configSnapshot?.name || `Робот ${botId}`,
+            ticker: configSnapshot?.ticker || 'MOEX',
+            broker: configSnapshot?.broker,
+            category: 'system',
+            severity: 'error',
+            title: `⚠️ Аварийный сбой робота ${configSnapshot?.name || botId}`,
+            message: `Процесс завершился с кодом ${code}. Супервизор инициировал автоперезапуск через ${delayMs / 1000} сек (попытка #${stats.count}).`,
+            details: {
+              exitCode: code,
+              attempt: stats.count,
+              reconnectDelaySec: delayMs / 1000,
+            }
+          }).catch(() => {});
 
           if (stats.timer) clearTimeout(stats.timer);
           stats.timer = setTimeout(() => {

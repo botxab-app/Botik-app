@@ -17,6 +17,7 @@ import {
 import { User } from '../types/auth';
 import { BrandLogo } from './BrandLogo';
 import { ThemeToggle } from './ThemeToggle';
+import { NotificationBell } from './Notifications/NotificationBell';
 
 interface NavbarProps {
   activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
@@ -283,6 +284,9 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* ZONE 3: PRIMARY ACTIONS, THEME TOGGLE & USER PROFILE */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Notification Bell Component */}
+            <NotificationBell onNavigateToSettings={() => setActiveTab('profile')} />
+
             {/* Theme Toggle Component */}
             <ThemeToggle variant="dropdown" />
 

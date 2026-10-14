@@ -25,6 +25,7 @@ import { ServerSystemInfo, BotProcessStatus } from '../../services/botApiService
 import { User } from '../../types/auth';
 import { getTariffByRole } from '../../types/tariff';
 import { StopAllConfirmModal } from '../Modals/StopAllConfirmModal';
+import { EditActiveBotModal } from '../Modals/EditActiveBotModal';
 
 interface DashboardProps {
   configs: BotConfig[];
@@ -77,10 +78,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
   const [syncedToast, setSyncedToast] = useState(false);
   const [isStopAllModalOpen, setIsStopAllModalOpen] = useState(false);
+  const [activeBotToEdit, setActiveBotToEdit] = useState<BotConfig | null>(null);
+
+  const handleCardEditClick = (config: BotConfig) => {
+    const pInfo = processStatuses[config.id];
+    const bState = states[config.id];
+    const isRunning = pInfo?.status === 'running' || bState?.status === 'running' || bState?.status === 'take_profit';
+
+    if (isRunning) {
+      setActiveBotToEdit(config);
+    } else {
+      onOpenEdit(config);
+    }
+  };
 
   // Aggregated calculations
   const stateList = Object.values(states || {}) as BotState[];
-  const totalAllocatedE = (configs || []).reduce((acc, c) => acc + (c?.E || 0), 0);
+  const antigeilConfigs = (configs || []).filter(c => (c?.botType || 'antigeil') === 'antigeil');
+  const multikConfigs = (configs || []).filter(c => c?.botType === 'multik');
+  const totalAllocatedE = antigeilConfigs.reduce((acc, c) => acc + (c?.E || 0), 0);
   const totalInvested = stateList.reduce((acc, s) => acc + (s?.currentInvested || 0), 0);
   const totalPnlRub = stateList.reduce((acc, s) => acc + (s?.totalPnlRub || 0), 0);
   const totalCycles = stateList.reduce((acc, s) => acc + (s?.cyclesCompleted || 0), 0);
@@ -141,9 +157,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
           <div>
             <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Выделенный бюджет (E):</span>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
-              {totalAllocatedE.toLocaleString('ru-RU')} ₽
-            </span>
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
+                {totalAllocatedE.toLocaleString('ru-RU')} ₽
+              </span>
+              {multikConfigs.length > 0 && (
+                <span className="text-[11px] text-gray-400 dark:text-slate-500 font-normal" title={`${multikConfigs.length} ${multikConfigs.length === 1 ? 'робот торгует' : 'робота торгуют'} с лимитом от депозита`}>
+                  +{multikConfigs.length} Multik (% депо)
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -353,7 +376,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onStart={onStart}
               onStop={onStop}
               onPause={onPause}
-              onOpenEdit={onOpenEdit}
+              onOpenEdit={handleCardEditClick}
               onOpenLogs={onOpenLogs}
               onDelete={onDelete}
               onExport={onExport}
@@ -364,6 +387,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
           ))}
         </div>
       )}
+
+      {/* MODAL: EDIT ACTIVE BOT WARNING */}
+      <EditActiveBotModal
+        isOpen={Boolean(activeBotToEdit)}
+        onClose={() => setActiveBotToEdit(null)}
+        config={activeBotToEdit}
+        processInfo={activeBotToEdit ? processStatuses[activeBotToEdit.id] : undefined}
+        onProceedEdit={(cfg) => {
+          setActiveBotToEdit(null);
+          onOpenEdit(cfg);
+        }}
+        onStopAndEdit={(cfg) => {
+          setActiveBotToEdit(null);
+          onStop(cfg.id);
+          onOpenEdit(cfg);
+        }}
+      />
 
       {/* MODAL: STOP ALL ROBOTS CONFIRMATION */}
       <StopAllConfirmModal

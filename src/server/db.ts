@@ -144,6 +144,24 @@ export async function initPostgresSchema(): Promise<boolean> {
       ALTER TABLE bots ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'stopped';
       ALTER TABLE bots ADD COLUMN IF NOT EXISTS pid INT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_keys JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_chat_id VARCHAR(128);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username VARCHAR(128);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS notification_preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+      CREATE TABLE IF NOT EXISTS notifications_history (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL,
+        bot_id VARCHAR(128),
+        bot_name VARCHAR(255),
+        ticker VARCHAR(32),
+        category VARCHAR(64) NOT NULL,
+        severity VARCHAR(32) NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        message TEXT NOT NULL,
+        details JSONB,
+        is_read BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
 
       CREATE TABLE IF NOT EXISTS pending_registrations (
         email VARCHAR(255) PRIMARY KEY,

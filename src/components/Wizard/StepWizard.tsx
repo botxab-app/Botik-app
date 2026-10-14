@@ -28,7 +28,8 @@ import {
   Eye,
   EyeOff,
   Lock,
-  Crown
+  Crown,
+  RefreshCw
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
@@ -37,7 +38,7 @@ import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSea
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
-import { botApiService } from '../../services/botApiService';
+import { botApiService, BotProcessStatus } from '../../services/botApiService';
 import { 
   MultikStep2ModeTimeframe, 
   MultikStep3Indicators, 
@@ -56,6 +57,9 @@ interface StepWizardProps {
   userId?: string;
   currentUser?: User | null;
   onRequireProModal?: (botName: string) => void;
+  isBotRunning?: boolean;
+  processInfo?: BotProcessStatus;
+  onSaveAndRestart?: (config: BotConfig) => Promise<void> | void;
 }
 
 export const StepWizard: React.FC<StepWizardProps> = ({
@@ -70,6 +74,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   userId,
   currentUser,
   onRequireProModal,
+  isBotRunning,
+  processInfo,
+  onSaveAndRestart,
 }) => {
   // Bot type: 'antigeil' (default) vs 'multik'
   const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
@@ -230,8 +237,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   }, []);
 
   // Strategy parameters matching martingale v 3.py
-  const [E, setE] = useState<number>(initialConfig?.E || 50000);
-  const [eInputValue, setEInputValue] = useState<string>(String(initialConfig?.E || 50000));
+  const [E, setE] = useState<number>(() => {
+    if (initialConfig?.E !== undefined) return initialConfig.E;
+    return initialConfig?.botType === 'multik' ? 0 : 50000;
+  });
+  const [eInputValue, setEInputValue] = useState<string>(() => {
+    if (initialConfig?.E !== undefined) return String(initialConfig.E);
+    return initialConfig?.botType === 'multik' ? '0' : '50000';
+  });
   const [C, setC] = useState<number>(initialConfig?.C ?? 0.8);
   const [P, setP] = useState<number>(initialConfig?.P ?? 1.5);
   const [Z, setZ] = useState<number>(initialConfig?.Z ?? 0.8);
@@ -568,7 +581,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setCurrentStep((prev) => Math.min(5, prev + 1));
   };
 
-  const handleFinish = (autoStart: boolean) => {
+  const handleFinish = (autoStart: boolean, restartImmediately: boolean = false) => {
     const effectiveBroker: BrokerType = tradingMode === 'simulation' ? 'paper' : broker;
     const typedToken = inlineTokenInput.trim();
     const savedToken = getSavedTokenForBroker(effectiveBroker);
@@ -576,7 +589,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     const tokenIsValid = Boolean(currentEffectiveToken && (currentEffectiveToken.includes('••••') || currentEffectiveToken.length > 10));
 
     // If user chose Real Live trading and clicks Start Now, but no token is provided:
-    if (autoStart && tradingMode === 'live' && effectiveBroker !== 'paper' && !tokenIsValid) {
+    if ((autoStart || restartImmediately) && tradingMode === 'live' && effectiveBroker !== 'paper' && !tokenIsValid) {
       const brokerName = SUPPORTED_BROKERS[effectiveBroker]?.shortName || 'брокера';
       setTradingModeError(`Для запуска на реальном счете сначала укажите API-токен для ${brokerName} или переключитесь на «Демо MOEX».`);
       return;
@@ -605,7 +618,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       broker: effectiveBroker,
       keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : undefined,
       brokerAccountId: brokerAccountId.trim() || undefined,
-      E,
+      E: botType === 'multik' ? 0 : E,
       C,
       P,
       Z,
@@ -645,7 +658,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       } : {})
     };
 
-    onSave(newConfig, autoStart);
+    if (restartImmediately && onSaveAndRestart) {
+      onSaveAndRestart(newConfig);
+    } else {
+      onSave(newConfig, autoStart);
+    }
   };
 
   const stepTitles = botType === 'multik' ? [
@@ -762,6 +779,30 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
       </div>
+
+      {/* NOTICE BANNER IF BOT IS ACTIVE */}
+      {isBotRunning && (
+        <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex items-start gap-3.5 shadow-2xs">
+          <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="text-xs sm:text-sm text-amber-900 dark:text-amber-200 space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-sm text-amber-900 dark:text-amber-100">
+                Внимание: робот сейчас запущен и выполняет торговлю
+              </span>
+              {processInfo?.pid && (
+                <span className="px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-amber-200/60 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700/60">
+                  PID {processInfo.pid}
+                </span>
+              )}
+            </div>
+            <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+              Изменения настроек сохранятся в базе данных, но <strong>вступят в силу в торговом процессе только после его перезапуска</strong>. На шаге «Готово» вы сможете сохранить и перезапустить робота в 1 клик либо сохранить для применения при следующем старте.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* STEP CONTAINER */}
       <div 
@@ -1973,56 +2014,96 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             )}
 
-            {/* Actions: Start now or Save */}
-            <div className="pt-2 flex flex-col sm:flex-row gap-3">
-              {botType === 'multik' && !isProOrAdmin ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (onRequireProModal) {
-                      onRequireProModal(name.trim() || `Робот ${ticker} (Multik)`);
-                    }
-                    handleFinish(false);
-                  }}
-                  className="flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700 active:scale-[0.98] transition-all cursor-pointer"
-                  title="Запуск Multik требует тариф PRO или Администратор. Настройки будут сохранены в список."
-                >
-                  <Lock className="w-4 h-4 text-amber-300" />
-                  <span>Запуск (Тариф PRO) • Сохранить в список</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleFinish(true)}
-                  className={`flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${
-                    tradingMode === 'live'
-                      ? 'bg-amber-600 hover:bg-amber-700'
-                      : 'bg-indigo-600 hover:bg-indigo-700'
-                  }`}
-                >
-                  {tradingMode === 'live' ? (
-                    <>
-                      <Zap className="w-4 h-4 fill-current" />
-                      <span>Запустить на счёте {SUPPORTED_BROKERS[broker]?.shortName || 'брокера'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-4 h-4 fill-current" />
-                      <span>Запустить в режиме симуляции</span>
-                    </>
-                  )}
-                </button>
-              )}
+            {/* Actions: Start now, Save or Restart */}
+            {isBotRunning ? (
+              <div className="pt-2 space-y-3">
+                <div className="p-4 rounded-2xl bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-3">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <strong className="block font-semibold text-amber-900 dark:text-amber-100 text-sm">
+                      Робот сейчас активен {processInfo?.pid ? `(PID ${processInfo.pid})` : ''}
+                    </strong>
+                    <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+                      Чтобы новые параметры начали действовать в реальной торговле, фоновый процесс должен быть перезапущен. Выберите подходящее действие:
+                    </p>
+                  </div>
+                </div>
 
-              <button
-                type="button"
-                onClick={() => handleFinish(false)}
-                className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
-              >
-                <Save className="w-4 h-4" />
-                <span>Сохранить в список</span>
-              </button>
-            </div>
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <button
+                    type="button"
+                    id="btn-save-and-restart"
+                    onClick={() => handleFinish(false, true)}
+                    className="flex-1 py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
+                    title="Сохранит изменения и перезапустит торговый процесс с новыми параметрами"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>Сохранить и перезапустить сейчас</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="btn-save-only"
+                    onClick={() => handleFinish(false, false)}
+                    className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
+                    title="Сохранит настройки в базе данных. Текущий процесс продолжит работу по старым параметрам до ручного перезапуска."
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>Только сохранить</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="pt-2 flex flex-col sm:flex-row gap-3">
+                {botType === 'multik' && !isProOrAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onRequireProModal) {
+                        onRequireProModal(name.trim() || `Робот ${ticker} (Multik)`);
+                      }
+                      handleFinish(false);
+                    }}
+                    className="flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700 active:scale-[0.98] transition-all cursor-pointer"
+                    title="Запуск Multik требует тариф PRO или Администратор. Настройки будут сохранены в список."
+                  >
+                    <Lock className="w-4 h-4 text-amber-300" />
+                    <span>Запуск (Тариф PRO) • Сохранить в список</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleFinish(true)}
+                    className={`flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${
+                      tradingMode === 'live'
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                    }`}
+                  >
+                    {tradingMode === 'live' ? (
+                      <>
+                        <Zap className="w-4 h-4 fill-current" />
+                        <span>Запустить на счёте {SUPPORTED_BROKERS[broker]?.shortName || 'брокера'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-4 h-4 fill-current" />
+                        <span>Запустить в режиме симуляции</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => handleFinish(false)}
+                  className="py-3 px-6 rounded-xl bg-white hover:bg-gray-50 active:bg-gray-100 dark:bg-slate-800 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 text-gray-700 dark:text-slate-100 hover:text-gray-900 dark:hover:text-white font-semibold text-sm flex items-center justify-center gap-2 border border-gray-200 dark:border-slate-700 shadow-2xs transition-all cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>Сохранить в список</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 

@@ -3,6 +3,7 @@ import path from 'path';
 import bcrypt from 'bcryptjs';
 import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
+import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 
 export interface BrokerApiKeyRecord {
   id: string;
@@ -32,6 +33,9 @@ export interface StoredUser {
   brokerKeys?: BrokerApiKeyRecord[];
   customPresets?: any[];
   tokenVersion?: number;
+  telegramChatId?: string;
+  telegramUsername?: string;
+  notificationPreferences?: UserNotificationPreferences;
 }
 
 export interface PendingRegistrationRecord {
@@ -542,6 +546,13 @@ class UserStore {
             this.syncBotToPostgres(b.user_id, cfg).catch(() => {});
           }
 
+          // Ensure Multik bots have E = 0 so no phantom budget appears
+          if (cfg.botType === 'multik' && cfg.E !== 0) {
+            cfg.E = 0;
+            b.config = cfg;
+            this.syncBotToPostgres(b.user_id, cfg).catch(() => {});
+          }
+
           list.push(cfg);
           botsByUserId.set(b.user_id, list);
         }
@@ -566,6 +577,9 @@ class UserStore {
                     }
                     if (ownerId) {
                       console.log(`[UserStore] Auto-healing ACTIVE bot ${cfg.id} (${cfg.name || cfg.ticker}) into PostgreSQL...`);
+                      if (cfg.botType === 'multik' && cfg.E !== 0) {
+                        cfg.E = 0;
+                      }
                       const list = botsByUserId.get(ownerId) || [];
                       list.push(cfg);
                       botsByUserId.set(ownerId, list);
@@ -841,8 +855,8 @@ class UserStore {
         `INSERT INTO users (
           id, email, name, avatar, password_hash, role, demo_balance,
           bcs_connected, email_verified, global_refresh_token, broker_tokens,
-          broker_keys, custom_presets, token_version, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+          broker_keys, custom_presets, token_version, telegram_chat_id, telegram_username, notification_preferences, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
         ON CONFLICT (id) DO UPDATE SET
           email = EXCLUDED.email,
           name = EXCLUDED.name,
@@ -857,6 +871,9 @@ class UserStore {
           broker_keys = EXCLUDED.broker_keys,
           custom_presets = EXCLUDED.custom_presets,
           token_version = EXCLUDED.token_version,
+          telegram_chat_id = EXCLUDED.telegram_chat_id,
+          telegram_username = EXCLUDED.telegram_username,
+          notification_preferences = EXCLUDED.notification_preferences,
           updated_at = NOW()`,
         [
           user.id,
@@ -873,6 +890,9 @@ class UserStore {
           JSON.stringify(user.brokerKeys || []),
           JSON.stringify(user.customPresets || []),
           user.tokenVersion || 0,
+          user.telegramChatId || null,
+          user.telegramUsername || null,
+          JSON.stringify(user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES),
           user.createdAt ? new Date(user.createdAt) : new Date()
         ]
       );
@@ -1461,7 +1481,7 @@ class UserStore {
       userEmail: users[idx].email,
       name: String(botConfig.name || `Робот ${botConfig.ticker || 'SBER'}`).trim(),
       ticker: String(botConfig.ticker || 'SBER').trim().toUpperCase(),
-      E: Number(botConfig.E) || 50000,
+      E: botConfig.botType === 'multik' ? 0 : (botConfig.E !== undefined && !isNaN(Number(botConfig.E)) ? Number(botConfig.E) : 50000),
       C: Number(botConfig.C) || 0.8,
       P: Number(botConfig.P) || 1.5,
       Z: Number(botConfig.Z) || 0.8,
@@ -1533,7 +1553,12 @@ class UserStore {
     }
 
     if (Array.isArray(data.bots)) {
-      users[idx].bots = data.bots;
+      users[idx].bots = data.bots.map((b: any) => {
+        if (b && b.botType === 'multik' && b.E !== 0) {
+          return { ...b, E: 0 };
+        }
+        return b;
+      });
     }
     if (typeof data.globalRefreshToken === 'string') {
       const cleanToken = data.globalRefreshToken.trim();
@@ -1597,8 +1622,106 @@ class UserStore {
     return {
       ...safeUser,
       hasToken: rawToken.trim().length > 10,
-      maskedToken: maskToken(rawToken)
+      maskedToken: maskToken(rawToken),
+      hasTelegram: Boolean(user.telegramChatId && user.telegramChatId.trim().length > 0),
+      telegramUsername: user.telegramUsername || '',
+      notificationPreferences: user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES,
     };
+  }
+
+  public getUserNotificationPreferences(identifier: string): UserNotificationPreferences {
+    const user = this.findByEmailOrId(identifier);
+    if (!user || !user.notificationPreferences) {
+      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    }
+    return {
+      telegram: { ...DEFAULT_NOTIFICATION_PREFERENCES.telegram, ...user.notificationPreferences.telegram },
+      email: { ...DEFAULT_NOTIFICATION_PREFERENCES.email, ...user.notificationPreferences.email },
+      inApp: { ...DEFAULT_NOTIFICATION_PREFERENCES.inApp, ...user.notificationPreferences.inApp },
+    };
+  }
+
+  public updateUserNotificationPreferences(identifier: string, updates: Partial<UserNotificationPreferences>): UserNotificationPreferences {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) {
+      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    }
+
+    const current = users[idx].notificationPreferences || { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    const merged: UserNotificationPreferences = {
+      telegram: {
+        ...current.telegram,
+        ...(updates.telegram || {}),
+        categories: {
+          ...current.telegram.categories,
+          ...(updates.telegram?.categories || {}),
+        },
+      },
+      email: {
+        ...current.email,
+        ...(updates.email || {}),
+        categories: {
+          ...current.email.categories,
+          ...(updates.email?.categories || {}),
+        },
+      },
+      inApp: {
+        ...current.inApp,
+        ...(updates.inApp || {}),
+      },
+    };
+
+    users[idx].notificationPreferences = merged;
+    this.saveUsers(users);
+    this.syncUserToPostgres(users[idx]).catch(() => {});
+    return merged;
+  }
+
+  public bindTelegramToUser(identifier: string, chatId: string, username?: string): boolean {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return false;
+
+    users[idx].telegramChatId = chatId;
+    if (username) {
+      users[idx].telegramUsername = username;
+    }
+    if (!users[idx].notificationPreferences) {
+      users[idx].notificationPreferences = { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    }
+    users[idx].notificationPreferences!.telegram.enabled = true;
+    users[idx].notificationPreferences!.telegram.chatId = chatId;
+    if (username) {
+      users[idx].notificationPreferences!.telegram.username = username;
+    }
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(users[idx]).catch(() => {});
+    console.log(`[UserStore] Bound Telegram chatId ${chatId} (${username || 'no username'}) to user ${users[idx].email}`);
+    return true;
+  }
+
+  public unbindTelegram(identifier: string): boolean {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
+    if (idx === -1) return false;
+
+    users[idx].telegramChatId = undefined;
+    users[idx].telegramUsername = undefined;
+    if (users[idx].notificationPreferences?.telegram) {
+      users[idx].notificationPreferences!.telegram.enabled = false;
+      users[idx].notificationPreferences!.telegram.chatId = undefined;
+      users[idx].notificationPreferences!.telegram.username = undefined;
+    }
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(users[idx]).catch(() => {});
+    return true;
+  }
+
+  public findUserByTelegramChatId(chatId: string): StoredUser | undefined {
+    return this.getUsers().find((u) => u.telegramChatId === chatId);
   }
 
   /**

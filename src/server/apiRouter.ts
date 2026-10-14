@@ -7,6 +7,9 @@ import { userStore } from './userStore';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
 import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+import { notificationDispatcher } from './notifications/notificationDispatcher';
+import { telegramService } from './notifications/telegramService';
+import { DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 
 export const apiRouter = express.Router();
 
@@ -116,8 +119,8 @@ apiRouter.use((_req: Request, res: Response, next) => {
 // Protects all mutating endpoints (POST, PUT, DELETE, PATCH) including trading operations from CSRF attacks.
 apiRouter.use((req: Request, res: Response, next) => {
   const method = req.method.toUpperCase();
-  // Safe read-only HTTP methods are exempt from CSRF checks
-  if (['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+  // Safe read-only HTTP methods, internal daemon calls, and telegram webhook are exempt from CSRF checks
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method) || req.path.startsWith('/internal/') || req.path === '/notifications/telegram/webhook') {
     return next();
   }
 
@@ -2218,6 +2221,8 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           ? (live.cpuPercent !== undefined ? { cpuPercent: live.cpuPercent, memoryRssMb: live.memoryRssMb } : botProcessManager.getProcessResourceUsage(live.pid))
           : { cpuPercent: null, memoryRssMb: null };
 
+        const botType = bot.botType || live.config?.botType || (bot.strategies || live.config?.strategies ? 'multik' : 'antigeil');
+
         allFleetItems.push({
           botId: bot.id,
           userId: u.id,
@@ -2225,10 +2230,16 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           userName: u.name,
           name: bot.name || `Робот ${bot.ticker}`,
           ticker: bot.ticker,
-          E: bot.E,
-          P: bot.P,
-          Z: bot.Z,
-          C: bot.C,
+          botType,
+          tradeMode: bot.tradeMode || live.config?.tradeMode,
+          timeframe: bot.timeframe || live.config?.timeframe,
+          strategies: bot.strategies || live.config?.strategies,
+          maxPositionPercent: bot.maxPositionPercent ?? live.config?.maxPositionPercent,
+          dailyLossLimit: bot.dailyLossLimit ?? live.config?.dailyLossLimit,
+          E: bot.E ?? 0,
+          P: bot.P ?? 0,
+          Z: bot.Z ?? 0,
+          C: bot.C ?? 0,
           orderType: bot.orderType || 'market',
           isRunning: !!isRunning,
           pid: live.pid || null,
@@ -2246,6 +2257,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
     const mappedBotIds = new Set(allFleetItems.map((item) => item.botId));
     for (const [activeBotId, live] of activeFleetMap.entries()) {
       if (!mappedBotIds.has(activeBotId)) {
+        const orphanBotType = live.config?.botType || (live.config?.strategies ? 'multik' : 'antigeil');
         allFleetItems.unshift({
           botId: activeBotId,
           userId: 'system-orphan',
@@ -2253,11 +2265,17 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           userName: 'Фоновый процесс Python',
           name: live.name || `Робот ${live.ticker || activeBotId}`,
           ticker: live.ticker || 'UNKNOWN',
-          E: 0,
-          P: 0,
-          Z: 0,
-          C: 0,
-          orderType: 'market',
+          botType: orphanBotType,
+          tradeMode: live.config?.tradeMode,
+          timeframe: live.config?.timeframe,
+          strategies: live.config?.strategies,
+          maxPositionPercent: live.config?.maxPositionPercent,
+          dailyLossLimit: live.config?.dailyLossLimit,
+          E: live.config?.E ?? 0,
+          P: live.config?.P ?? 0,
+          Z: live.config?.Z ?? 0,
+          C: live.config?.C ?? 0,
+          orderType: live.config?.orderType || 'market',
           isRunning: true,
           pid: live.pid || null,
           uptimeSeconds: live.uptimeSeconds || 0,
@@ -2739,3 +2757,242 @@ apiRouter.post('/admin/analytics/reset', (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+// ==========================================
+// --- 35. MULTI-CHANNEL NOTIFICATIONS API ---
+// ==========================================
+
+// Get user notification preferences & Telegram status
+apiRouter.get('/notifications/settings', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const settings = userStore.getUserNotificationPreferences(user.id);
+    const hasTelegram = Boolean(user.telegramChatId && user.telegramChatId.trim().length > 0);
+    const telegramUsername = user.telegramUsername || null;
+    const botInfo = telegramService.getBotInfo();
+
+    res.json({
+      success: true,
+      data: {
+        settings,
+        hasTelegram,
+        telegramUsername,
+        botInfo,
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Update user notification preferences
+apiRouter.post('/notifications/settings', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const updated = userStore.updateUserNotificationPreferences(user.id, req.body);
+    res.json({ success: true, settings: updated });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Generate 15-minute single-use Deep Link token for Telegram binding
+apiRouter.post('/notifications/telegram/bind-token', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const result = telegramService.generateBindToken(user.id);
+    res.json({
+      success: true,
+      token: result.token,
+      deepLink: result.deepLink,
+      expiresAt: result.expiresAt,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Unbind Telegram from user account
+apiRouter.post('/notifications/telegram/unbind', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    userStore.unbindTelegram(user.id);
+    res.json({ success: true, message: 'Telegram-аккаунт успешно отвязан' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Mock bind for development and interactive testing without real bot token
+apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const username = req.body.username ? (req.body.username.startsWith('@') ? req.body.username : `@${req.body.username}`) : '@trader_demo';
+    const fakeChatId = `mock_${Math.floor(10000000 + Math.random() * 90000000)}`;
+    userStore.bindTelegramToUser(user.id, fakeChatId, username);
+    res.json({ success: true, message: 'Telegram подключен в тестовом режиме', username });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Incoming webhook for Telegram Bot updates (/start bind_...)
+apiRouter.post('/notifications/telegram/webhook', async (req: Request, res: Response) => {
+  try {
+    await telegramService.handleWebhookUpdate(req.body);
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.warn('[TelegramWebhook] Warning:', err?.message || err);
+    res.json({ ok: true });
+  }
+});
+
+// Send interactive test alert across chosen channel
+apiRouter.post('/notifications/test', async (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  const { channel = 'in_app' } = req.body;
+
+  try {
+    if (channel === 'telegram') {
+      if (!user.telegramChatId) {
+        return res.status(400).json({ success: false, error: 'Telegram не привязан к вашей учетной записи' });
+      }
+      const tgRes = await telegramService.sendTestAlert(user.telegramChatId);
+      return res.json({ success: tgRes.success, error: tgRes.error, message: tgRes.success ? 'Тестовое оповещение отправлено в Telegram' : 'Ошибка отправки в Telegram' });
+    }
+
+    if (channel === 'email') {
+      const emailRes = await emailService.sendTradingAlertEmail({
+        to: user.email,
+        recipientName: user.name,
+        title: 'Тестовое уведомление BOTIK Platform',
+        message: 'Это проверочное сообщение для подтверждения доставки важных торговых и системных оповещений на вашу электронную почту.',
+        severity: 'info',
+        details: {
+          'Канал': 'Email (SMTP)',
+          'Статус': 'Активен',
+          'Сервер': 'botik.online',
+        }
+      });
+      return res.json({ success: emailRes.success, error: emailRes.error, message: emailRes.success ? 'Тестовое письмо успешно отправлено' : 'Ошибка отправки почты' });
+    }
+
+    // Default: In-App notification
+    await notificationDispatcher.emitEvent({
+      botId: 'test-bot',
+      userId: user.id,
+      category: 'system',
+      severity: 'info',
+      title: '🔔 Тестовое уведомление системы',
+      message: 'Канал внутрисистемных уведомлений и звуковых алертов функционирует безупречно.',
+      details: {
+        'Платформа': 'BOTIK Terminal',
+        'Время': new Date().toLocaleTimeString('ru-RU'),
+      }
+    });
+
+    res.json({ success: true, message: 'Тестовое In-App уведомление создано' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Get user notification history
+apiRouter.get('/notifications/history', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
+    const history = notificationDispatcher.getUserNotifications(user.id, limit);
+    res.json({ success: true, data: history });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Mark notifications as read
+apiRouter.post('/notifications/read', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const ids = Array.isArray(req.body.ids) ? req.body.ids : undefined;
+    const result = notificationDispatcher.markAsRead(user.id, ids);
+    res.json({ success: true, unreadCount: result.unreadCount });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Server-Sent Events (SSE) stream for live In-App notifications
+apiRouter.get('/notifications/stream', (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  notificationDispatcher.registerSseClient(user.id, res);
+});
+
+// Internal endpoint: called by autonomous Python bots to dispatch events safely
+apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
+  try {
+    const rawIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || '';
+    const isLocal = rawIp.includes('127.0.0.1') || rawIp.includes('::1') || rawIp.includes('localhost') || !rawIp;
+
+    if (!isLocal) {
+      const secret = req.headers['x-internal-secret'];
+      const expectedSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
+      if (secret !== expectedSecret) {
+        return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
+      }
+    }
+
+    const event = req.body;
+    if (!event || !event.botId || !event.category) {
+      return res.status(400).json({ success: false, error: 'Invalid event payload' });
+    }
+
+    await notificationDispatcher.emitEvent(event);
+    res.json({ success: true });
+  } catch (err: any) {
+    console.warn('[InternalBotEvent] Error:', err?.message || err);
+    res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+

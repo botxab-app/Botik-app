@@ -20,7 +20,8 @@ import {
   Camera,
   Cpu,
   Info,
-  ShieldCheck
+  ShieldCheck,
+  Bell
 } from 'lucide-react';
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
@@ -28,6 +29,7 @@ import { BotConfig, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
 import { getTariffByRole } from '../../types/tariff';
 import { ChangePlanModal } from './ChangePlanModal';
 import { loadBrokerTokens } from '../../services/botStorage';
+import { NotificationSettingsTab } from './NotificationSettingsTab';
 
 interface UserProfilePageProps {
   currentUser: User | null;
@@ -39,7 +41,7 @@ interface UserProfilePageProps {
   onNavigateToCp?: () => void;
 }
 
-type ProfileTab = 'general' | 'security' | 'bcs_api' | 'subscription';
+type ProfileTab = 'general' | 'security' | 'bcs_api' | 'subscription' | 'notifications';
 
 export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   currentUser,
@@ -270,6 +272,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
 
   const tabsConfig = [
     { id: 'general', title: 'Общие данные', icon: UserIcon },
+    { id: 'notifications', title: 'Уведомления', icon: Bell },
     { id: 'security', title: 'Безопасность', icon: Shield },
     { id: 'bcs_api', title: 'Мои токены', icon: KeyRound },
     { id: 'subscription', title: 'Тариф и лимиты', icon: Zap }
@@ -882,6 +885,9 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
             </div>
           );
         })()}
+
+        {/* Tab 5: Multi-Channel Notifications Settings */}
+        {activeTab === 'notifications' && <NotificationSettingsTab />}
 
       </div>
 

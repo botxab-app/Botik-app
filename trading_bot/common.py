@@ -311,3 +311,42 @@ def remove_all_emoji(text: str) -> str:
         "]+", flags=re.UNICODE
     )
     return emoji_pattern.sub('', text)
+
+
+def emit_trading_event(bot_id: str, category: str, severity: str, title: str, message: str,
+                       ticker: str = "", bot_name: str = "", broker: str = "", details: dict = None):
+    """
+    Асинхронно отправляет торговое событие в диспетчер уведомлений Node.js.
+    Выполняется в фоновом потоке, не блокируя торговый цикл ни на миллисекунду.
+    """
+    import threading
+    def _send():
+        try:
+            import json
+            import urllib.request
+            payload = {
+                "botId": bot_id,
+                "category": category,
+                "severity": severity,
+                "title": title,
+                "message": message,
+                "ticker": ticker,
+                "botName": bot_name,
+                "broker": broker,
+                "details": details or {},
+            }
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:3000/api/internal/bot-event",
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as _:
+                pass
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_send, daemon=True)
+    t.start()
+

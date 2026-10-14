@@ -420,6 +420,79 @@ ${params.message}
   }
 
   /**
+   * Sends formatted trading and system alert emails to the user
+   */
+  public async sendTradingAlertEmail(params: {
+    to: string;
+    recipientName?: string;
+    title: string;
+    message: string;
+    severity?: 'info' | 'success' | 'warn' | 'error';
+    botName?: string;
+    ticker?: string;
+    details?: any;
+  }): Promise<EmailSendResult> {
+    const { to, recipientName = 'Трейдер', title, message, severity = 'info', botName, ticker, details } = params;
+    const cleanTo = to.trim().toLowerCase();
+
+    const badgeColor = severity === 'success' ? '#10b981' : severity === 'error' ? '#ef4444' : severity === 'warn' ? '#f59e0b' : '#38bdf8';
+    const badgeLabel = severity === 'success' ? 'ПРИБЫЛЬ / УСПЕХ' : severity === 'error' ? 'КРИТИЧЕСКИЙ СБОЙ' : severity === 'warn' ? 'ВНИМАНИЕ' : 'ИНФОРМАЦИЯ';
+
+    let detailsHtml = '';
+    if (details && typeof details === 'object' && Object.keys(details).length > 0) {
+      const rows = Object.entries(details)
+        .filter(([k, v]) => v !== undefined && v !== null && k !== 'password' && k !== 'token')
+        .map(([k, v]) => `<tr><td style="padding: 6px 12px; color: #94a3b8; font-size: 13px; border-bottom: 1px solid #1e293b;">${k}</td><td style="padding: 6px 12px; color: #ffffff; font-weight: 600; font-size: 13px; border-bottom: 1px solid #1e293b; text-align: right;">${v}</td></tr>`)
+        .join('');
+      if (rows) {
+        detailsHtml = `<table style="width: 100%; margin-top: 16px; border-collapse: collapse; background-color: #0f172a; border-radius: 8px; overflow: hidden;">${rows}</table>`;
+      }
+    }
+
+    const htmlContent = `
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>${title}</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc;">
+  <div style="max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
+    <div style="padding: 24px 28px; background: linear-gradient(180deg, rgba(6,182,212,0.18) 0%, rgba(17,30,59,0) 100%); border-bottom: 1px solid #1e3a6a; display: flex; align-items: center; justify-content: space-between;">
+      <div>
+        <span style="font-size: 22px; font-weight: 900; letter-spacing: 2px; color: #38bdf8;">BOTIK</span>
+        <span style="display: block; font-size: 12px; color: #94a3b8; margin-top: 2px;">Торговая платформа MOEX</span>
+      </div>
+      <span style="background-color: ${badgeColor}22; color: ${badgeColor}; border: 1px solid ${badgeColor}; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">${badgeLabel}</span>
+    </div>
+    <div style="padding: 28px 32px 36px;">
+      <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${recipientName}!</div>
+      <h2 style="font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 16px 0;">${title}</h2>
+      ${botName ? `<div style="background-color: #1e293b; padding: 8px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;">🤖 Робот: <b>${botName}</b> ${ticker ? `(${ticker})` : ''}</div>` : ''}
+      <div style="font-size: 15px; line-height: 1.6; color: #e2e8f0; background: #0b1329; padding: 16px; border-radius: 10px; border-left: 4px solid ${badgeColor};">
+        ${message.replace(/\n/g, '<br>')}
+      </div>
+      ${detailsHtml}
+      <div style="margin-top: 24px; text-align: center;">
+        <a href="https://botik.online" style="display: inline-block; background: linear-gradient(135deg, #06b6d4, #2563eb); color: #ffffff; text-decoration: none; padding: 10px 24px; border-radius: 8px; font-weight: 600; font-size: 14px;">Перейти в терминал</a>
+      </div>
+    </div>
+    <div style="padding: 16px 32px; background-color: #0a1122; border-top: 1px solid #1e293b; text-align: center; font-size: 11px; color: #64748b;">
+      Управление уведомлениями доступно в Личном кабинете • BOTIK Platform
+    </div>
+  </div>
+</body>
+</html>`;
+
+    return this.sendMail({
+      to: cleanTo,
+      subject: `[BOTIK] ${title}`,
+      text: `${title}\n\n${message}\n\nhttps://botik.online`,
+      html: htmlContent,
+    });
+  }
+
+  /**
    * Core send method via configured SMTP with descriptive diagnostics
    */
   public async sendMail(options: { to: string; subject: string; text: string; html: string; replyTo?: string }): Promise<EmailSendResult> {

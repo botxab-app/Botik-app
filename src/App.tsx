@@ -16,6 +16,7 @@ import {
 import { 
   loadSavedConfigs, 
   saveConfigs, 
+  normalizeBotConfigs,
   loadGlobalRefreshToken, 
   saveGlobalRefreshToken, 
   createInitialBotState,
@@ -181,8 +182,9 @@ export default function App() {
         return;
       }
       if (Array.isArray(data.bots)) {
-        setConfigs(data.bots);
-        saveConfigs(data.bots, currentUser.id);
+        const normalizedBots = normalizeBotConfigs(data.bots);
+        setConfigs(normalizedBots);
+        saveConfigs(normalizedBots, currentUser.id);
       }
       if (typeof data.globalRefreshToken === 'string' || data.hasToken) {
         setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
@@ -844,12 +846,69 @@ export default function App() {
       });
     }
 
+    const isCurrentlyRunning = processStatuses[savedConfig.id]?.status === 'running' || states[savedConfig.id]?.status === 'running';
+    if (isCurrentlyRunning && !autoStart) {
+      addLog(savedConfig.id, 'warn', `⚠️ Параметры робота обновлены в базе. Новый профиль настроек применится при следующем перезапуске.`);
+    }
+
     setEditingConfig(null);
     setActiveTab('dashboard');
 
     if (autoStart) {
       handleStartBot(savedConfig);
     }
+  };
+
+  // Save and immediately restart running bot with updated parameters
+  const handleSaveAndRestartBot = async (savedConfig: BotConfig) => {
+    if (!currentUser?.id) {
+      alert('Только зарегистрированный пользователь может создавать и изменять настройки роботов');
+      return;
+    }
+
+    // 1. Direct persistence to server database
+    const res = await botApiService.addOrUpdateBot(currentUser.id, savedConfig);
+    if (res.success && res.bots) {
+      setConfigs(res.bots);
+      saveConfigs(res.bots, currentUser.id);
+    } else {
+      setConfigs((prev) => {
+        const idx = prev.findIndex((c) => c.id === savedConfig.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = savedConfig;
+          return next;
+        }
+        return [savedConfig, ...prev];
+      });
+    }
+
+    addLog(savedConfig.id, 'action', `🔄 Остановка старого процесса перед перезапуском с новыми параметрами...`);
+
+    // 2. Stop running process
+    await botApiService.stopBot(savedConfig.id);
+    setStates((prev) => {
+      const cur = prev[savedConfig.id];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [savedConfig.id]: {
+          ...cur,
+          status: 'stopped',
+          currentAction: 'Перезапуск процесса с новыми параметрами...',
+        },
+      };
+    });
+
+    // 3. Pause for OS process cleanup
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    // 4. Start fresh process with updated config
+    addLog(savedConfig.id, 'action', `🚀 Запуск робота ${savedConfig.name || savedConfig.ticker} с обновленными параметрами...`);
+    await executeStartBot(savedConfig);
+
+    setEditingConfig(null);
+    setActiveTab('dashboard');
   };
 
   // Delete config (Registered users only)
@@ -877,15 +936,44 @@ export default function App() {
 
   // Apply Preset
   const handleApplyPreset = (preset: PresetConfig) => {
+    const isMultik = preset.botType === 'multik';
     setEditingConfig({
       id: `bot-${Date.now()}`,
       name: `${preset.name} (Экземпляр)`,
       ticker: preset.ticker || 'SBER',
+      botType: isMultik ? 'multik' : 'antigeil',
       E: preset.recommendedWallet,
-      C: preset.C,
-      P: preset.P,
-      Z: preset.Z,
-      orderType: preset.orderType,
+      C: preset.C ?? 0.8,
+      P: preset.P ?? 1.5,
+      Z: preset.Z ?? 0.8,
+      orderType: preset.orderType || 'market',
+      color: isMultik ? '#9333ea' : '#10b981',
+      // Multik strategy configuration:
+      tradeMode: preset.tradeMode || 'both',
+      timeframe: preset.timeframe || 'M5',
+      maxPositionPercent: preset.maxPositionPercent ?? 50,
+      dailyLossLimit: preset.dailyLossLimit ?? 0,
+      adverseExitPercent: preset.adverseExitPercent ?? 0.7,
+      strategies: preset.strategies || ['ma_cross'],
+      signalCombineMode: preset.signalCombineMode || 'any',
+      strategyWeights: preset.strategyWeights,
+      useMa: preset.useMa ?? true,
+      fastPeriod: preset.fastPeriod ?? 9,
+      slowPeriod: preset.slowPeriod ?? 21,
+      maStrategy: preset.maStrategy || 'cross',
+      divergencePercent: preset.divergencePercent ?? 0.5,
+      divergenceEntryDistance: preset.divergenceEntryDistance ?? 0.01,
+      useMacd: preset.useMacd ?? false,
+      macdFast: preset.macdFast ?? 12,
+      macdSlow: preset.macdSlow ?? 26,
+      macdSignal: preset.macdSignal ?? 9,
+      useMacdHist: preset.useMacdHist ?? false,
+      histBarsThreshold: preset.histBarsThreshold ?? 3,
+      useRsi: preset.useRsi ?? false,
+      rsiPeriod: preset.rsiPeriod ?? 14,
+      rsiOverbought: preset.rsiOverbought ?? 70,
+      rsiOversold: preset.rsiOversold ?? 30,
+      openTestPosition: preset.openTestPosition ?? false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
@@ -1128,6 +1216,9 @@ export default function App() {
                 userId={currentUser?.id}
                 currentUser={currentUser}
                 onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
+                isBotRunning={editingConfig ? Boolean(processStatuses[editingConfig.id]?.status === 'running' || states[editingConfig.id]?.status === 'running' || states[editingConfig.id]?.status === 'take_profit') : false}
+                processInfo={editingConfig ? processStatuses[editingConfig.id] : undefined}
+                onSaveAndRestart={handleSaveAndRestartBot}
               />
             )}
 

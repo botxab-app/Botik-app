@@ -38,6 +38,18 @@ const ICONS = [
   { id: 'Target', label: 'Цель', Icon: Target }
 ];
 
+const formatStrategyNames = (strategies?: string[]) => {
+  if (!strategies || strategies.length === 0) return 'MA Cross';
+  return strategies.map((s) => {
+    if (s === 'ma_cross') return 'MA Cross';
+    if (s.startsWith('ma_divergence')) return 'MA Расхождение';
+    if (s === 'macd') return 'MACD';
+    if (s === 'macd_hist') return 'MACD Hist';
+    if (s === 'rsi') return 'RSI';
+    return s;
+  }).join(' + ');
+};
+
 export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   isOpen,
   onClose,
@@ -59,6 +71,8 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     (availableBots.find(b => b.id === selectedBotId)) || 
     (availableBots.length > 0 ? availableBots[0] : null);
 
+  const isMultik = effectiveBot?.botType === 'multik';
+
   useEffect(() => {
     if (botConfig) {
       setSelectedBotId(botConfig.id);
@@ -69,21 +83,35 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
   useEffect(() => {
     if (isOpen && effectiveBot) {
+      const isBotMultik = effectiveBot.botType === 'multik';
       setName(`Шаблон: ${effectiveBot.name}`);
-      setDescription(`Стратегия Martingale v3 на основе робота ${effectiveBot.ticker} (P: -${effectiveBot.P}%, Z: +${effectiveBot.Z}%, C: ${effectiveBot.C}x)`);
-      setBadge('Мой сетап');
-      setSelectedIcon('Sliders');
       
-      // Auto-assign sensible risk level based on P
-      if (effectiveBot.P >= 2.5) {
-        setRiskLevel('low');
-      } else if (effectiveBot.P <= 1.0) {
-        setRiskLevel('high');
+      if (isBotMultik) {
+        const stratStr = formatStrategyNames(effectiveBot.strategies);
+        setDescription(`Мультистратегия Multik (${effectiveBot.timeframe || 'M5'}, ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, ${stratStr}) на базе ${effectiveBot.ticker}`);
+        setBadge('Multik Сетап');
+        setSelectedIcon('Zap');
+        if (effectiveBot.timeframe === 'M1' || (effectiveBot.strategies?.length || 0) >= 3) {
+          setRiskLevel('high');
+        } else if (effectiveBot.timeframe === 'H1' || effectiveBot.timeframe === 'D') {
+          setRiskLevel('low');
+        } else {
+          setRiskLevel('medium');
+        }
       } else {
-        setRiskLevel('medium');
+        setDescription(`Стратегия Martingale v3 на основе робота ${effectiveBot.ticker} (P: -${effectiveBot.P}%, Z: +${effectiveBot.Z}%, C: ${effectiveBot.C}x)`);
+        setBadge('Мой сетап');
+        setSelectedIcon('Sliders');
+        if (effectiveBot.P >= 2.5) {
+          setRiskLevel('low');
+        } else if (effectiveBot.P <= 1.0) {
+          setRiskLevel('high');
+        } else {
+          setRiskLevel('medium');
+        }
       }
     }
-  }, [isOpen, effectiveBot?.id]);
+  }, [isOpen, effectiveBot?.id, effectiveBot?.botType]);
 
   if (!isOpen) return null;
 
@@ -91,10 +119,11 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     e.preventDefault();
     if (!effectiveBot) return;
 
+    const isBotMultik = effectiveBot.botType === 'multik';
     const trimmedName = name.trim() || `Шаблон ${effectiveBot.ticker}`;
-    const trimmedBadge = badge.trim() || 'Мой сетап';
+    const trimmedBadge = badge.trim() || (isBotMultik ? 'Multik Сетап' : 'Мой сетап');
 
-    const tags = [effectiveBot.ticker, 'Мой шаблон'];
+    const tags = [effectiveBot.ticker, isBotMultik ? 'MULTIK' : 'ANTIGEIL', 'Мой шаблон'];
     if (trimmedBadge && !tags.includes(trimmedBadge)) {
       tags.push(trimmedBadge);
     }
@@ -102,13 +131,18 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       tags.push(customTag.trim());
     }
 
+    const stratStr = formatStrategyNames(effectiveBot.strategies);
+    const explanationText = isBotMultik
+      ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
+      : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
+
     const newPreset: PresetConfig = {
       id: `custom-${Date.now()}`,
       name: trimmedName,
       badge: trimmedBadge,
-      description: description.trim() || `Шаблон на базе параметров ${effectiveBot.ticker}`,
+      description: description.trim() || (isBotMultik ? `Шаблон Multik для ${effectiveBot.ticker}` : `Шаблон на базе параметров ${effectiveBot.ticker}`),
       icon: selectedIcon,
-      explanation: `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`,
+      explanation: explanationText,
       recommendedWallet: effectiveBot.E,
       C: effectiveBot.C,
       P: effectiveBot.P,
@@ -119,7 +153,35 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       isCustom: true,
       ticker: effectiveBot.ticker,
       sourceBotId: effectiveBot.id,
-      createdAt: new Date().toISOString()
+      botType: effectiveBot.botType || 'antigeil',
+      createdAt: new Date().toISOString(),
+      ...(isBotMultik ? {
+        tradeMode: effectiveBot.tradeMode || 'both',
+        timeframe: effectiveBot.timeframe || 'M5',
+        maxPositionPercent: effectiveBot.maxPositionPercent,
+        dailyLossLimit: effectiveBot.dailyLossLimit,
+        adverseExitPercent: effectiveBot.adverseExitPercent,
+        strategies: effectiveBot.strategies,
+        signalCombineMode: effectiveBot.signalCombineMode,
+        strategyWeights: effectiveBot.strategyWeights,
+        useMa: effectiveBot.useMa,
+        fastPeriod: effectiveBot.fastPeriod,
+        slowPeriod: effectiveBot.slowPeriod,
+        maStrategy: effectiveBot.maStrategy,
+        divergencePercent: effectiveBot.divergencePercent,
+        divergenceEntryDistance: effectiveBot.divergenceEntryDistance,
+        useMacd: effectiveBot.useMacd,
+        macdFast: effectiveBot.macdFast,
+        macdSlow: effectiveBot.macdSlow,
+        macdSignal: effectiveBot.macdSignal,
+        useMacdHist: effectiveBot.useMacdHist,
+        histBarsThreshold: effectiveBot.histBarsThreshold,
+        useRsi: effectiveBot.useRsi,
+        rsiPeriod: effectiveBot.rsiPeriod,
+        rsiOverbought: effectiveBot.rsiOverbought,
+        rsiOversold: effectiveBot.rsiOversold,
+        openTestPosition: effectiveBot.openTestPosition,
+      } : {})
     };
 
     onSavePreset(newPreset);
@@ -135,13 +197,17 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         {/* HEADER */}
         <div className="p-5 border-b border-gray-100 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center border border-indigo-100 dark:border-transparent">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
+              isMultik 
+                ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border-purple-100 dark:border-transparent' 
+                : 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border-indigo-100 dark:border-transparent'
+            }`}>
               <BookmarkPlus className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-lg font-bold text-gray-900 dark:text-white">Сохранить как шаблон</h2>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Создайте многоразовый шаблон стратегии из конфигурации робота
+                Создайте многоразовый шаблон {isMultik ? 'мультистратегии Multik' : 'стратегии Martingale'} из конфигурации робота
               </p>
             </div>
           </div>
@@ -186,47 +252,103 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                 >
                   {availableBots.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.name} ({b.ticker}) — P: -{b.P}%, Z: +{b.Z}%, C: {b.C}x
+                      [{b.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'}] {b.name} ({b.ticker}) — {b.botType === 'multik' ? `${b.timeframe || 'M5'} • ${b.tradeMode?.toUpperCase() || 'BOTH'}` : `P: -${b.P}%, Z: +${b.Z}%, C: ${b.C}x`}
                     </option>
                   ))}
                 </select>
               </div>
             )}
 
-            {/* PREVIEW OF INHERITED PARAMETERS */}
-            <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/40 space-y-2">
-              <div className="flex items-center justify-between text-indigo-900 dark:text-indigo-200 font-semibold">
-                <span className="flex items-center gap-1.5">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: effectiveBot.color || '#6366f1' }}
-                  />
-                  <span>Базовая конфигурация: {effectiveBot.name} ({effectiveBot.ticker})</span>
-                </span>
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-300">
-                  {effectiveBot.orderType === 'limit' ? 'Лимитки' : 'По рынку'}
-                </span>
-              </div>
+            {/* PREVIEW OF INHERITED PARAMETERS (POLYMORPHIC: MULTIK VS ANTIGEIL) */}
+            {isMultik ? (
+              <div className="p-3.5 rounded-xl bg-purple-50/70 dark:bg-purple-950/40 border border-purple-100 dark:border-purple-900/40 space-y-2.5">
+                <div className="flex items-center justify-between text-purple-900 dark:text-purple-200 font-semibold">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: effectiveBot.color || '#9333ea' }}
+                    />
+                    <span className="truncate">Базовая конфигурация: {effectiveBot.name} ({effectiveBot.ticker})</span>
+                  </span>
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-800 dark:text-purple-300 font-bold uppercase shrink-0">
+                    MULTIK PRO
+                  </span>
+                </div>
 
-              <div className="grid grid-cols-4 gap-2 text-center font-mono">
-                <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
-                  <span className="text-[9px] text-gray-400 block font-sans">Шаг P</span>
-                  <span className="font-bold text-rose-600 dark:text-rose-400">-{effectiveBot.P}%</span>
+                <div className="grid grid-cols-4 gap-2 text-center font-mono">
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Режим</span>
+                    <span className="font-bold text-purple-600 dark:text-purple-400 uppercase">{effectiveBot.tradeMode || 'BOTH'}</span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Таймфрейм</span>
+                    <span className="font-bold text-indigo-600 dark:text-indigo-400">{effectiveBot.timeframe || 'M5'}</span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Защит. стоп</span>
+                    <span className="font-bold text-rose-600 dark:text-rose-400">
+                      {effectiveBot.adverseExitPercent ? `-${effectiveBot.adverseExitPercent}%` : 'Выкл'}
+                    </span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Позиция</span>
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400">{effectiveBot.maxPositionPercent || 100}%</span>
+                  </div>
                 </div>
-                <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
-                  <span className="text-[9px] text-gray-400 block font-sans">Тейк Z</span>
-                  <span className="font-bold text-emerald-600 dark:text-emerald-400">+{effectiveBot.Z}%</span>
-                </div>
-                <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
-                  <span className="text-[9px] text-gray-400 block font-sans">Множ. C</span>
-                  <span className="font-bold text-amber-600 dark:text-amber-400">{effectiveBot.C}x</span>
-                </div>
-                <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
-                  <span className="text-[9px] text-gray-400 block font-sans">Бюджет E</span>
-                  <span className="font-bold text-indigo-600 dark:text-indigo-400">{Math.round(effectiveBot.E / 1000)}k ₽</span>
+
+                {/* Multik active indicators list */}
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                  <span className="text-gray-500 dark:text-slate-400 font-medium">Индикаторы:</span>
+                  {(effectiveBot.strategies || ['ma_cross']).map((strat) => (
+                    <span
+                      key={strat}
+                      className="px-2 py-0.5 rounded-md bg-purple-100/80 dark:bg-purple-900/40 text-purple-800 dark:text-purple-300 font-semibold"
+                    >
+                      {strat === 'ma_cross' ? 'MA Пересечение' : strat.startsWith('ma_divergence') ? 'MA Расхождение' : strat === 'macd' ? 'MACD' : strat === 'macd_hist' ? 'MACD Hist' : strat === 'rsi' ? 'RSI' : strat}
+                    </span>
+                  ))}
+                  {effectiveBot.signalCombineMode && (
+                    <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 font-mono">
+                      логика: {effectiveBot.signalCombineMode}
+                    </span>
+                  )}
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/40 space-y-2">
+                <div className="flex items-center justify-between text-indigo-900 dark:text-indigo-200 font-semibold">
+                  <span className="flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: effectiveBot.color || '#6366f1' }}
+                    />
+                    <span>Базовая конфигурация: {effectiveBot.name} ({effectiveBot.ticker})</span>
+                  </span>
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-300 font-bold uppercase">
+                    ANTIGEIL
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 text-center font-mono">
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Шаг P</span>
+                    <span className="font-bold text-rose-600 dark:text-rose-400">-{effectiveBot.P}%</span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Тейк Z</span>
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400">+{effectiveBot.Z}%</span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Множ. C</span>
+                    <span className="font-bold text-amber-600 dark:text-amber-400">{effectiveBot.C}x</span>
+                  </div>
+                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-100 dark:border-slate-800">
+                    <span className="text-[9px] text-gray-400 block font-sans">Бюджет E</span>
+                    <span className="font-bold text-indigo-600 dark:text-indigo-400">{Math.round(effectiveBot.E / 1000)}k ₽</span>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* TEMPLATE NAME */}
             <div className="space-y-1.5">

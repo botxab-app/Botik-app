@@ -51,6 +51,12 @@ export interface AdminFleetItem {
   Z: number;
   C: number;
   orderType: string;
+  botType?: 'antigeil' | 'multik';
+  tradeMode?: 'long' | 'short' | 'both';
+  timeframe?: string;
+  strategies?: string[];
+  maxPositionPercent?: number;
+  dailyLossLimit?: number;
   isRunning: boolean;
   pid: number | null;
   uptimeSeconds: number;

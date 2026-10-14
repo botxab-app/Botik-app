@@ -956,9 +956,36 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap text-[11px]">
-                        <span className="text-gray-600 dark:text-slate-400">
-                          E:{bot.E}% • P:{bot.P}% • Z:{bot.Z} • C:{bot.C}
-                        </span>
+                        {bot.botType === 'multik' ? (
+                          <div className="flex items-center gap-1.5 flex-wrap max-w-xs">
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-purple-100 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                              MULTIK
+                            </span>
+                            <span className="font-semibold text-gray-700 dark:text-slate-300">
+                              {bot.timeframe || 'H1'}
+                            </span>
+                            <span className="text-gray-400">•</span>
+                            <span className={`font-semibold ${bot.tradeMode === 'short' ? 'text-rose-600 dark:text-rose-400' : bot.tradeMode === 'both' ? 'text-indigo-600 dark:text-indigo-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                              {(bot.tradeMode || 'BOTH').toUpperCase()}
+                            </span>
+                            <span className="text-gray-400">•</span>
+                            <span className="text-gray-600 dark:text-slate-400" title={`Стратегии: ${(bot.strategies || []).join(', ')}`}>
+                              Поз:{bot.maxPositionPercent ?? 50}%
+                            </span>
+                            {Boolean(bot.dailyLossLimit && bot.dailyLossLimit > 0) && (
+                              <>
+                                <span className="text-gray-400">•</span>
+                                <span className="text-amber-600 dark:text-amber-400" title={`Дневной лимит убытка: ${bot.dailyLossLimit} ₽`}>
+                                  Лимит:-{bot.dailyLossLimit}₽
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-gray-600 dark:text-slate-400 font-mono">
+                            E:{bot.E ? bot.E.toLocaleString('ru-RU') : '0'}₽ • P:{bot.P}% • Z:{bot.Z}% • C:{bot.C}x
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap text-gray-500">

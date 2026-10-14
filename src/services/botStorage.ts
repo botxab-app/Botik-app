@@ -124,6 +124,17 @@ export function getUserStorageKey(baseKey: string, userId?: string): string {
   return `${baseKey}_user_${userId}`;
 }
 
+export function normalizeBotConfigs(configs: BotConfig[]): BotConfig[] {
+  if (!Array.isArray(configs)) return [];
+  return configs.map((c) => {
+    if (!c) return c;
+    if (c.botType === 'multik' && c.E !== 0) {
+      return { ...c, E: 0 };
+    }
+    return c;
+  });
+}
+
 export function loadSavedConfigs(userId?: string): BotConfig[] {
   try {
     // 1. Try per-user key first for registered users
@@ -132,7 +143,7 @@ export function loadSavedConfigs(userId?: string): BotConfig[] {
       const rawUser = localStorage.getItem(userKey);
       if (rawUser !== null) {
         const parsed = JSON.parse(rawUser);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return normalizeBotConfigs(parsed);
       }
       // A registered user with no cached settings starts with empty list []
       return [];
@@ -142,7 +153,7 @@ export function loadSavedConfigs(userId?: string): BotConfig[] {
     const raw = localStorage.getItem(STORAGE_KEYS.CONFIGS);
     if (raw !== null) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) return normalizeBotConfigs(parsed);
     }
   } catch (e) {
     console.error('Failed to load configs from storage', e);
@@ -152,7 +163,8 @@ export function loadSavedConfigs(userId?: string): BotConfig[] {
 
 export function saveConfigs(configs: BotConfig[], userId?: string): void {
   try {
-    const raw = JSON.stringify(configs || []);
+    const normalized = normalizeBotConfigs(configs || []);
+    const raw = JSON.stringify(normalized);
     if (userId) {
       const userKey = getUserStorageKey(STORAGE_KEYS.CONFIGS, userId);
       localStorage.setItem(userKey, raw);

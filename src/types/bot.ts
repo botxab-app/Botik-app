@@ -204,6 +204,33 @@ export interface PresetConfig {
   sourceBotId?: string;
   createdAt?: string;
   userId?: string;
+  botType?: 'antigeil' | 'multik';
+  // Multik configuration properties
+  tradeMode?: 'long' | 'short' | 'both';
+  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+  maxPositionPercent?: number;
+  dailyLossLimit?: number;
+  adverseExitPercent?: number;
+  strategies?: string[];
+  signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
+  strategyWeights?: Record<string, number>;
+  useMa?: boolean;
+  fastPeriod?: number;
+  slowPeriod?: number;
+  maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
+  divergencePercent?: number;
+  divergenceEntryDistance?: number;
+  useMacd?: boolean;
+  macdFast?: number;
+  macdSlow?: number;
+  macdSignal?: number;
+  useMacdHist?: boolean;
+  histBarsThreshold?: number;
+  useRsi?: boolean;
+  rsiPeriod?: number;
+  rsiOverbought?: number;
+  rsiOversold?: number;
+  openTestPosition?: boolean;
 }
 
 export interface GridProjectionStep {

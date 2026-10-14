@@ -160,101 +160,159 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {customPresets.map((preset) => (
-                <div
-                  key={preset.id}
-                  className="p-6 bg-white dark:bg-slate-900 border border-emerald-200/90 dark:border-emerald-900/40 rounded-3xl space-y-4 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group"
-                >
-                  <div className="space-y-3">
-                    
-                    {/* TOP ROW: ICON + TITLE + BADGE + DELETE */}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-100 dark:border-transparent flex items-center justify-center shrink-0">
-                          {getIcon(preset.icon, true)}
+              {customPresets.map((preset) => {
+                const isMultik = preset.botType === 'multik';
+                return (
+                  <div
+                    key={preset.id}
+                    className={`p-6 bg-white dark:bg-slate-900 border rounded-3xl space-y-4 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group ${
+                      isMultik
+                        ? 'border-purple-200/90 dark:border-purple-900/40'
+                        : 'border-emerald-200/90 dark:border-emerald-900/40'
+                    }`}
+                  >
+                    <div className="space-y-3">
+                      
+                      {/* TOP ROW: ICON + TITLE + BADGES + DELETE */}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
+                            isMultik
+                              ? 'bg-purple-50 dark:bg-purple-950/70 border-purple-100 dark:border-transparent text-purple-600 dark:text-purple-400'
+                              : 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-100 dark:border-transparent'
+                          }`}>
+                            {getIcon(preset.icon, true)}
+                          </div>
+                          <div className="min-w-0">
+                            <h3 className="font-bold text-lg text-gray-900 dark:text-white truncate">
+                              {preset.name}
+                            </h3>
+                            <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-1">
+                              {preset.description}
+                            </span>
+                          </div>
                         </div>
-                        <div className="min-w-0">
-                          <h3 className="font-bold text-lg text-gray-900 dark:text-white truncate">
-                            {preset.name}
-                          </h3>
-                          <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-1">
-                            {preset.description}
+
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                          {isMultik && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30">
+                              MULTIK PRO
+                            </span>
+                          )}
+                          <span className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                            isMultik
+                              ? 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-transparent'
+                              : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent'
+                          }`}>
+                            {preset.badge || 'Мой сетап'}
                           </span>
+
+                          {onDeleteCustomPreset && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCustomPreset(preset.id)}
+                              title="Удалить этот шаблон"
+                              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent">
-                          {preset.badge || 'Мой сетап'}
-                        </span>
+                      {/* EXPLANATION */}
+                      <p className={`text-xs p-3.5 rounded-2xl border leading-relaxed ${
+                        isMultik
+                          ? 'text-purple-950 dark:text-purple-200 bg-purple-50/40 dark:bg-slate-800/60 border-purple-100/60 dark:border-transparent'
+                          : 'text-gray-600 dark:text-slate-300 bg-emerald-50/40 dark:bg-slate-800/60 border-emerald-100/60 dark:border-transparent'
+                      }`}>
+                        {preset.explanation}
+                      </p>
 
-                        {onDeleteCustomPreset && (
-                          <button
-                            type="button"
-                            onClick={() => onDeleteCustomPreset(preset.id)}
-                            title="Удалить этот шаблон"
-                            className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                      {/* PARAMETER CHIPS: POLYMORPHIC */}
+                      {isMultik ? (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Режим:</span>
+                            <span className="text-purple-600 dark:text-purple-400 font-bold text-sm uppercase">{preset.tradeMode || 'BOTH'}</span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Таймфрейм:</span>
+                            <span className="text-indigo-600 dark:text-indigo-400 font-bold text-sm">{preset.timeframe || 'M5'}</span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Защит. стоп:</span>
+                            <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">
+                              {preset.adverseExitPercent ? `-${preset.adverseExitPercent}%` : 'Выкл'}
+                            </span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Позиция:</span>
+                            <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">{preset.maxPositionPercent || 100}%</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг падения (P):</span>
+                            <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">-{preset.P}%</span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит (Z):</span>
+                            <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">+{preset.Z}%</span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Множитель (C):</span>
+                            <span className="text-amber-600 dark:text-amber-400 font-bold text-sm">{preset.C}x</span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тип заявок:</span>
+                            <span className="text-gray-900 dark:text-white font-bold text-sm uppercase">{preset.orderType}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* TAGS */}
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {preset.tags.map((t) => (
+                          <span
+                            key={t}
+                            className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium border ${
+                              isMultik
+                                ? 'bg-purple-50 dark:bg-slate-800 text-purple-800 dark:text-purple-300 border-purple-100 dark:border-transparent'
+                                : 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-100 dark:border-transparent'
+                            }`}
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
+                            #{t}
+                          </span>
+                        ))}
                       </div>
                     </div>
 
-                    {/* EXPLANATION */}
-                    <p className="text-xs text-gray-600 dark:text-slate-300 bg-emerald-50/40 dark:bg-slate-800/60 p-3.5 rounded-2xl border border-emerald-100/60 dark:border-transparent leading-relaxed">
-                      {preset.explanation}
-                    </p>
-
-                    {/* PARAMETER CHIPS */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг падения (P):</span>
-                        <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">-{preset.P}%</span>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит (Z):</span>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">+{preset.Z}%</span>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Множитель (C):</span>
-                        <span className="text-amber-600 dark:text-amber-400 font-bold text-sm">{preset.C}x</span>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тип заявок:</span>
-                        <span className="text-gray-900 dark:text-white font-bold text-sm uppercase">{preset.orderType}</span>
-                      </div>
-                    </div>
-
-                    {/* TAGS */}
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {preset.tags.map((t) => (
-                        <span
-                          key={t}
-                          className="px-2.5 py-0.5 rounded-md bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-medium border border-emerald-100 dark:border-transparent"
-                        >
-                          #{t}
-                        </span>
-                      ))}
+                    {/* ACTION BUTTON */}
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={() => onApplyPreset(preset)}
+                        className={`w-full py-2.5 px-4 rounded-xl text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-2xs transition-all cursor-pointer ${
+                          isMultik
+                            ? 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
+                            : 'bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500'
+                        }`}
+                      >
+                        <span>Применить этот шаблон в мастере</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
-
-                  {/* ACTION BUTTON */}
-                  <div className="pt-2">
-                    <button
-                      type="button"
-                      onClick={() => onApplyPreset(preset)}
-                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-2xs transition-all cursor-pointer"
-                    >
-                      <span>Применить этот шаблон в мастере</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
