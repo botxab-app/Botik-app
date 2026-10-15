@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, time, timezone
 import time as time_module
 from typing import Dict, Optional, List, Any, Tuple, Callable
 import uuid
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_UP
 import ssl
 import threading
 import asyncio
@@ -207,6 +207,8 @@ class BCSBaseBot:
         self.short_invested: float = 0.0
         self.short_average_price: float = 0.0
         self.short_position_open: bool = False
+        self._short_reject_count: int = 0
+        self._short_disabled: bool = False
 
         self.active_orders: List[str] = []
         self.orders_confirmed: Dict[str, bool] = {}
@@ -1520,6 +1522,7 @@ class BCSBaseBot:
                 self.lot_size = max(1, int(info.lot_size or 1))
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
+                self.is_can_short = bool(getattr(info, 'can_short', True))
                 scale = int(info.price_scale or 0)
                 if scale <= 0 or scale == 2:
                     if self.price_step < 0.0001:
@@ -1533,7 +1536,7 @@ class BCSBaseBot:
                     elif scale <= 0:
                         scale = 2
                 self.price_scale = scale
-                return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
+                return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step, "canShort": self.is_can_short}
         if not self.ensure_valid_token():
             return None
         url = f"{self.base_url}/trade-api-information-service/api/v1/instruments/by-tickers"
@@ -1729,10 +1732,15 @@ class BCSBaseBot:
 
     def adjust_price_to_step(self, price: float, side: Optional[str] = None) -> float:
         step = self.minimum_step or self.price_step or 0.01
-        step_dec = Decimal(str(step))
-        val_dec = Decimal(str(price))
-        ticks = (val_dec / step_dec).to_integral_value()
-        return float(ticks * step_dec)
+        scale = getattr(self, 'price_scale', 2) or 2
+        try:
+            step_dec = Decimal(str(step))
+            val_dec = Decimal(str(price))
+            ticks = (val_dec / step_dec).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+            res = float(ticks * step_dec)
+            return round(res, scale)
+        except Exception:
+            return round(round(float(price) / float(step)) * float(step), scale)
 
     def _register_active_order(self, client_order_id: str, order_id: Optional[str] = None, meta: Optional[Dict] = None) -> None:
         with self._active_order_lock:
@@ -1805,6 +1813,8 @@ class BCSBaseBot:
                     if res.status == OrderStatus.FILLED:
                         logger.info(f"✅ [Reconciliation] Ордер {oid} подтвержден как ИСПОЛНЕН (FILLED) через REST")
                         meta['status'] = OrderStatus.FILLED
+                        if meta.get('is_short') and not meta.get('is_closing'):
+                            self._short_reject_count = 0
                         self._remove_active_order(oid)
                         self.sync_positions()
                         self.update_balance()
@@ -1812,6 +1822,18 @@ class BCSBaseBot:
                         err_text = f" ({res.error_message})" if res.error_message else ""
                         logger.info(f"🚫 [Reconciliation] Ордер {oid} завершен со статусом {res.status.value}{err_text} через REST")
                         meta['status'] = res.status
+                        if res.status == OrderStatus.REJECTED and meta.get('is_short') and not meta.get('is_closing'):
+                            self._short_reject_count += 1
+                            logger.warning(
+                                f"⚠️ [Short Risk] Отказ брокера при попытке открыть SHORT ({self._short_reject_count}/3): "
+                                f"{res.error_message or 'REJECTED'}"
+                            )
+                            if self._short_reject_count >= 3:
+                                self._short_disabled = True
+                                logger.warning(
+                                    f"⛔ [Circuit Breaker] Получено 3 отказа (REJECTED) при попытке шорта для {self.ticker}. "
+                                    f"Открытие новых коротких позиций заблокировано. Бот переведен в режим закрытия позиций по SELL."
+                                )
                         self._remove_active_order(oid)
                         self.sync_positions()
                     elif res.status == OrderStatus.PARTIALLY_FILLED:
@@ -1820,6 +1842,7 @@ class BCSBaseBot:
                             meta['partial_fill_at'] = now
                             meta['status'] = OrderStatus.PARTIALLY_FILLED
                             logger.info(f"⏳ [Reconciliation] Ордер {oid} частично исполнен (qty={res.executed_qty}). Ожидание доисполнения по стакану (таймаут 2-3 мин)...")
+                            self.sync_positions()
                         else:
                             elapsed = now - partial_start
                             if elapsed >= 150.0:  # 2.5 минуты таймаут
@@ -1845,11 +1868,13 @@ class BCSBaseBot:
     def has_pending_orders(self) -> bool:
         return bool(self.active_orders)
 
-    def can_open_new_position(self) -> bool:
+    def can_open_new_position(self, is_short: bool = False) -> bool:
         if self._connection_state.get('recovery_mode') or self._connection_state.get('position_frozen'):
             return False
         exceeded, _ = self.check_daily_loss_limit()
         if exceeded or self.daily_loss_exceeded:
+            return False
+        if is_short and getattr(self, '_short_disabled', False):
             return False
         return not self.has_pending_orders()
 
@@ -1882,19 +1907,19 @@ class BCSBaseBot:
             return eq
         return None
 
-    def place_market_order(self, side: str, quantity: int) -> Optional[str]:
+    def place_market_order(self, side: str, quantity: int, is_short: bool = False, is_closing: bool = False) -> Optional[str]:
         if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
             res = self.adapter.place_market_order(self.ticker, order_side, qty)
             if res.success:
                 cid = res.client_order_id or res.order_id
-                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty})
+                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'is_short': is_short, 'is_closing': is_closing})
                 return cid
             return None
-        return self._send_order_request(side, quantity, "1")
+        return self._send_order_request(side, quantity, "1", is_short=is_short, is_closing=is_closing)
 
-    def place_limit_order(self, side: str, quantity: int, price: float) -> Optional[str]:
+    def place_limit_order(self, side: str, quantity: int, price: float, is_short: bool = False, is_closing: bool = False) -> Optional[str]:
         if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
@@ -1902,12 +1927,12 @@ class BCSBaseBot:
             res = self.adapter.place_limit_order(self.ticker, order_side, qty, p)
             if res.success:
                 cid = res.client_order_id or res.order_id
-                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': p})
+                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': p, 'is_short': is_short, 'is_closing': is_closing})
                 return cid
             return None
-        return self._send_order_request(side, quantity, "2", price)
+        return self._send_order_request(side, quantity, "2", price, is_short=is_short, is_closing=is_closing)
 
-    def _send_order_request(self, side: str, quantity: int, order_type: str, price: Optional[float] = None) -> Optional[str]:
+    def _send_order_request(self, side: str, quantity: int, order_type: str, price: Optional[float] = None, is_short: bool = False, is_closing: bool = False) -> Optional[str]:
         if not self.ensure_valid_token() or not self.ticker:
             return None
         qty = self.adjust_quantity_to_lot(quantity)
@@ -1979,13 +2004,14 @@ class BCSBaseBot:
         return cancelled
 
     def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:
+        closing = bool(is_closing)
         if self.order_type == "limit":
             p = limit_price or self.get_current_price()
             if not p or p <= 0:
                 return False
-            order_id = self.place_limit_order(side, quantity, p)
+            order_id = self.place_limit_order(side, quantity, p, is_short=is_short, is_closing=closing)
         else:
-            order_id = self.place_market_order(side, quantity)
+            order_id = self.place_market_order(side, quantity, is_short=is_short, is_closing=closing)
         if not order_id:
             return False
         self.sync_positions()
@@ -2013,25 +2039,51 @@ class BCSBaseBot:
         }
 
     def close_long(self) -> bool:
+        # 1. Защита от дублей: если уже выставлен активный ордер на продажу/закрытие, не отправляем повторный
+        with self._active_order_lock:
+            for oid in self.active_orders:
+                meta = self._active_order_meta.get(oid, {})
+                if meta.get('is_closing') or meta.get('side') in ('sell', '2'):
+                    logger.debug(f"⏳ Ордер на закрытие LONG уже активен: {oid}. Ожидание исполнения...")
+                    return True
+
+        # 2. Если есть другие (например неисполненные buy) заявки — отменяем их
         self.cancel_all_orders()
+        time_module.sleep(0.3)
+        self.sync_positions()
+
         if self.current_quantity > 0:
             qty = int(self.current_quantity)
             success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
             if success:
-                self.current_quantity = 0.0
-                self.position_open = False
+                # Для лимитных заявок позиция актуализируется через sync_positions / reconciliation
+                if self.order_type != "limit":
+                    self.current_quantity = 0.0
+                    self.position_open = False
                 return True
             return False
         return True
 
     def close_short(self) -> bool:
+        # 1. Защита от дублей: если уже выставлен активный ордер на покупку/закрытие шорта, не отправляем повторный
+        with self._active_order_lock:
+            for oid in self.active_orders:
+                meta = self._active_order_meta.get(oid, {})
+                if meta.get('is_closing') or meta.get('side') in ('buy', '1'):
+                    logger.debug(f"⏳ Ордер на закрытие SHORT уже активен: {oid}. Ожидание исполнения...")
+                    return True
+
         self.cancel_all_orders()
+        time_module.sleep(0.3)
+        self.sync_positions()
+
         if self.short_quantity > 0:
             qty = int(self.short_quantity)
             success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
             if success:
-                self.short_quantity = 0.0
-                self.short_position_open = False
+                if self.order_type != "limit":
+                    self.short_quantity = 0.0
+                    self.short_position_open = False
                 return True
             return False
         return True

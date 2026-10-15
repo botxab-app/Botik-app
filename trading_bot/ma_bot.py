@@ -651,15 +651,19 @@ class MABot(BCSBaseBot):
         return max(1, lots) * self.lot_size
 
     def open_long(self, percent: float, limit_price: Optional[float] = None) -> bool:
-        self.cancel_all_orders()
-        p = limit_price or self.get_current_price()
-        if not p or p <= 0:
+        if self.has_pending_orders():
             return False
+        self.cancel_all_orders()
+        raw_p = limit_price or self.get_current_price()
+        if not raw_p or raw_p <= 0:
+            return False
+        p = self.adjust_price_to_step(raw_p, side='buy')
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
-        logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
-        success = self.execute_trade('buy', qty, is_short=False, limit_price=limit_price)
+        scale = getattr(self, 'price_scale', 2) or 2
+        logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+        success = self.execute_trade('buy', qty, is_short=False, limit_price=p)
         if success:
             # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
@@ -667,15 +671,21 @@ class MABot(BCSBaseBot):
         return False
 
     def open_short(self, percent: float, limit_price: Optional[float] = None) -> bool:
-        self.cancel_all_orders()
-        p = limit_price or self.get_current_price()
-        if not p or p <= 0:
+        if getattr(self, '_short_disabled', False):
             return False
+        if self.has_pending_orders():
+            return False
+        self.cancel_all_orders()
+        raw_p = limit_price or self.get_current_price()
+        if not raw_p or raw_p <= 0:
+            return False
+        p = self.adjust_price_to_step(raw_p, side='sell')
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
-        logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.4f} ₽ ({percent}%)")
-        success = self.execute_trade('sell', qty, is_short=True, limit_price=limit_price)
+        scale = getattr(self, 'price_scale', 2) or 2
+        logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+        success = self.execute_trade('sell', qty, is_short=True, limit_price=p)
         if success:
             # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
@@ -806,42 +816,56 @@ class MABot(BCSBaseBot):
                             self._last_recovery_warn = time_module.time()
                     elif signal == 'BUY':
                         if self.short_position_open:
-                            logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
-                            self.cancel_all_orders()
-                            self.close_short()
-                            self.last_signal = 'BUY'
+                            if self.has_pending_orders():
+                                logger.debug("⏳ Заявка на закрытие SHORT уже выставлена на бирже, ожидаем исполнения...")
+                            else:
+                                logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
+                                self.close_short()
+                                self.last_signal = 'BUY'
                         elif self.has_pending_orders():
                             # Отменяем старые неисполненные встречные ордера перед новым входом
                             self.cancel_all_orders()
 
-                        if not self.position_open and self.trade_mode in ('long', 'both'):
+                        if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
                             if self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
                                     logger.warning(
                                         f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
                                     )
                                     self._last_loss_limit_warn = time_module.time()
-                            elif self.can_open_new_position():
+                            elif not self.has_pending_orders() and self.can_open_new_position(is_short=False):
                                 self.open_long(self.max_position_percent)
                                 self.last_signal = 'BUY'
+
                     elif signal == 'SELL':
                         if self.position_open:
-                            logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
-                            self.cancel_all_orders()
-                            self.close_long()
-                            self.last_signal = 'SELL'
+                            # Закрытие существующего лонга — продажа собственных акций (НЕ является шортом!)
+                            if self.has_pending_orders():
+                                logger.debug("⏳ Заявка на закрытие LONG уже выставлена на бирже, ожидаем исполнения...")
+                            else:
+                                logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
+                                self.close_long()
+                                self.last_signal = 'SELL'
                         elif self.has_pending_orders():
                             logger.info("🔻 Сигнал SELL: отмена неисполненных лимитных заявок на покупку при развороте тренда")
                             self.cancel_all_orders()
 
-                        if not self.short_position_open and self.trade_mode in ('short', 'both'):
-                            if self.daily_loss_exceeded:
+                        # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
+                        if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
+                            if getattr(self, '_short_disabled', False):
+                                if time_module.time() - getattr(self, '_last_short_disabled_warn', 0) > 60:
+                                    logger.warning(
+                                        f"⛔ [Circuit Breaker] Открытие шорта по {self.ticker} заблокировано (получено 3 REJECTED ранее). "
+                                        f"Сигнал SELL пропущен (разрешено только закрытие позиций)."
+                                    )
+                                    self._last_short_disabled_warn = time_module.time()
+                            elif self.daily_loss_exceeded:
                                 if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
                                     logger.warning(
                                         f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
                                     )
                                     self._last_loss_limit_warn = time_module.time()
-                            elif self.can_open_new_position():
+                            elif not self.has_pending_orders() and self.can_open_new_position(is_short=True):
                                 self.open_short(self.max_position_percent)
                                 self.last_signal = 'SELL'
 

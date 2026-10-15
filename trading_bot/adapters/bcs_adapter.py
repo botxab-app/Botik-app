@@ -12,6 +12,7 @@ import os
 import ssl
 import threading
 import time as time_module
+from decimal import Decimal, ROUND_HALF_UP
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -305,37 +306,91 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.error(f"[BCS Adapter] Ошибка получения позиций: {e}")
         return []
 
+    def _fetch_moex_instrument_info(self, ticker: str) -> Optional[Dict[str, Any]]:
+        clean = ticker.strip().upper()
+        try:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                sec_data = data.get("securities", {}).get("data", [])
+                sec_cols = data.get("securities", {}).get("columns", [])
+                if sec_data and sec_cols:
+                    row = dict(zip(sec_cols, sec_data[0]))
+                    min_step = float(row.get("MINSTEP") or 0.0)
+                    lot_size = int(row.get("LOTSIZE") or 1)
+                    decimals = int(row.get("DECIMALS") or 2)
+                    name = str(row.get("SECNAME") or clean)
+                    if min_step > 0:
+                        return {
+                            "min_step": min_step,
+                            "lot_size": max(1, lot_size),
+                            "scale": decimals,
+                            "name": name
+                        }
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS спецификации {ticker}: {e}")
+        return None
+
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
         if clean in self._ticker_info_cache:
             return self._ticker_info_cache[clean]
 
+        info = None
         if self.authenticate():
             try:
-                headers = {"Authorization": f"Bearer {self.access_token}"}
-                params = {"tickers": clean}
-                resp = self.session.get(self.INSTRUMENTS_URL, headers=headers, params=params, timeout=10)
+                headers = {
+                    "Authorization": f"Bearer {self.access_token}",
+                    "Content-Type": "application/json"
+                }
+                # BCS information-service endpoint: POST /instruments/by-tickers с телом {"tickers": [...]}
+                resp = self.session.post(self.INSTRUMENTS_URL, headers=headers, json={"tickers": [clean]}, timeout=10)
                 if resp.status_code == 200:
-                    items = resp.json()
-                    if isinstance(items, list) and items:
+                    data = resp.json()
+                    items = data if isinstance(data, list) else data.get("instruments", [])
+                    if items:
                         item = items[0]
+                        step = float(item.get("minimumStep") or item.get("priceStep") or 0.0)
+                        scale = int(item.get("scale") or 0)
+                        lot = int(item.get("lotSize") or 1)
+                        if step <= 0:
+                            step = 0.01
+                        if scale <= 0:
+                            scale = 2 if step >= 0.01 else (4 if step >= 0.0001 else 6)
                         info = TickerInfo(
                             ticker=clean,
-                            lot_size=int(item.get("lotSize") or 1),
-                            price_step=float(item.get("minimumStep") or item.get("priceStep") or 0.01),
-                            price_scale=int(item.get("scale") or 2),
+                            lot_size=max(1, lot),
+                            price_step=step,
+                            price_scale=scale,
                             can_short=bool(item.get("canShort", True)),
                             class_code="TQBR",
                             name=str(item.get("name") or clean)
                         )
-                        self._ticker_info_cache[clean] = info
-                        return info
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[BCS Adapter] Ошибка запроса инструментов БКС: {e}")
 
-        default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
-        self._ticker_info_cache[clean] = default_info
-        return default_info
+        # Fallback к MOEX ISS для гарантированной точности шага цены биржи (например DATA -> 0.02)
+        if not info or info.price_step <= 0 or info.price_step == 0.01:
+            moex_meta = self._fetch_moex_instrument_info(clean)
+            if moex_meta:
+                moex_step = float(moex_meta.get("min_step") or 0.0)
+                if moex_step > 0:
+                    info = TickerInfo(
+                        ticker=clean,
+                        lot_size=moex_meta.get("lot_size", 1),
+                        price_step=moex_step,
+                        price_scale=moex_meta.get("scale", 2),
+                        can_short=info.can_short if info else True,
+                        class_code="TQBR",
+                        name=moex_meta.get("name", clean)
+                    )
+
+        if not info:
+            info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+
+        self._ticker_info_cache[clean] = info
+        return info
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
@@ -625,7 +680,20 @@ class BcsAdapter(BaseExchangeAdapter):
             payload["accountId"] = self.account_id
 
         if price is not None:
-            payload["price"] = round(float(price), 4)
+            t_info = self.get_ticker_info(ticker)
+            step = float(getattr(t_info, "price_step", 0.01) or 0.01)
+            scale = int(getattr(t_info, "price_scale", 2) or 2)
+            try:
+                if step > 0:
+                    p_dec = Decimal(str(price))
+                    s_dec = Decimal(str(step))
+                    ticks = (p_dec / s_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                    norm_price = float(ticks * s_dec)
+                    payload["price"] = round(norm_price, scale)
+                else:
+                    payload["price"] = round(float(price), scale)
+            except Exception:
+                payload["price"] = round(float(price), 2)
 
         try:
             headers = {
