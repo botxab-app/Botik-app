@@ -48,7 +48,7 @@ class NotificationService {
     return data.settings;
   }
 
-  public async generateTelegramBindToken(): Promise<{ token: string; deepLink: string; expiresAt: number }> {
+  public async generateTelegramBindToken(): Promise<{ token: string; deepLink: string; tgLink?: string; command?: string; expiresAt: number }> {
     const res = await fetch('/api/notifications/telegram/bind-token', {
       method: 'POST',
       headers: this.getHeaders(),
@@ -57,7 +57,13 @@ class NotificationService {
     if (!data.success) {
       throw new Error(data.error || 'Ошибка генерации ссылки для Telegram');
     }
-    return { token: data.token, deepLink: data.deepLink, expiresAt: data.expiresAt };
+    return { 
+      token: data.token, 
+      deepLink: data.deepLink, 
+      tgLink: data.tgLink,
+      command: data.command || `/start bind_${data.token}`,
+      expiresAt: data.expiresAt 
+    };
   }
 
   public async unbindTelegram(): Promise<void> {

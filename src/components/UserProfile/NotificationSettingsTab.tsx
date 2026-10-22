@@ -33,8 +33,9 @@ export const NotificationSettingsTab: React.FC = () => {
   
   // Telegram bind states
   const [isGeneratingBind, setIsGeneratingBind] = useState(false);
-  const [bindInfo, setBindInfo] = useState<{ deepLink: string; expiresAt: number } | null>(null);
+  const [bindInfo, setBindInfo] = useState<{ deepLink: string; tgLink?: string; command: string; expiresAt: number } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState(false);
 
   // Testing states
   const [testingChannel, setTestingChannel] = useState<'telegram' | 'email' | 'in_app' | null>(null);
@@ -79,9 +80,15 @@ export const NotificationSettingsTab: React.FC = () => {
     setErrorMsg(null);
     try {
       const result = await notificationService.generateTelegramBindToken();
-      setBindInfo({ deepLink: result.deepLink, expiresAt: result.expiresAt });
-      // Open link in new tab directly
-      window.open(result.deepLink, '_blank', 'noopener,noreferrer');
+      setBindInfo({ 
+        deepLink: result.deepLink, 
+        tgLink: result.tgLink, 
+        command: result.command || `/start bind_${result.token}`, 
+        expiresAt: result.expiresAt 
+      });
+      // Prefer native tg:// scheme for mobile devices, fallback to t.me
+      const targetUrl = result.deepLink;
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
     } catch (err: any) {
       setErrorMsg(err.message || 'Не удалось сгенерировать ссылку для Telegram');
     } finally {
@@ -302,18 +309,44 @@ export const NotificationSettingsTab: React.FC = () => {
               </div>
 
               {bindInfo && (
-                <div className="p-3.5 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 text-xs flex items-center justify-between gap-3">
-                  <div className="truncate font-mono text-gray-600 dark:text-slate-300">
-                    {bindInfo.deepLink}
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-sky-200/70 dark:border-sky-900/40 text-xs space-y-3 animate-in fade-in">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-gray-800 dark:text-slate-200">
+                      Способ 1: Прямой переход в приложение
+                    </span>
+                    <a
+                      href={bindInfo.tgLink || bindInfo.deepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white font-medium flex items-center gap-1.5 transition-colors"
+                    >
+                      <span>Открыть бота</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => copyToClipboard(bindInfo.deepLink)}
-                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-slate-600 hover:bg-gray-50 font-medium shrink-0 flex items-center gap-1"
-                  >
-                    {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedLink ? 'Скопировано' : 'Скопировать ссылку'}</span>
-                  </button>
+
+                  <div className="pt-2 border-t border-gray-200 dark:border-slate-700">
+                    <div className="text-gray-600 dark:text-slate-400 mb-2">
+                      Способ 2 (надежный): Если бот не ответил по кнопке, скопируйте команду и отправьте в чат боту:
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 font-mono text-sky-600 dark:text-sky-400 select-all truncate flex-1">
+                        {bindInfo.command}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(bindInfo.command);
+                          setCopiedCommand(true);
+                          setTimeout(() => setCopiedCommand(false), 2500);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-700 text-gray-700 dark:text-slate-200 border border-gray-200 dark:border-slate-600 hover:bg-gray-100 dark:hover:bg-slate-600 font-medium shrink-0 flex items-center gap-1.5 transition-colors"
+                      >
+                        {copiedCommand ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedCommand ? 'Скопировано!' : 'Скопировать команду'}</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

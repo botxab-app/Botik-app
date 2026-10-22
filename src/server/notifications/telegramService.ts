@@ -54,13 +54,15 @@ export class TelegramService {
   /**
    * Generates a 15-minute single-use cryptographic token for Deep Link binding
    */
-  public generateBindToken(userId: string): { token: string; deepLink: string; expiresAt: number } {
+  public generateBindToken(userId: string): { token: string; deepLink: string; tgLink: string; command: string; expiresAt: number } {
     const rawToken = crypto.randomBytes(16).toString('hex');
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
     this.bindTokens.set(rawToken, { userId, expiresAt });
 
     const deepLink = `https://t.me/${this.botUsername}?start=bind_${rawToken}`;
-    return { token: rawToken, deepLink, expiresAt };
+    const tgLink = `tg://resolve?domain=${this.botUsername}&start=bind_${rawToken}`;
+    const command = `/start bind_${rawToken}`;
+    return { token: rawToken, deepLink, tgLink, command, expiresAt };
   }
 
   /**
@@ -102,9 +104,14 @@ export class TelegramService {
 
     if (!chatId || !text) return { handled: false };
 
-    // Check for /start bind_<token>
-    if (text.startsWith('/start bind_')) {
-      const token = text.replace('/start bind_', '').trim();
+    // Check for bind token in any format:
+    // 1) /start bind_<token>
+    // 2) Multiline: /start\nbind_<token>
+    // 3) Full pasted URL: https://t.me/...start=bind_<token>
+    // 4) Just bind_<token>
+    const bindMatch = text.match(/bind_([a-f0-9]{16,64})/i) || text.match(/\/start\s+([a-f0-9]{32})/i);
+    if (bindMatch) {
+      const token = bindMatch[1].trim();
       const res = this.bindChatWithToken(token, chatId, username);
 
       if (res.success) {
@@ -143,6 +150,16 @@ export class TelegramService {
     }
 
     if (text === '/start' || text === '/help') {
+      // Check if user is already bound first
+      const existingUser = userStore.findUserByTelegramChatId(chatId);
+      if (existingUser) {
+        const alreadyBoundMsg = `🎉 <b>BOTIK Platform: Telegram подключен!</b>\n\n` +
+          `Здравствуйте, <b>${username || existingUser.name || 'Трейдер'}</b>!\n` +
+          `Ваш аккаунт привязан к <b>${existingUser.email}</b>. Оповещения активны.`;
+        await this.sendMessage(chatId, alreadyBoundMsg, 'HTML');
+        return { handled: true, reply: 'Already bound' };
+      }
+
       const info = `🤖 <b>Бот уведомлений BOTIK Platform</b>\n\n` +
         `Этот бот предназначен для отправки мгновенных торговых и системных оповещений по вашим роботам на MOEX.\n\n` +
         `Чтобы привязать бота к вашему аккаунту:\n` +
@@ -213,8 +230,13 @@ export class TelegramService {
         item.resolve(true);
       } catch (err: any) {
         console.warn(`[TelegramService] Error sending to chat ${item.chatId}:`, err?.message || err);
-        // Retry if under 3 attempts
-        if (item.attempts < 2) {
+        const errMsg = String(err?.message || '');
+        const isPermanentError = errMsg.includes('bot was blocked by the user') || 
+                                errMsg.includes('chat not found') || 
+                                errMsg.includes('user is deactivated');
+
+        // Retry only transient network errors, don't clog queue on blocked bots
+        if (!isPermanentError && item.attempts < 2) {
           item.attempts += 1;
           this.sendQueue.push(item);
           await new Promise((r) => setTimeout(r, 1000));

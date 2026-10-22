@@ -2817,6 +2817,8 @@ apiRouter.post('/notifications/telegram/bind-token', (req: Request, res: Respons
       success: true,
       token: result.token,
       deepLink: result.deepLink,
+      tgLink: result.tgLink,
+      command: result.command,
       expiresAt: result.expiresAt,
     });
   } catch (err: any) {
@@ -2857,13 +2859,19 @@ apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response
 });
 
 // Incoming webhook for Telegram Bot updates (/start bind_...)
-apiRouter.post('/notifications/telegram/webhook', async (req: Request, res: Response) => {
-  try {
-    await telegramService.handleWebhookUpdate(req.body);
-    res.json({ ok: true });
-  } catch (err: any) {
-    console.warn('[TelegramWebhook] Warning:', err?.message || err);
-    res.json({ ok: true });
+apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) => {
+  // CRITICAL: Respond to Telegram immediately with 200 OK to prevent connection timeouts
+  res.status(200).json({ ok: true });
+
+  const update = req.body;
+  if (update && typeof update === 'object') {
+    setImmediate(async () => {
+      try {
+        await telegramService.handleWebhookUpdate(update);
+      } catch (err: any) {
+        console.warn('[TelegramWebhook] Background update processing warning:', err?.message || err);
+      }
+    });
   }
 });
 
