@@ -2882,7 +2882,11 @@ apiRouter.post('/notifications/test', async (req: Request, res: Response) => {
         return res.status(400).json({ success: false, error: 'Telegram не привязан к вашей учетной записи' });
       }
       const tgRes = await telegramService.sendTestAlert(user.telegramChatId);
-      return res.json({ success: tgRes.success, error: tgRes.error, message: tgRes.success ? 'Тестовое оповещение отправлено в Telegram' : 'Ошибка отправки в Telegram' });
+      return res.json({ 
+        success: tgRes.success, 
+        error: tgRes.error, 
+        message: tgRes.success ? 'Тестовое оповещение отправлено в Telegram' : (tgRes.error || 'Ошибка отправки в Telegram') 
+      });
     }
 
     if (channel === 'email') {

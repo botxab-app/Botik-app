@@ -3,12 +3,6 @@ import dns from 'dns';
 import https from 'https';
 import { userStore } from '../userStore';
 
-// Ensure IPv4 priority for Telegram API HTTPS queries
-try {
-  dns.setDefaultResultOrder('ipv4first');
-} catch {
-  // Graceful fallback
-}
 
 interface TelegramQueueItem {
   chatId: string;
@@ -126,6 +120,22 @@ export class TelegramService {
         await this.sendMessage(chatId, welcome, 'HTML');
         return { handled: true, reply: 'Bound successfully' };
       } else {
+        // If single-use token was already consumed or expired, check if user is ALREADY bound to this chatId
+        const existingUser = userStore.findUserByTelegramChatId(chatId);
+        if (existingUser) {
+          const alreadyBoundMsg = `🎉 <b>BOTIK Platform: Telegram уже подключен!</b>\n\n` +
+            `Здравствуйте, <b>${username || existingUser.name || 'Трейдер'}</b>!\n` +
+            `Ваш Telegram-аккаунт уже успешно привязан к личному кабинету (<b>${existingUser.email}</b>).\n\n` +
+            `✅ <b>Оповещения активны и готовы к работе:</b>\n` +
+            `• 🎯 Исполнение тейк-профитов и закрытие торговых циклов\n` +
+            `• 📈 Открытие позиций и шаги сетки\n` +
+            `• ⚠️ Предупреждения супервизора и системные события\n` +
+            `• 📊 Ежедневный дайджест доходности\n\n` +
+            `<i>Настроить фильтры категорий можно в любой момент в личном кабинете на botik.online в разделе «Уведомления».</i>`;
+          await this.sendMessage(chatId, alreadyBoundMsg, 'HTML');
+          return { handled: true, reply: 'Already bound' };
+        }
+
         const failMsg = `⚠️ <b>Ошибка привязки аккаунта:</b>\n${res.error || 'Токен не найден'}\n\nПожалуйста, перейдите в профиль на платформе и нажмите «Подключить Telegram» повторно.`;
         await this.sendMessage(chatId, failMsg, 'HTML');
         return { handled: true, reply: res.error };
@@ -207,7 +217,7 @@ export class TelegramService {
         if (item.attempts < 2) {
           item.attempts += 1;
           this.sendQueue.push(item);
-          await new Promise((r) => setTimeout(r, 2000));
+          await new Promise((r) => setTimeout(r, 1000));
         } else {
           item.resolve(false);
         }
@@ -238,17 +248,20 @@ export class TelegramService {
         disable_web_page_preview: true,
       });
 
-      const options = {
-        hostname: 'api.telegram.org',
+      const apiHost = (process.env.TELEGRAM_API_HOST || 'api.telegram.org').trim();
+      const options: any = {
+        hostname: apiHost,
         port: 443,
         path: `/bot${this.botToken}/sendMessage`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(postData),
+          ...(apiHost !== 'api.telegram.org' ? { Host: 'api.telegram.org' } : {}),
         },
-        timeout: 8000,
-        family: 4, // Explicitly force IPv4 to avoid ENETUNREACH on misconfigured IPv6 hosts
+        timeout: 6000,
+        autoSelectFamily: true,
+        autoSelectFamilyAttemptTimeout: 250,
       };
 
       const req = https.request(options, (res) => {
@@ -294,7 +307,10 @@ export class TelegramService {
         `• <b>Время проверки:</b> ${new Date().toLocaleTimeString('ru-RU')} UTC\n\n` +
         `<i>Все настройки привязки функционируют корректно. Вы будете получать торговые сигналы согласно выбранным фильтрам.</i>`;
       const ok = await this.sendMessage(chatId, msg, 'HTML');
-      return { success: ok };
+      return { 
+        success: ok,
+        error: ok ? undefined : 'Не удалось доставить тестовое сообщение (таймаут ответа Telegram Bot API)'
+      };
     } catch (err: any) {
       return { success: false, error: err?.message || String(err) };
     }
