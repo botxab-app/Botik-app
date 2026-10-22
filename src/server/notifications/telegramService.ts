@@ -248,7 +248,8 @@ export class TelegramService {
         disable_web_page_preview: true,
       });
 
-      const apiHost = (process.env.TELEGRAM_API_HOST || 'api.telegram.org').trim();
+      const rawHost = (process.env.TELEGRAM_API_HOST || 'api.telegram.org').trim();
+      const apiHost = rawHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim() || 'api.telegram.org';
       const options: any = {
         hostname: apiHost,
         port: 443,
@@ -257,7 +258,6 @@ export class TelegramService {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(postData),
-          ...(apiHost !== 'api.telegram.org' ? { Host: 'api.telegram.org' } : {}),
         },
         timeout: 6000,
         autoSelectFamily: true,
