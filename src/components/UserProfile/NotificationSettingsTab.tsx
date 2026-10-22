@@ -207,7 +207,7 @@ export const NotificationSettingsTab: React.FC = () => {
               <Send className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-bold text-base text-gray-900 dark:text-white">Telegram-бот платформы</h3>
                 {hasTelegram ? (
                   <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
@@ -219,9 +219,15 @@ export const NotificationSettingsTab: React.FC = () => {
                     Не привязан
                   </span>
                 )}
+                {data?.botInfo?.isConfigured && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/80 flex items-center gap-1.5" title="Режим прямого Long Polling без зависаний на внешних вебхуках">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                    Long Polling (getUpdates)
+                  </span>
+                )}
               </div>
               <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-                Мгновенные сигналы исполнения тейк-профитов, шагов сетки и уведомления супервизора в мессенджер
+                Мгновенные сигналы исполнения тейк-профитов, шагов сетки и супервизора через Long Polling
               </p>
             </div>
           </div>
@@ -282,7 +288,7 @@ export const NotificationSettingsTab: React.FC = () => {
           ) : (
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-sky-50/60 dark:bg-sky-950/30 border border-sky-100 dark:border-sky-900/40 text-xs text-sky-800 dark:text-sky-200 leading-relaxed">
-                <b>Как подключить Telegram:</b> Нажмите кнопку ниже. Откроется Telegram с командой <code className="px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-900/80 font-mono text-sky-900 dark:text-sky-100">/start</code>. Нажмите <b>«Запустить»</b> в боте, и уведомления автоматически привяжутся к вашему личному кабинету без ввода Chat ID.
+                <b>Как подключить Telegram:</b> Нажмите кнопку ниже. Откроется Telegram с командой <code className="px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-900/80 font-mono text-sky-900 dark:text-sky-100">/start</code>. Нажмите <b>«Запустить»</b> в боте (или отправьте скопированную команду). Сервер обрабатывает команды через активный Long Polling в реальном времени, а ссылка действует 24 часа.
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">

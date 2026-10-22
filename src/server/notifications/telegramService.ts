@@ -26,11 +26,27 @@ export class TelegramService {
   private isProcessingQueue = false;
   private lastSentPerChat: Map<string, number> = new Map();
 
+  // Long Polling state (Решение 1: надёжная замена Webhook)
+  private isPollingActive = false;
+  private shouldPoll = true;
+  private lastUpdateId = 0;
+  private pollingTimeoutSeconds = 25;
+  private pollingErrorsCount = 0;
+
   constructor() {
     this.botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
     this.botUsername = (process.env.TELEGRAM_BOT_USERNAME || process.env.TELEGRAM_BOT_NAME || 'BotikAlertsBot').replace('@', '').trim();
 
-    // Periodic cleanup of expired bind tokens (every 5 min)
+    // Auto-start Long Polling if token is configured and webhook mode is not explicitly requested
+    if (this.botToken && this.botToken.length > 10 && process.env.TELEGRAM_USE_WEBHOOK !== 'true') {
+      setTimeout(() => {
+        this.startPolling().catch((e) => {
+          console.warn('[TelegramService] Initial Long Polling bootstrap notice:', e?.message || e);
+        });
+      }, 1500);
+    }
+
+    // Periodic cleanup of expired bind tokens (every 10 min)
     const cleanupInterval = setInterval(() => {
       const now = Date.now();
       for (const [token, record] of this.bindTokens.entries()) {
@@ -38,25 +54,38 @@ export class TelegramService {
           this.bindTokens.delete(token);
         }
       }
-    }, 5 * 60 * 1000);
+    }, 10 * 60 * 1000);
     if (typeof cleanupInterval.unref === 'function') {
       cleanupInterval.unref();
     }
+  }
+
+  public getApiHost(): string {
+    const rawHost = (process.env.TELEGRAM_API_HOST || 'api.telegram.org').trim();
+    return rawHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim() || 'api.telegram.org';
+  }
+
+  public isPolling(): boolean {
+    return this.isPollingActive;
   }
 
   public getBotInfo() {
     return {
       isConfigured: Boolean(this.botToken && this.botToken.length > 10),
       botUsername: this.botUsername,
+      isPolling: this.isPollingActive,
+      mode: this.isPollingActive ? 'long_polling' : (process.env.TELEGRAM_USE_WEBHOOK === 'true' ? 'webhook' : 'long_polling'),
+      apiHost: this.getApiHost(),
+      lastUpdateId: this.lastUpdateId
     };
   }
 
   /**
-   * Generates a 15-minute single-use cryptographic token for Deep Link binding
+   * Generates a 24-hour cryptographic token for Deep Link binding
    */
   public generateBindToken(userId: string): { token: string; deepLink: string; tgLink: string; command: string; expiresAt: number } {
     const rawToken = crypto.randomBytes(16).toString('hex');
-    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
+    const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours (prevents premature expiration)
     this.bindTokens.set(rawToken, { userId, expiresAt });
 
     const deepLink = `https://t.me/${this.botUsername}?start=bind_${rawToken}`;
@@ -253,37 +282,30 @@ export class TelegramService {
   }
 
   /**
-   * Low-level HTTPS call to Telegram Bot API
+   * Generic HTTPS caller for Telegram Bot API supporting Cloudflare proxy host
    */
-  private executeTelegramApiCall(chatId: string, text: string, parseMode = 'HTML'): Promise<any> {
+  public callApi<T = any>(endpoint: string, payload: any = {}, timeoutMs = 15000): Promise<T> {
     return new Promise((resolve, reject) => {
-      // If token is missing, simulate sending in log for dev/test environments
       if (!this.botToken || this.botToken.length < 10) {
-        console.log(`[TelegramService SIMULATION] Message to chatId ${chatId}:\n${text}`);
-        return resolve({ simulated: true });
+        if (endpoint === 'sendMessage') {
+          console.log(`[TelegramService SIMULATION] Message to chatId ${payload?.chat_id}:\n${payload?.text}`);
+          return resolve({ simulated: true } as any);
+        }
+        return resolve([] as any);
       }
 
-      const postData = JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: parseMode,
-        disable_web_page_preview: true,
-      });
-
-      const rawHost = (process.env.TELEGRAM_API_HOST || 'api.telegram.org').trim();
-      const apiHost = rawHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim() || 'api.telegram.org';
-      const options: any = {
+      const postData = JSON.stringify(payload);
+      const apiHost = this.getApiHost();
+      const options: https.RequestOptions = {
         hostname: apiHost,
         port: 443,
-        path: `/bot${this.botToken}/sendMessage`,
+        path: `/bot${this.botToken}/${endpoint}`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(postData),
         },
-        timeout: 6000,
-        autoSelectFamily: true,
-        autoSelectFamilyAttemptTimeout: 250,
+        timeout: timeoutMs,
       };
 
       const req = https.request(options, (res) => {
@@ -295,13 +317,13 @@ export class TelegramService {
             if (parsed.ok) {
               resolve(parsed.result);
             } else {
-              reject(new Error(parsed.description || `Telegram API error: ${res.statusCode}`));
+              reject(new Error(parsed.description || `Telegram API error (${endpoint}): HTTP ${res.statusCode}`));
             }
           } catch (_) {
             if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-              resolve(body);
+              resolve(body as any);
             } else {
-              reject(new Error(`HTTP ${res.statusCode}: ${body}`));
+              reject(new Error(`Telegram API HTTP ${res.statusCode} (${endpoint}): ${body.substring(0, 200)}`));
             }
           }
         });
@@ -310,12 +332,138 @@ export class TelegramService {
       req.on('error', (err) => reject(err));
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('Telegram API request timeout'));
+        reject(new Error(`Telegram API request timeout (${endpoint}, ${timeoutMs}ms)`));
       });
 
       req.write(postData);
       req.end();
     });
+  }
+
+  /**
+   * Deletes active webhook to allow Long Polling (getUpdates).
+   * Telegram strictly returns 409 Conflict if getUpdates is called while a webhook is registered.
+   */
+  public async deleteWebhook(dropPendingUpdates = false): Promise<boolean> {
+    if (!this.botToken || this.botToken.length < 10) return false;
+    try {
+      console.log(`[TelegramService] Deleting webhook to enable Long Polling (dropPendingUpdates: ${dropPendingUpdates})...`);
+      const res = await this.callApi('deleteWebhook', { drop_pending_updates: dropPendingUpdates }, 10000);
+      console.log('[TelegramService] deleteWebhook response:', res);
+      return Boolean(res);
+    } catch (err: any) {
+      console.warn('[TelegramService] Notice during deleteWebhook:', err?.message || err);
+      return false;
+    }
+  }
+
+  /**
+   * Starts Long Polling (getUpdates) in background.
+   * Completely bypasses inbound NAT / firewall / RKN inbound blocks.
+   */
+  public async startPolling(): Promise<void> {
+    if (!this.botToken || this.botToken.length < 10) {
+      console.log('[TelegramService] Telegram Bot Token not set, skipping Long Polling start.');
+      return;
+    }
+    if (this.isPollingActive) {
+      return;
+    }
+
+    this.shouldPoll = true;
+    this.isPollingActive = true;
+    console.log(`[TelegramService] 🚀 Starting Long Polling (getUpdates) via host: ${this.getApiHost()}...`);
+
+    // 1. Delete existing webhook so Telegram unblocks getUpdates
+    await this.deleteWebhook(false);
+
+    // 2. Launch non-blocking background loop
+    this.pollLoop().catch((err) => {
+      console.error('[TelegramService] Long Polling loop crashed:', err);
+      this.isPollingActive = false;
+    });
+  }
+
+  /**
+   * Stops Long Polling cleanly
+   */
+  public stopPolling(): void {
+    console.log('[TelegramService] Stopping Long Polling...');
+    this.shouldPoll = false;
+    this.isPollingActive = false;
+  }
+
+  /**
+   * Core Long Polling loop using Telegram getUpdates
+   */
+  private async pollLoop(): Promise<void> {
+    while (this.shouldPoll) {
+      try {
+        const payload: any = {
+          offset: this.lastUpdateId > 0 ? this.lastUpdateId + 1 : 0,
+          limit: 50,
+          timeout: this.pollingTimeoutSeconds,
+          allowed_updates: ['message']
+        };
+
+        const timeoutMs = (this.pollingTimeoutSeconds + 10) * 1000;
+        const updates = await this.callApi<any[]>('getUpdates', payload, timeoutMs);
+
+        this.pollingErrorsCount = 0;
+
+        if (Array.isArray(updates) && updates.length > 0) {
+          console.log(`[TelegramService] 📥 Received ${updates.length} update(s) via Long Polling.`);
+          for (const update of updates) {
+            if (update && typeof update.update_id === 'number') {
+              if (update.update_id > this.lastUpdateId) {
+                this.lastUpdateId = update.update_id;
+              }
+              try {
+                await this.handleWebhookUpdate(update);
+              } catch (upErr: any) {
+                console.warn(`[TelegramService] Error handling update ${update.update_id}:`, upErr?.message || upErr);
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        if (!this.shouldPoll) break;
+
+        const errMsg = String(err?.message || err);
+        this.pollingErrorsCount++;
+
+        // 409 Conflict: webhook is still active or re-registered
+        if (errMsg.includes('409') || errMsg.includes('webhook is active')) {
+          console.warn('[TelegramService] ⚠️ 409 Webhook Conflict: Deleting webhook again...');
+          await this.deleteWebhook(false);
+          await new Promise((r) => setTimeout(r, 2000));
+          continue;
+        }
+
+        // Standard timeout when no user sent a message during the long-poll window
+        const isIdleTimeout = errMsg.includes('timeout') || errMsg.includes('ETIMEDOUT');
+        if (isIdleTimeout) {
+          continue;
+        }
+
+        const backoffMs = Math.min(15000, 1000 * Math.pow(1.5, Math.min(this.pollingErrorsCount, 5)));
+        console.warn(`[TelegramService] Long Polling network pause (${errMsg}). Resuming in ${(backoffMs / 1000).toFixed(1)}s...`);
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+    }
+    this.isPollingActive = false;
+  }
+
+  /**
+   * Low-level HTTPS call to Telegram Bot API
+   */
+  private executeTelegramApiCall(chatId: string, text: string, parseMode: 'HTML' | 'Markdown' | 'MarkdownV2' = 'HTML'): Promise<any> {
+    return this.callApi('sendMessage', {
+      chat_id: chatId,
+      text,
+      parse_mode: parseMode,
+      disable_web_page_preview: true
+    }, 8000);
   }
 
   /**

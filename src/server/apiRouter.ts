@@ -2858,7 +2858,7 @@ apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response
   }
 });
 
-// Incoming webhook for Telegram Bot updates (/start bind_...)
+// Incoming webhook for Telegram Bot updates (/start bind_...) (maintained for fallback)
 apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) => {
   // CRITICAL: Respond to Telegram immediately with 200 OK to prevent connection timeouts
   res.status(200).json({ ok: true });
@@ -2873,6 +2873,42 @@ apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) 
       }
     });
   }
+});
+
+// Explicitly start Long Polling (getUpdates)
+apiRouter.post('/notifications/telegram/start-polling', async (req: Request, res: Response) => {
+  try {
+    await telegramService.startPolling();
+    res.json({
+      success: true,
+      message: 'Long Polling (getUpdates) запущен и готов к получению обновлений',
+      info: telegramService.getBotInfo()
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Delete webhook on Telegram servers to clear blocked pending webhooks
+apiRouter.post('/notifications/telegram/delete-webhook', async (req: Request, res: Response) => {
+  try {
+    const dropPending = req.body.dropPending === true;
+    const ok = await telegramService.deleteWebhook(dropPending);
+    res.json({
+      success: ok,
+      message: ok ? 'Вебхук успешно удален в Telegram Bot API' : 'Не удалось удалить вебхук или токен не задан'
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Get current Telegram bot status and polling mode
+apiRouter.get('/notifications/telegram/status', (req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: telegramService.getBotInfo()
+  });
 });
 
 // Send interactive test alert across chosen channel

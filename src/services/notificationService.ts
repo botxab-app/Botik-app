@@ -8,6 +8,10 @@ export interface NotificationSettingsResponse {
   botInfo: {
     isConfigured: boolean;
     botUsername: string;
+    isPolling?: boolean;
+    mode?: 'long_polling' | 'webhook';
+    apiHost?: string;
+    lastUpdateId?: number;
   };
 }
 
@@ -75,6 +79,31 @@ class NotificationService {
     if (!data.success) {
       throw new Error(data.error || 'Ошибка отвязки Telegram');
     }
+  }
+
+  public async startTelegramPolling(): Promise<{ success: boolean; message: string; info: any }> {
+    const res = await fetch('/api/notifications/telegram/start-polling', {
+      method: 'POST',
+      headers: this.getHeaders(),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка запуска Long Polling');
+    }
+    return data;
+  }
+
+  public async deleteTelegramWebhook(dropPending = false): Promise<{ success: boolean; message: string }> {
+    const res = await fetch('/api/notifications/telegram/delete-webhook', {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify({ dropPending }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Ошибка удаления вебхука');
+    }
+    return data;
   }
 
   public async mockBindTelegram(username = '@demo_trader'): Promise<{ username: string }> {
