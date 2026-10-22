@@ -1,6 +1,14 @@
 import crypto from 'crypto';
+import dns from 'dns';
 import https from 'https';
 import { userStore } from '../userStore';
+
+// Ensure IPv4 priority for Telegram API HTTPS queries
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Graceful fallback
+}
 
 interface TelegramQueueItem {
   chatId: string;
@@ -240,6 +248,7 @@ export class TelegramService {
           'Content-Length': Buffer.byteLength(postData),
         },
         timeout: 8000,
+        family: 4, // Explicitly force IPv4 to avoid ENETUNREACH on misconfigured IPv6 hosts
       };
 
       const req = https.request(options, (res) => {

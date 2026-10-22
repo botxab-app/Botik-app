@@ -1,4 +1,13 @@
 import 'dotenv/config';
+import dns from 'dns';
+
+// Force IPv4 resolution order globally to prevent ENETUNREACH on systems with unrouted or broken IPv6
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Graceful fallback for older Node environments
+}
+
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
