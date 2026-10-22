@@ -635,6 +635,32 @@ class UserStore {
             : (typeof row.broker_keys === 'string' ? JSON.parse(row.broker_keys || '[]') : []);
           const mergedKeys = (pgBrokerKeys && pgBrokerKeys.length > 0) ? pgBrokerKeys : (mem?.brokerKeys || []);
 
+          let parsedNotificationPrefs: UserNotificationPreferences | undefined;
+          if (typeof row.notification_preferences === 'object' && row.notification_preferences !== null) {
+            parsedNotificationPrefs = row.notification_preferences;
+          } else if (typeof row.notification_preferences === 'string' && row.notification_preferences.trim().length > 0) {
+            try {
+              parsedNotificationPrefs = JSON.parse(row.notification_preferences);
+            } catch (_) {}
+          }
+          if (!parsedNotificationPrefs && mem?.notificationPreferences) {
+            parsedNotificationPrefs = mem.notificationPreferences;
+          }
+          if (!parsedNotificationPrefs) {
+            parsedNotificationPrefs = { ...DEFAULT_NOTIFICATION_PREFERENCES };
+          }
+
+          const telegramChatId = row.telegram_chat_id || mem?.telegramChatId || parsedNotificationPrefs?.telegram?.chatId || undefined;
+          const telegramUsername = row.telegram_username || mem?.telegramUsername || parsedNotificationPrefs?.telegram?.username || undefined;
+
+          if (telegramChatId && parsedNotificationPrefs.telegram) {
+            parsedNotificationPrefs.telegram.chatId = telegramChatId;
+            parsedNotificationPrefs.telegram.enabled = true;
+          }
+          if (telegramUsername && parsedNotificationPrefs.telegram) {
+            parsedNotificationPrefs.telegram.username = telegramUsername;
+          }
+
           return {
             id: row.id,
             email: row.email,
@@ -651,7 +677,10 @@ class UserStore {
             brokerTokens: mergedTokens,
             brokerKeys: mergedKeys,
             customPresets: Array.isArray(row.custom_presets) ? row.custom_presets : (typeof row.custom_presets === 'string' ? JSON.parse(row.custom_presets) : []),
-            tokenVersion: row.token_version || 0
+            tokenVersion: row.token_version || 0,
+            telegramChatId,
+            telegramUsername,
+            notificationPreferences: parsedNotificationPrefs
           };
         });
 
@@ -1916,6 +1945,7 @@ class UserStore {
     if (index === -1) return 0;
     users[index].tokenVersion = (users[index].tokenVersion || 0) + 1;
     this.saveUsers(users);
+    this.syncUserToPostgres(users[index]).catch(() => {});
     return users[index].tokenVersion || 0;
   }
 

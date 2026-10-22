@@ -2898,7 +2898,14 @@ apiRouter.post('/notifications/test', async (req: Request, res: Response) => {
           'Сервер': 'botik.online',
         }
       });
-      return res.json({ success: emailRes.success, error: emailRes.error, message: emailRes.success ? 'Тестовое письмо успешно отправлено' : 'Ошибка отправки почты' });
+      return res.json({
+        success: emailRes.success,
+        error: emailRes.error,
+        simulated: emailRes.simulated,
+        message: emailRes.success
+          ? (emailRes.simulated ? 'Тестовое письмо отправлено в режиме эмуляции (проверьте настройки SMTP на сервере)' : 'Тестовое письмо успешно отправлено')
+          : (emailRes.error || 'Ошибка отправки почты')
+      });
     }
 
     // Default: In-App notification
