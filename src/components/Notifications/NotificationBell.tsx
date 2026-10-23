@@ -158,90 +158,98 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onNavigateTo
 
       {/* Popover Dropdown */}
       {isOpen && (
-        <div className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-24px)] bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden flex flex-col text-slate-800 dark:text-slate-100 animate-in fade-in slide-in-from-top-2 duration-150">
-          
-          {/* Header */}
-          <div className="px-4 py-3 border-b border-gray-100 dark:border-slate-800/80 flex items-center justify-between bg-gray-50/70 dark:bg-slate-800/40">
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-sm tracking-tight">Уведомления</span>
-              {unreadCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-cyan-100 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300">
-                  {unreadCount} новых
-                </span>
-              )}
-            </div>
+        <>
+          {/* Mobile Backdrop */}
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-xs z-40 sm:hidden animate-in fade-in duration-150"
+            onClick={() => setIsOpen(false)}
+            aria-hidden="true"
+          />
 
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={toggleSound}
-                className="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
-                title={soundEnabled ? 'Звук включен' : 'Звук выключен'}
-              >
-                {soundEnabled ? <Volume2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400" /> : <VolumeX className="w-4 h-4 text-gray-400" />}
-              </button>
+          <div className="fixed inset-x-2.5 top-16 sm:top-full sm:mt-2 sm:right-0 sm:left-auto sm:inset-x-auto sm:absolute w-auto sm:w-96 max-w-md mx-auto sm:mx-0 max-h-[calc(100dvh-5rem)] sm:max-h-none bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden flex flex-col text-slate-800 dark:text-slate-100 animate-in fade-in slide-in-from-top-2 duration-150">
+            
+            {/* Header */}
+            <div className="px-4 py-3 border-b border-gray-100 dark:border-slate-800/80 flex items-center justify-between bg-gray-50/70 dark:bg-slate-800/40 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-bold text-sm tracking-tight truncate">Уведомления</span>
+                {unreadCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-cyan-100 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 shrink-0">
+                    {unreadCount} новых
+                  </span>
+                )}
+              </div>
 
-              {unreadCount > 0 && (
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  onClick={handleMarkAllRead}
-                  className="p-1 rounded-lg text-gray-400 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
-                  title="Отметить все как прочитанные"
+                  onClick={toggleSound}
+                  className="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
+                  title={soundEnabled ? 'Звук включен' : 'Звук выключен'}
                 >
-                  <CheckCheck className="w-4 h-4" />
+                  {soundEnabled ? <Volume2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400" /> : <VolumeX className="w-4 h-4 text-gray-400" />}
                 </button>
-              )}
 
+                {unreadCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleMarkAllRead}
+                    className="p-1 rounded-lg text-gray-400 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
+                    title="Отметить все как прочитанные"
+                  >
+                    <CheckCheck className="w-4 h-4" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsOpen(false)}
+                  className="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
+                  title="Закрыть"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Filter Pills */}
+            <div className="flex items-center gap-1.5 px-3 py-2 border-b border-gray-100 dark:border-slate-800/60 text-xs bg-white dark:bg-slate-900 overflow-x-auto no-scrollbar shrink-0">
               <button
                 type="button"
-                onClick={() => setIsOpen(false)}
-                className="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 hover:bg-gray-200/50 dark:hover:bg-slate-700/50 transition-colors"
-                title="Закрыть"
+                onClick={() => setFilter('all')}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  filter === 'all' 
+                    ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
+                    : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
+                }`}
               >
-                <X className="w-4 h-4" />
+                Все ({notifications.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter('trades')}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  filter === 'trades' 
+                    ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
+                    : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                Сделки & Тейки
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter('alerts')}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  filter === 'alerts' 
+                    ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
+                    : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                Сбои & Алерты
               </button>
             </div>
-          </div>
 
-          {/* Filter Pills */}
-          <div className="flex items-center gap-1 px-3 py-2 border-b border-gray-100 dark:border-slate-800/60 text-xs bg-white dark:bg-slate-900">
-            <button
-              type="button"
-              onClick={() => setFilter('all')}
-              className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
-                filter === 'all' 
-                  ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
-                  : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              Все ({notifications.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilter('trades')}
-              className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
-                filter === 'trades' 
-                  ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
-                  : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              Сделки & Тейки
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilter('alerts')}
-              className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
-                filter === 'alerts' 
-                  ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 font-semibold' 
-                  : 'text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              Сбои & Алерты
-            </button>
-          </div>
-
-          {/* Notification List */}
-          <div className="max-h-[360px] overflow-y-auto divide-y divide-gray-100 dark:divide-slate-800/60 overscroll-contain">
+            {/* Notification List */}
+            <div className="max-h-[340px] sm:max-h-[380px] overflow-y-auto divide-y divide-gray-100 dark:divide-slate-800/60 overscroll-contain flex-1">
             {filteredNotifications.length === 0 ? (
               <div className="py-12 px-4 text-center">
                 <div className="w-10 h-10 rounded-full bg-gray-100 dark:bg-slate-800 text-gray-400 dark:text-slate-500 mx-auto flex items-center justify-center mb-2">
@@ -352,7 +360,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onNavigateTo
             </button>
           </div>
         </div>
-      )}
+      </>
+    )}
     </div>
   );
 };
