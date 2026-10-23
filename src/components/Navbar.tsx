@@ -305,6 +305,18 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {currentUser && (
               <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 dark:border-slate-800 shrink-0">
+                {/* Clickable Bonus Wallet Pill */}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('profile')}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/10 via-yellow-500/10 to-amber-500/10 hover:from-amber-500/20 hover:to-yellow-500/20 border border-amber-300/40 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 font-bold text-xs shadow-2xs transition-all cursor-pointer group"
+                  title="Бонусный кошелек: 1 балл = 1 рубль. Нажмите для перехода"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500 group-hover:rotate-12 transition-transform" />
+                  <span>{(typeof currentUser.bonusBalance === 'number' ? currentUser.bonusBalance : 0).toLocaleString('ru-RU')}</span>
+                  <span className="text-[10px] font-semibold opacity-80">б.</span>
+                </button>
+
                 {/* Clickable Profile trigger */}
                 <button
                   type="button"

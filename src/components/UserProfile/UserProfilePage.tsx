@@ -30,6 +30,7 @@ import { getTariffByRole } from '../../types/tariff';
 import { ChangePlanModal } from './ChangePlanModal';
 import { loadBrokerTokens } from '../../services/botStorage';
 import { NotificationSettingsTab } from './NotificationSettingsTab';
+import { BonusWalletTab } from './BonusWalletTab';
 
 interface UserProfilePageProps {
   currentUser: User | null;
@@ -39,9 +40,12 @@ interface UserProfilePageProps {
   globalRefreshToken: string;
   onNavigateToToken: () => void;
   onNavigateToCp?: () => void;
+  initialTab?: ProfileTab;
+  onNavigateToPresets?: () => void;
+  onNavigateToDashboard?: () => void;
 }
 
-type ProfileTab = 'general' | 'security' | 'bcs_api' | 'subscription' | 'notifications';
+type ProfileTab = 'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription';
 
 export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   currentUser,
@@ -50,9 +54,18 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   bots,
   globalRefreshToken,
   onNavigateToToken,
-  onNavigateToCp
+  onNavigateToCp,
+  initialTab,
+  onNavigateToPresets,
+  onNavigateToDashboard
 }) => {
-  const [activeTab, setActiveTab] = useState<ProfileTab>('general');
+  const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab || 'general');
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
 
   // General profile edit states
   const [name, setName] = useState(currentUser?.name || '');
@@ -272,6 +285,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
 
   const tabsConfig = [
     { id: 'general', title: 'Общие данные', icon: UserIcon },
+    { id: 'bonuses', title: 'Бонусы и кошелек', icon: Sparkles, badge: `${typeof currentUser?.bonusBalance === 'number' ? currentUser.bonusBalance : 0} б.` },
     { id: 'notifications', title: 'Уведомления', icon: Bell },
     { id: 'security', title: 'Безопасность', icon: Shield },
     { id: 'bcs_api', title: 'Мои токены', icon: KeyRound },
@@ -360,6 +374,23 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
               </div>
             </div>
 
+            <button
+              type="button"
+              onClick={() => setActiveTab('bonuses')}
+              className="px-3 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-left transition-colors cursor-pointer group"
+              title="Перейти к бонусному кошельку"
+            >
+              <div className="text-[10px] text-amber-700 dark:text-amber-400 font-medium flex items-center gap-1">
+                <Sparkles className="w-3 h-3 text-amber-500 group-hover:rotate-12 transition-transform" />
+                <span>Кошелек</span>
+              </div>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                <span className="text-xs font-black text-amber-800 dark:text-amber-300">
+                  {(currentUser?.bonusBalance || 0).toLocaleString('ru-RU')} б.
+                </span>
+              </div>
+            </button>
+
             <div className="px-3 py-1.5 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent text-left">
               <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium">Роботов в системе</div>
               <div className="flex items-center gap-1 mt-0.5">
@@ -393,32 +424,46 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
         </div>
 
         {/* 2. STEPPER BAR (Horizontal Navigation Menu) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs transition-colors">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 p-2 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs transition-colors">
           {tabsConfig.map((tab) => {
             const isActive = activeTab === tab.id;
             const Icon = tab.icon;
+            const isBonuses = tab.id === 'bonuses';
             return (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
                 className={`flex items-center gap-2 p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                   isActive
-                    ? 'bg-cyan-50 dark:bg-cyan-950/70 border border-cyan-200 dark:border-transparent text-cyan-900 dark:text-cyan-200'
+                    ? isBonuses
+                      ? 'bg-amber-50 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+                      : 'bg-cyan-50 dark:bg-cyan-950/70 border border-cyan-200 dark:border-transparent text-cyan-900 dark:text-cyan-200'
                     : 'bg-gray-50 dark:bg-slate-800/60 text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <div
                   className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
                     isActive
-                      ? 'bg-cyan-600 text-white shadow-xs'
+                      ? isBonuses
+                        ? 'bg-amber-500 text-white shadow-xs'
+                        : 'bg-cyan-600 text-white shadow-xs'
+                      : isBonuses
+                      ? 'bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400'
                       : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
                 </div>
-                <span className="font-semibold text-xs truncate">
-                  {tab.title}
-                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-xs truncate">
+                    {tab.title}
+                  </div>
+                  {'badge' in tab && (
+                    <div className="text-[10px] font-black text-amber-600 dark:text-amber-400">
+                      {tab.badge}
+                    </div>
+                  )}
+                </div>
               </button>
             );
           })}
@@ -427,6 +472,18 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
 
       {/* 3. WORKING AREA (Styled exactly like StepWizard's step container) */}
       <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl p-6 sm:p-8 shadow-xs relative overflow-hidden transition-colors">
+        
+        {/* ================= TAB 0: КОШЕЛЕК И БОНУСЫ (250 БАЛЛОВ) ================= */}
+        {activeTab === 'bonuses' && (
+          <BonusWalletTab
+            currentUser={currentUser}
+            onUserUpdate={onUserUpdate}
+            onNavigateTab={(t) => setActiveTab(t)}
+            onNavigateToPresets={onNavigateToPresets}
+            onNavigateToDashboard={onNavigateToDashboard}
+            onOpenChangePlanModal={() => setIsChangePlanOpen(true)}
+          />
+        )}
         
         {/* ================= TAB 1: ОБЩИЕ ДАННЫЕ & ЗАГРУЗКА АВАТАРА ================= */}
         {activeTab === 'general' && (

@@ -10,6 +10,7 @@ import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitiv
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { telegramService } from './notifications/telegramService';
 import { DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
+import { bonusService } from './bonusService';
 
 export const apiRouter = express.Router();
 
@@ -689,6 +690,9 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       token: body.refreshToken || body.token,
       ignoreSchedule: body.ignoreSchedule
     });
+    if (result.success && user?.id) {
+      bonusService.awardActivity(user.id, 'FIRST_BOT_LAUNCH').catch(() => {});
+    }
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -836,6 +840,9 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
       });
       if (resStart.success) {
         runningCount++;
+        if (user?.id) {
+          bonusService.awardActivity(user.id, 'FIRST_BOT_LAUNCH').catch(() => {});
+        }
       }
       results.push({ id: b.id, ...resStart });
     }
@@ -1086,6 +1093,10 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Пользователь не найден. Пожалуйста, выполните вход' });
     }
 
+    if (Array.isArray(customPresets) && customPresets.length > 0) {
+      bonusService.awardActivity(updated.id, 'CREATE_PRESET').catch(() => {});
+    }
+
     // Sync to long_bot_config.json for active Python runners (with AES-256-GCM encrypted token & 0600 permissions)
     if (bots && Array.isArray(bots)) {
       const configPath = path.join(process.cwd(), 'long_bot_config.json');
@@ -1327,6 +1338,8 @@ apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
       return res.status(400).json(result);
     }
 
+    bonusService.awardActivity(userId, 'CONNECT_BROKER').catch(() => {});
+
     res.json({
       success: true,
       message: `Ключ «${result.key?.name}» успешно сохранен в защищенном хранилище`,
@@ -1557,6 +1570,8 @@ apiRouter.post('/auth/register-verify', (req: Request, res: Response) => {
     const userData = userStore.getUserData(createdUser.id);
     const sessionToken = signSessionToken(createdUser.id, createdUser.email, createdUser.role, createdUser.tokenVersion || 0);
     setSessionCookie(res, sessionToken);
+
+    bonusService.awardActivity(createdUser.id, 'VERIFY_EMAIL').catch(() => {});
 
     res.json({
       success: true,
@@ -2024,6 +2039,9 @@ apiRouter.post('/user/profile', (req: Request, res: Response) => {
     const targetUserId = (caller.user.role === 'admin' && userId) ? userId : caller.user.id;
 
     const updated = userStore.updateProfile(targetUserId, { name, avatar });
+    if (updated.avatar && updated.avatar.length > 50 && updated.name) {
+      bonusService.awardActivity(targetUserId, 'COMPLETE_PROFILE').catch(() => {});
+    }
     res.json({
       success: true,
       user: userStore.sanitize(updated),
@@ -2852,6 +2870,7 @@ apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response
     const username = req.body.username ? (req.body.username.startsWith('@') ? req.body.username : `@${req.body.username}`) : '@trader_demo';
     const fakeChatId = `mock_${Math.floor(10000000 + Math.random() * 90000000)}`;
     userStore.bindTelegramToUser(user.id, fakeChatId, username);
+    bonusService.awardActivity(user.id, 'LINK_TELEGRAM').catch(() => {});
     res.json({ success: true, message: 'Telegram подключен в тестовом режиме', username });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -3022,6 +3041,85 @@ apiRouter.get('/notifications/stream', (req: Request, res: Response) => {
   res.flushHeaders?.();
 
   notificationDispatcher.registerSseClient(user.id, res);
+});
+
+// --- Bonus Program API Endpoints ---
+
+// Get current user bonus wallet status, activities and transaction history
+apiRouter.get('/bonus/status', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для доступа к кошельку' });
+    }
+
+    const status = await bonusService.getUserBonusStatus(caller.user.id);
+    res.json({ success: true, data: status });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки бонусного баланса' });
+  }
+});
+
+// Mark knowledge base guide as read and award bonus
+apiRouter.post('/bonus/read-guide', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const result = await bonusService.awardActivity(caller.user.id, 'READ_GUIDE');
+    const status = await bonusService.getUserBonusStatus(caller.user.id);
+    const updatedUser = userStore.findById(caller.user.id);
+
+    res.json({
+      success: true,
+      result,
+      data: status,
+      user: updatedUser ? userStore.sanitize(updatedUser) : undefined
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка обработки активности' });
+  }
+});
+
+// Redeem bonus points for subscription tariff activation / discount
+apiRouter.post('/bonus/redeem-tariff', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const { planId, points } = req.body || {};
+    if (planId !== 'plus' && planId !== 'pro') {
+      return res.status(400).json({ success: false, error: 'Бонусами можно оплатить тариф Plus или PRO' });
+    }
+
+    const numPoints = Number(points);
+    if (isNaN(numPoints) || numPoints <= 0) {
+      return res.status(400).json({ success: false, error: 'Укажите количество баллов для списания' });
+    }
+
+    const result = await bonusService.redeemTariff(caller.user.id, planId, numPoints);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    const updatedUser = userStore.findById(caller.user.id);
+    const status = await bonusService.getUserBonusStatus(caller.user.id);
+
+    res.json({
+      success: true,
+      message: result.message,
+      newRole: result.newRole,
+      balanceAfter: result.balanceAfter,
+      user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
+      walletStatus: status
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка списания бонусов' });
+  }
 });
 
 // Internal endpoint: called by autonomous Python bots to dispatch events safely

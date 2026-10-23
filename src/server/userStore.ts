@@ -25,6 +25,7 @@ export interface StoredUser {
   createdAt: string;
   role: 'trader' | 'plus' | 'pro' | 'admin';
   demoBalance: number;
+  bonusBalance?: number;
   bcsConnected: boolean;
   emailVerified?: boolean;
   bots?: any[];
@@ -670,6 +671,7 @@ class UserStore {
             createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
             role: row.role,
             demoBalance: parseFloat(row.demo_balance) || 0,
+            bonusBalance: parseFloat(row.bonus_balance) || 0,
             bcsConnected: !!row.bcs_connected,
             emailVerified: !!row.email_verified,
             bots: botsByUserId.get(row.id) || [],
@@ -884,8 +886,8 @@ class UserStore {
         `INSERT INTO users (
           id, email, name, avatar, password_hash, role, demo_balance,
           bcs_connected, email_verified, global_refresh_token, broker_tokens,
-          broker_keys, custom_presets, token_version, telegram_chat_id, telegram_username, notification_preferences, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
+          broker_keys, custom_presets, token_version, telegram_chat_id, telegram_username, notification_preferences, bonus_balance, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
         ON CONFLICT (id) DO UPDATE SET
           email = EXCLUDED.email,
           name = EXCLUDED.name,
@@ -903,6 +905,7 @@ class UserStore {
           telegram_chat_id = EXCLUDED.telegram_chat_id,
           telegram_username = EXCLUDED.telegram_username,
           notification_preferences = EXCLUDED.notification_preferences,
+          bonus_balance = EXCLUDED.bonus_balance,
           updated_at = NOW()`,
         [
           user.id,
@@ -922,6 +925,7 @@ class UserStore {
           user.telegramChatId || null,
           user.telegramUsername || null,
           JSON.stringify(user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES),
+          typeof user.bonusBalance === 'number' ? user.bonusBalance : 0,
           user.createdAt ? new Date(user.createdAt) : new Date()
         ]
       );
@@ -1650,12 +1654,31 @@ class UserStore {
     const rawToken = decryptSensitive(globalRefreshToken) || globalRefreshToken || '';
     return {
       ...safeUser,
+      bonusBalance: typeof user.bonusBalance === 'number' ? user.bonusBalance : 0,
       hasToken: rawToken.trim().length > 10,
       maskedToken: maskToken(rawToken),
       hasTelegram: Boolean(user.telegramChatId && user.telegramChatId.trim().length > 0),
       telegramUsername: user.telegramUsername || '',
       notificationPreferences: user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES,
     };
+  }
+
+  /**
+   * Updates user's bonus balance atomically
+   */
+  public updateUserBonusBalance(identifier: string, newBalance: number): number {
+    const users = this.getUsers();
+    const clean = (identifier || '').trim().toLowerCase();
+    const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === clean);
+    if (idx === -1) return 0;
+
+    const rounded = Math.round(newBalance * 100) / 100;
+    users[idx].bonusBalance = rounded;
+    this.saveUsers(users);
+    this.syncUserToPostgres(users[idx]).catch((err) => {
+      console.error(`[UserStore] Error syncing bonus balance for user ${users[idx].id}:`, err.message);
+    });
+    return rounded;
   }
 
   public getUserNotificationPreferences(identifier: string): UserNotificationPreferences {

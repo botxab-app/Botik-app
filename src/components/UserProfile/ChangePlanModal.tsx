@@ -17,19 +17,22 @@ import {
 import { User, UserRole } from '../../types/auth';
 import { TariffPlan, SELECTABLE_TARIFFS, getTariffByRole } from '../../types/tariff';
 import { botApiService } from '../../services/botApiService';
+import { bonusApiService } from '../../services/bonusApiService';
 
 interface ChangePlanModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: User | null;
   defaultPlanId?: UserRole;
+  onPlanUpdated?: (updatedUser: User) => void;
 }
 
 export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
   isOpen,
   onClose,
   currentUser,
-  defaultPlanId
+  defaultPlanId,
+  onPlanUpdated
 }) => {
   const currentTariff = getTariffByRole(currentUser?.role);
   
@@ -40,6 +43,8 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [comment, setComment] = useState('');
+  const [applyBonusDiscount, setApplyBonusDiscount] = useState(true);
+  const [isInstantRedeeming, setIsInstantRedeeming] = useState(false);
   
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -76,6 +81,11 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
   if (!isOpen) return null;
 
   const selectedPlan = SELECTABLE_TARIFFS.find(p => p.id === selectedPlanId) || SELECTABLE_TARIFFS[1];
+
+  const userBonusBalance = typeof currentUser?.bonusBalance === 'number' ? currentUser.bonusBalance : 0;
+  const maxUsableBonus = Math.min(userBonusBalance, selectedPlan.priceRub);
+  const finalPrice = applyBonusDiscount ? Math.max(0, selectedPlan.priceRub - maxUsableBonus) : selectedPlan.priceRub;
+  const canInstantRedeemPlus = selectedPlanId === 'plus' && userBonusBalance >= 250;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -298,6 +308,77 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* Bonus points redemption banner */}
+              {userBonusBalance > 0 && selectedPlan.priceRub > 0 && (
+                <div className="p-3.5 rounded-xl bg-gradient-to-r from-amber-500/10 via-yellow-500/10 to-amber-500/10 border border-amber-300/40 dark:border-amber-500/30 text-xs space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-amber-500" />
+                      <span className="font-bold text-gray-900 dark:text-white">
+                        Использовать бонусы с баланса ({userBonusBalance} б.)
+                      </span>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={applyBonusDiscount}
+                        onChange={(e) => setApplyBonusDiscount(e.target.checked)}
+                        className="sr-only peer"
+                      />
+                      <div className="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-amber-500" />
+                    </label>
+                  </div>
+
+                  {applyBonusDiscount && (
+                    <div className="flex items-center justify-between pt-1 border-t border-amber-200/50 dark:border-amber-800/40 text-[11px]">
+                      <span className="text-gray-600 dark:text-slate-300">
+                        Списание бонусов: -{maxUsableBonus} ₽ (1 б. = 1 ₽)
+                      </span>
+                      <span className="font-bold text-amber-700 dark:text-amber-300">
+                        Итого к оплате: {finalPrice} ₽
+                      </span>
+                    </div>
+                  )}
+
+                  {canInstantRedeemPlus && (
+                    <div className="pt-1.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-t border-amber-200/50 dark:border-amber-800/40">
+                      <span className="text-[11px] text-amber-800 dark:text-amber-200 font-medium">
+                        У вас достаточно баллов для активации Plus за 250 бонусов:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setIsInstantRedeeming(true);
+                          setErrorMsg(null);
+                          try {
+                            const res = await bonusApiService.redeemTariff('plus', 250);
+                            if (res.success) {
+                              if (res.user && onPlanUpdated) onPlanUpdated(res.user);
+                              setIsSuccess(true);
+                            } else {
+                              setErrorMsg(res.error || 'Ошибка активации');
+                            }
+                          } catch (e: any) {
+                            setErrorMsg(e.message || 'Ошибка сети');
+                          } finally {
+                            setIsInstantRedeeming(false);
+                          }
+                        }}
+                        disabled={isInstantRedeeming}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isInstantRedeeming ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Zap className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        <span>Активировать за 250 б.</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Contact Information Form Fields */}
               <div className="space-y-3.5">

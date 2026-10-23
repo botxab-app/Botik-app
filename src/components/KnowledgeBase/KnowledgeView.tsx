@@ -21,14 +21,56 @@ import {
   ExternalLink,
   ShieldCheck,
   Zap,
-  Filter
+  Filter,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
+import confetti from 'canvas-confetti';
+import { User } from '../../types/auth';
+import { bonusApiService } from '../../services/bonusApiService';
+import { playNotificationChime } from '../../utils/notificationSound';
 
 type SectionCategory = 'all' | 'antigeil' | 'multik' | 'brokers';
 
-export const KnowledgeView: React.FC = () => {
+interface KnowledgeViewProps {
+  currentUser?: User | null;
+  onUserUpdate?: (user: User) => void;
+  onNavigateToWallet?: () => void;
+}
+
+export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
+  currentUser,
+  onUserUpdate,
+  onNavigateToWallet
+}) => {
   const [activeCategory, setActiveCategory] = useState<SectionCategory>('all');
   const [selectedBrokerTab, setSelectedBrokerTab] = useState<'all' | 'bcs' | 'tinkoff' | 'finam' | 'alor'>('all');
+  const [isClaiming, setIsClaiming] = useState(false);
+  const [claimSuccess, setClaimSuccess] = useState(false);
+  const [claimMessage, setClaimMessage] = useState<string | null>(null);
+
+  const handleClaimReward = async () => {
+    setIsClaiming(true);
+    setClaimMessage(null);
+    try {
+      const res = await bonusApiService.readGuide();
+      if (res.success) {
+        confetti({ particleCount: 75, spread: 70, origin: { y: 0.6 } });
+        playNotificationChime('success');
+        setClaimSuccess(true);
+        setClaimMessage('🎉 Начислено +30 бонусов на кошелек!');
+        if (res.user && onUserUpdate) {
+          onUserUpdate(res.user);
+        }
+      } else {
+        setClaimMessage(res.message || 'Задание уже выполнено');
+      }
+    } catch (e: any) {
+      setClaimMessage(e.message || 'Ошибка сети');
+    } finally {
+      setIsClaiming(false);
+    }
+  };
 
   const categories = [
     { id: 'all', label: 'Все темы', count: 5 },
@@ -54,6 +96,59 @@ export const KnowledgeView: React.FC = () => {
           Простые и понятные объяснения для новичков и опытных трейдеров без лишних усложнений
         </p>
       </div>
+
+      {/* BONUS PROMO BANNER */}
+      {currentUser && (
+        <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 via-yellow-500/10 to-amber-500/10 border border-amber-300/40 dark:border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                  Бонусная программа онбординга
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-amber-200/60 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300 text-[10px] font-black">
+                  +30 баллов
+                </span>
+              </div>
+              <p className="text-xs text-amber-800/90 dark:text-amber-300/80 mt-0.5">
+                Изучите материалы базы знаний и получите 30 баллов на внутренний кошелек BOTIK.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+            {claimSuccess || claimMessage ? (
+              <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                <span>{claimMessage || 'Баллы получены!'}</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleClaimReward}
+                disabled={isClaiming}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer disabled:opacity-50"
+              >
+                {isClaiming ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Забрать +30 баллов</span>
+              </button>
+            )}
+
+            {onNavigateToWallet && (
+              <button
+                type="button"
+                onClick={onNavigateToWallet}
+                className="px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-700 dark:text-slate-200 hover:bg-gray-50 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                В кошелек
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* CATEGORY FILTER TABS */}
       <div className="flex flex-wrap items-center gap-2 p-1.5 bg-gray-100/80 dark:bg-slate-800/80 backdrop-blur rounded-2xl border border-gray-200/80 dark:border-transparent">

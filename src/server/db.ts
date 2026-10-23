@@ -147,6 +147,28 @@ export async function initPostgresSchema(): Promise<boolean> {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_chat_id VARCHAR(128);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username VARCHAR(128);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS notification_preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_balance NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
+
+      CREATE TABLE IF NOT EXISTS bonus_transactions (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        amount NUMERIC(10, 2) NOT NULL,
+        balance_after NUMERIC(10, 2) NOT NULL,
+        type VARCHAR(32) NOT NULL,
+        category VARCHAR(64) NOT NULL,
+        description TEXT NOT NULL,
+        metadata JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS user_bonus_activities (
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        activity_code VARCHAR(64) NOT NULL,
+        reward_amount NUMERIC(10, 2) NOT NULL,
+        completed BOOLEAN NOT NULL DEFAULT false,
+        completed_at TIMESTAMPTZ,
+        PRIMARY KEY (user_id, activity_code)
+      );
 
       CREATE TABLE IF NOT EXISTS notifications_history (
         id VARCHAR(128) PRIMARY KEY,
@@ -189,6 +211,9 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bots_ticker ON bots (ticker);
       CREATE INDEX IF NOT EXISTS idx_verification_codes_expires ON verification_codes (expires_at);
       CREATE INDEX IF NOT EXISTS idx_pending_reg_expires ON pending_registrations (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_bonus_tx_created_at ON bonus_transactions(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
     `);
 
     isConnected = true;

@@ -1253,7 +1253,11 @@ export default function App() {
             )}
 
             {activeTab === 'knowledge' && (
-              <KnowledgeView />
+              <KnowledgeView
+                currentUser={currentUser}
+                onUserUpdate={(updated) => setCurrentUser(updated)}
+                onNavigateToWallet={() => setActiveTab('profile')}
+              />
             )}
 
             {activeTab === 'token' && (
@@ -1294,6 +1298,8 @@ export default function App() {
                 globalRefreshToken={globalRefreshToken}
                 onNavigateToToken={() => setActiveTab('token')}
                 onNavigateToCp={() => setActiveTab('cp')}
+                onNavigateToPresets={() => setActiveTab('presets')}
+                onNavigateToDashboard={() => setActiveTab('dashboard')}
               />
             )}
 

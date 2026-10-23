@@ -8,6 +8,7 @@ export interface User {
   createdAt: string;
   role?: UserRole;
   demoBalance?: number;
+  bonusBalance?: number;
   bcsConnected?: boolean;
   emailVerified?: boolean;
   sessionToken?: string;
