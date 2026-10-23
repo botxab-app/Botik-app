@@ -21,7 +21,6 @@ import {
   LayoutGrid,
   List,
   ChevronDown,
-  Download,
   X,
   SlidersHorizontal,
   ArrowUpDown
@@ -153,20 +152,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
       onSyncConfigFile();
       setSyncedToast(true);
       setTimeout(() => setSyncedToast(false), 2500);
-    }
-  };
-
-  const handleExportAll = () => {
-    try {
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(configs, null, 2));
-      const downloadAnchor = document.createElement('a');
-      downloadAnchor.setAttribute("href", dataStr);
-      downloadAnchor.setAttribute("download", `botik_configs_${new Date().toISOString().slice(0, 10)}.json`);
-      document.body.appendChild(downloadAnchor);
-      downloadAnchor.click();
-      downloadAnchor.remove();
-    } catch (err) {
-      console.error('Export failed', err);
     }
   };
 
@@ -589,39 +574,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                 </button>
 
-                <div className="my-1 border-t border-gray-100 dark:border-slate-800"></div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsActionsOpen(false);
-                    handleExportAll();
-                  }}
-                  disabled={configs.length === 0}
-                  className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer disabled:opacity-40"
-                >
-                  <Download className="w-3.5 h-3.5 text-gray-400 shrink-0" />
-                  <div>
-                    <div className="font-medium">Экспорт всех (JSON)</div>
-                    <div className="text-[10px] text-gray-400 dark:text-slate-400">Резервная копия конфигураций</div>
-                  </div>
-                </button>
-
                 {onSyncConfigFile && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsActionsOpen(false);
-                      handleSyncClick();
-                    }}
-                    className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 text-gray-400 shrink-0" />
-                    <div>
-                      <div className="font-medium">Синхронизировать конфиг</div>
-                      <div className="text-[10px] text-gray-400 dark:text-slate-400">Обновить trading_config.json</div>
-                    </div>
-                  </button>
+                  <>
+                    <div className="my-1 border-t border-gray-100 dark:border-slate-800"></div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsActionsOpen(false);
+                        handleSyncClick();
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      <div>
+                        <div className="font-medium">Синхронизировать конфиг</div>
+                        <div className="text-[10px] text-gray-400 dark:text-slate-400">Обновить trading_config.json</div>
+                      </div>
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -663,7 +633,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <th className="py-3 px-4">Робот / Инструмент</th>
                   <th className="py-3 px-4">Стратегия</th>
                   <th className="py-3 px-4">Статус</th>
-                  <th className="py-3 px-4">Текущая цена</th>
+                  <th className="py-3 px-4">Циклы / Сделки</th>
                   <th className="py-3 px-4">В позиции</th>
                   <th className="py-3 px-4">Общий P&L</th>
                   <th className="py-3 px-4 text-right">Действия</th>
@@ -676,6 +646,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   const isRunning = proc?.status === 'running' || state?.status === 'running' || state?.status === 'take_profit';
                   const pnl = state?.totalPnlRub || 0;
                   const botType = config.botType || 'antigeil';
+                  const price = proc?.state?.last_price || state?.currentPrice;
+                  const cycles = proc?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0;
+                  const trades = proc?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0;
 
                   return (
                     <tr 
@@ -692,9 +665,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 {config.ticker}
                               </span>
                             </div>
-                            <span className="text-[11px] text-gray-400 dark:text-slate-400">
-                              {config.broker === 'tinkoff' ? 'Т-Банк' : config.broker === 'bcs' ? 'БКС' : config.broker === 'finam' ? 'Финам' : config.broker === 'alor' ? 'Алор' : 'Демо'}
-                            </span>
+                            <div className="flex items-center gap-1.5 text-[11px] text-gray-400 dark:text-slate-400 mt-0.5">
+                              {price !== undefined && price !== null && (
+                                <>
+                                  <span className="font-mono text-gray-700 dark:text-slate-300 font-medium">
+                                    {price.toFixed(2)} ₽
+                                  </span>
+                                  <span>•</span>
+                                </>
+                              )}
+                              <span>
+                                {config.broker === 'tinkoff' ? 'Т-Банк' : config.broker === 'bcs' ? 'БКС' : config.broker === 'finam' ? 'Финам' : config.broker === 'alor' ? 'Алор' : 'Демо'}
+                              </span>
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -720,8 +703,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-4 font-mono text-gray-800 dark:text-slate-200">
-                        {state?.currentPrice ? `${state.currentPrice.toFixed(2)} ₽` : '—'}
+                      <td className="py-3 px-4 font-sans">
+                        {botType === 'antigeil' ? (
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-semibold text-gray-900 dark:text-white text-xs">
+                              {cycles}
+                            </span>
+                            <span className="text-[11px] text-gray-400 dark:text-slate-400">
+                              {cycles === 1 ? 'цикл' : (cycles >= 2 && cycles <= 4) ? 'цикла' : 'циклов'}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-semibold text-gray-900 dark:text-white text-xs">
+                              {trades}
+                            </span>
+                            <span className="text-[11px] text-gray-400 dark:text-slate-400">
+                              {trades === 1 ? 'сделка' : (trades >= 2 && trades <= 4) ? 'сделки' : 'сделок'}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono text-gray-800 dark:text-slate-200">
                         {state?.currentInvested ? `${state.currentInvested.toLocaleString('ru-RU')} ₽` : '0 ₽'}
