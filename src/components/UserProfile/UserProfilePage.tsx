@@ -410,15 +410,6 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 </span>
               </div>
             </button>
-
-            <button
-              onClick={onLogout}
-              className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-rose-50/50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer flex items-center gap-1.5"
-              title="Выйти из аккаунта"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Выйти</span>
-            </button>
           </div>
         </div>
 
