@@ -26,11 +26,12 @@ import {
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BotConfig, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
-import { getTariffByRole } from '../../types/tariff';
+import { getTariffByRole, getUserRoleBadge } from '../../types/tariff';
 import { ChangePlanModal } from './ChangePlanModal';
 import { loadBrokerTokens } from '../../services/botStorage';
 import { NotificationSettingsTab } from './NotificationSettingsTab';
 import { BonusWalletTab } from './BonusWalletTab';
+import { ThemeToggle } from '../ThemeToggle';
 
 interface UserProfilePageProps {
   currentUser: User | null;
@@ -264,6 +265,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   }
   const isBcsConnected = Boolean(currentUser?.hasToken || currentUser?.bcsConnected || (globalRefreshToken && globalRefreshToken.length > 5));
   const configuredBrokersCount = Object.keys(brokerTokens).filter((k) => Boolean(brokerTokens[k as BrokerType]?.trim())).length;
+  const userRoleBadge = getUserRoleBadge(currentUser?.role);
 
   // Initials for avatar fallback
   const getInitials = (n: string) => {
@@ -330,22 +332,8 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 <h1 className="text-2xl font-bold text-gray-900 dark:text-white">
                   {currentUser?.name || 'Трейдер'}
                 </h1>
-                <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider border ${
-                  currentUser?.role === 'admin'
-                    ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
-                    : currentUser?.role === 'pro'
-                    ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30'
-                    : currentUser?.role === 'plus'
-                    ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30'
-                    : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border-gray-200 dark:border-slate-700'
-                }`}>
-                  {currentUser?.role === 'admin' 
-                    ? 'Администратор' 
-                    : currentUser?.role === 'pro' 
-                    ? 'PRO Трейдер' 
-                    : currentUser?.role === 'plus'
-                    ? 'Plus (Расширенный)'
-                    : 'Стандартный'}
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider border ${userRoleBadge.badgeClass}`}>
+                  {userRoleBadge.label}
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-gray-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-3">
@@ -618,6 +606,37 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 </button>
               </div>
             </form>
+
+            {/* Preferences (Theme & Session) */}
+            <div className="pt-6 border-t border-gray-100 dark:border-slate-800 space-y-4">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-white">
+                Настройки интерфейса и сессии
+              </h3>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-gray-50/70 dark:bg-slate-800/40 border border-gray-200/80 dark:border-slate-700/80">
+                <div>
+                  <div className="text-xs font-bold text-gray-900 dark:text-white">Тема оформления</div>
+                  <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">Выберите светлую, тёмную или системную тему</div>
+                </div>
+                <ThemeToggle variant="pill" />
+              </div>
+
+              {onLogout && (
+                <div className="flex items-center justify-between p-4 rounded-2xl bg-rose-50/50 dark:bg-rose-950/20 border border-rose-200/60 dark:border-rose-900/40">
+                  <div>
+                    <div className="text-xs font-bold text-rose-900 dark:text-rose-200">Выход из аккаунта</div>
+                    <div className="text-[11px] text-rose-700/80 dark:text-rose-300/80 mt-0.5">Безопасно завершить текущий рабочий сеанс</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Выйти</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
 

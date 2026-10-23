@@ -101,3 +101,35 @@ export const SELECTABLE_TARIFFS: TariffPlan[] = [
   TARIFF_PLANS.plus,
   TARIFF_PLANS.pro
 ];
+
+export interface TariffBadgeConfig {
+  label: string;
+  badgeClass: string;
+}
+
+export const USER_ROLE_BADGES: Record<UserRole, TariffBadgeConfig> = {
+  admin: {
+    label: 'Администратор',
+    badgeClass: 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
+  },
+  pro: {
+    label: 'PRO Трейдер',
+    badgeClass: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30'
+  },
+  plus: {
+    label: 'Plus (Расширенный)',
+    badgeClass: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30'
+  },
+  trader: {
+    label: 'Базовый',
+    badgeClass: 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border-gray-200 dark:border-slate-700'
+  }
+};
+
+export function getUserRoleBadge(role?: UserRole | string | null): TariffBadgeConfig {
+  if (role && role in USER_ROLE_BADGES) {
+    return USER_ROLE_BADGES[role as UserRole];
+  }
+  return USER_ROLE_BADGES.trader;
+}
+

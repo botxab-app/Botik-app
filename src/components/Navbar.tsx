@@ -291,15 +291,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Notification Bell Component */}
             <NotificationBell onNavigateToSettings={() => setActiveTab('profile')} />
 
-            {/* Theme Toggle Component */}
-            <ThemeToggle variant="dropdown" />
+            {/* Theme Toggle Component (desktop only) */}
+            <div className="hidden sm:block">
+              <ThemeToggle variant="dropdown" />
+            </div>
 
+            {/* + Новый робот (desktop only; on mobile it is in the nav bar right below as '+ Настроить') */}
             <button
               onClick={() => {
                 setActiveTab('wizard');
                 onOpenCreateModal();
               }}
-              className="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white shadow-xs active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+              className="hidden sm:flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white shadow-xs active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
               title="Создать нового торгового робота"
             >
               <PlusCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
@@ -364,7 +367,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="p-1.5 sm:p-2 rounded-xl text-gray-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 bg-gray-50 dark:bg-slate-800/60 sm:bg-transparent border border-gray-200 dark:border-slate-700 sm:border-transparent transition-colors cursor-pointer shrink-0"
+                    className="hidden sm:flex p-1.5 sm:p-2 rounded-xl text-gray-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 bg-gray-50 dark:bg-slate-800/60 sm:bg-transparent border border-gray-200 dark:border-slate-700 sm:border-transparent transition-colors cursor-pointer shrink-0"
                     title="Выйти из аккаунта"
                     aria-label="Выйти из аккаунта"
                   >
