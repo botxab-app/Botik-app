@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { 
   Plus, 
   Play, 
@@ -17,7 +17,14 @@ import {
   RefreshCw,
   CheckCircle2,
   KeyRound,
-  ArrowRight
+  ArrowRight,
+  LayoutGrid,
+  List,
+  ChevronDown,
+  Download,
+  X,
+  SlidersHorizontal,
+  ArrowUpDown
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
@@ -76,9 +83,30 @@ export const Dashboard: React.FC<DashboardProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
+  const [strategyFilter, setStrategyFilter] = useState<'all' | 'antigeil' | 'multik'>('all');
+  const [sortBy, setSortBy] = useState<'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker'>('status');
+  const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
+  const [isActionsOpen, setIsActionsOpen] = useState(false);
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
+
   const [syncedToast, setSyncedToast] = useState(false);
   const [isStopAllModalOpen, setIsStopAllModalOpen] = useState(false);
   const [activeBotToEdit, setActiveBotToEdit] = useState<BotConfig | null>(null);
+
+  // Close actions dropdown on click outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (actionsMenuRef.current && !actionsMenuRef.current.contains(event.target as Node)) {
+        setIsActionsOpen(false);
+      }
+    };
+    if (isActionsOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [isActionsOpen]);
 
   const handleCardEditClick = (config: BotConfig) => {
     const pInfo = processStatuses[config.id];
@@ -109,6 +137,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return (s?.status === 'running' || s?.status === 'take_profit' || proc?.status === 'running');
   }).length;
 
+  const stoppedBots = Math.max(0, configs.length - activeBots);
+  const antigeilCount = antigeilConfigs.length;
+  const multikCount = multikConfigs.length;
+
   const runningPythonProcesses = (Object.values(processStatuses || {}) as BotProcessStatus[]).filter(p => p?.status === 'running').length;
 
   const userRole = currentUser?.role || 'trader';
@@ -124,25 +156,75 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
-  const filteredConfigs = (configs || []).filter((c) => {
-    if (!c) return false;
-    const s = states?.[c.id];
-    const proc = processStatuses?.[c.id];
-    const isBotActive = s?.status === 'running' || s?.status === 'take_profit' || proc?.status === 'running';
-
-    if (statusFilter === 'active' && !isBotActive) return false;
-    if (statusFilter === 'stopped' && isBotActive) return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      return (
-        (c.name || '').toLowerCase().includes(q) ||
-        (c.ticker || '').toLowerCase().includes(q) ||
-        (c.botType || 'antigeil').toLowerCase().includes(q)
-      );
+  const handleExportAll = () => {
+    try {
+      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(configs, null, 2));
+      const downloadAnchor = document.createElement('a');
+      downloadAnchor.setAttribute("href", dataStr);
+      downloadAnchor.setAttribute("download", `botik_configs_${new Date().toISOString().slice(0, 10)}.json`);
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+    } catch (err) {
+      console.error('Export failed', err);
     }
-    return true;
-  });
+  };
+
+  const filteredConfigs = (configs || [])
+    .filter((c) => {
+      if (!c) return false;
+      const s = states?.[c.id];
+      const proc = processStatuses?.[c.id];
+      const isBotActive = s?.status === 'running' || s?.status === 'take_profit' || proc?.status === 'running';
+
+      if (statusFilter === 'active' && !isBotActive) return false;
+      if (statusFilter === 'stopped' && isBotActive) return false;
+
+      const botType = c.botType || 'antigeil';
+      if (strategyFilter !== 'all' && botType !== strategyFilter) return false;
+
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        return (
+          (c.name || '').toLowerCase().includes(q) ||
+          (c.ticker || '').toLowerCase().includes(q) ||
+          botType.toLowerCase().includes(q) ||
+          (c.broker || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const stateA = states?.[a.id];
+      const stateB = states?.[b.id];
+      const procA = processStatuses?.[a.id];
+      const procB = processStatuses?.[b.id];
+      const isRunningA = stateA?.status === 'running' || stateA?.status === 'take_profit' || procA?.status === 'running';
+      const isRunningB = stateB?.status === 'running' || stateB?.status === 'take_profit' || procB?.status === 'running';
+
+      if (sortBy === 'status') {
+        if (isRunningA && !isRunningB) return -1;
+        if (!isRunningA && isRunningB) return 1;
+        return (a.name || '').localeCompare(b.name || '');
+      }
+      if (sortBy === 'pnl_desc') {
+        const pnlA = stateA?.totalPnlRub || 0;
+        const pnlB = stateB?.totalPnlRub || 0;
+        return pnlB - pnlA;
+      }
+      if (sortBy === 'pnl_asc') {
+        const pnlA = stateA?.totalPnlRub || 0;
+        const pnlB = stateB?.totalPnlRub || 0;
+        return pnlA - pnlB;
+      }
+      if (sortBy === 'name') {
+        return (a.name || '').localeCompare(b.name || '');
+      }
+      if (sortBy === 'ticker') {
+        return (a.ticker || '').localeCompare(b.ticker || '');
+      }
+      return 0;
+    });
 
   return (
     <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6">
@@ -197,27 +279,41 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* ACTIVE INSTANCES & CYCLES */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
-          <div className="w-11 h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
-            <Activity className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
-              {maxBotsLimit !== Infinity && (
-                <span className={`text-[10px] font-bold font-mono px-1.5 py-0.5 rounded-md ${
-                  isLimitReached 
-                    ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400' 
-                    : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
-                }`}>
-                  лимит {maxBotsLimit}
-                </span>
-              )}
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center justify-between gap-3 transition-colors">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
+              <Activity className="w-5 h-5" />
             </div>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
-              {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400 dark:text-slate-400">({totalCycles} тейков)</span>
-            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
+                {maxBotsLimit !== Infinity && (
+                  <span className={`text-[10px] font-bold font-mono px-1.5 py-0.5 rounded-md ${
+                    isLimitReached 
+                      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400' 
+                      : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
+                  }`}>
+                    лимит {maxBotsLimit}
+                  </span>
+                )}
+              </div>
+              <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
+                {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400 dark:text-slate-400">({totalCycles} тейков)</span>
+              </span>
+            </div>
           </div>
+
+          {activeBots > 0 && (
+            <button
+              type="button"
+              onClick={() => setIsStopAllModalOpen(true)}
+              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-900/60 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer shadow-2xs"
+              title="Экстренно остановить всех активных роботов"
+            >
+              <Square className="w-3 h-3 fill-rose-500/30" />
+              <span className="hidden sm:inline">Стоп всех</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -273,74 +369,295 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
-      {/* TOOLBAR: SEARCH, FILTERS & BATCH ACTIONS */}
-      <div className="p-3.5 sm:p-4 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 transition-colors">
-        
-        {/* Search & Filter */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
-          <div className="relative w-full sm:max-w-xs flex-1">
-            <Search className="w-4 h-4 text-gray-400 dark:text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              placeholder="Поиск по тикеру или имени..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-transparent rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 transition-all"
-            />
-          </div>
+      {/* MODERNIZED RE-ENGINEERED TOOLBAR */}
+      <div className="p-2.5 sm:p-3 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800/80 rounded-2xl shadow-xs transition-colors">
+        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2.5">
+          
+          {/* LEFT: SEARCH, STATUS TABS WITH LIVE COUNTS & STRATEGY FILTER */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
+            {/* Search Input with quick clear */}
+            <div className="relative w-full sm:max-w-xs flex-1">
+              <Search className="w-4 h-4 text-gray-400 dark:text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Поиск по тикеру, имени, брокеру..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-8 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700/60 rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 transition-all"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 p-0.5 rounded cursor-pointer"
+                  title="Очистить поиск"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-          <div className="flex items-center justify-between sm:justify-start gap-1 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl border border-gray-200/60 dark:border-transparent shrink-0">
-            {(['all', 'active', 'stopped'] as const).map((mode) => (
+            {/* Segmented Status Tabs with Counter Badges */}
+            <div className="inline-flex items-center gap-1 bg-gray-100/90 dark:bg-slate-800/90 p-1 rounded-xl border border-gray-200/60 dark:border-slate-700/60 shrink-0">
               <button
-                key={mode}
-                onClick={() => setStatusFilter(mode)}
-                className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1 text-xs font-medium rounded-lg transition-all capitalize whitespace-nowrap ${
-                  statusFilter === mode
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'all'
                     ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
-                {mode === 'all' ? 'Все' : mode === 'active' ? 'Активные' : 'Остановлены'}
+                <span>Все</span>
+                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
+                  statusFilter === 'all' 
+                    ? 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300' 
+                    : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                }`}>
+                  {configs.length}
+                </span>
               </button>
-            ))}
+
+              <button
+                type="button"
+                onClick={() => setStatusFilter('active')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'active'
+                    ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 font-semibold shadow-2xs'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                {activeBots > 0 && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>}
+                <span>Активные</span>
+                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
+                  statusFilter === 'active' 
+                    ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300' 
+                    : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                }`}>
+                  {activeBots}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatusFilter('stopped')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'stopped'
+                    ? 'bg-white dark:bg-slate-700 text-gray-900 dark:text-white font-semibold shadow-2xs'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                <span>Остановлены</span>
+                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
+                  statusFilter === 'stopped' 
+                    ? 'bg-gray-200 dark:bg-slate-600 text-gray-800 dark:text-slate-200' 
+                    : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                }`}>
+                  {stoppedBots}
+                </span>
+              </button>
+            </div>
+
+            {/* Strategy Filter (Antigeil vs Multik) */}
+            {(antigeilCount > 0 && multikCount > 0) && (
+              <div className="hidden xl:inline-flex items-center gap-1 bg-gray-100/90 dark:bg-slate-800/90 p-1 rounded-xl border border-gray-200/60 dark:border-slate-700/60 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('all')}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                    strategyFilter === 'all'
+                      ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  Все типы
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('antigeil')}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                    strategyFilter === 'antigeil'
+                      ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span>Antigeil</span>
+                  <span className="text-[10px] opacity-75 font-mono">({antigeilCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('multik')}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                    strategyFilter === 'multik'
+                      ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span>Multik</span>
+                  <span className="text-[10px] opacity-75 font-mono">({multikCount})</span>
+                </button>
+              </div>
+            )}
           </div>
-        </div>
 
-        {/* Batch buttons & Add new */}
-        <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 shrink-0 w-full md:w-auto">
-          <button
-            onClick={onStartAll}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-transparent transition-colors whitespace-nowrap cursor-pointer"
-            title="Запустить всех роботов"
-          >
-            <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-            <span className="hidden sm:inline">Запустить всех</span>
-            <span className="inline sm:hidden">Старт все</span>
-          </button>
+          {/* RIGHT: SORTING, VIEW TOGGLE, PROTECTED BATCH ACTIONS & CREATE */}
+          <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0">
+            
+            {/* Sort Selector */}
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700/60 rounded-xl text-xs text-gray-700 dark:text-slate-300">
+              <ArrowUpDown className="w-3.5 h-3.5 text-gray-400 dark:text-slate-400 shrink-0" />
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                aria-label="Сортировка роботов"
+                className="bg-transparent border-none text-xs font-medium text-gray-700 dark:text-slate-200 focus:outline-none cursor-pointer pr-1"
+              >
+                <option value="status" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Сначала активные</option>
+                <option value="pnl_desc" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Доходность (макс)</option>
+                <option value="pnl_asc" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Доходность (мин)</option>
+                <option value="name" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">По имени (А-Я)</option>
+                <option value="ticker" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">По тикеру</option>
+              </select>
+            </div>
 
-          <button
-            onClick={() => setIsStopAllModalOpen(true)}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-transparent transition-colors whitespace-nowrap cursor-pointer"
-            title="Остановить всех роботов"
-          >
-            <Square className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Остановить всех</span>
-            <span className="inline sm:hidden">Стоп все</span>
-          </button>
+            {/* View Mode Toggle (Grid vs Compact List) */}
+            <div className="inline-flex items-center p-0.5 bg-gray-100 dark:bg-slate-800 rounded-xl border border-gray-200/60 dark:border-slate-700/60">
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                className={`p-1.5 rounded-lg transition-all cursor-pointer ${
+                  viewMode === 'grid'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-400 shadow-2xs'
+                    : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+                title="Отображение плиткой (сетка)"
+                aria-label="Отображение плиткой"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('compact')}
+                className={`p-1.5 rounded-lg transition-all cursor-pointer ${
+                  viewMode === 'compact'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-400 shadow-2xs'
+                    : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+                title="Отображение списком (таблица)"
+                aria-label="Отображение списком"
+              >
+                <List className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
-          <button
-            onClick={onOpenCreate}
-            className="flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 shadow-sm transition-all cursor-pointer whitespace-nowrap"
-            title="Добавить нового торгового робота"
-          >
-            <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5] shrink-0" />
-            <span className="hidden sm:inline">Добавить робота</span>
-            <span className="inline sm:hidden">+ Робот</span>
-          </button>
+            {/* Batch / System Actions Dropdown Menu */}
+            <div className="relative" ref={actionsMenuRef}>
+              <button
+                type="button"
+                onClick={() => setIsActionsOpen(!isActionsOpen)}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                  isActionsOpen
+                    ? 'bg-gray-100 dark:bg-slate-800 text-gray-900 dark:text-white border-gray-300 dark:border-slate-600'
+                    : 'bg-gray-50 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200 dark:border-slate-700/60 hover:bg-gray-100 dark:hover:bg-slate-700'
+                }`}
+                title="Массовые и системные действия"
+              >
+                <span>Действия</span>
+                <ChevronDown className={`w-3.5 h-3.5 text-gray-400 transition-transform ${isActionsOpen ? 'rotate-180' : ''}`} />
+              </button>
+
+              {isActionsOpen && (
+                <div className="absolute right-0 mt-1.5 w-60 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100">
+                  <div className="px-3 py-1.5 text-[10px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider border-b border-gray-100 dark:border-slate-800">
+                    Управление алгоритмами
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsActionsOpen(false);
+                      onStartAll();
+                    }}
+                    disabled={stoppedBots === 0 || isLimitReached}
+                    className="w-full px-3 py-2 text-left text-xs text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 flex items-center gap-2.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                    <div>
+                      <div className="font-semibold">Запустить всех ({stoppedBots})</div>
+                      <div className="text-[10px] text-emerald-600/80 dark:text-emerald-500/80">Старт остановленных алгоритмов</div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsActionsOpen(false);
+                      setIsStopAllModalOpen(true);
+                    }}
+                    disabled={activeBots === 0}
+                    className="w-full px-3 py-2 text-left text-xs text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center gap-2.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Square className="w-3.5 h-3.5 shrink-0" />
+                    <div>
+                      <div className="font-semibold">Остановить всех ({activeBots})</div>
+                      <div className="text-[10px] text-rose-600/80 dark:text-rose-500/80">Безопасная остановка со снятием ордеров</div>
+                    </div>
+                  </button>
+
+                  <div className="my-1 border-t border-gray-100 dark:border-slate-800"></div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsActionsOpen(false);
+                      handleExportAll();
+                    }}
+                    disabled={configs.length === 0}
+                    className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                    <div>
+                      <div className="font-medium">Экспорт всех (JSON)</div>
+                      <div className="text-[10px] text-gray-400 dark:text-slate-400">Резервная копия конфигураций</div>
+                    </div>
+                  </button>
+
+                  {onSyncConfigFile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsActionsOpen(false);
+                        handleSyncClick();
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      <div>
+                        <div className="font-medium">Синхронизировать конфиг</div>
+                        <div className="text-[10px] text-gray-400 dark:text-slate-400">Обновить trading_config.json</div>
+                      </div>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Secondary Action: Add Bot */}
+            <button
+              type="button"
+              onClick={onOpenCreate}
+              className="flex items-center gap-1 sm:gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 shadow-2xs transition-all cursor-pointer whitespace-nowrap"
+              title="Добавить нового торгового робота"
+            >
+              <Plus className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
+              <span className="hidden sm:inline">Новый робот</span>
+            </button>
+
+          </div>
         </div>
       </div>
 
-      {/* BOTS GRID */}
+      {/* BOTS CONTAINER: EMPTY STATE / GRID VIEW / COMPACT LIST VIEW */}
       {filteredConfigs.length === 0 ? (
         <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs space-y-4 transition-colors">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
@@ -354,6 +671,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
           {!searchQuery && (
             <button
+              type="button"
               onClick={onOpenCreate}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm shadow-sm transition-all cursor-pointer"
             >
@@ -362,7 +680,140 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
           )}
         </div>
+      ) : viewMode === 'compact' ? (
+        /* COMPACT TABLE VIEW */
+        <div className="bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden transition-colors">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-gray-100 dark:border-slate-800/80 bg-gray-50/70 dark:bg-slate-800/50 text-[11px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
+                  <th className="py-3 px-4">Робот / Инструмент</th>
+                  <th className="py-3 px-4">Стратегия</th>
+                  <th className="py-3 px-4">Статус</th>
+                  <th className="py-3 px-4">Текущая цена</th>
+                  <th className="py-3 px-4">В позиции</th>
+                  <th className="py-3 px-4">Общий P&L</th>
+                  <th className="py-3 px-4 text-right">Действия</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100 dark:divide-slate-800/60 font-mono">
+                {filteredConfigs.map((config) => {
+                  const state = states[config.id];
+                  const proc = processStatuses[config.id];
+                  const isRunning = proc?.status === 'running' || state?.status === 'running' || state?.status === 'take_profit';
+                  const pnl = state?.totalPnlRub || 0;
+                  const botType = config.botType || 'antigeil';
+
+                  return (
+                    <tr 
+                      key={config.id}
+                      className="hover:bg-gray-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-3 px-4 font-sans">
+                        <div className="flex items-center gap-2">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${isRunning ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`}></span>
+                          <div>
+                            <div className="font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
+                              <span>{config.name || config.ticker}</span>
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 font-mono">
+                                {config.ticker}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-gray-400 dark:text-slate-400">
+                              {config.broker === 'tinkoff' ? 'Т-Банк' : config.broker === 'bcs' ? 'БКС' : config.broker === 'finam' ? 'Финам' : config.broker === 'alor' ? 'Алор' : 'Демо'}
+                            </span>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-sans">
+                        <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                          botType === 'multik'
+                            ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-200/60 dark:border-purple-800/50'
+                            : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800/50'
+                        }`}>
+                          {botType}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 font-sans">
+                        {isRunning ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/60">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                            <span>Активен</span>
+                            {proc?.pid && <span className="font-mono text-[9px] opacity-75">#{proc.pid}</span>}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400">
+                            <span>Остановлен</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-gray-800 dark:text-slate-200">
+                        {state?.currentPrice ? `${state.currentPrice.toFixed(2)} ₽` : '—'}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-gray-800 dark:text-slate-200">
+                        {state?.currentInvested ? `${state.currentInvested.toLocaleString('ru-RU')} ₽` : '0 ₽'}
+                      </td>
+                      <td className="py-3 px-4 font-mono font-semibold">
+                        <span className={pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                          {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} ₽
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="flex items-center justify-end gap-1 font-sans">
+                          {isRunning ? (
+                            <button
+                              type="button"
+                              onClick={() => onStop(config.id)}
+                              className="p-1.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors cursor-pointer"
+                              title="Остановить робота"
+                            >
+                              <Square className="w-3.5 h-3.5 fill-current" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onStart(config.id)}
+                              className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 rounded-lg transition-colors cursor-pointer"
+                              title="Запустить робота"
+                            >
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenLogs(config)}
+                            className="p-1.5 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                            title="Логи процесса"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCardEditClick(config)}
+                            className="p-1.5 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                            title="Редактировать параметры"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDelete(config.id)}
+                            className="p-1.5 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer"
+                            title="Удалить робота"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
       ) : (
+        /* GRID VIEW */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {filteredConfigs.map((config) => (
             <BotCard
