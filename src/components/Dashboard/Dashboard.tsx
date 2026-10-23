@@ -382,22 +382,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
             )}
           </div>
 
-          {/* Segmented Status Tabs with Counter Badges */}
-          <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-1 rounded-xl border border-gray-200/80 dark:border-transparent shadow-2xs shrink-0">
+          {/* Segmented Status Tabs with Counter Badges (Ghost Style) */}
+          <div className="inline-flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => setStatusFilter('all')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 statusFilter === 'all'
-                  ? 'bg-gray-100 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
-                  : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
+                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
             >
               <span>Все</span>
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
                 statusFilter === 'all' 
-                  ? 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300' 
-                  : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                  ? 'bg-indigo-100 dark:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300' 
+                  : 'bg-gray-200/70 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
               }`}>
                 {configs.length}
               </span>
@@ -406,10 +406,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={() => setStatusFilter('active')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 statusFilter === 'active'
-                  ? 'bg-gray-100 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 font-semibold shadow-2xs'
-                  : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  ? 'text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50/80 dark:bg-emerald-950/60'
+                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
             >
               {activeBots > 0 && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>}
@@ -417,7 +417,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
                 statusFilter === 'active' 
                   ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300' 
-                  : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                  : 'bg-gray-200/70 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
               }`}>
                 {activeBots}
               </span>
@@ -426,17 +426,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={() => setStatusFilter('stopped')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 statusFilter === 'stopped'
-                  ? 'bg-gray-100 dark:bg-slate-800 text-gray-900 dark:text-white font-semibold shadow-2xs'
-                  : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  ? 'text-gray-900 dark:text-white font-semibold bg-gray-200/80 dark:bg-slate-800'
+                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
             >
               <span>Остановлены</span>
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-medium ${
                 statusFilter === 'stopped' 
-                  ? 'bg-gray-200 dark:bg-slate-600 text-gray-800 dark:text-slate-200' 
-                  : 'bg-gray-200/70 dark:bg-slate-700 text-gray-600 dark:text-slate-400'
+                  ? 'bg-gray-300/80 dark:bg-slate-700 text-gray-900 dark:text-white' 
+                  : 'bg-gray-200/70 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
               }`}>
                 {stoppedBots}
               </span>
@@ -445,14 +445,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           {/* Strategy Filter (Antigeil vs Multik) */}
           {(antigeilCount > 0 && multikCount > 0) && (
-            <div className="hidden xl:inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-1 rounded-xl border border-gray-200/80 dark:border-transparent shadow-2xs shrink-0">
+            <div className="hidden xl:inline-flex items-center gap-1 shrink-0 pl-1 border-l border-gray-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setStrategyFilter('all')}
-                className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                   strategyFilter === 'all'
-                    ? 'bg-gray-100 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
                 }`}
               >
                 Все типы
@@ -460,10 +460,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setStrategyFilter('antigeil')}
-                className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
                   strategyFilter === 'antigeil'
-                    ? 'bg-gray-100 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
                 }`}
               >
                 <span>Antigeil</span>
@@ -472,10 +472,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setStrategyFilter('multik')}
-                className={`px-2.5 py-1.5 text-xs rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
                   strategyFilter === 'multik'
-                    ? 'bg-gray-100 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
                 }`}
               >
                 <span>Multik</span>
@@ -486,16 +486,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* RIGHT: SORTING, VIEW TOGGLE & PROTECTED BATCH ACTIONS */}
-        <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+        <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0">
           
-          {/* Sort Selector */}
-          <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-2xs rounded-xl text-xs text-gray-700 dark:text-slate-300">
+          {/* Sort Selector (Ghost Style) */}
+          <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-slate-200 hover:bg-gray-100/70 dark:hover:bg-slate-800/50 rounded-xl transition-colors cursor-pointer">
             <ArrowUpDown className="w-3.5 h-3.5 text-gray-400 dark:text-slate-400 shrink-0" />
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as any)}
               aria-label="Сортировка роботов"
-              className="bg-transparent border-none text-xs font-medium text-gray-700 dark:text-slate-200 focus:outline-none cursor-pointer pr-1"
+              className="bg-transparent border-none text-xs font-medium text-gray-700 dark:text-slate-300 focus:outline-none cursor-pointer pr-1"
             >
               <option value="status" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Сначала активные</option>
               <option value="pnl_desc" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Доходность (макс)</option>
@@ -505,15 +505,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </select>
           </div>
 
-          {/* View Mode Toggle (Grid vs Compact List) */}
-          <div className="inline-flex items-center p-0.5 bg-white dark:bg-slate-900 rounded-xl border border-gray-200/80 dark:border-transparent shadow-2xs">
+          {/* View Mode Toggle (Ghost Style) */}
+          <div className="inline-flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setViewMode('grid')}
               className={`p-1.5 rounded-lg transition-all cursor-pointer ${
                 viewMode === 'grid'
-                  ? 'bg-gray-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-2xs'
-                  : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200'
+                  ? 'text-indigo-600 dark:text-indigo-400 bg-gray-200/80 dark:bg-slate-800'
+                  : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
               title="Отображение плиткой (сетка)"
               aria-label="Отображение плиткой"
@@ -525,8 +525,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onClick={() => setViewMode('compact')}
               className={`p-1.5 rounded-lg transition-all cursor-pointer ${
                 viewMode === 'compact'
-                  ? 'bg-gray-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-2xs'
-                  : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200'
+                  ? 'text-indigo-600 dark:text-indigo-400 bg-gray-200/80 dark:bg-slate-800'
+                  : 'text-gray-400 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
               title="Отображение списком (таблица)"
               aria-label="Отображение списком"
@@ -535,15 +535,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
           </div>
 
-          {/* Batch / System Actions Dropdown Menu */}
+          {/* Batch / System Actions Dropdown Menu (Ghost Style) */}
           <div className="relative" ref={actionsMenuRef}>
             <button
               type="button"
               onClick={() => setIsActionsOpen(!isActionsOpen)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border shadow-2xs transition-colors cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
                 isActionsOpen
-                  ? 'bg-gray-100 dark:bg-slate-800 text-gray-900 dark:text-white border-gray-300 dark:border-transparent'
-                  : 'bg-white dark:bg-slate-900 text-gray-700 dark:text-slate-300 border-gray-200/80 dark:border-transparent hover:bg-gray-50 dark:hover:bg-slate-800'
+                  ? 'bg-gray-200/80 dark:bg-slate-800 text-gray-900 dark:text-white'
+                  : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
               }`}
               title="Массовые и системные действия"
             >
