@@ -267,7 +267,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   title="Панель управления /cp"
                 >
                   <ShieldCheck className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-                  <span>Админка /cp</span>
+                  <span>Админка</span>
                 </button>
               )}
             </nav>
@@ -339,12 +339,9 @@ export const Navbar: React.FC<NavbarProps> = ({
                   className="flex items-center gap-2 group cursor-pointer hover:opacity-90 transition-opacity text-left"
                   title="Открыть Личный кабинет"
                 >
-                  <div className="hidden lg:flex flex-col text-right">
-                    <span className="text-xs font-bold text-gray-800 dark:text-slate-200 group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors leading-tight truncate max-w-[130px]">
+                  <div className="hidden lg:flex items-center text-right">
+                    <span className="text-xs font-bold text-gray-800 dark:text-slate-200 group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors leading-tight truncate max-w-[140px]">
                       {currentUser.name || currentUser.email.split('@')[0]}
-                    </span>
-                    <span className="text-[10px] text-gray-400 dark:text-slate-400 truncate max-w-[130px]">
-                      {currentUser.email}
                     </span>
                   </div>
 
@@ -481,7 +478,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>/cp</span>
+                <span>Админка</span>
               </button>
             )}
           </div>

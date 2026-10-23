@@ -364,15 +364,20 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
 
           {/* Quick Info Badges + Logout */}
           <div className="flex items-center gap-2.5 self-start sm:self-center shrink-0">
-            <div className="px-3 py-1.5 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent text-left">
+            <button
+              type="button"
+              onClick={() => setActiveTab('bcs_api')}
+              className="px-3 py-1.5 rounded-xl bg-gray-50/70 hover:bg-gray-100/80 dark:bg-slate-800/60 dark:hover:bg-slate-800 border border-gray-200 dark:border-transparent text-left transition-colors cursor-pointer group"
+              title="Перейти к разделу токенов брокеров"
+            >
               <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium">Мои токены</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className={`w-2 h-2 rounded-full ${configuredBrokersCount > 0 ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                <span className="text-xs font-bold text-gray-900 dark:text-white">
+                <span className="text-xs font-bold text-gray-900 dark:text-white group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
                   {configuredBrokersCount > 0 ? `Подключено (${configuredBrokersCount})` : 'Токен не задан'}
                 </span>
               </div>
-            </div>
+            </button>
 
             <button
               type="button"
@@ -391,26 +396,20 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
               </div>
             </button>
 
-            <div className="px-3 py-1.5 rounded-xl bg-gray-50/70 dark:bg-slate-800/60 border border-gray-200 dark:border-transparent text-left">
+            <button
+              type="button"
+              onClick={() => onNavigateToDashboard?.()}
+              className="px-3 py-1.5 rounded-xl bg-gray-50/70 hover:bg-gray-100/80 dark:bg-slate-800/60 dark:hover:bg-slate-800 border border-gray-200 dark:border-transparent text-left transition-colors cursor-pointer group"
+              title="Перейти к управлению роботами в дашборде"
+            >
               <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium">Роботов в системе</div>
               <div className="flex items-center gap-1 mt-0.5">
-                <Cpu className="w-3 h-3 text-cyan-500" />
-                <span className="text-xs font-bold text-gray-900 dark:text-white">
+                <Cpu className="w-3 h-3 text-cyan-500 group-hover:scale-110 transition-transform" />
+                <span className="text-xs font-bold text-gray-900 dark:text-white group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
                   {activeBotsCount}
                 </span>
               </div>
-            </div>
-
-            {currentUser?.role === 'admin' && onNavigateToCp && (
-              <button
-                onClick={onNavigateToCp}
-                className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 shadow-2xs hover:bg-rose-100 dark:hover:bg-rose-900 transition-colors cursor-pointer flex items-center gap-1.5"
-                title="Перейти в панель администратора /cp"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-rose-600" />
-                <span>Панель /cp</span>
-              </button>
-            )}
+            </button>
 
             <button
               onClick={onLogout}
