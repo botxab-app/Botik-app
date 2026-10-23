@@ -71,6 +71,18 @@ export default function App() {
     }
     return 'dashboard';
   });
+  const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>('general');
+
+  const handleOpenProfileGeneral = () => {
+    setProfileSubTab('general');
+    setActiveTab('profile');
+  };
+
+  const handleOpenBonusWallet = () => {
+    setProfileSubTab('bonuses');
+    setActiveTab('profile');
+  };
+
   const [isLoadedFromServer, setIsLoadedFromServer] = useState<boolean>(false);
   const [configs, setConfigs] = useState<BotConfig[]>(() => {
     const user = authService.getCurrentUser();
@@ -1144,6 +1156,8 @@ export default function App() {
         totalBotsCount={configs.length}
         hasValidToken={hasAnyBrokerToken}
         currentUser={currentUser}
+        onOpenBonusWallet={handleOpenBonusWallet}
+        onOpenProfileGeneral={handleOpenProfileGeneral}
         onLogout={() => {
           authService.logout();
           setCurrentUser(null);
@@ -1256,7 +1270,7 @@ export default function App() {
               <KnowledgeView
                 currentUser={currentUser}
                 onUserUpdate={(updated) => setCurrentUser(updated)}
-                onNavigateToWallet={() => setActiveTab('profile')}
+                onNavigateToWallet={handleOpenBonusWallet}
               />
             )}
 
@@ -1287,6 +1301,7 @@ export default function App() {
             {activeTab === 'profile' && (
               <UserProfilePage
                 currentUser={currentUser}
+                initialTab={profileSubTab}
                 onUserUpdate={(updated) => setCurrentUser(updated)}
                 onLogout={() => {
                   authService.logout();

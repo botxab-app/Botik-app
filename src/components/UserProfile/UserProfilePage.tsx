@@ -285,7 +285,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
 
   const tabsConfig = [
     { id: 'general', title: 'Общие данные', icon: UserIcon },
-    { id: 'bonuses', title: 'Бонусы и кошелек', icon: Sparkles, badge: `${typeof currentUser?.bonusBalance === 'number' ? currentUser.bonusBalance : 0} б.` },
+    { id: 'bonuses', title: 'Бонусы и кошелек', icon: Sparkles },
     { id: 'notifications', title: 'Уведомления', icon: Bell },
     { id: 'security', title: 'Безопасность', icon: Shield },
     { id: 'bcs_api', title: 'Мои токены', icon: KeyRound },
@@ -386,7 +386,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
               </div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className="text-xs font-black text-amber-800 dark:text-amber-300">
-                  {(currentUser?.bonusBalance || 0).toLocaleString('ru-RU')} б.
+                  {(currentUser?.bonusBalance || 0).toLocaleString('ru-RU')}
                 </span>
               </div>
             </button>
@@ -454,16 +454,9 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 >
                   <Icon className="w-3.5 h-3.5" />
                 </div>
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-xs truncate">
-                    {tab.title}
-                  </div>
-                  {'badge' in tab && (
-                    <div className="text-[10px] font-black text-amber-600 dark:text-amber-400">
-                      {tab.badge}
-                    </div>
-                  )}
-                </div>
+                <span className="font-semibold text-xs truncate">
+                  {tab.title}
+                </span>
               </button>
             );
           })}

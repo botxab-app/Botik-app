@@ -28,6 +28,8 @@ interface NavbarProps {
   onOpenCreateModal: () => void;
   currentUser?: User | null;
   onLogout?: () => void;
+  onOpenBonusWallet?: () => void;
+  onOpenProfileGeneral?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -39,6 +41,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenCreateModal,
   currentUser,
   onLogout,
+  onOpenBonusWallet,
+  onOpenProfileGeneral,
 }) => {
   // Desktop navigation scroll logic
   const desktopNavRef = useRef<HTMLDivElement>(null);
@@ -308,19 +312,30 @@ export const Navbar: React.FC<NavbarProps> = ({
                 {/* Clickable Bonus Wallet Pill */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('profile')}
+                  onClick={() => {
+                    if (onOpenBonusWallet) {
+                      onOpenBonusWallet();
+                    } else {
+                      setActiveTab('profile');
+                    }
+                  }}
                   className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/10 via-yellow-500/10 to-amber-500/10 hover:from-amber-500/20 hover:to-yellow-500/20 border border-amber-300/40 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 font-bold text-xs shadow-2xs transition-all cursor-pointer group"
-                  title="Бонусный кошелек: 1 балл = 1 рубль. Нажмите для перехода"
+                  title="Бонусный кошелек: 1 балл = 1 рубль. Нажмите для перехода к наградам"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-amber-500 group-hover:rotate-12 transition-transform" />
                   <span>{(typeof currentUser.bonusBalance === 'number' ? currentUser.bonusBalance : 0).toLocaleString('ru-RU')}</span>
-                  <span className="text-[10px] font-semibold opacity-80">б.</span>
                 </button>
 
                 {/* Clickable Profile trigger */}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('profile')}
+                  onClick={() => {
+                    if (onOpenProfileGeneral) {
+                      onOpenProfileGeneral();
+                    } else {
+                      setActiveTab('profile');
+                    }
+                  }}
                   className="flex items-center gap-2 group cursor-pointer hover:opacity-90 transition-opacity text-left"
                   title="Открыть Личный кабинет"
                 >
@@ -444,7 +459,10 @@ export const Navbar: React.FC<NavbarProps> = ({
               Обучение
             </button>
             <button
-              onClick={() => setActiveTab('profile')}
+              onClick={() => {
+                if (onOpenProfileGeneral) onOpenProfileGeneral();
+                else setActiveTab('profile');
+              }}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
                 activeTab === 'profile' 
                   ? 'bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 font-semibold' 
