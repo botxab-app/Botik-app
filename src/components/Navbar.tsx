@@ -287,14 +287,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* ZONE 3: PRIMARY ACTIONS, THEME TOGGLE & USER PROFILE */}
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {/* Notification Bell Component */}
             <NotificationBell onNavigateToSettings={() => setActiveTab('profile')} />
 
-            {/* Theme Toggle Component (desktop only) */}
-            <div className="hidden sm:block">
-              <ThemeToggle variant="dropdown" />
-            </div>
+            {/* Theme Toggle Component */}
+            <ThemeToggle variant="dropdown" />
 
             {/* + Новый робот (desktop only; on mobile it is in the nav bar right below as '+ Настроить') */}
             <button
@@ -311,7 +309,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
 
             {currentUser && (
-              <div className="flex items-center gap-1 sm:gap-2 pl-1 sm:pl-2 border-l border-gray-200 dark:border-slate-800 shrink-0">
+              <div className="flex items-center gap-2 sm:gap-2.5 pl-2 sm:pl-3 border-l border-gray-200 dark:border-slate-800 shrink-0">
                 {/* Clickable Bonus Wallet Pill */}
                 <button
                   type="button"
