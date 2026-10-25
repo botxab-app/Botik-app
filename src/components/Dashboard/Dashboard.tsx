@@ -254,27 +254,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* TOTAL P&L */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center justify-between gap-3 transition-colors">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
-              <TrendingUp className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block truncate">Общий профит (P&L):</span>
-              <span className={`text-lg sm:text-xl font-bold font-mono ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
+          <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
+            <TrendingUp className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">
+              Общий профит (P&L):
+            </span>
+            <div className="flex items-center gap-2">
+              <span className={`text-lg sm:text-xl font-bold font-mono whitespace-nowrap ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                 {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
               </span>
+              <button
+                type="button"
+                onClick={() => setIsSharePnlOpen(true)}
+                title="Поделиться результатом P&L (скачать баннер)"
+                className="p-1 sm:p-1.5 rounded-lg text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
+                aria-label="Поделиться результатом P&L"
+              >
+                <Share2 className="w-4 h-4" />
+              </button>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsSharePnlOpen(true)}
-            title="Поделиться результатом P&L"
-            className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60 transition-all flex items-center gap-1.5 cursor-pointer text-xs font-semibold shrink-0 active:scale-95 shadow-2xs hover:shadow-xs"
-          >
-            <Share2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-600 dark:text-emerald-400" />
-            <span className="hidden sm:inline">Поделиться</span>
-          </button>
         </div>
 
         {/* ACTIVE INSTANCES & CYCLES */}

@@ -7,14 +7,12 @@ import {
   Send, 
   Share2, 
   TrendingUp, 
-  Bot, 
   Layers, 
   Sparkles, 
-  Calendar, 
   User as UserIcon,
-  CheckCircle2,
   Sliders,
-  Palette
+  Palette,
+  ShieldCheck
 } from 'lucide-react';
 import { BotConfig } from '../../types/bot';
 import { User } from '../../types/auth';
@@ -44,10 +42,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   currentUser,
 }) => {
   const [selectedTheme, setSelectedTheme] = useState<CardTheme>('cyber');
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('1:1');
   const [traderName, setTraderName] = useState('');
   const [showTickers, setShowTickers] = useState(true);
-  const [showCycles, setShowCycles] = useState(true);
   const [copiedImage, setCopiedImage] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -96,329 +93,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     year: 'numeric',
   });
 
-  // Render to Canvas for high-resolution PNG export (2x scale)
-  const drawCanvas = (): HTMLCanvasElement | null => {
-    const canvas = canvasRef.current;
-    if (!canvas) return null;
-
-    const width = aspectRatio === '16:9' ? 1200 : 1080;
-    const height = aspectRatio === '16:9' ? 675 : 1080;
-
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
-    ctx.clearRect(0, 0, width, height);
-
-    // 1. Background
-    if (selectedTheme === 'cyber') {
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#060D17');
-      grad.addColorStop(0.5, '#0B1528');
-      grad.addColorStop(1, '#051A1E');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-
-      // Subtle glow
-      const radial = ctx.createRadialGradient(width * 0.7, height * 0.3, 20, width * 0.7, height * 0.3, width * 0.6);
-      radial.addColorStop(0, 'rgba(16, 185, 129, 0.12)');
-      radial.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = radial;
-      ctx.fillRect(0, 0, width, height);
-
-      const radial2 = ctx.createRadialGradient(width * 0.2, height * 0.8, 10, width * 0.2, height * 0.8, width * 0.5);
-      radial2.addColorStop(0, 'rgba(6, 182, 212, 0.08)');
-      radial2.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = radial2;
-      ctx.fillRect(0, 0, width, height);
-
-    } else if (selectedTheme === 'sapphire') {
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#090D1A');
-      grad.addColorStop(0.5, '#121B35');
-      grad.addColorStop(1, '#1A1838');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-
-      const radial = ctx.createRadialGradient(width * 0.5, height * 0.2, 30, width * 0.5, height * 0.2, width * 0.7);
-      radial.addColorStop(0, 'rgba(99, 102, 241, 0.18)');
-      radial.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = radial;
-      ctx.fillRect(0, 0, width, height);
-
-    } else if (selectedTheme === 'obsidian') {
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#111317');
-      grad.addColorStop(0.5, '#181B22');
-      grad.addColorStop(1, '#0F1115');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-
-      const radial = ctx.createRadialGradient(width * 0.8, height * 0.4, 20, width * 0.8, height * 0.4, width * 0.5);
-      radial.addColorStop(0, 'rgba(234, 179, 8, 0.08)');
-      radial.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = radial;
-      ctx.fillRect(0, 0, width, height);
-
-    } else {
-      // Light theme
-      const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#F8FAFC');
-      grad.addColorStop(0.5, '#F1F5F9');
-      grad.addColorStop(1, '#E2E8F0');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
-
-      const radial = ctx.createRadialGradient(width * 0.6, height * 0.3, 20, width * 0.6, height * 0.3, width * 0.6);
-      radial.addColorStop(0, 'rgba(16, 185, 129, 0.12)');
-      radial.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = radial;
-      ctx.fillRect(0, 0, width, height);
-    }
-
-    const isLight = selectedTheme === 'light';
-
-    // 2. Subtle background grid / decorative lines
-    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.03)' : 'rgba(255, 255, 255, 0.03)';
-    ctx.lineWidth = 1;
-    const gridSize = 48;
-    for (let x = 0; x < width; x += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = 0; y < height; y += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-
-    // 3. Card Outer Border Frame
-    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(32, 32, width - 64, height - 64);
-
-    // Decorative corner notches
-    const notchSize = 16;
-    ctx.fillStyle = selectedTheme === 'cyber' ? '#10B981' : selectedTheme === 'sapphire' ? '#6366F1' : selectedTheme === 'obsidian' ? '#F59E0B' : '#059669';
-    ctx.fillRect(30, 30, notchSize, 3);
-    ctx.fillRect(30, 30, 3, notchSize);
-    ctx.fillRect(width - 30 - notchSize, 30, notchSize, 3);
-    ctx.fillRect(width - 33, 30, 3, notchSize);
-    ctx.fillRect(30, height - 33, notchSize, 3);
-    ctx.fillRect(30, height - 30 - notchSize, 3, notchSize);
-    ctx.fillRect(width - 30 - notchSize, height - 33, notchSize, 3);
-    ctx.fillRect(width - 33, height - 30 - notchSize, 3, notchSize);
-
-    // 4. Header: Brand Logo & Tag
-    // Brand Text
-    ctx.font = '900 38px "Plus Jakarta Sans", system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
-    ctx.fillText('BOTIK', 70, 95);
-
-    // Subtitle
-    ctx.font = '600 14px system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-    ctx.fillText('АЛГОТРЕЙДИНГ MOEX', 205, 95);
-
-    // Badge top right
-    const badgeText = isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT';
-    ctx.font = '700 13px system-ui, sans-serif';
-    const badgeWidth = ctx.measureText(badgeText).width + 28;
-    const badgeX = width - 70 - badgeWidth;
-    const badgeY = 70;
-
-    ctx.fillStyle = isProfit 
-      ? (isLight ? '#DCFCE7' : 'rgba(16, 185, 129, 0.15)') 
-      : (isLight ? '#FEE2E2' : 'rgba(244, 63, 94, 0.15)');
-    ctx.strokeStyle = isProfit 
-      ? (isLight ? '#86EFAC' : 'rgba(16, 185, 129, 0.4)') 
-      : (isLight ? '#FCA5A5' : 'rgba(244, 63, 94, 0.4)');
-    ctx.lineWidth = 1.5;
-    
-    // Rounded rect badge
-    roundRect(ctx, badgeX, badgeY, badgeWidth, 34, 17);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = isProfit 
-      ? (isLight ? '#15803D' : '#34D399') 
-      : (isLight ? '#B91C1C' : '#FB7185');
-    ctx.fillText(badgeText, badgeX + 14, badgeY + 22);
-
-    // 5. Main Hero: Total P&L
-    const contentStartY = aspectRatio === '16:9' ? 180 : 220;
-
-    ctx.font = '600 16px system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-    ctx.fillText('ОБЩИЙ ПРОФИТ (P&L)', 70, contentStartY);
-
-    // Main Big Amount
-    ctx.font = '900 68px "JetBrains Mono", monospace, system-ui';
-    const pnlGrad = ctx.createLinearGradient(70, contentStartY + 20, 70, contentStartY + 80);
-    if (isProfit) {
-      pnlGrad.addColorStop(0, isLight ? '#059669' : '#34D399');
-      pnlGrad.addColorStop(1, isLight ? '#10B981' : '#10B981');
-    } else {
-      pnlGrad.addColorStop(0, isLight ? '#E11D48' : '#FB7185');
-      pnlGrad.addColorStop(1, isLight ? '#BE123C' : '#F43F5E');
-    }
-    ctx.fillStyle = pnlGrad;
-    ctx.fillText(formattedPnl, 70, contentStartY + 72);
-
-    // Trend line graphic behind/adjacent to P&L
-    const chartX = width - 420;
-    const chartY = contentStartY - 30;
-    const chartW = 350;
-    const chartH = 120;
-
-    // Draw smooth stylized trend curve
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(chartX, chartY + chartH * 0.85);
-    ctx.bezierCurveTo(
-      chartX + chartW * 0.3, chartY + chartH * 0.9,
-      chartX + chartW * 0.4, chartY + chartH * 0.4,
-      chartX + chartW * 0.7, chartY + chartH * 0.5
-    );
-    ctx.bezierCurveTo(
-      chartX + chartW * 0.85, chartY + chartH * 0.55,
-      chartX + chartW * 0.92, chartY + chartH * 0.15,
-      chartX + chartW, chartY + chartH * 0.1
-    );
-
-    // Fill underneath
-    const chartFill = ctx.createLinearGradient(chartX, chartY, chartX, chartY + chartH);
-    chartFill.addColorStop(0, isProfit ? 'rgba(16, 185, 129, 0.25)' : 'rgba(244, 63, 94, 0.25)');
-    chartFill.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    
-    ctx.lineTo(chartX + chartW, chartY + chartH);
-    ctx.lineTo(chartX, chartY + chartH);
-    ctx.closePath();
-    ctx.fillStyle = chartFill;
-    ctx.fill();
-
-    // Curve stroke
-    ctx.beginPath();
-    ctx.moveTo(chartX, chartY + chartH * 0.85);
-    ctx.bezierCurveTo(
-      chartX + chartW * 0.3, chartY + chartH * 0.9,
-      chartX + chartW * 0.4, chartY + chartH * 0.4,
-      chartX + chartW * 0.7, chartY + chartH * 0.5
-    );
-    ctx.bezierCurveTo(
-      chartX + chartW * 0.85, chartY + chartH * 0.55,
-      chartX + chartW * 0.92, chartY + chartH * 0.15,
-      chartX + chartW, chartY + chartH * 0.1
-    );
-    ctx.strokeStyle = isProfit ? '#10B981' : '#F43F5E';
-    ctx.lineWidth = 3.5;
-    ctx.stroke();
-
-    // End point glow circle
-    ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
-    ctx.beginPath();
-    ctx.arc(chartX + chartW, chartY + chartH * 0.1, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    // 6. Stats Grid Cards
-    const statsY = aspectRatio === '16:9' ? 320 : 400;
-    const statCardW = (width - 140 - 36) / 3;
-    const statCardH = 110;
-
-    const statsData = [
-      {
-        label: 'ТЕЙК-ПРОФИТОВ',
-        val: `${totalCycles} тейков`,
-        sub: 'завершенных циклов',
-      },
-      {
-        label: 'АКТИВНЫХ РОБОТОВ',
-        val: `${activeBots} из ${configs.length}`,
-        sub: 'работают на бирже',
-      },
-      {
-        label: 'В ПОЗИЦИЯХ СЕЙЧАС',
-        val: `${totalInvested.toLocaleString('ru-RU')} ₽`,
-        sub: 'рабочий капитал',
-      },
-    ];
-
-    statsData.forEach((stat, i) => {
-      const cardX = 70 + i * (statCardW + 18);
-      
-      // Card bg
-      ctx.fillStyle = isLight ? '#FFFFFF' : 'rgba(255, 255, 255, 0.04)';
-      ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.07)';
-      ctx.lineWidth = 1.5;
-      roundRect(ctx, cardX, statsY, statCardW, statCardH, 16);
-      ctx.fill();
-      ctx.stroke();
-
-      // Label
-      ctx.font = '700 12px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-      ctx.fillText(stat.label, cardX + 20, statsY + 34);
-
-      // Value
-      ctx.font = '800 24px "JetBrains Mono", monospace, system-ui';
-      ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
-      ctx.fillText(stat.val, cardX + 20, statsY + 68);
-
-      // Subtitle
-      ctx.font = '500 12px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
-      ctx.fillText(stat.sub, cardX + 20, statsY + 92);
-    });
-
-    // 7. Middle / Secondary Info: Tickers
-    if (showTickers && uniqueTickers.length > 0) {
-      const tickerY = aspectRatio === '16:9' ? 470 : 560;
-      ctx.font = '600 13px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-      ctx.fillText('ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', 70, tickerY);
-
-      let curX = 265;
-      uniqueTickers.forEach((t) => {
-        ctx.font = '800 13px "JetBrains Mono", monospace';
-        const tWidth = ctx.measureText(t).width + 24;
-        
-        ctx.fillStyle = isLight ? '#E2E8F0' : 'rgba(255, 255, 255, 0.08)';
-        roundRect(ctx, curX, tickerY - 18, tWidth, 26, 8);
-        ctx.fill();
-
-        ctx.fillStyle = isLight ? '#1E293B' : '#E2E8F0';
-        ctx.fillText(t, curX + 12, tickerY);
-        curX += tWidth + 10;
-      });
-    }
-
-    // 8. Footer
-    const footerY = height - 60;
-    
-    // Left: Trader Name & Date
-    ctx.font = '600 14px system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#334155' : '#CBD5E1';
-    ctx.fillText(`Трейдер: ${traderName || 'BOTIK Trader'}`, 70, footerY);
-
-    ctx.font = '500 13px system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
-    ctx.fillText(`·  ${currentDateStr}`, 70 + ctx.measureText(`Трейдер: ${traderName || 'BOTIK Trader'}`).width + 12, footerY);
-
-    // Right: Watermark & URL
-    ctx.font = '800 14px system-ui, sans-serif';
-    ctx.fillStyle = selectedTheme === 'cyber' ? '#10B981' : selectedTheme === 'sapphire' ? '#818CF8' : selectedTheme === 'obsidian' ? '#F59E0B' : '#059669';
-    const siteText = 'botik.app';
-    const siteW = ctx.measureText(siteText).width;
-    ctx.fillText(siteText, width - 70 - siteW, footerY);
-
-    return canvas;
-  };
-
   // Helper for rounded rectangle in canvas
   const roundRect = (
     ctx: CanvasRenderingContext2D,
@@ -439,6 +113,584 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     ctx.lineTo(x, y + r);
     ctx.arcTo(x, y, x + r, y, r);
     ctx.closePath();
+  };
+
+  // Render to Canvas for high-resolution PNG export (balanced, no dead space)
+  const drawCanvas = (): HTMLCanvasElement | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+
+    const isSquare = aspectRatio === '1:1';
+    const width = isSquare ? 1080 : 1200;
+    const height = isSquare ? 1080 : 675;
+
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.clearRect(0, 0, width, height);
+
+    const isLight = selectedTheme === 'light';
+
+    // 1. Rich Deep Background & Luminous Ambiance
+    if (selectedTheme === 'cyber') {
+      const grad = ctx.createLinearGradient(0, 0, width, height);
+      grad.addColorStop(0, '#060D17');
+      grad.addColorStop(0.4, '#0A1526');
+      grad.addColorStop(1, '#051A1E');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+
+      // Top-right emerald ambient orb
+      const g1 = ctx.createRadialGradient(width * 0.85, height * 0.15, 20, width * 0.85, height * 0.15, width * 0.6);
+      g1.addColorStop(0, 'rgba(16, 185, 129, 0.28)');
+      g1.addColorStop(0.5, 'rgba(16, 185, 129, 0.12)');
+      g1.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, width, height);
+
+      // Bottom-left cyan ambient orb
+      const g2 = ctx.createRadialGradient(width * 0.15, height * 0.85, 20, width * 0.15, height * 0.85, width * 0.6);
+      g2.addColorStop(0, 'rgba(6, 182, 212, 0.22)');
+      g2.addColorStop(0.5, 'rgba(6, 182, 212, 0.08)');
+      g2.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g2;
+      ctx.fillRect(0, 0, width, height);
+
+      // Center subtle glow
+      const g3 = ctx.createRadialGradient(width * 0.5, height * 0.45, 30, width * 0.5, height * 0.45, width * 0.45);
+      g3.addColorStop(0, 'rgba(16, 185, 129, 0.08)');
+      g3.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g3;
+      ctx.fillRect(0, 0, width, height);
+
+    } else if (selectedTheme === 'sapphire') {
+      const grad = ctx.createLinearGradient(0, 0, width, height);
+      grad.addColorStop(0, '#090D1A');
+      grad.addColorStop(0.4, '#101B36');
+      grad.addColorStop(1, '#1A173A');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+
+      const g1 = ctx.createRadialGradient(width * 0.85, height * 0.15, 20, width * 0.85, height * 0.15, width * 0.6);
+      g1.addColorStop(0, 'rgba(99, 102, 241, 0.32)');
+      g1.addColorStop(0.5, 'rgba(99, 102, 241, 0.12)');
+      g1.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, width, height);
+
+      const g2 = ctx.createRadialGradient(width * 0.15, height * 0.85, 20, width * 0.15, height * 0.85, width * 0.6);
+      g2.addColorStop(0, 'rgba(168, 85, 247, 0.22)');
+      g2.addColorStop(0.5, 'rgba(168, 85, 247, 0.08)');
+      g2.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g2;
+      ctx.fillRect(0, 0, width, height);
+
+    } else if (selectedTheme === 'obsidian') {
+      const grad = ctx.createLinearGradient(0, 0, width, height);
+      grad.addColorStop(0, '#111317');
+      grad.addColorStop(0.4, '#191C24');
+      grad.addColorStop(1, '#0E1014');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+
+      const g1 = ctx.createRadialGradient(width * 0.85, height * 0.15, 20, width * 0.85, height * 0.15, width * 0.55);
+      g1.addColorStop(0, 'rgba(245, 158, 11, 0.22)');
+      g1.addColorStop(0.5, 'rgba(245, 158, 11, 0.08)');
+      g1.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, width, height);
+
+    } else {
+      // Light theme
+      const grad = ctx.createLinearGradient(0, 0, width, height);
+      grad.addColorStop(0, '#F8FAFC');
+      grad.addColorStop(0.4, '#F1F5F9');
+      grad.addColorStop(1, '#E2E8F0');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+
+      const g1 = ctx.createRadialGradient(width * 0.8, height * 0.2, 20, width * 0.8, height * 0.2, width * 0.6);
+      g1.addColorStop(0, 'rgba(16, 185, 129, 0.18)');
+      g1.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    // 2. Subtle Micro-Grid
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.03)' : 'rgba(255, 255, 255, 0.03)';
+    ctx.lineWidth = 1;
+    const gridSize = 48;
+    for (let x = 0; x < width; x += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+    for (let y = 0; y < height; y += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+
+    // 3. Elegant Outer Rounded Border (No harsh corner notches, sleek modern card)
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = 2;
+    roundRect(ctx, 36, 36, width - 72, height - 72, 32);
+    ctx.stroke();
+
+    const padX = isSquare ? 75 : 70;
+
+    // 4. Header: Brand Logo & Verified Badge
+    const headerY = isSquare ? 110 : 90;
+    
+    // Logo Icon Box [ B ]
+    const iconSize = 46;
+    const iconX = padX;
+    const iconY = headerY - 32;
+    ctx.fillStyle = isLight ? '#DCFCE7' : 'rgba(16, 185, 129, 0.2)';
+    ctx.strokeStyle = isLight ? '#86EFAC' : 'rgba(16, 185, 129, 0.5)';
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, iconX, iconY, iconSize, iconSize, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '900 24px system-ui, sans-serif';
+    ctx.fillStyle = '#10B981';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('B', iconX + iconSize / 2, iconY + iconSize / 2);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    // Brand Name & Subtitle
+    ctx.font = '900 32px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
+    ctx.fillText('BOTIK', iconX + iconSize + 16, headerY);
+
+    ctx.font = '700 12px system-ui, sans-serif';
+    ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+    ctx.fillText('АЛГОТРЕЙДИНГ MOEX', iconX + iconSize + 16, headerY + 18);
+
+    // Verified Badge top right
+    const badgeText = isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT';
+    ctx.font = '800 13px system-ui, sans-serif';
+    const badgeWidth = ctx.measureText(badgeText).width + 36;
+    const badgeX = width - padX - badgeWidth;
+    const badgeY = headerY - 26;
+
+    ctx.fillStyle = isProfit 
+      ? (isLight ? '#DCFCE7' : 'rgba(16, 185, 129, 0.18)') 
+      : (isLight ? '#FEE2E2' : 'rgba(244, 63, 94, 0.18)');
+    ctx.strokeStyle = isProfit 
+      ? (isLight ? '#86EFAC' : 'rgba(16, 185, 129, 0.5)') 
+      : (isLight ? '#FCA5A5' : 'rgba(244, 63, 94, 0.5)');
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, badgeX, badgeY, badgeWidth, 38, 19);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isProfit 
+      ? (isLight ? '#15803D' : '#34D399') 
+      : (isLight ? '#B91C1C' : '#FB7185');
+    ctx.fillText(`✦  ${badgeText}`, badgeX + 16, badgeY + 24);
+
+    // ==========================================
+    // DYNAMIC LAYOUT: SQUARE (1:1) vs WIDE (16:9)
+    // ==========================================
+    if (isSquare) {
+      // ------------------------------------------
+      // 1:1 SQUARE FORMAT (1080x1080) - DENSE & RICH
+      // ------------------------------------------
+      const pnlLabelY = 220;
+      ctx.font = '700 15px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+      ctx.fillText('ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
+
+      // Main Huge P&L
+      const pnlValueY = 310;
+      ctx.font = '900 82px "JetBrains Mono", monospace, system-ui';
+      const pnlGrad = ctx.createLinearGradient(padX, pnlValueY - 70, padX, pnlValueY);
+      if (isProfit) {
+        pnlGrad.addColorStop(0, isLight ? '#059669' : '#34D399');
+        pnlGrad.addColorStop(1, isLight ? '#10B981' : '#10B981');
+      } else {
+        pnlGrad.addColorStop(0, isLight ? '#E11D48' : '#FB7185');
+        pnlGrad.addColorStop(1, isLight ? '#BE123C' : '#F43F5E');
+      }
+      ctx.fillStyle = pnlGrad;
+      ctx.fillText(formattedPnl, padX, pnlValueY);
+
+      // Quick Cycle counter next to P&L
+      const pnlWidth = ctx.measureText(formattedPnl).width;
+      const tagX = padX + pnlWidth + 24;
+      if (tagX + 160 < width - padX) {
+        ctx.font = '700 16px "JetBrains Mono", monospace';
+        ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
+        ctx.fillText(`+${totalCycles} тейков`, tagX, pnlValueY - 14);
+      }
+
+      // CENTERPIECE: PROMINENT GLOWING FINANCIAL AREA CHART
+      // Spans across the width to beautifully fill the middle area (Y: 360 to Y: 530)
+      const chartX = padX;
+      const chartY = 360;
+      const chartW = width - padX * 2;
+      const chartH = 160;
+
+      // Draw area curve
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(chartX, chartY + chartH * 0.85);
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.25, chartY + chartH * 0.9,
+        chartX + chartW * 0.4, chartY + chartH * 0.5,
+        chartX + chartW * 0.65, chartY + chartH * 0.55
+      );
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.8, chartY + chartH * 0.6,
+        chartX + chartW * 0.9, chartY + chartH * 0.2,
+        chartX + chartW, chartY + chartH * 0.08
+      );
+
+      // Fill underneath
+      const chartFill = ctx.createLinearGradient(chartX, chartY, chartX, chartY + chartH);
+      chartFill.addColorStop(0, isProfit ? 'rgba(16, 185, 129, 0.28)' : 'rgba(244, 63, 94, 0.28)');
+      chartFill.addColorStop(0.7, isProfit ? 'rgba(16, 185, 129, 0.06)' : 'rgba(244, 63, 94, 0.06)');
+      chartFill.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+      ctx.lineTo(chartX + chartW, chartY + chartH);
+      ctx.lineTo(chartX, chartY + chartH);
+      ctx.closePath();
+      ctx.fillStyle = chartFill;
+      ctx.fill();
+
+      // Stroke line
+      ctx.beginPath();
+      ctx.moveTo(chartX, chartY + chartH * 0.85);
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.25, chartY + chartH * 0.9,
+        chartX + chartW * 0.4, chartY + chartH * 0.5,
+        chartX + chartW * 0.65, chartY + chartH * 0.55
+      );
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.8, chartY + chartH * 0.6,
+        chartX + chartW * 0.9, chartY + chartH * 0.2,
+        chartX + chartW, chartY + chartH * 0.08
+      );
+      ctx.strokeStyle = isProfit ? '#10B981' : '#F43F5E';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      // End point glowing dot
+      ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
+      ctx.beginPath();
+      ctx.arc(chartX + chartW, chartY + chartH * 0.08, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle pulse ring around end dot
+      ctx.strokeStyle = isProfit ? 'rgba(52, 211, 153, 0.5)' : 'rgba(251, 113, 133, 0.5)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(chartX + chartW, chartY + chartH * 0.08, 14, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // 3 Stat Cards (Prominent & Balanced)
+      const statsY = 570;
+      const statCardH = 140;
+      const statCardW = (width - padX * 2 - 32) / 3;
+
+      const statsData = [
+        {
+          label: 'ТЕЙК-ПРОФИТОВ',
+          val: `${totalCycles}`,
+          unit: 'сделок',
+          sub: 'завершенных циклов',
+        },
+        {
+          label: 'АКТИВНЫХ РОБОТОВ',
+          val: `${activeBots}`,
+          unit: `из ${configs.length}`,
+          sub: 'на Мосбирже',
+        },
+        {
+          label: 'В ПОЗИЦИЯХ СЕЙЧАС',
+          val: `${totalInvested.toLocaleString('ru-RU')}`,
+          unit: '₽',
+          sub: 'рабочий капитал',
+        },
+      ];
+
+      statsData.forEach((stat, i) => {
+        const cardX = padX + i * (statCardW + 16);
+
+        // Card background with rich surface contrast
+        ctx.fillStyle = isLight ? '#FFFFFF' : 'rgba(255, 255, 255, 0.05)';
+        ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
+        ctx.lineWidth = 1.5;
+        roundRect(ctx, cardX, statsY, statCardW, statCardH, 20);
+        ctx.fill();
+        ctx.stroke();
+
+        // Label
+        ctx.font = '700 13px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+        ctx.fillText(stat.label, cardX + 24, statsY + 38);
+
+        // Value
+        ctx.font = '900 32px "JetBrains Mono", monospace, system-ui';
+        ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
+        ctx.fillText(stat.val, cardX + 24, statsY + 84);
+
+        const vW = ctx.measureText(stat.val).width;
+        ctx.font = '600 15px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+        ctx.fillText(stat.unit, cardX + 24 + vW + 8, statsY + 84);
+
+        // Subtitle
+        ctx.font = '500 13px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
+        ctx.fillText(stat.sub, cardX + 24, statsY + 116);
+      });
+
+      // Tickers Section
+      const tickerY = 770;
+      if (showTickers && uniqueTickers.length > 0) {
+        ctx.font = '700 14px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+        ctx.fillText('ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
+
+        let curX = padX + 235;
+        uniqueTickers.forEach((t) => {
+          ctx.font = '800 14px "JetBrains Mono", monospace';
+          const tWidth = ctx.measureText(t).width + 26;
+
+          ctx.fillStyle = isLight ? '#E2E8F0' : 'rgba(255, 255, 255, 0.09)';
+          ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.12)';
+          ctx.lineWidth = 1;
+          roundRect(ctx, curX, tickerY - 20, tWidth, 30, 8);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = isLight ? '#1E293B' : '#F1F5F9';
+          ctx.fillText(t, curX + 13, tickerY + 1);
+          curX += tWidth + 12;
+        });
+      }
+
+      // Verification Trust Banner (fills the lower-mid area gracefully)
+      const trustY = 850;
+      ctx.fillStyle = isLight ? 'rgba(22, 163, 74, 0.08)' : 'rgba(16, 185, 129, 0.08)';
+      ctx.strokeStyle = isLight ? 'rgba(22, 163, 74, 0.2)' : 'rgba(16, 185, 129, 0.25)';
+      ctx.lineWidth = 1;
+      roundRect(ctx, padX, trustY, width - padX * 2, 54, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#15803D' : '#34D399';
+      ctx.fillText('✓  Верифицировано алгоритмической системой BOTIK · Данные Мосбиржи MOEX', padX + 24, trustY + 33);
+
+      // Separator Line
+      ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padX, 955);
+      ctx.lineTo(width - padX, 955);
+      ctx.stroke();
+
+      // Footer
+      const footerY = 1005;
+      ctx.font = '700 15px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#334155' : '#E2E8F0';
+      ctx.fillText(`Трейдер: ${traderName || 'BOTIK Trader'}`, padX, footerY);
+
+      const nameW = ctx.measureText(`Трейдер: ${traderName || 'BOTIK Trader'}`).width;
+      ctx.font = '500 14px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
+      ctx.fillText(`·  ${currentDateStr}`, padX + nameW + 12, footerY);
+
+      // Right: URL
+      ctx.font = '900 16px system-ui, sans-serif';
+      ctx.fillStyle = '#10B981';
+      const siteText = 'botik.online';
+      const siteW = ctx.measureText(siteText).width;
+      ctx.fillText(siteText, width - padX - siteW, footerY);
+
+    } else {
+      // ------------------------------------------
+      // 16:9 WIDE FORMAT (1200x675) - STREAMLINED
+      // ------------------------------------------
+      const pnlLabelY = 180;
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+      ctx.fillText('ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
+
+      // Main Amount
+      const pnlValueY = 255;
+      ctx.font = '900 64px "JetBrains Mono", monospace, system-ui';
+      const pnlGrad = ctx.createLinearGradient(padX, pnlValueY - 55, padX, pnlValueY);
+      if (isProfit) {
+        pnlGrad.addColorStop(0, isLight ? '#059669' : '#34D399');
+        pnlGrad.addColorStop(1, isLight ? '#10B981' : '#10B981');
+      } else {
+        pnlGrad.addColorStop(0, isLight ? '#E11D48' : '#FB7185');
+        pnlGrad.addColorStop(1, isLight ? '#BE123C' : '#F43F5E');
+      }
+      ctx.fillStyle = pnlGrad;
+      ctx.fillText(formattedPnl, padX, pnlValueY);
+
+      // Trend Chart adjacent to P&L
+      const chartX = width - padX - 440;
+      const chartY = 150;
+      const chartW = 440;
+      const chartH = 120;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(chartX, chartY + chartH * 0.85);
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.3, chartY + chartH * 0.9,
+        chartX + chartW * 0.45, chartY + chartH * 0.4,
+        chartX + chartW * 0.7, chartY + chartH * 0.5
+      );
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.85, chartY + chartH * 0.55,
+        chartX + chartW * 0.92, chartY + chartH * 0.15,
+        chartX + chartW, chartY + chartH * 0.08
+      );
+
+      const chartFill = ctx.createLinearGradient(chartX, chartY, chartX, chartY + chartH);
+      chartFill.addColorStop(0, isProfit ? 'rgba(16, 185, 129, 0.28)' : 'rgba(244, 63, 94, 0.28)');
+      chartFill.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+      ctx.lineTo(chartX + chartW, chartY + chartH);
+      ctx.lineTo(chartX, chartY + chartH);
+      ctx.closePath();
+      ctx.fillStyle = chartFill;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(chartX, chartY + chartH * 0.85);
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.3, chartY + chartH * 0.9,
+        chartX + chartW * 0.45, chartY + chartH * 0.4,
+        chartX + chartW * 0.7, chartY + chartH * 0.5
+      );
+      ctx.bezierCurveTo(
+        chartX + chartW * 0.85, chartY + chartH * 0.55,
+        chartX + chartW * 0.92, chartY + chartH * 0.15,
+        chartX + chartW, chartY + chartH * 0.08
+      );
+      ctx.strokeStyle = isProfit ? '#10B981' : '#F43F5E';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
+      ctx.beginPath();
+      ctx.arc(chartX + chartW, chartY + chartH * 0.08, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 3 Stat Cards
+      const statsY = 325;
+      const statCardH = 110;
+      const statCardW = (width - padX * 2 - 32) / 3;
+
+      const statsData = [
+        {
+          label: 'ТЕЙК-ПРОФИТОВ',
+          val: `${totalCycles} тейков`,
+          sub: 'завершенных циклов',
+        },
+        {
+          label: 'АКТИВНЫХ РОБОТОВ',
+          val: `${activeBots} из ${configs.length}`,
+          sub: 'работают на бирже',
+        },
+        {
+          label: 'В ПОЗИЦИЯХ СЕЙЧАС',
+          val: `${totalInvested.toLocaleString('ru-RU')} ₽`,
+          sub: 'рабочий капитал',
+        },
+      ];
+
+      statsData.forEach((stat, i) => {
+        const cardX = padX + i * (statCardW + 16);
+        ctx.fillStyle = isLight ? '#FFFFFF' : 'rgba(255, 255, 255, 0.05)';
+        ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
+        ctx.lineWidth = 1.5;
+        roundRect(ctx, cardX, statsY, statCardW, statCardH, 16);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = '700 12px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+        ctx.fillText(stat.label, cardX + 20, statsY + 34);
+
+        ctx.font = '800 24px "JetBrains Mono", monospace, system-ui';
+        ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
+        ctx.fillText(stat.val, cardX + 20, statsY + 68);
+
+        ctx.font = '500 12px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
+        ctx.fillText(stat.sub, cardX + 20, statsY + 92);
+      });
+
+      // Tickers Section
+      if (showTickers && uniqueTickers.length > 0) {
+        const tickerY = 475;
+        ctx.font = '600 13px system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+        ctx.fillText('ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
+
+        let curX = padX + 225;
+        uniqueTickers.forEach((t) => {
+          ctx.font = '800 13px "JetBrains Mono", monospace';
+          const tWidth = ctx.measureText(t).width + 24;
+
+          ctx.fillStyle = isLight ? '#E2E8F0' : 'rgba(255, 255, 255, 0.08)';
+          ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.1)';
+          ctx.lineWidth = 1;
+          roundRect(ctx, curX, tickerY - 18, tWidth, 26, 8);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = isLight ? '#1E293B' : '#E2E8F0';
+          ctx.fillText(t, curX + 12, tickerY);
+          curX += tWidth + 10;
+        });
+      }
+
+      // Separator Line
+      ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padX, 550);
+      ctx.lineTo(width - padX, 550);
+      ctx.stroke();
+
+      // Footer
+      const footerY = 605;
+      ctx.font = '600 14px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#334155' : '#CBD5E1';
+      ctx.fillText(`Трейдер: ${traderName || 'BOTIK Trader'}`, padX, footerY);
+
+      const nameW = ctx.measureText(`Трейдер: ${traderName || 'BOTIK Trader'}`).width;
+      ctx.font = '500 13px system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
+      ctx.fillText(`·  ${currentDateStr}`, padX + nameW + 12, footerY);
+
+      ctx.font = '800 14px system-ui, sans-serif';
+      ctx.fillStyle = '#10B981';
+      const siteText = 'botik.online';
+      const siteW = ctx.measureText(siteText).width;
+      ctx.fillText(siteText, width - padX - siteW, footerY);
+    }
+
+    return canvas;
   };
 
   // Download high-resolution PNG
@@ -490,7 +742,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   // Copy formatted text
   const handleCopyText = () => {
-    const text = `🚀 Мой результат на BOTIK: ${formattedPnl}!\n🤖 Роботов в работе: ${activeBots} из ${configs.length}\n🎯 Закрыто тейков: ${totalCycles}\n📈 Автоматическая торговля на Мосбирже (MOEX)\n👉 https://botik.app`;
+    const text = `🚀 Мой результат на BOTIK: ${formattedPnl}!\n🤖 Роботов в работе: ${activeBots} из ${configs.length}\n🎯 Закрыто тейков: ${totalCycles}\n📈 Автоматическая торговля на Мосбирже (MOEX)\n👉 https://botik.online`;
     navigator.clipboard.writeText(text);
     setCopiedText(true);
     setTimeout(() => setCopiedText(false), 2500);
@@ -519,7 +771,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             }
           }
         }
-        // Fallback to text share
         if (navigator.share) {
           try {
             await navigator.share({
@@ -543,7 +794,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         // cancelled
       }
     } else {
-      // Fallback: Telegram share URL
       handleTelegramShare();
     }
   };
@@ -659,17 +909,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setAspectRatio('16:9')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
-                    aspectRatio === '16:9'
-                      ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
-                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400'
-                  }`}
-                >
-                  16:9 Широкий
-                </button>
-                <button
-                  type="button"
                   onClick={() => setAspectRatio('1:1')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
                     aspectRatio === '1:1'
@@ -678,6 +917,17 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   }`}
                 >
                   1:1 Квадрат
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAspectRatio('16:9')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
+                    aspectRatio === '16:9'
+                      ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
+                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400'
+                  }`}
+                >
+                  16:9 Широкий
                 </button>
               </div>
             </div>
@@ -722,47 +972,47 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
           <div className="flex justify-center items-center py-2">
             <div
               ref={cardPreviewRef}
-              className={`w-full transition-all duration-300 overflow-hidden rounded-2xl relative shadow-xl border ${
+              className={`w-full transition-all duration-300 overflow-hidden rounded-3xl relative shadow-2xl border ${
                 aspectRatio === '16:9' ? 'aspect-[16/9] max-w-2xl' : 'aspect-square max-w-md'
               } ${
                 selectedTheme === 'cyber'
-                  ? 'bg-gradient-to-br from-[#060D17] via-[#0B1528] to-[#051A1E] text-white border-emerald-500/30'
+                  ? 'bg-gradient-to-br from-[#060D17] via-[#0A1526] to-[#051A1E] text-white border-emerald-500/30'
                   : selectedTheme === 'sapphire'
-                  ? 'bg-gradient-to-br from-[#090D1A] via-[#121B35] to-[#1A1838] text-white border-indigo-500/30'
+                  ? 'bg-gradient-to-br from-[#090D1A] via-[#101B36] to-[#1A173A] text-white border-indigo-500/30'
                   : selectedTheme === 'obsidian'
-                  ? 'bg-gradient-to-br from-[#111317] via-[#181B22] to-[#0F1115] text-white border-amber-500/30'
+                  ? 'bg-gradient-to-br from-[#111317] via-[#191C24] to-[#0E1014] text-white border-amber-500/30'
                   : 'bg-gradient-to-br from-[#F8FAFC] via-[#F1F5F9] to-[#E2E8F0] text-gray-900 border-emerald-600/30'
               } p-6 sm:p-8 flex flex-col justify-between`}
             >
-              {/* Subtle Background Glow Elements */}
+              {/* Luminous Ambient Glow Orbs */}
               <div 
-                className={`absolute -top-20 -right-20 w-56 h-56 rounded-full blur-3xl pointer-events-none opacity-40 ${
+                className={`absolute -top-16 -right-16 w-64 h-64 rounded-full blur-3xl pointer-events-none opacity-45 ${
                   selectedTheme === 'cyber' ? 'bg-emerald-500' : selectedTheme === 'sapphire' ? 'bg-indigo-500' : selectedTheme === 'obsidian' ? 'bg-amber-500' : 'bg-emerald-300'
                 }`} 
               />
               <div 
-                className={`absolute -bottom-20 -left-20 w-56 h-56 rounded-full blur-3xl pointer-events-none opacity-30 ${
+                className={`absolute -bottom-16 -left-16 w-64 h-64 rounded-full blur-3xl pointer-events-none opacity-35 ${
                   selectedTheme === 'cyber' ? 'bg-cyan-500' : selectedTheme === 'sapphire' ? 'bg-purple-500' : selectedTheme === 'obsidian' ? 'bg-yellow-500' : 'bg-teal-300'
                 }`} 
               />
 
               {/* CARD TOP BAR */}
               <div className="relative z-10 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-sm border border-emerald-500/40">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-base border border-emerald-500/40 shrink-0">
                     B
                   </div>
                   <div>
                     <span className="font-extrabold tracking-wider text-base sm:text-lg block leading-none">
                       BOTIK
                     </span>
-                    <span className="text-[10px] tracking-widest uppercase opacity-60 font-semibold block mt-0.5">
+                    <span className="text-[10px] tracking-widest uppercase opacity-60 font-semibold block mt-1">
                       АЛГОТРЕЙДИНГ MOEX
                     </span>
                   </div>
                 </div>
 
-                <div className={`px-2.5 py-1 rounded-full text-[10px] font-bold tracking-wider uppercase border flex items-center gap-1.5 ${
+                <div className={`px-3 py-1 rounded-full text-[10px] font-bold tracking-wider uppercase border flex items-center gap-1.5 ${
                   isProfit
                     ? selectedTheme === 'light'
                       ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
@@ -776,58 +1026,82 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                 </div>
               </div>
 
-              {/* CARD CENTER: BIG P&L & WAVE */}
-              <div className="relative z-10 my-auto py-2">
-                <span className="text-[11px] sm:text-xs font-semibold tracking-wider uppercase opacity-70 block mb-1">
-                  Общий профит (P&L):
-                </span>
-                <div className="flex items-baseline justify-between gap-4">
-                  <div className={`text-3xl sm:text-5xl font-black font-mono tracking-tight ${
-                    isProfit 
-                      ? selectedTheme === 'light' ? 'text-emerald-600' : 'text-emerald-400 drop-shadow-[0_2px_12px_rgba(16,185,129,0.3)]' 
-                      : selectedTheme === 'light' ? 'text-rose-600' : 'text-rose-400 drop-shadow-[0_2px_12px_rgba(244,63,94,0.3)]'
-                  }`}>
-                    {formattedPnl}
-                  </div>
+              {/* CARD CENTER: BIG P&L & VISUAL WAVE */}
+              <div className="relative z-10 my-auto py-2 space-y-3">
+                <div>
+                  <span className="text-[11px] sm:text-xs font-semibold tracking-wider uppercase opacity-70 block mb-1">
+                    Общий профит (P&L):
+                  </span>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div className={`text-3xl sm:text-5xl font-black font-mono tracking-tight ${
+                      isProfit 
+                        ? selectedTheme === 'light' ? 'text-emerald-600' : 'text-emerald-400 drop-shadow-[0_2px_14px_rgba(16,185,129,0.35)]' 
+                        : selectedTheme === 'light' ? 'text-rose-600' : 'text-rose-400 drop-shadow-[0_2px_14px_rgba(244,63,94,0.35)]'
+                    }`}>
+                      {formattedPnl}
+                    </div>
 
-                  {/* Stylized trend icon / curve */}
-                  <div className="hidden sm:flex items-center gap-1 text-emerald-400 font-mono text-sm">
-                    <TrendingUp className="w-5 h-5" />
-                    <span>+{totalCycles} тейков</span>
+                    <div className="flex items-center gap-1 text-emerald-400 font-mono text-xs sm:text-sm font-bold shrink-0">
+                      <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
+                      <span>+{totalCycles} тейков</span>
+                    </div>
                   </div>
                 </div>
 
+                {/* SVG Illuminated Trend Wave */}
+                <div className="w-full h-12 sm:h-16 relative overflow-hidden rounded-xl">
+                  <svg className="w-full h-full" viewBox="0 0 400 60" preserveAspectRatio="none">
+                    <defs>
+                      <linearGradient id="preview-chart-grad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#10B981" stopOpacity="0.35" />
+                        <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
+                      </linearGradient>
+                    </defs>
+                    <path
+                      d="M 0 50 Q 80 55, 160 30 T 320 25 T 400 8 L 400 60 L 0 60 Z"
+                      fill="url(#preview-chart-grad)"
+                    />
+                    <path
+                      d="M 0 50 Q 80 55, 160 30 T 320 25 T 400 8"
+                      fill="none"
+                      stroke="#10B981"
+                      strokeWidth="2.5"
+                    />
+                    <circle cx="400" cy="8" r="4" fill="#34D399" />
+                  </svg>
+                </div>
+
                 {/* Grid metrics */}
-                <div className="grid grid-cols-3 gap-2 sm:gap-3 mt-4">
-                  <div className={`p-2 sm:p-2.5 rounded-xl border backdrop-blur-xs ${
+                <div className="grid grid-cols-3 gap-2 sm:gap-3">
+                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
-                    <span className="text-[10px] block opacity-60 uppercase font-semibold">Тейк-профитов</span>
-                    <span className="text-xs sm:text-sm font-bold font-mono">{totalCycles}</span>
+                    <span className="text-[10px] block opacity-60 uppercase font-semibold">Тейков</span>
+                    <span className="text-xs sm:text-base font-bold font-mono">{totalCycles}</span>
                   </div>
-                  <div className={`p-2 sm:p-2.5 rounded-xl border backdrop-blur-xs ${
+                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
                     <span className="text-[10px] block opacity-60 uppercase font-semibold">Роботов</span>
-                    <span className="text-xs sm:text-sm font-bold font-mono">{activeBots} из {configs.length}</span>
+                    <span className="text-xs sm:text-base font-bold font-mono">{activeBots} из {configs.length}</span>
                   </div>
-                  <div className={`p-2 sm:p-2.5 rounded-xl border backdrop-blur-xs ${
+                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
                     <span className="text-[10px] block opacity-60 uppercase font-semibold">В позициях</span>
-                    <span className="text-xs sm:text-sm font-bold font-mono">{totalInvested.toLocaleString('ru-RU')} ₽</span>
+                    <span className="text-xs sm:text-base font-bold font-mono">{totalInvested.toLocaleString('ru-RU')} ₽</span>
                   </div>
                 </div>
 
                 {/* Tickers */}
                 {showTickers && uniqueTickers.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 mt-3">
-                    <span className="text-[10px] opacity-60 mr-1">Пары:</span>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[10px] opacity-60 mr-1 font-medium">Пары:</span>
                     {uniqueTickers.map((t) => (
                       <span
                         key={t}
-                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
-                          selectedTheme === 'light' ? 'bg-gray-200/80 text-gray-800' : 'bg-white/10 text-white/90'
+                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md ${
+                          selectedTheme === 'light' ? 'bg-gray-200/80 text-gray-800' : 'bg-white/10 text-white/90 border border-white/10'
                         }`}
                       >
                         {t}
@@ -839,13 +1113,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
               {/* CARD FOOTER */}
               <div className="relative z-10 flex items-center justify-between pt-3 border-t border-current/10 text-xs">
-                <div className="flex items-center gap-2 opacity-75">
+                <div className="flex items-center gap-2 opacity-80">
                   <span className="font-semibold">{traderName || 'BOTIK Trader'}</span>
                   <span>·</span>
                   <span className="opacity-80 text-[11px]">{currentDateStr}</span>
                 </div>
-                <div className="font-bold tracking-wider text-emerald-500 opacity-90 text-[11px]">
-                  botik.app
+                <div className="font-extrabold tracking-wider text-emerald-500 opacity-95 text-[11px]">
+                  botik.online
                 </div>
               </div>
             </div>
