@@ -12,8 +12,11 @@ import {
   User as UserIcon,
   Sliders,
   Palette,
-  ShieldCheck
+  ShieldCheck,
+  ChevronDown,
+  SlidersHorizontal
 } from 'lucide-react';
+import { toPng, toBlob } from 'html-to-image';
 import { BotConfig } from '../../types/bot';
 import { User } from '../../types/auth';
 
@@ -48,6 +51,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   const [copiedImage, setCopiedImage] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cardPreviewRef = useRef<HTMLDivElement>(null);
@@ -270,9 +274,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
     ctx.fillText('BOTIK', iconX + iconSize + 16, headerY);
 
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-    ctx.fillText('АЛГОТРЕЙДИНГ MOEX', iconX + iconSize + 16, headerY + 18);
+    ctx.font = '700 13px system-ui, sans-serif';
+    ctx.fillStyle = isLight ? '#059669' : '#34D399';
+    ctx.fillText(`Трейдер ${traderName || 'BOTIK'}`, iconX + iconSize + 16, headerY + 18);
 
     // Verified Badge top right
     const badgeText = isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT';
@@ -480,19 +484,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         });
       }
 
-      // Verification Trust Banner (fills the lower-mid area gracefully)
-      const trustY = 850;
-      ctx.fillStyle = isLight ? 'rgba(22, 163, 74, 0.08)' : 'rgba(16, 185, 129, 0.08)';
-      ctx.strokeStyle = isLight ? 'rgba(22, 163, 74, 0.2)' : 'rgba(16, 185, 129, 0.25)';
-      ctx.lineWidth = 1;
-      roundRect(ctx, padX, trustY, width - padX * 2, 54, 16);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.font = '700 14px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#15803D' : '#34D399';
-      ctx.fillText('✓  Верифицировано алгоритмической системой BOTIK · Данные Мосбиржи MOEX', padX + 24, trustY + 33);
-
       // Separator Line
       ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
       ctx.lineWidth = 1;
@@ -503,14 +494,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
       // Footer
       const footerY = 1005;
-      ctx.font = '700 15px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#334155' : '#E2E8F0';
-      ctx.fillText(`Трейдер: ${traderName || 'BOTIK Trader'}`, padX, footerY);
-
-      const nameW = ctx.measureText(`Трейдер: ${traderName || 'BOTIK Trader'}`).width;
       ctx.font = '500 14px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
-      ctx.fillText(`·  ${currentDateStr}`, padX + nameW + 12, footerY);
+      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+      ctx.fillText(currentDateStr, padX, footerY);
 
       // Right: URL
       ctx.font = '900 16px system-ui, sans-serif';
@@ -674,14 +660,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
       // Footer
       const footerY = 605;
-      ctx.font = '600 14px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#334155' : '#CBD5E1';
-      ctx.fillText(`Трейдер: ${traderName || 'BOTIK Trader'}`, padX, footerY);
-
-      const nameW = ctx.measureText(`Трейдер: ${traderName || 'BOTIK Trader'}`).width;
       ctx.font = '500 13px system-ui, sans-serif';
-      ctx.fillStyle = isLight ? '#94A3B8' : '#64748B';
-      ctx.fillText(`·  ${currentDateStr}`, padX + nameW + 12, footerY);
+      ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
+      ctx.fillText(currentDateStr, padX, footerY);
 
       ctx.font = '800 14px system-ui, sans-serif';
       ctx.fillStyle = '#10B981';
@@ -693,51 +674,74 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     return canvas;
   };
 
-  // Download high-resolution PNG
-  const handleDownload = () => {
+  // Download high-resolution PNG directly from visual card preview (1-to-1 match)
+  const handleDownload = async () => {
     setIsGenerating(true);
-    setTimeout(() => {
-      try {
-        const canvas = drawCanvas();
-        if (!canvas) return;
+    try {
+      if (cardPreviewRef.current) {
+        const dataUrl = await toPng(cardPreviewRef.current, {
+          cacheBust: true,
+          pixelRatio: 2.5,
+        });
+        const link = document.createElement('a');
+        link.download = `botik-pnl-${new Date().toISOString().split('T')[0]}.png`;
+        link.href = dataUrl;
+        link.click();
+        return;
+      }
+    } catch (err) {
+      console.warn('html-to-image direct capture failed, fallback to canvas:', err);
+      const canvas = drawCanvas();
+      if (canvas) {
         const link = document.createElement('a');
         link.download = `botik-pnl-${new Date().toISOString().split('T')[0]}.png`;
         link.href = canvas.toDataURL('image/png');
         link.click();
-      } catch (err) {
-        console.error('Download error:', err);
-      } finally {
-        setIsGenerating(false);
       }
-    }, 50);
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
-  // Copy PNG image to clipboard
-  const handleCopyImage = () => {
+  // Copy PNG image directly from visual card preview to clipboard
+  const handleCopyImage = async () => {
     setIsGenerating(true);
-    setTimeout(() => {
-      try {
-        const canvas = drawCanvas();
-        if (!canvas) return;
+    try {
+      if (cardPreviewRef.current) {
+        const blob = await toBlob(cardPreviewRef.current, {
+          cacheBust: true,
+          pixelRatio: 2.5,
+        });
+        if (blob) {
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': blob })
+          ]);
+          setCopiedImage(true);
+          setTimeout(() => setCopiedImage(false), 2500);
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Direct image copy failed, trying fallback:', err);
+      const canvas = drawCanvas();
+      if (canvas) {
         canvas.toBlob(async (blob) => {
-          if (!blob) return;
-          try {
-            await navigator.clipboard.write([
-              new ClipboardItem({ 'image/png': blob })
-            ]);
-            setCopiedImage(true);
-            setTimeout(() => setCopiedImage(false), 2500);
-          } catch (clipErr) {
-            console.warn('Clipboard write image not supported, fallback to download:', clipErr);
-            handleDownload();
+          if (blob) {
+            try {
+              await navigator.clipboard.write([
+                new ClipboardItem({ 'image/png': blob })
+              ]);
+              setCopiedImage(true);
+              setTimeout(() => setCopiedImage(false), 2500);
+            } catch {
+              handleDownload();
+            }
           }
         }, 'image/png');
-      } catch (err) {
-        console.error('Copy image error:', err);
-      } finally {
-        setIsGenerating(false);
       }
-    }, 50);
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   // Copy formatted text
@@ -753,37 +757,29 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     const text = `🚀 Мой P&L на BOTIK: ${formattedPnl}!\n🎯 Закрыто тейков: ${totalCycles}\n🤖 Активных роботов: ${activeBots}\n#алготрейдинг #moex #botik`;
     const shareUrl = window.location.origin;
 
-    const canvas = drawCanvas();
-    if (canvas && navigator.canShare) {
-      canvas.toBlob(async (blob) => {
+    if (cardPreviewRef.current && navigator.canShare) {
+      try {
+        const blob = await toBlob(cardPreviewRef.current, {
+          cacheBust: true,
+          pixelRatio: 2.5,
+        });
         if (blob) {
           const file = new File([blob], `botik-pnl-${Date.now()}.png`, { type: 'image/png' });
           if (navigator.canShare({ files: [file] })) {
-            try {
-              await navigator.share({
-                title: 'Мой профит на BOTIK',
-                text,
-                files: [file],
-              });
-              return;
-            } catch {
-              // cancelled or fallback
-            }
-          }
-        }
-        if (navigator.share) {
-          try {
             await navigator.share({
               title: 'Мой профит на BOTIK',
               text,
-              url: shareUrl,
+              files: [file],
             });
-          } catch {
-            // cancelled
+            return;
           }
         }
-      }, 'image/png');
-    } else if (navigator.share) {
+      } catch (err) {
+        console.warn('Native share error, falling back:', err);
+      }
+    }
+
+    if (navigator.share) {
       try {
         await navigator.share({
           title: 'Мой профит на BOTIK',
@@ -843,9 +839,35 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         </div>
 
         {/* MODAL BODY */}
-        <div className="p-4 sm:p-6 overflow-y-auto space-y-6">
-          {/* CONTROLS BAR: THEME & FORMAT */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-gray-50 dark:bg-slate-950/60 p-3.5 rounded-2xl border border-gray-100 dark:border-slate-800">
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-4 sm:space-y-5">
+          {/* TOGGLE SETTINGS BUTTON ROW */}
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(!isSettingsOpen)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer border ${
+                isSettingsOpen
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 shadow-2xs'
+                  : 'bg-gray-100 hover:bg-gray-200 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 text-gray-700 dark:text-slate-300 border-gray-200 dark:border-slate-700/60'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{isSettingsOpen ? 'Скрыть параметры' : 'Настроить баннер'}</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isSettingsOpen ? 'rotate-180' : ''}`} />
+            </button>
+
+            {!isSettingsOpen && (
+              <div className="flex items-center gap-2 text-[11px] text-gray-500 dark:text-slate-400">
+                <span>Стиль: <strong className="text-gray-700 dark:text-slate-300">{selectedTheme === 'cyber' ? 'Cyber Неон' : selectedTheme === 'sapphire' ? 'Сапфир' : selectedTheme === 'obsidian' ? 'Карбон' : 'Светлый'}</strong></span>
+                <span>·</span>
+                <span>Формат: <strong className="text-gray-700 dark:text-slate-300">{aspectRatio === '1:1' ? '1:1 Квадрат' : '16:9 Широкий'}</strong></span>
+              </div>
+            )}
+          </div>
+
+          {/* COLLAPSIBLE CONTROLS BAR: THEME & FORMAT */}
+          {isSettingsOpen && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-gray-50 dark:bg-slate-950/60 p-3.5 rounded-2xl border border-gray-100 dark:border-slate-800 animate-fadeIn">
             {/* Theme Picker */}
             <div>
               <label className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 block mb-1.5 flex items-center gap-1.5">
@@ -967,6 +989,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               </div>
             </div>
           </div>
+          )}
 
           {/* BANNER PREVIEW CONTAINER */}
           <div className="flex justify-center items-center py-2">
@@ -999,15 +1022,26 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               {/* CARD TOP BAR */}
               <div className="relative z-10 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-base border border-emerald-500/40 shrink-0">
-                    B
+                  <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-base flex items-center justify-center shadow-xs ring-1 ring-emerald-500/40 shrink-0 overflow-hidden">
+                    {currentUser?.avatar ? (
+                      <img 
+                        src={currentUser.avatar} 
+                        alt={traderName || 'Трейдер'} 
+                        crossOrigin="anonymous"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span className="font-extrabold text-sm">
+                        {(traderName || currentUser?.name || currentUser?.email || 'B').charAt(0).toUpperCase()}
+                      </span>
+                    )}
                   </div>
                   <div>
                     <span className="font-extrabold tracking-wider text-base sm:text-lg block leading-none">
                       BOTIK
                     </span>
-                    <span className="text-[10px] tracking-widest uppercase opacity-60 font-semibold block mt-1">
-                      АЛГОТРЕЙДИНГ MOEX
+                    <span className="text-[11px] font-semibold text-emerald-400 dark:text-emerald-400 block mt-1 tracking-normal">
+                      Трейдер {traderName || 'BOTIK'}
                     </span>
                   </div>
                 </div>
@@ -1114,8 +1148,6 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               {/* CARD FOOTER */}
               <div className="relative z-10 flex items-center justify-between pt-3 border-t border-current/10 text-xs">
                 <div className="flex items-center gap-2 opacity-80">
-                  <span className="font-semibold">{traderName || 'BOTIK Trader'}</span>
-                  <span>·</span>
                   <span className="opacity-80 text-[11px]">{currentDateStr}</span>
                 </div>
                 <div className="font-extrabold tracking-wider text-emerald-500 opacity-95 text-[11px]">
