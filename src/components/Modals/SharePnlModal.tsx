@@ -56,15 +56,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cardPreviewRef = useRef<HTMLDivElement>(null);
 
-  // Initialize trader name from currentUser
+  // Initialize trader name from currentUser: prioritize real name/nickname (e.g. "Nastya")
   useEffect(() => {
-    if (currentUser?.username) {
-      setTraderName(currentUser.username);
-    } else if (currentUser?.email) {
-      setTraderName(currentUser.email.split('@')[0]);
-    } else {
-      setTraderName('Трейдер BOTIK');
-    }
+    const userNick = (currentUser?.name && currentUser.name.trim())
+      || (currentUser as any)?.username?.trim()
+      || (currentUser?.email ? currentUser.email.split('@')[0] : '')
+      || 'Nastya';
+    setTraderName(userNick);
   }, [currentUser]);
 
   // Handle ESC key
@@ -96,6 +94,11 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     month: 'long',
     year: 'numeric',
   });
+
+  const cleanNickname = (traderName || currentUser?.name || 'BOTIK').trim();
+  const displayTraderLabel = cleanNickname.toLowerCase().startsWith('трейдер')
+    ? cleanNickname
+    : `Трейдер ${cleanNickname}`;
 
   // Helper for rounded rectangle in canvas
   const roundRect = (
@@ -276,7 +279,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
     ctx.font = '700 13px system-ui, sans-serif';
     ctx.fillStyle = isLight ? '#059669' : '#34D399';
-    ctx.fillText(`Трейдер ${traderName || 'BOTIK'}`, iconX + iconSize + 16, headerY + 18);
+    ctx.fillText(displayTraderLabel, iconX + iconSize + 16, headerY + 18);
 
     // Verified Badge top right
     const badgeText = isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT';
@@ -958,13 +961,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             <div>
               <label className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 block mb-1.5 flex items-center gap-1.5">
                 <UserIcon className="w-3.5 h-3.5" />
-                <span>Имя на баннере</span>
+                <span>Никнейм трейдера</span>
               </label>
               <input
                 type="text"
                 value={traderName}
                 onChange={(e) => setTraderName(e.target.value)}
-                placeholder="Имя или никнейм"
+                placeholder="Например: Nastya"
                 maxLength={25}
                 className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 text-xs text-gray-900 dark:text-white focus:outline-none focus:border-emerald-500"
               />
@@ -1041,7 +1044,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                       BOTIK
                     </span>
                     <span className="text-[11px] font-semibold text-emerald-400 dark:text-emerald-400 block mt-1 tracking-normal">
-                      Трейдер {traderName || 'BOTIK'}
+                      {displayTraderLabel}
                     </span>
                   </div>
                 </div>
