@@ -196,15 +196,15 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
     } else if (selectedTheme === 'obsidian') {
       const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, '#111317');
-      grad.addColorStop(0.4, '#191C24');
-      grad.addColorStop(1, '#0E1014');
+      grad.addColorStop(0, '#09090B');
+      grad.addColorStop(0.4, '#121215');
+      grad.addColorStop(1, '#18181C');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, width, height);
 
       const g1 = ctx.createRadialGradient(width * 0.85, height * 0.15, 20, width * 0.85, height * 0.15, width * 0.55);
-      g1.addColorStop(0, 'rgba(245, 158, 11, 0.22)');
-      g1.addColorStop(0.5, 'rgba(245, 158, 11, 0.08)');
+      g1.addColorStop(0, 'rgba(255, 255, 255, 0.08)');
+      g1.addColorStop(0.5, 'rgba(160, 160, 180, 0.03)');
       g1.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = g1;
       ctx.fillRect(0, 0, width, height);
@@ -861,7 +861,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
             {!isSettingsOpen && (
               <div className="flex items-center gap-2 text-[11px] text-gray-500 dark:text-slate-400">
-                <span>Стиль: <strong className="text-gray-700 dark:text-slate-300">{selectedTheme === 'cyber' ? 'Cyber Неон' : selectedTheme === 'sapphire' ? 'Сапфир' : selectedTheme === 'obsidian' ? 'Карбон' : 'Светлый'}</strong></span>
+                <span>Тема: <strong className="text-gray-700 dark:text-slate-300">{selectedTheme === 'cyber' ? 'Неон' : selectedTheme === 'sapphire' ? 'Сапфир' : selectedTheme === 'obsidian' ? 'Карбон' : 'Светлый'}</strong></span>
                 <span>·</span>
                 <span>Формат: <strong className="text-gray-700 dark:text-slate-300">{aspectRatio === '1:1' ? '1:1 Квадрат' : '16:9 Широкий'}</strong></span>
               </div>
@@ -887,7 +887,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                       : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
-                  🟢 Cyber Неон
+                  🟢 Неон
                 </button>
                 <button
                   type="button"
@@ -905,11 +905,11 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   onClick={() => setSelectedTheme('obsidian')}
                   className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border text-left transition-all ${
                     selectedTheme === 'obsidian'
-                      ? 'bg-amber-950/40 border-amber-500/80 text-amber-300 font-bold'
+                      ? 'bg-zinc-800 border-zinc-500 text-zinc-100 font-bold shadow-xs'
                       : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
-                  🟡 Карбон
+                  ⚫ Карбон
                 </button>
                 <button
                   type="button"
@@ -1006,19 +1006,19 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   : selectedTheme === 'sapphire'
                   ? 'bg-gradient-to-br from-[#090D1A] via-[#101B36] to-[#1A173A] text-white border-indigo-500/30'
                   : selectedTheme === 'obsidian'
-                  ? 'bg-gradient-to-br from-[#111317] via-[#191C24] to-[#0E1014] text-white border-amber-500/30'
+                  ? 'bg-gradient-to-br from-[#09090B] via-[#121215] to-[#18181C] text-white border-zinc-700/60'
                   : 'bg-gradient-to-br from-[#F8FAFC] via-[#F1F5F9] to-[#E2E8F0] text-gray-900 border-emerald-600/30'
               } p-6 sm:p-8 flex flex-col justify-between`}
             >
               {/* Luminous Ambient Glow Orbs */}
               <div 
                 className={`absolute -top-16 -right-16 w-64 h-64 rounded-full blur-3xl pointer-events-none opacity-45 ${
-                  selectedTheme === 'cyber' ? 'bg-emerald-500' : selectedTheme === 'sapphire' ? 'bg-indigo-500' : selectedTheme === 'obsidian' ? 'bg-amber-500' : 'bg-emerald-300'
+                  selectedTheme === 'cyber' ? 'bg-emerald-500' : selectedTheme === 'sapphire' ? 'bg-indigo-500' : selectedTheme === 'obsidian' ? 'bg-zinc-400' : 'bg-emerald-300'
                 }`} 
               />
               <div 
                 className={`absolute -bottom-16 -left-16 w-64 h-64 rounded-full blur-3xl pointer-events-none opacity-35 ${
-                  selectedTheme === 'cyber' ? 'bg-cyan-500' : selectedTheme === 'sapphire' ? 'bg-purple-500' : selectedTheme === 'obsidian' ? 'bg-yellow-500' : 'bg-teal-300'
+                  selectedTheme === 'cyber' ? 'bg-cyan-500' : selectedTheme === 'sapphire' ? 'bg-purple-500' : selectedTheme === 'obsidian' ? 'bg-zinc-600' : 'bg-teal-300'
                 }`} 
               />
 
