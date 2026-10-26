@@ -178,28 +178,26 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   // 2. MODERN NEXT-GEN TEMPLATE
   // ==========================================
   return (
-    <div className="p-4 sm:p-5 space-y-3.5">
+    <div className="p-4 sm:p-5 space-y-3">
       
-      {/* 1. UNIFIED QUOTE & POSITION STATUS STRIP */}
-      <div className="flex items-center justify-between p-3 rounded-2xl bg-gray-50/90 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800/80">
-        <div className="flex items-center gap-2">
-          <span className="text-lg font-black font-mono tracking-tight text-gray-900 dark:text-white">
+      {/* 1. CONTEXTUAL QUOTE & POSITION STATUS STRIP */}
+      <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-gray-50/80 dark:bg-slate-800/50 border border-gray-200/70 dark:border-slate-800/80">
+        <div className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400 font-medium">
+          <span>MOEX:</span>
+          <span className="font-semibold text-gray-800 dark:text-slate-200 font-mono text-xs">
             {formatMoexPrice(price, scale)} ₽
           </span>
-          <span className="inline-flex items-center gap-1 text-[10px] text-gray-500 dark:text-slate-400 font-medium">
-            <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
-            <span>{isServerProcessRunning ? 'Онлайн' : 'MOEX'}</span>
-          </span>
+          <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
         </div>
 
         <div>
           {currentQuantity > 0 ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 font-mono">
-              <span>В позиции: {currentQuantity} шт. ({formatMoexPrice(avg, scale)} ₽)</span>
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 font-mono">
+              В позиции: {currentQuantity} шт. ({formatMoexPrice(avg, scale)} ₽)
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-medium bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
-              <span>Вне рынка (ожидание входа)</span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
+              Вне рынка (ожидание входа)
             </span>
           )}
         </div>
@@ -234,7 +232,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
       </div>
 
       {/* 3. WALLET USAGE PROGRESS */}
-      <div className="space-y-1.5">
+      <div className="space-y-1.5 pt-1">
         <div className="flex justify-between text-xs">
           <span className="text-gray-500 dark:text-slate-400 text-[11px]">
             Занято в позиции: <strong className="text-gray-900 dark:text-slate-200 font-mono">{currentInvested.toFixed(0)} ₽</strong> из {config.E.toLocaleString('ru-RU')} ₽
@@ -250,16 +248,6 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
             }`}
             style={{ width: `${Math.min(100, Math.max(0, walletUsedPct))}%` }}
           />
-        </div>
-      </div>
-
-      {/* 4. PERFORMANCE SUMMARY (COMPACT) */}
-      <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-slate-800/80 text-xs">
-        <div className="text-[11px] text-gray-500 dark:text-slate-400">
-          Сетка: шаг <strong className="text-gray-800 dark:text-slate-200">-{config.P}%</strong> • множитель <strong className="text-gray-800 dark:text-slate-200">{config.C}x</strong>
-        </div>
-        <div className="text-right text-[11px] text-gray-500 dark:text-slate-400">
-          Закрыто: <strong className="text-gray-900 dark:text-white font-mono">{cyclesCompleted}</strong> циклов
         </div>
       </div>
 

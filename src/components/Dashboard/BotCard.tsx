@@ -325,14 +325,14 @@ export const BotCard: React.FC<BotCardProps> = ({
     <div className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800/80 rounded-3xl overflow-hidden shadow-xs hover:shadow-lg transition-all flex flex-col justify-between group">
       
       {/* CARD TOP HEADER: HERO P&L & IDENTITY */}
-      <div className="p-4 sm:p-5 border-b border-gray-100 dark:border-slate-800/80 space-y-3">
+      <div className="p-4 sm:p-5 border-b border-gray-100 dark:border-slate-800/80 space-y-2.5">
         
-        {/* ROW 1: IDENTITY & HERO P&L */}
+        {/* ROW 1: IDENTITY, INLINE STATUS & HERO P&L */}
         <div className="flex items-start justify-between gap-3">
           
-          {/* Identity & Tags */}
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+          {/* Identity & Status */}
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
               <span
                 className="w-2.5 h-2.5 rounded-full shrink-0 ring-4 ring-gray-100 dark:ring-slate-800"
                 style={{ backgroundColor: config.color || (isMultik ? '#a855f7' : '#6366f1') }}
@@ -343,9 +343,31 @@ export const BotCard: React.FC<BotCardProps> = ({
               <span className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 text-[11px] font-mono font-bold shrink-0 border border-gray-200/60 dark:border-slate-700/60">
                 {config.ticker}
               </span>
+
+              {/* Status Badge integrated directly in identity line */}
+              {isRunning ? (
+                <span 
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
+                  title={processInfo?.pid ? `Процесс активен (PID: ${processInfo.pid})` : 'Бот активен'}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span>{currentQuantity > 0 ? `В позиции (${currentQuantity} шт.)` : 'Активен'}</span>
+                </span>
+              ) : isPaused ? (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  <span>Пауза</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200 dark:border-slate-700/60">
+                  <span className="w-1.5 h-1.5 rounded-full bg-gray-400 dark:text-slate-500" />
+                  <span>Остановлен</span>
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+            {/* Strategy & Broker Line */}
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
               <span className={`px-2 py-0.5 rounded-md text-[9px] font-bold tracking-wider uppercase border ${
                 isMultik 
                   ? 'bg-purple-500/10 text-purple-600 dark:text-purple-300 border-purple-500/20' 
@@ -368,16 +390,26 @@ export const BotCard: React.FC<BotCardProps> = ({
                 <span className="text-[10px] leading-none">{brokerId === 'paper' ? '🎮' : '⚡'}</span>
                 <span>{brokerInfo.shortName}</span>
               </span>
+
+              <span className="text-gray-400 dark:text-slate-500 mx-0.5">•</span>
+
+              <span className="text-gray-500 dark:text-slate-400 font-medium truncate text-[11px]">
+                {isMultik ? (
+                  <span>{config.tradeMode?.toUpperCase() || 'BOTH'} ({config.timeframe || 'M5'}) • {config.strategies?.join(' + ') || 'MA Cross'}</span>
+                ) : (
+                  <span>Депозит: <strong className="text-gray-700 dark:text-slate-300 font-mono">{(config.E || 50000).toLocaleString('ru-RU')} ₽</strong> • -{config.P}% / {config.C}x</span>
+                )}
+              </span>
             </div>
           </div>
 
-          {/* Hero P&L Display */}
+          {/* HERO P&L & PROOF-OF-WORK CYCLES/TRADES */}
           <div className="text-right shrink-0">
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium block">
               Общий P&L:
             </span>
             <div className="flex items-center justify-end gap-1.5 mt-0.5">
-              <span className={`text-base sm:text-lg font-extrabold font-mono tracking-tight ${
+              <span className={`text-xl sm:text-2xl font-black font-mono tracking-tight ${
                 totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
               }`}>
                 {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
@@ -393,39 +425,20 @@ export const BotCard: React.FC<BotCardProps> = ({
                 </button>
               )}
             </div>
-          </div>
-        </div>
 
-        {/* ROW 2: STATUS PILL & QUICK PARAMS */}
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-gray-100/70 dark:border-slate-800/50 text-[11px]">
-          <div className="flex items-center gap-2">
-            {isRunning ? (
-              <span 
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
-                title={processInfo?.pid ? `Процесс активен (PID: ${processInfo.pid})` : 'Бот активен'}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span>{currentQuantity > 0 ? `В позиции (${currentQuantity} шт.)` : 'Активен'}</span>
-              </span>
-            ) : isPaused ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                <span>Пауза</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200 dark:border-slate-700/60">
-                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 dark:text-slate-500" />
-                <span>Остановлен</span>
-              </span>
-            )}
-          </div>
-
-          <div className="text-gray-500 dark:text-slate-400 font-medium truncate">
-            {isMultik ? (
-              <span>{config.tradeMode?.toUpperCase() || 'BOTH'} ({config.timeframe || 'M5'}) • {config.strategies?.join(' + ') || 'MA Cross'}</span>
-            ) : (
-              <span>Депозит: <strong className="text-gray-700 dark:text-slate-300 font-mono">{(config.E || 50000).toLocaleString('ru-RU')} ₽</strong> • -{config.P}% / {config.C}x</span>
-            )}
+            {/* Proof of Work: Trades / Cycles directly in the hero block! */}
+            <div className="text-[11px] font-semibold font-mono text-gray-600 dark:text-slate-300 mt-0.5">
+              {isMultik ? (
+                <span className="text-purple-600 dark:text-purple-400">
+                  {processInfo?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0} сделок
+                </span>
+              ) : (
+                <span className="text-indigo-600 dark:text-indigo-400">
+                  {processInfo?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0} циклов
+                  {config.E > 0 && <span className="text-gray-400 dark:text-slate-500 font-normal ml-1">({((totalPnlRub / config.E) * 100).toFixed(1)}%)</span>}
+                </span>
+              )}
+            </div>
           </div>
         </div>
 

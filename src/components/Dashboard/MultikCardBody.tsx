@@ -343,41 +343,33 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   // 2. MODERN NEXT-GEN TEMPLATE
   // ==========================================
   return (
-    <div className="p-4 sm:p-5 space-y-3.5">
+    <div className="p-4 sm:p-5 space-y-3">
       
-      {/* 1. UNIFIED QUOTE & POSITION STATUS STRIP */}
-      <div className="flex items-center justify-between p-3 rounded-2xl bg-gray-50/90 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800/80">
-        <div className="flex items-center gap-2">
-          <span className="text-lg font-black font-mono tracking-tight text-gray-900 dark:text-white">
+      {/* 1. CONTEXTUAL QUOTE & POSITION STATUS STRIP */}
+      <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-gray-50/80 dark:bg-slate-800/50 border border-gray-200/70 dark:border-slate-800/80">
+        <div className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400 font-medium">
+          <span>MOEX ISS:</span>
+          <span className="font-semibold text-gray-800 dark:text-slate-200 font-mono text-xs">
             {formatMoexPrice(price, scale)} ₽
           </span>
-          <span className="inline-flex items-center gap-1 text-[10px] text-gray-500 dark:text-slate-400 font-medium">
-            <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
-            <span>
-              {isServerProcessRunning
-                ? (processInfo?.state?.bcs_ws_connected || ['bcs_ws', 'tbank_ws', 'alor_ws'].includes(processInfo?.state?.price_source || '')
-                    ? 'Онлайн'
-                    : 'Daemon')
-                : 'MOEX'}
-            </span>
-          </span>
+          <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
         </div>
 
         {/* Position Badge */}
         <div>
           {positionSide === 'long' ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-mono">
-              <TrendingUp className="w-3.5 h-3.5" />
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-mono">
+              <TrendingUp className="w-3 h-3" />
               <span>LONG ({currentQuantity} шт.{avg > 0 ? ` • ${formatMoexPrice(avg, scale)} ₽` : ''})</span>
             </span>
           ) : positionSide === 'short' ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
-              <TrendingDown className="w-3.5 h-3.5" />
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
+              <TrendingDown className="w-3 h-3" />
               <span>SHORT ({currentQuantity} шт.{avg > 0 ? ` • ${formatMoexPrice(avg, scale)} ₽` : ''})</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-medium bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
-              <Minus className="w-3.5 h-3.5" />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
+              <Minus className="w-3 h-3" />
               <span>Вне рынка (FLAT)</span>
             </span>
           )}
@@ -565,39 +557,42 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         )}
       </div>
 
-      {/* 3. RISK MANAGEMENT & EXPOSURE STRIP */}
-      <div className="space-y-1.5 text-xs">
-        <div className="flex justify-between items-center text-gray-500 dark:text-slate-400 text-[11px]">
-          <span>Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{currentInvested.toFixed(0)} ₽</strong></span>
-          <span>Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong></span>
+      {/* 3. CLEAN RISK & POSITION CONTROLS (ZERO FRAGMENTATION) */}
+      <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {currentInvested > 0 && (
+            <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
+              В сделке: {currentInvested.toFixed(0)} ₽
+            </span>
+          )}
+          <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
+            Лимит: <strong className="font-semibold text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо
+          </span>
+          <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
+            Защита: <strong className="font-semibold text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong>
+          </span>
+          {dailyLossLimit > 0 && (
+            <span className="px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/60">
+              Лимит дня: -{dailyLossLimit} ₽
+            </span>
+          )}
         </div>
-        <div className="flex items-center justify-between text-[10px] text-gray-400 dark:text-slate-400">
-          <span>Стратегии: <strong className="text-gray-700 dark:text-slate-300">{config.strategies?.join(', ') || 'MA Cross'}</strong></span>
-          {dailyLossLimit > 0 ? (
-            <span className="text-rose-600 dark:text-rose-400 font-medium">Лимит дня: -{dailyLossLimit} ₽</span>
-          ) : <span>Лимит дня: Без лимита</span>}
-        </div>
-        {dailyLossExceeded && (
-          <div className="flex items-center gap-1.5 p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-rose-700 text-[11px] font-medium mt-1">
-            <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600" />
-            <span>Дневной лимит исчерпан (-{Math.abs(dailyRealizedPl).toFixed(0)} ₽).</span>
-          </div>
+
+        {dailyRealizedPl !== 0 && (
+          <span className="text-[10px] text-gray-400 font-mono shrink-0">
+            Сегодня: <strong className={dailyRealizedPl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+              {dailyRealizedPl >= 0 ? '+' : ''}{dailyRealizedPl.toFixed(1)} ₽
+            </strong>
+          </span>
         )}
       </div>
 
-      {/* 4. PERFORMANCE FOOTER (COMPACT SUMMARY) */}
-      <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-slate-800/80 text-xs">
-        <div className="text-[11px] text-gray-500 dark:text-slate-400">
-          {dailyLossLimit > 0 ? (
-            <span>За сегодня: <strong className={`font-mono ${dailyRealizedPl >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{dailyRealizedPl >= 0 ? '+' : ''}{dailyRealizedPl.toFixed(2)} ₽</strong></span>
-          ) : (
-            <span>Торговый робот готов к сигналам</span>
-          )}
+      {dailyLossExceeded && (
+        <div className="flex items-center gap-1.5 p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-rose-700 text-[11px] font-medium">
+          <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600" />
+          <span>Дневной лимит исчерпан (-{Math.abs(dailyRealizedPl).toFixed(0)} ₽). Входы заблокированы до 03:45 UTC.</span>
         </div>
-        <div className="text-right text-[11px] text-gray-500 dark:text-slate-400">
-          Исполнено: <strong className="text-gray-900 dark:text-white font-mono">{tradesCount}</strong> сделок
-        </div>
-      </div>
+      )}
 
     </div>
   );

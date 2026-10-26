@@ -639,7 +639,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 >
                   <div className="min-w-0 pr-2">
                     <div className="flex items-center gap-1.5">
-                      <span>Современный (Next-Gen)</span>
+                      <span>Современный</span>
                       <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-normal">По умолчанию</span>
                     </div>
                     <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Hero P&L, радар сигналов и меню действий</div>
