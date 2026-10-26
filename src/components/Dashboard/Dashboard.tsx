@@ -639,10 +639,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 >
                   <div className="min-w-0 pr-2">
                     <div className="flex items-center gap-1.5">
-                      <span>Современный</span>
+                      <span>Современный (Next-Gen)</span>
                       <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-normal">По умолчанию</span>
                     </div>
-                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Скрытая детализация индикаторов</div>
+                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Hero P&L, радар сигналов и меню действий</div>
                   </div>
                   {cardTemplate === 'modern' && <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />}
                 </button>
@@ -662,7 +662,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 >
                   <div className="min-w-0 pr-2">
                     <div className="font-semibold">Классический</div>
-                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Прежний вид с сеткой показателей</div>
+                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Привычный вид с полной сеткой параметров</div>
                   </div>
                   {cardTemplate === 'classic' && <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />}
                 </button>
