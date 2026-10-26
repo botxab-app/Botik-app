@@ -345,38 +345,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   return (
     <div className="p-4 sm:p-5 space-y-3">
       
-      {/* 1. CONTEXTUAL QUOTE & POSITION STATUS STRIP */}
-      <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-gray-50/80 dark:bg-slate-800/50 border border-gray-200/70 dark:border-slate-800/80">
-        <div className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400 font-medium">
-          <span>MOEX ISS:</span>
-          <span className="font-semibold text-gray-800 dark:text-slate-200 font-mono text-xs">
-            {formatMoexPrice(price, scale)} ₽
-          </span>
-          <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
-        </div>
-
-        {/* Position Badge */}
-        <div>
-          {positionSide === 'long' ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-mono">
-              <TrendingUp className="w-3 h-3" />
-              <span>LONG ({currentQuantity} шт.{avg > 0 ? ` • ${formatMoexPrice(avg, scale)} ₽` : ''})</span>
-            </span>
-          ) : positionSide === 'short' ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
-              <TrendingDown className="w-3 h-3" />
-              <span>SHORT ({currentQuantity} шт.{avg > 0 ? ` • ${formatMoexPrice(avg, scale)} ₽` : ''})</span>
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
-              <Minus className="w-3 h-3" />
-              <span>Вне рынка (FLAT)</span>
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* 2. SIGNAL READINESS & INTERACTIVE ENGINEERING DRAWER */}
+      {/* 1. SIGNAL READINESS & INTERACTIVE ENGINEERING DRAWER */}
       <div className="rounded-2xl bg-purple-50/50 dark:bg-purple-950/20 border border-purple-100 dark:border-purple-900/40 p-3 space-y-2.5">
         
         {/* Readiness Header */}

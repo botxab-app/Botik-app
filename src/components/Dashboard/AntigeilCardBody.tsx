@@ -180,30 +180,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   return (
     <div className="p-4 sm:p-5 space-y-3">
       
-      {/* 1. CONTEXTUAL QUOTE & POSITION STATUS STRIP */}
-      <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-gray-50/80 dark:bg-slate-800/50 border border-gray-200/70 dark:border-slate-800/80">
-        <div className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400 font-medium">
-          <span>MOEX:</span>
-          <span className="font-semibold text-gray-800 dark:text-slate-200 font-mono text-xs">
-            {formatMoexPrice(price, scale)} ₽
-          </span>
-          <span className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} />
-        </div>
-
-        <div>
-          {currentQuantity > 0 ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 font-mono">
-              В позиции: {currentQuantity} шт. ({formatMoexPrice(avg, scale)} ₽)
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200/60 dark:border-slate-700/60">
-              Вне рынка (ожидание входа)
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* 2. DYNAMIC LADDER PROGRESS CARD */}
+      {/* 1. DYNAMIC LADDER PROGRESS CARD */}
       <div className="p-3.5 rounded-2xl bg-gray-50/70 dark:bg-slate-800/40 border border-gray-200/70 dark:border-slate-800/80 space-y-2">
         <div className="flex items-center justify-between text-xs font-semibold">
           <span className="text-rose-600 dark:text-rose-400 flex items-center gap-1">
@@ -231,7 +208,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
         </div>
       </div>
 
-      {/* 3. WALLET USAGE PROGRESS */}
+      {/* 2. WALLET USAGE PROGRESS */}
       <div className="space-y-1.5 pt-1">
         <div className="flex justify-between text-xs">
           <span className="text-gray-500 dark:text-slate-400 text-[11px]">
@@ -249,6 +226,16 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
             style={{ width: `${Math.min(100, Math.max(0, walletUsedPct))}%` }}
           />
         </div>
+      </div>
+
+      {/* 3. CLEAN GRID PARAMETERS */}
+      <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
+        <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
+          Сетка: <strong className="font-semibold text-gray-800 dark:text-slate-200 font-mono">шаг -{config.P}% • множитель {config.C}x</strong>
+        </span>
+        <span className="text-[10px] text-gray-400 font-mono">
+          Тейк: <strong className="text-emerald-600 dark:text-emerald-400">+{config.Z}%</strong>
+        </span>
       </div>
 
     </div>
