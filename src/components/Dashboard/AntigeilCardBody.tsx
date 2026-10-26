@@ -2,7 +2,8 @@ import React from 'react';
 import { 
   Target, 
   TrendingDown, 
-  Wallet 
+  Wallet,
+  Share2
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
@@ -12,12 +13,14 @@ interface AntigeilCardBodyProps {
   config: BotConfig;
   state?: BotState;
   processInfo?: BotProcessStatus;
+  onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
 }
 
 export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   config,
   state,
   processInfo,
+  onShare,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';
 
@@ -129,9 +132,25 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
       <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-slate-800 text-xs">
         <div>
           <span className="text-gray-400 dark:text-slate-400 block text-[10px]">Прибыль (Total P&L):</span>
-          <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-            {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽ ({config.E > 0 ? ((totalPnlRub / config.E) * 100).toFixed(2) : 0}%)
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+              {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽ ({config.E > 0 ? ((totalPnlRub / config.E) * 100).toFixed(2) : 0}%)
+            </span>
+            {onShare && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onShare(config, state, processInfo);
+                }}
+                title="Поделиться результатом робота"
+                className="p-1 rounded-md text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
+                aria-label="Поделиться результатом робота"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="text-right">

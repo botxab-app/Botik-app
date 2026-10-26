@@ -8,7 +8,8 @@ import {
   ShieldAlert,
   Cpu,
   BarChart2,
-  CheckCircle2
+  CheckCircle2,
+  Share2
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
@@ -18,12 +19,14 @@ interface MultikCardBodyProps {
   config: BotConfig;
   state?: BotState;
   processInfo?: BotProcessStatus;
+  onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
 }
 
 export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   config,
   state,
   processInfo,
+  onShare,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';
 
@@ -290,9 +293,25 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           <span className="text-gray-400 dark:text-slate-400 block text-[10px]">
             Реализованный P&L {dailyLossLimit > 0 ? `(сегодня: ${dailyRealizedPl >= 0 ? '+' : ''}${dailyRealizedPl.toFixed(2)} ₽)` : ''}:
           </span>
-          <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-            {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+              {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
+            </span>
+            {onShare && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onShare(config, state, processInfo);
+                }}
+                title="Поделиться результатом робота"
+                className="p-1 rounded-md text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
+                aria-label="Поделиться результатом робота"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="text-right">

@@ -17,17 +17,25 @@ import {
   SlidersHorizontal
 } from 'lucide-react';
 import { toPng, toBlob } from 'html-to-image';
-import { BotConfig } from '../../types/bot';
+import { BotConfig, BotState } from '../../types/bot';
 import { User } from '../../types/auth';
+import { BotProcessStatus } from '../../services/botApiService';
+
+export interface ShareBotTarget {
+  config: BotConfig;
+  state?: BotState;
+  processInfo?: BotProcessStatus;
+}
 
 interface SharePnlModalProps {
   isOpen: boolean;
   onClose: () => void;
-  totalPnlRub: number;
-  totalInvested: number;
-  totalCycles: number;
-  activeBots: number;
-  configs: BotConfig[];
+  targetBot?: ShareBotTarget | null;
+  totalPnlRub?: number;
+  totalInvested?: number;
+  totalCycles?: number;
+  activeBots?: number;
+  configs?: BotConfig[];
   currentUser?: User | null;
 }
 
@@ -37,11 +45,12 @@ type AspectRatio = '16:9' | '1:1';
 export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   isOpen,
   onClose,
-  totalPnlRub,
-  totalInvested,
-  totalCycles,
-  activeBots,
-  configs,
+  targetBot,
+  totalPnlRub = 0,
+  totalInvested = 0,
+  totalCycles = 0,
+  activeBots = 0,
+  configs = [],
   currentUser,
 }) => {
   const [selectedTheme, setSelectedTheme] = useState<CardTheme>('cyber');
@@ -78,13 +87,35 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Extract unique tickers
-  const uniqueTickers = Array.from(
-    new Set(configs.map((c) => c?.ticker || (c?.name ? c.name.split(' ')[0] : 'MOEX')).filter(Boolean))
-  ).slice(0, 5);
+  const isSingleBot = Boolean(targetBot);
+  const targetConfig = targetBot?.config;
+  const targetState = targetBot?.state;
+  const targetProc = targetBot?.processInfo;
+  const isMultik = targetConfig?.botType === 'multik';
 
-  const isProfit = totalPnlRub >= 0;
-  const formattedPnl = `${isProfit ? '+' : ''}${totalPnlRub.toLocaleString('ru-RU', {
+  const botPnl = targetProc?.state?.total_realized_profit ?? targetState?.totalPnlRub ?? 0;
+  const botInvested = targetProc?.state?.current_invested ?? targetState?.currentInvested ?? 0;
+  const botCycles = isMultik
+    ? (targetProc?.state?.trades_count ?? 0)
+    : (targetProc?.state?.cycles_completed ?? targetState?.cyclesCompleted ?? 0);
+  const botName = targetConfig?.name || targetConfig?.ticker || 'Робот';
+  const botTicker = targetConfig?.ticker || 'MOEX';
+
+  const effectivePnlRub = isSingleBot ? botPnl : totalPnlRub;
+  const effectiveInvested = isSingleBot ? botInvested : totalInvested;
+  const effectiveCycles = isSingleBot ? botCycles : totalCycles;
+  const effectiveActiveBots = isSingleBot ? 1 : activeBots;
+  const effectiveConfigs = isSingleBot ? (targetConfig ? [targetConfig] : []) : configs;
+
+  // Extract unique tickers
+  const uniqueTickers = isSingleBot
+    ? [botTicker]
+    : Array.from(
+        new Set(effectiveConfigs.map((c) => c?.ticker || (c?.name ? c.name.split(' ')[0] : 'MOEX')).filter(Boolean))
+      ).slice(0, 5);
+
+  const isProfit = effectivePnlRub >= 0;
+  const formattedPnl = `${isProfit ? '+' : ''}${effectivePnlRub.toLocaleString('ru-RU', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} ₽`;
@@ -282,7 +313,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     ctx.fillText(displayTraderLabel, iconX + iconSize + 16, headerY + 18);
 
     // Verified Badge top right
-    const badgeText = isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT';
+    const badgeText = isSingleBot
+      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${isMultik ? 'MULTIK' : 'ANTIGEIL'}`)
+      : (isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT');
     ctx.font = '800 13px system-ui, sans-serif';
     const badgeWidth = ctx.measureText(badgeText).width + 36;
     const badgeX = width - padX - badgeWidth;
@@ -314,7 +347,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       const pnlLabelY = 220;
       ctx.font = '700 15px system-ui, sans-serif';
       ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-      ctx.fillText('ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
+      ctx.fillText(isSingleBot ? `ПРОФИТ РОБОТА (${botTicker}):` : 'ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
 
       // Main Huge P&L
       const pnlValueY = 310;
@@ -333,14 +366,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       // Quick Cycle counter next to P&L
       const pnlWidth = ctx.measureText(formattedPnl).width;
       const tagX = padX + pnlWidth + 24;
-      if (tagX + 160 < width - padX) {
+      if (tagX + 180 < width - padX) {
         ctx.font = '700 16px "JetBrains Mono", monospace';
         ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
-        ctx.fillText(`+${totalCycles} тейков`, tagX, pnlValueY - 14);
+        ctx.fillText(`+${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}`, tagX, pnlValueY - 14);
       }
 
       // CENTERPIECE: PROMINENT GLOWING FINANCIAL AREA CHART
-      // Spans across the width to beautifully fill the middle area (Y: 360 to Y: 530)
       const chartX = padX;
       const chartY = 360;
       const chartW = width - padX * 2;
@@ -409,26 +441,47 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       const statCardH = 140;
       const statCardW = (width - padX * 2 - 32) / 3;
 
-      const statsData = [
-        {
-          label: 'ТЕЙК-ПРОФИТОВ',
-          val: `${totalCycles}`,
-          unit: 'сделок',
-          sub: 'завершенных циклов',
-        },
-        {
-          label: 'АКТИВНЫХ РОБОТОВ',
-          val: `${activeBots}`,
-          unit: `из ${configs.length}`,
-          sub: 'на Мосбирже',
-        },
-        {
-          label: 'В ПОЗИЦИЯХ СЕЙЧАС',
-          val: `${totalInvested.toLocaleString('ru-RU')}`,
-          unit: '₽',
-          sub: 'рабочий капитал',
-        },
-      ];
+      const statsData = isSingleBot
+        ? [
+            {
+              label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
+              val: `${effectiveCycles}`,
+              unit: 'сделок',
+              sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
+            },
+            {
+              label: 'СТРАТЕГИЯ',
+              val: isMultik ? 'MULTIK' : 'ANTIGEIL',
+              unit: isMultik ? (targetConfig?.timeframe || 'M5') : `-${targetConfig?.P || 0}%`,
+              sub: isMultik ? (targetConfig?.strategies?.slice(0, 2).join('+') || 'Мульти-индикатор') : 'Сетка мартингейла',
+            },
+            {
+              label: 'В ПОЗИЦИИ',
+              val: `${effectiveInvested.toLocaleString('ru-RU')}`,
+              unit: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : '₽',
+              sub: isMultik ? 'рабочий объем' : 'занятый капитал',
+            },
+          ]
+        : [
+            {
+              label: 'ТЕЙК-ПРОФИТОВ',
+              val: `${effectiveCycles}`,
+              unit: 'сделок',
+              sub: 'завершенных циклов',
+            },
+            {
+              label: 'АКТИВНЫХ РОБОТОВ',
+              val: `${effectiveActiveBots}`,
+              unit: `из ${effectiveConfigs.length}`,
+              sub: 'на Мосбирже',
+            },
+            {
+              label: 'В ПОЗИЦИЯХ СЕЙЧАС',
+              val: `${effectiveInvested.toLocaleString('ru-RU')}`,
+              unit: '₽',
+              sub: 'рабочий капитал',
+            },
+          ];
 
       statsData.forEach((stat, i) => {
         const cardX = padX + i * (statCardW + 16);
@@ -467,7 +520,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       if (showTickers && uniqueTickers.length > 0) {
         ctx.font = '700 14px system-ui, sans-serif';
         ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-        ctx.fillText('ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
+        ctx.fillText(isSingleBot ? 'ИНСТРУМЕНТ НА MOEX:' : 'ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
 
         let curX = padX + 235;
         uniqueTickers.forEach((t) => {
@@ -515,7 +568,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       const pnlLabelY = 180;
       ctx.font = '700 14px system-ui, sans-serif';
       ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-      ctx.fillText('ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
+      ctx.fillText(isSingleBot ? `ПРОФИТ РОБОТА (${botTicker}):` : 'ОБЩИЙ ПРОФИТ (P&L):', padX, pnlLabelY);
 
       // Main Amount
       const pnlValueY = 255;
@@ -588,23 +641,41 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       const statCardH = 110;
       const statCardW = (width - padX * 2 - 32) / 3;
 
-      const statsData = [
-        {
-          label: 'ТЕЙК-ПРОФИТОВ',
-          val: `${totalCycles} тейков`,
-          sub: 'завершенных циклов',
-        },
-        {
-          label: 'АКТИВНЫХ РОБОТОВ',
-          val: `${activeBots} из ${configs.length}`,
-          sub: 'работают на бирже',
-        },
-        {
-          label: 'В ПОЗИЦИЯХ СЕЙЧАС',
-          val: `${totalInvested.toLocaleString('ru-RU')} ₽`,
-          sub: 'рабочий капитал',
-        },
-      ];
+      const statsData = isSingleBot
+        ? [
+            {
+              label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
+              val: `${effectiveCycles} сделок`,
+              sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
+            },
+            {
+              label: 'СТРАТЕГИЯ',
+              val: isMultik ? `MULTIK (${targetConfig?.timeframe || 'M5'})` : `ANTIGEIL (-${targetConfig?.P || 0}%)`,
+              sub: isMultik ? 'мульти-индикаторный' : 'сетка мартингейла',
+            },
+            {
+              label: 'В ПОЗИЦИИ',
+              val: `${effectiveInvested.toLocaleString('ru-RU')} ₽`,
+              sub: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : 'рабочий капитал',
+            },
+          ]
+        : [
+            {
+              label: 'ТЕЙК-ПРОФИТОВ',
+              val: `${effectiveCycles} тейков`,
+              sub: 'завершенных циклов',
+            },
+            {
+              label: 'АКТИВНЫХ РОБОТОВ',
+              val: `${effectiveActiveBots} из ${effectiveConfigs.length}`,
+              sub: 'работают на бирже',
+            },
+            {
+              label: 'В ПОЗИЦИЯХ СЕЙЧАС',
+              val: `${effectiveInvested.toLocaleString('ru-RU')} ₽`,
+              sub: 'рабочий капитал',
+            },
+          ];
 
       statsData.forEach((stat, i) => {
         const cardX = padX + i * (statCardW + 16);
@@ -633,7 +704,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         const tickerY = 475;
         ctx.font = '600 13px system-ui, sans-serif';
         ctx.fillStyle = isLight ? '#64748B' : '#94A3B8';
-        ctx.fillText('ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
+        ctx.fillText(isSingleBot ? 'ИНСТРУМЕНТ НА MOEX:' : 'ИНСТРУМЕНТЫ В ПОРТФЕЛЕ:', padX, tickerY);
 
         let curX = padX + 225;
         uniqueTickers.forEach((t) => {
@@ -669,13 +740,14 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
       ctx.font = '800 14px system-ui, sans-serif';
       ctx.fillStyle = '#10B981';
-      const siteText = 'botik.online';
-      const siteW = ctx.measureText(siteText).width;
-      ctx.fillText(siteText, width - padX - siteW, footerY);
     }
 
     return canvas;
   };
+
+  const filePrefix = isSingleBot 
+    ? `botik-${botTicker.toLowerCase().replace(/[^a-z0-9_-]/gi, '')}-pnl` 
+    : 'botik-pnl';
 
   // Download high-resolution PNG directly from visual card preview (1-to-1 match)
   const handleDownload = async () => {
@@ -687,7 +759,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
           pixelRatio: 2.5,
         });
         const link = document.createElement('a');
-        link.download = `botik-pnl-${new Date().toISOString().split('T')[0]}.png`;
+        link.download = `${filePrefix}-${new Date().toISOString().split('T')[0]}.png`;
         link.href = dataUrl;
         link.click();
         return;
@@ -697,7 +769,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       const canvas = drawCanvas();
       if (canvas) {
         const link = document.createElement('a');
-        link.download = `botik-pnl-${new Date().toISOString().split('T')[0]}.png`;
+        link.download = `${filePrefix}-${new Date().toISOString().split('T')[0]}.png`;
         link.href = canvas.toDataURL('image/png');
         link.click();
       }
@@ -749,7 +821,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   // Copy formatted text
   const handleCopyText = () => {
-    const text = `🚀 Мой результат на BOTIK: ${formattedPnl}!\n🤖 Роботов в работе: ${activeBots} из ${configs.length}\n🎯 Закрыто тейков: ${totalCycles}\n📈 Автоматическая торговля на Мосбирже (MOEX)\n👉 https://botik.online`;
+    const text = isSingleBot
+      ? `🚀 Мой робот «${botName}» (${botTicker}) на BOTIK показал результат: ${formattedPnl}!\n⚙️ Стратегия: ${isMultik ? `Multik Trend (${targetConfig?.timeframe || 'M5'})` : `Antigeil Grid (Тейк +${targetConfig?.Z || 0}%)`}\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}\n📈 Торговля на Московской бирже (MOEX)\n👉 https://botik.online`
+      : `🚀 Мой результат на BOTIK: ${formattedPnl}!\n🤖 Роботов в работе: ${effectiveActiveBots} из ${effectiveConfigs.length}\n🎯 Закрыто тейков: ${effectiveCycles}\n📈 Автоматическая торговля на Мосбирже (MOEX)\n👉 https://botik.online`;
     navigator.clipboard.writeText(text);
     setCopiedText(true);
     setTimeout(() => setCopiedText(false), 2500);
@@ -757,7 +831,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   // Share via Web Share API or Telegram
   const handleNativeShare = async () => {
-    const text = `🚀 Мой P&L на BOTIK: ${formattedPnl}!\n🎯 Закрыто тейков: ${totalCycles}\n🤖 Активных роботов: ${activeBots}\n#алготрейдинг #moex #botik`;
+    const text = isSingleBot
+      ? `🚀 Результат робота «${botName}» (${botTicker}) на BOTIK: ${formattedPnl}!\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}\n#алготрейдинг #moex #botik #${botTicker}`
+      : `🚀 Мой P&L на BOTIK: ${formattedPnl}!\n🎯 Закрыто тейков: ${effectiveCycles}\n🤖 Активных роботов: ${effectiveActiveBots}\n#алготрейдинг #moex #botik`;
     const shareUrl = window.location.origin;
 
     if (cardPreviewRef.current && navigator.canShare) {
@@ -767,10 +843,10 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
           pixelRatio: 2.5,
         });
         if (blob) {
-          const file = new File([blob], `botik-pnl-${Date.now()}.png`, { type: 'image/png' });
+          const file = new File([blob], `${filePrefix}-${Date.now()}.png`, { type: 'image/png' });
           if (navigator.canShare({ files: [file] })) {
             await navigator.share({
-              title: 'Мой профит на BOTIK',
+              title: isSingleBot ? `Профит робота ${botTicker}` : 'Мой профит на BOTIK',
               text,
               files: [file],
             });
@@ -785,7 +861,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     if (navigator.share) {
       try {
         await navigator.share({
-          title: 'Мой профит на BOTIK',
+          title: isSingleBot ? `Профит робота ${botTicker}` : 'Мой профит на BOTIK',
           text,
           url: shareUrl,
         });
@@ -799,7 +875,9 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   const handleTelegramShare = () => {
     const text = encodeURIComponent(
-      `🚀 Мой результат на платформе BOTIK: ${formattedPnl}!\n🎯 Закрыто ${totalCycles} тейков.\n🤖 Работает ${activeBots} алго-роботов на MOEX.`
+      isSingleBot
+        ? `🚀 Мой робот «${botName}» (${botTicker}) заработал ${formattedPnl} на платформе BOTIK!\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейк-профитов'}.\n⚙️ Алгоритм: ${isMultik ? 'Multik Trend' : 'Antigeil Grid'} на MOEX.`
+        : `🚀 Мой результат на платформе BOTIK: ${formattedPnl}!\n🎯 Закрыто ${effectiveCycles} тейков.\n🤖 Работает ${effectiveActiveBots} алго-роботов на MOEX.`
     );
     const url = encodeURIComponent(window.location.origin);
     window.open(`https://t.me/share/url?url=${url}&text=${text}`, '_blank');
@@ -825,10 +903,12 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-bold text-gray-900 dark:text-white leading-tight">
-                Поделиться результатом P&L
+                {isSingleBot ? `Поделиться результатом робота ${botTicker}` : 'Поделиться результатом P&L'}
               </h3>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Создайте фирменный баннер доходности для Telegram, соцсетей или сохранения
+                {isSingleBot 
+                  ? `Создайте фирменный баннер доходности для алгоритма «${botName}»`
+                  : 'Создайте фирменный баннер доходности для Telegram, соцсетей или сохранения'}
               </p>
             </div>
           </div>
@@ -999,7 +1079,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             <div
               ref={cardPreviewRef}
               className={`w-full transition-all duration-300 overflow-hidden rounded-3xl relative shadow-2xl border ${
-                aspectRatio === '16:9' ? 'aspect-[16/9] max-w-xl' : 'aspect-square max-w-lg'
+                aspectRatio === '16:9' ? 'aspect-[16/9] max-w-[590px]' : 'aspect-square max-w-lg'
               } ${
                 selectedTheme === 'cyber'
                   ? 'bg-gradient-to-br from-[#060D17] via-[#0A1526] to-[#051A1E] text-white border-emerald-500/30'
@@ -1008,7 +1088,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   : selectedTheme === 'obsidian'
                   ? 'bg-gradient-to-br from-[#09090B] via-[#121215] to-[#18181C] text-white border-zinc-700/60'
                   : 'bg-gradient-to-br from-[#F8FAFC] via-[#F1F5F9] to-[#E2E8F0] text-gray-900 border-emerald-600/30'
-              } p-6 sm:p-8 flex flex-col justify-between`}
+              } ${aspectRatio === '16:9' ? 'p-4 sm:p-5' : 'p-6 sm:p-8'} flex flex-col justify-between`}
             >
               {/* Luminous Ambient Glow Orbs */}
               <div 
@@ -1025,7 +1105,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               {/* CARD TOP BAR */}
               <div className="relative z-10 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-base flex items-center justify-center shadow-xs ring-1 ring-emerald-500/40 shrink-0 overflow-hidden">
+                  <div className={`${aspectRatio === '16:9' ? 'w-8 h-8 sm:w-9 sm:h-9 text-sm' : 'w-10 h-10 text-base'} rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold flex items-center justify-center shadow-xs ring-1 ring-emerald-500/40 shrink-0 overflow-hidden`}>
                     {currentUser?.avatar ? (
                       <img 
                         src={currentUser.avatar} 
@@ -1040,7 +1120,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                     )}
                   </div>
                   <div>
-                    <span className="font-extrabold tracking-wider text-base sm:text-lg block leading-none">
+                    <span className={`font-extrabold tracking-wider ${aspectRatio === '16:9' ? 'text-sm sm:text-base' : 'text-base sm:text-lg'} block leading-none`}>
                       BOTIK
                     </span>
                     <span className="text-[11px] font-semibold text-emerald-400 dark:text-emerald-400 block mt-1 tracking-normal">
@@ -1049,28 +1129,32 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   </div>
                 </div>
 
-                <div className={`px-3 py-1 rounded-full text-[10px] font-bold tracking-wider uppercase border flex items-center gap-1.5 ${
+                <div className={`px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full text-[10px] font-bold tracking-wider uppercase border flex items-center gap-1.5 ${
                   isProfit
                     ? selectedTheme === 'light'
                       ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                       : 'bg-emerald-950/60 text-emerald-400 border-emerald-500/40'
                     : selectedTheme === 'light'
-                    ? 'bg-rose-100 text-rose-800 border-rose-300'
-                    : 'bg-rose-950/60 text-rose-400 border-rose-500/40'
+                      ? 'bg-rose-100 text-rose-800 border-rose-300'
+                      : 'bg-rose-950/60 text-rose-400 border-rose-500/40'
                 }`}>
                   <Sparkles className="w-3 h-3" />
-                  <span>{isProfit ? 'PROFIT VERIFIED' : 'ALGO REPORT'}</span>
+                  <span>
+                    {isSingleBot 
+                      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${isMultik ? 'MULTIK' : 'ANTIGEIL'}`) 
+                      : (isProfit ? 'PROFIT VERIFIED' : 'ALGO REPORT')}
+                  </span>
                 </div>
               </div>
 
               {/* CARD CENTER: BIG P&L & VISUAL WAVE */}
-              <div className="relative z-10 my-auto py-2 space-y-3">
+              <div className={`relative z-10 ${aspectRatio === '16:9' ? 'my-auto py-1 space-y-1.5' : 'my-auto py-2 space-y-3'}`}>
                 <div>
-                  <span className="text-[11px] sm:text-xs font-semibold tracking-wider uppercase opacity-70 block mb-1">
-                    Общий профит (P&L):
+                  <span className="text-[10px] sm:text-xs font-semibold tracking-wider uppercase opacity-70 block mb-0.5">
+                    {isSingleBot ? `Профит робота (${botTicker}):` : 'Общий профит (P&L):'}
                   </span>
                   <div className="flex items-baseline justify-between gap-3">
-                    <div className={`text-3xl sm:text-5xl font-black font-mono tracking-tight ${
+                    <div className={`${aspectRatio === '16:9' ? 'text-2xl sm:text-4xl' : 'text-3xl sm:text-5xl'} font-black font-mono tracking-tight ${
                       isProfit 
                         ? selectedTheme === 'light' ? 'text-emerald-600' : 'text-emerald-400 drop-shadow-[0_2px_14px_rgba(16,185,129,0.35)]' 
                         : selectedTheme === 'light' ? 'text-rose-600' : 'text-rose-400 drop-shadow-[0_2px_14px_rgba(244,63,94,0.35)]'
@@ -1080,13 +1164,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
                     <div className="flex items-center gap-1 text-emerald-400 font-mono text-xs sm:text-sm font-bold shrink-0">
                       <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
-                      <span>+{totalCycles} тейков</span>
+                      <span>+{effectiveCycles} {isMultik ? 'сделок' : 'тейков'}</span>
                     </div>
                   </div>
                 </div>
 
                 {/* SVG Illuminated Trend Wave */}
-                <div className="w-full h-12 sm:h-16 relative overflow-hidden rounded-xl">
+                <div className={`w-full ${aspectRatio === '16:9' ? 'h-8 sm:h-10' : 'h-12 sm:h-16'} relative overflow-hidden rounded-xl`}>
                   <svg className="w-full h-full" viewBox="0 0 400 60" preserveAspectRatio="none">
                     <defs>
                       <linearGradient id="preview-chart-grad" x1="0" y1="0" x2="0" y2="1">
@@ -1110,34 +1194,46 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
                 {/* Grid metrics */}
                 <div className="grid grid-cols-3 gap-2 sm:gap-3">
-                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
+                  <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
-                    <span className="text-[10px] block opacity-60 uppercase font-semibold">Тейков</span>
-                    <span className="text-xs sm:text-base font-bold font-mono">{totalCycles}</span>
+                    <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">
+                      {isMultik ? 'Сделок' : 'Тейков'}
+                    </span>
+                    <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono`}>
+                      {effectiveCycles}
+                    </span>
                   </div>
-                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
+                  <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
-                    <span className="text-[10px] block opacity-60 uppercase font-semibold">Роботов</span>
-                    <span className="text-xs sm:text-base font-bold font-mono">{activeBots} из {configs.length}</span>
+                    <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">
+                      {isSingleBot ? 'Стратегия' : 'Роботов'}
+                    </span>
+                    <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono truncate block`}>
+                      {isSingleBot ? (isMultik ? 'MULTIK' : 'ANTIGEIL') : `${effectiveActiveBots} из ${effectiveConfigs.length}`}
+                    </span>
                   </div>
-                  <div className={`p-2.5 sm:p-3 rounded-2xl border backdrop-blur-xs ${
+                  <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
-                    <span className="text-[10px] block opacity-60 uppercase font-semibold">В позициях</span>
-                    <span className="text-xs sm:text-base font-bold font-mono">{totalInvested.toLocaleString('ru-RU')} ₽</span>
+                    <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">В позициях</span>
+                    <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono`}>
+                      {effectiveInvested.toLocaleString('ru-RU')} ₽
+                    </span>
                   </div>
                 </div>
 
                 {/* Tickers */}
                 {showTickers && uniqueTickers.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span className="text-[10px] opacity-60 mr-1 font-medium">Пары:</span>
+                  <div className={`flex flex-wrap items-center gap-1.5 ${aspectRatio === '16:9' ? 'pt-0.5' : 'pt-1'}`}>
+                    <span className="text-[10px] opacity-60 mr-1 font-medium">
+                      {isSingleBot ? 'Инструмент:' : 'Пары:'}
+                    </span>
                     {uniqueTickers.map((t) => (
                       <span
                         key={t}
-                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md ${
+                        className={`text-[9px] sm:text-[10px] font-mono font-bold px-2 py-0.5 rounded-md ${
                           selectedTheme === 'light' ? 'bg-gray-200/80 text-gray-800' : 'bg-white/10 text-white/90 border border-white/10'
                         }`}
                       >
@@ -1149,7 +1245,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               </div>
 
               {/* CARD FOOTER */}
-              <div className="relative z-10 flex items-center justify-between pt-3 border-t border-current/10 text-xs">
+              <div className={`relative z-10 flex items-center justify-between ${aspectRatio === '16:9' ? 'pt-2' : 'pt-3'} border-t border-current/10 text-xs`}>
                 <div className="flex items-center gap-2 opacity-80">
                   <span className="opacity-80 text-[11px]">{currentDateStr}</span>
                 </div>

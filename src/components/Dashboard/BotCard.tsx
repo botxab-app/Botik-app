@@ -34,6 +34,7 @@ interface BotCardProps {
   onSaveAsPreset?: (config: BotConfig) => void;
   onSimulatePriceChange?: (configId: string, changePct: number) => void;
   onRequireProModal?: (botName: string) => void;
+  onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
 }
 
 export const BotCard: React.FC<BotCardProps> = ({
@@ -52,6 +53,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onExport,
   onSaveAsPreset,
   onRequireProModal,
+  onShare,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';
   const isRunning = isServerProcessRunning || state?.status === 'running' || state?.status === 'take_profit';
@@ -184,12 +186,14 @@ export const BotCard: React.FC<BotCardProps> = ({
           config={config}
           state={state}
           processInfo={processInfo}
+          onShare={onShare}
         />
       ) : (
         <AntigeilCardBody
           config={config}
           state={state}
           processInfo={processInfo}
+          onShare={onShare}
         />
       )}
 

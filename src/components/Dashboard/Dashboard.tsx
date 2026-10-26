@@ -33,7 +33,7 @@ import { User } from '../../types/auth';
 import { getTariffByRole } from '../../types/tariff';
 import { StopAllConfirmModal } from '../Modals/StopAllConfirmModal';
 import { EditActiveBotModal } from '../Modals/EditActiveBotModal';
-import { SharePnlModal } from '../Modals/SharePnlModal';
+import { SharePnlModal, ShareBotTarget } from '../Modals/SharePnlModal';
 
 interface DashboardProps {
   configs: BotConfig[];
@@ -94,6 +94,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [isStopAllModalOpen, setIsStopAllModalOpen] = useState(false);
   const [activeBotToEdit, setActiveBotToEdit] = useState<BotConfig | null>(null);
   const [isSharePnlModalOpen, setIsSharePnlOpen] = useState(false);
+  const [shareBotTarget, setShareBotTarget] = useState<ShareBotTarget | null>(null);
 
   // Close actions dropdown on click outside
   useEffect(() => {
@@ -744,9 +745,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         {state?.currentInvested ? `${state.currentInvested.toLocaleString('ru-RU')} ₽` : '0 ₽'}
                       </td>
                       <td className="py-3 px-4 font-mono font-semibold">
-                        <span className={pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
-                          {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} ₽
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className={pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                            {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} ₽
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShareBotTarget({ config, state, processInfo: proc })}
+                            className="p-1 rounded-md text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
+                            title="Поделиться результатом робота"
+                            aria-label="Поделиться результатом робота"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1 font-sans">
@@ -824,6 +836,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onSaveAsPreset={onSaveAsPreset}
               onSimulatePriceChange={onSimulatePriceChange}
               onRequireProModal={onRequireProModal}
+              onShare={(cfg, st, pi) => setShareBotTarget({ config: cfg, state: st, processInfo: pi })}
             />
           ))}
         </div>
@@ -858,8 +871,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* MODAL: SHARE P&L BANNER */}
       <SharePnlModal
-        isOpen={isSharePnlModalOpen}
-        onClose={() => setIsSharePnlOpen(false)}
+        isOpen={isSharePnlModalOpen || Boolean(shareBotTarget)}
+        onClose={() => {
+          setIsSharePnlOpen(false);
+          setShareBotTarget(null);
+        }}
+        targetBot={shareBotTarget}
         totalPnlRub={totalPnlRub}
         totalInvested={totalInvested}
         totalCycles={totalCycles}
