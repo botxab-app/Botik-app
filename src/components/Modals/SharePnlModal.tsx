@@ -815,7 +815,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     >
       <div
         id="share-pnl-modal-container"
-        className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden text-gray-900 dark:text-white transition-all my-auto max-h-[95vh] flex flex-col"
+        className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 w-full max-w-2xl rounded-3xl shadow-2xl overflow-hidden text-gray-900 dark:text-white transition-all my-auto max-h-[95vh] flex flex-col"
       >
         {/* MODAL HEADER */}
         <div className="px-5 sm:px-7 py-4 flex items-center justify-between border-b border-gray-100 dark:border-slate-800/80 shrink-0">
@@ -870,7 +870,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
           {/* COLLAPSIBLE CONTROLS BAR: THEME & FORMAT */}
           {isSettingsOpen && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-gray-50 dark:bg-slate-950/60 p-3.5 rounded-2xl border border-gray-100 dark:border-slate-800 animate-fadeIn">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-gray-50 dark:bg-slate-950/60 p-3.5 rounded-2xl border border-gray-100 dark:border-slate-800 animate-fadeIn">
             {/* Theme Picker */}
             <div>
               <label className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 block mb-1.5 flex items-center gap-1.5">
@@ -999,7 +999,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             <div
               ref={cardPreviewRef}
               className={`w-full transition-all duration-300 overflow-hidden rounded-3xl relative shadow-2xl border ${
-                aspectRatio === '16:9' ? 'aspect-[16/9] max-w-2xl' : 'aspect-square max-w-md'
+                aspectRatio === '16:9' ? 'aspect-[16/9] max-w-xl' : 'aspect-square max-w-lg'
               } ${
                 selectedTheme === 'cyber'
                   ? 'bg-gradient-to-br from-[#060D17] via-[#0A1526] to-[#051A1E] text-white border-emerald-500/30'
