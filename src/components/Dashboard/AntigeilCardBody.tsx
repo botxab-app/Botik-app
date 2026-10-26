@@ -13,6 +13,7 @@ interface AntigeilCardBodyProps {
   config: BotConfig;
   state?: BotState;
   processInfo?: BotProcessStatus;
+  template?: 'modern' | 'classic';
   onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
 }
 
@@ -20,6 +21,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   config,
   state,
   processInfo,
+  template = 'modern',
   onShare,
 }) => {
   const isServerProcessRunning = processInfo?.status === 'running';

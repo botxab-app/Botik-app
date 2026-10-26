@@ -24,7 +24,8 @@ import {
   X,
   SlidersHorizontal,
   ArrowUpDown,
-  Share2
+  Share2,
+  Check
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
@@ -87,6 +88,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [strategyFilter, setStrategyFilter] = useState<'all' | 'antigeil' | 'multik'>('all');
   const [sortBy, setSortBy] = useState<'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker'>('status');
   const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
+  const [cardTemplate, setCardTemplate] = useState<'modern' | 'classic'>(() => {
+    try {
+      return (localStorage.getItem('botik_card_template') as 'modern' | 'classic') || 'modern';
+    } catch {
+      return 'modern';
+    }
+  });
   const [isActionsOpen, setIsActionsOpen] = useState(false);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
 
@@ -610,6 +618,54 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     </button>
                   </>
                 )}
+
+                <div className="my-1 border-t border-gray-100 dark:border-slate-800"></div>
+                <div className="px-3 py-1.5 text-[10px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider">
+                  Шаблон карточек
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardTemplate('modern');
+                    try { localStorage.setItem('botik_card_template', 'modern'); } catch {}
+                    setIsActionsOpen(false);
+                  }}
+                  className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between cursor-pointer transition-colors ${
+                    cardTemplate === 'modern'
+                      ? 'bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-300 font-semibold'
+                      : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="min-w-0 pr-2">
+                    <div className="flex items-center gap-1.5">
+                      <span>Современный</span>
+                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-normal">По умолчанию</span>
+                    </div>
+                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Скрытая детализация индикаторов</div>
+                  </div>
+                  {cardTemplate === 'modern' && <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardTemplate('classic');
+                    try { localStorage.setItem('botik_card_template', 'classic'); } catch {}
+                    setIsActionsOpen(false);
+                  }}
+                  className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between cursor-pointer transition-colors ${
+                    cardTemplate === 'classic'
+                      ? 'bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-300 font-semibold'
+                      : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="min-w-0 pr-2">
+                    <div className="font-semibold">Классический</div>
+                    <div className="text-[10px] text-gray-400 dark:text-slate-400 truncate">Прежний вид с сеткой показателей</div>
+                  </div>
+                  {cardTemplate === 'classic' && <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />}
+                </button>
               </div>
             )}
           </div>
@@ -820,6 +876,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           {filteredConfigs.map((config) => (
             <BotCard
               key={config.id}
+              template={cardTemplate}
               config={config}
               state={states[config.id]}
               processInfo={processStatuses[config.id]}

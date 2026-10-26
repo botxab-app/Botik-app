@@ -21,6 +21,7 @@ interface BotCardProps {
   config: BotConfig;
   state?: BotState;
   processInfo?: BotProcessStatus;
+  template?: 'modern' | 'classic';
   hasValidToken?: boolean;
   isAdmin?: boolean;
   userRole?: UserRole;
@@ -41,6 +42,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   config,
   state,
   processInfo,
+  template = 'modern',
   hasValidToken,
   isAdmin,
   userRole,
@@ -89,9 +91,16 @@ export const BotCard: React.FC<BotCardProps> = ({
           {/* Right: Operational Status Pill */}
           <div className="shrink-0 flex items-center">
             {isRunning ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50">
+              <span 
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
+                title={processInfo?.pid ? `Процесс Python активен (PID: ${processInfo.pid})` : 'Бот активен'}
+              >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span>{processInfo?.pid ? `PID ${processInfo.pid}` : currentQuantity > 0 ? 'В позиции' : 'Активен'}</span>
+                <span>
+                  {template === 'classic' && processInfo?.pid
+                    ? `PID ${processInfo.pid}`
+                    : currentQuantity > 0 ? 'В позиции' : 'Активен'}
+                </span>
               </span>
             ) : isPaused ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
@@ -186,6 +195,7 @@ export const BotCard: React.FC<BotCardProps> = ({
           config={config}
           state={state}
           processInfo={processInfo}
+          template={template}
           onShare={onShare}
         />
       ) : (
@@ -193,6 +203,7 @@ export const BotCard: React.FC<BotCardProps> = ({
           config={config}
           state={state}
           processInfo={processInfo}
+          template={template}
           onShare={onShare}
         />
       )}
