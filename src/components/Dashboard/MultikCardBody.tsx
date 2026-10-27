@@ -526,35 +526,31 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         )}
       </div>
 
-      {/* 3. CLEAN RISK & POSITION CONTROLS (ZERO FRAGMENTATION) */}
-      <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {currentInvested > 0 && (
-            <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
-              В сделке: {currentInvested.toFixed(0)} ₽
-            </span>
-          )}
-          <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
-            Лимит: <strong className="font-semibold text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо
-          </span>
-          <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
-            Защита: <strong className="font-semibold text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong>
-          </span>
-          {dailyLossLimit > 0 && (
-            <span className="px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/60">
-              Лимит дня: -{dailyLossLimit} ₽
+      {/* 2. ACTIVE POSITION & DAILY STATUS (IF ACTIVE) */}
+      {(currentInvested > 0 || dailyLossLimit > 0 || dailyRealizedPl !== 0) && (
+        <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {currentInvested > 0 && (
+              <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
+                В сделке: {currentInvested.toFixed(0)} ₽
+              </span>
+            )}
+            {dailyLossLimit > 0 && (
+              <span className="px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/60 font-mono">
+                Лимит дня: -{dailyLossLimit} ₽
+              </span>
+            )}
+          </div>
+
+          {dailyRealizedPl !== 0 && (
+            <span className="text-[10px] text-gray-400 font-mono shrink-0 ml-auto">
+              Сегодня: <strong className={dailyRealizedPl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                {dailyRealizedPl >= 0 ? '+' : ''}{dailyRealizedPl.toFixed(1)} ₽
+              </strong>
             </span>
           )}
         </div>
-
-        {dailyRealizedPl !== 0 && (
-          <span className="text-[10px] text-gray-400 font-mono shrink-0">
-            Сегодня: <strong className={dailyRealizedPl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
-              {dailyRealizedPl >= 0 ? '+' : ''}{dailyRealizedPl.toFixed(1)} ₽
-            </strong>
-          </span>
-        )}
-      </div>
+      )}
 
       {dailyLossExceeded && (
         <div className="flex items-center gap-1.5 p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-rose-700 text-[11px] font-medium">

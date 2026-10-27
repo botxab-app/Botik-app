@@ -9,7 +9,8 @@ import {
   BookmarkPlus,
   Lock,
   Share2,
-  MoreHorizontal
+  MoreHorizontal,
+  Info
 } from 'lucide-react';
 import { BotConfig, BotState, SUPPORTED_BROKERS, BrokerType } from '../../types/bot';
 import { UserRole } from '../../types/auth';
@@ -73,7 +74,8 @@ export const BotCard: React.FC<BotCardProps> = ({
   const price = processInfo?.state?.last_price || state?.currentPrice || 100;
   const scale = processInfo?.state?.scale ?? state?.scale;
   const avg = processInfo?.state?.average_price || state?.averagePrice || 0;
-  const positionSide: 'long' | 'short' | 'flat' = processInfo?.state?.multik_state?.position_side || state?.multikState?.position_side || (currentQuantity > 0 ? 'long' : 'flat');
+  const multikState = processInfo?.state?.multik_state || state?.multikState;
+  const positionSide: 'long' | 'short' | 'flat' = multikState?.position_side || (currentQuantity > 0 ? 'long' : 'flat');
 
   // Broker connector info
   const brokerId = (processInfo?.state?.broker || config.broker || (processInfo?.state?.is_live_broker ? 'bcs' : 'paper')) as BrokerType;
@@ -332,56 +334,23 @@ export const BotCard: React.FC<BotCardProps> = ({
       {/* 1. TOP HEADER: IDENTITY, TICKER PRICE & FULL-WIDTH HERO P&L */}
       <div className="border-b border-gray-100 dark:border-slate-800/80">
         
-        {/* ROW 1: BOT IDENTITY + TICKER + LIVE PRICE + STATUS & BROKER */}
-        <div className="p-4 sm:p-5 pb-2.5 flex items-center justify-between gap-2 flex-wrap">
+        {/* ROW 1: BOT IDENTITY + ROBOT TYPE + OPERATIONAL STATUS */}
+        <div className="px-4 sm:px-5 pt-4 pb-2 flex items-center justify-between gap-2">
           
-          {/* Left: Indicator dot + Name + Ticker + LIVE TICKER PRICE */}
-          <div className="flex items-center gap-2 min-w-0">
+          {/* Left: Indicator dot + Name */}
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <span
               className="w-2.5 h-2.5 rounded-full shrink-0 ring-4 ring-gray-100 dark:ring-slate-800"
               style={{ backgroundColor: config.color || (isMultik ? '#a855f7' : '#6366f1') }}
             />
-            <span className="font-bold text-sm sm:text-base text-gray-900 dark:text-white tracking-tight truncate max-w-[140px] sm:max-w-[180px]" title={config.name}>
+            <span className="font-bold text-sm sm:text-base text-gray-900 dark:text-white tracking-tight truncate" title={config.name}>
               {config.name || config.ticker}
-            </span>
-            <span className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 text-[10px] font-mono font-bold shrink-0 border border-gray-200/60 dark:border-slate-700/60">
-              {config.ticker}
-            </span>
-
-            {/* LIVE TICKER PRICE RIGHT HERE NEXT TO TICKER */}
-            <span className="inline-flex items-center gap-1 font-mono font-bold text-xs text-gray-800 dark:text-slate-200 shrink-0">
-              <span className="text-gray-300 dark:text-slate-600 font-normal">•</span>
-              <span>{formatMoexPrice(price, scale)} ₽</span>
-              <span 
-                className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} 
-                title={isServerProcessRunning ? 'WebSocket онлайн' : 'MOEX ISS'} 
-              />
             </span>
           </div>
 
-          {/* Right: Operational Status, Strategy & Broker */}
-          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-            {isRunning ? (
-              <span 
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
-                title={processInfo?.pid ? `Процесс активен (PID: ${processInfo.pid})` : 'Бот активен'}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span>{currentQuantity > 0 ? 'В позиции' : 'Активен'}</span>
-              </span>
-            ) : isPaused ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                <span>Пауза</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200 dark:border-slate-700/60">
-                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 dark:text-slate-500" />
-                <span>Остановлен</span>
-              </span>
-            )}
-
-            <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wider uppercase border ${
+          {/* Right: Robot Type (MULTIK / ANTIGEIL) + Operational Status */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wider uppercase border ${
               isMultik 
                 ? 'bg-purple-500/10 text-purple-600 dark:text-purple-300 border-purple-500/20' 
                 : 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/20'
@@ -390,19 +359,134 @@ export const BotCard: React.FC<BotCardProps> = ({
             </span>
 
             {isMultik && !isProOrAdmin && (
-              <span className="inline-flex items-center gap-1 px-1 py-0.5 rounded-md text-[8px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30" title="Доступен на тарифе PRO">
                 <Lock className="w-2.5 h-2.5" />
                 <span>PRO</span>
               </span>
             )}
 
+            {isRunning ? (
+              <span 
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
+                title={processInfo?.pid ? `Процесс активен (PID: ${processInfo.pid})` : 'Бот активен'}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                <span>Активен</span>
+              </span>
+            ) : isPaused ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                <span>Пауза</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400 border border-gray-200 dark:border-slate-700/60">
+                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 dark:bg-slate-500" />
+                <span>Остановлен</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* ROW 2: TICKER + LIVE PRICE + BROKER CONNECTOR + INFO HOVER POPOVER */}
+        <div className="px-4 sm:px-5 pb-3 flex items-center justify-between gap-2">
+          
+          {/* Left: Ticker + Live price + Broker */}
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 text-[10px] font-mono font-bold shrink-0 border border-gray-200/60 dark:border-slate-700/60">
+              {config.ticker}
+            </span>
+
+            {/* Live Ticker Price */}
+            <span className="inline-flex items-center gap-1 font-mono font-bold text-xs text-gray-800 dark:text-slate-200 shrink-0">
+              <span>{formatMoexPrice(price, scale)} ₽</span>
+              <span 
+                className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} 
+                title={isServerProcessRunning ? 'WebSocket онлайн' : 'MOEX ISS'} 
+              />
+            </span>
+
+            {/* Broker connector */}
             <span
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-medium border ${brokerInfo.badgeColor}`}
-              title={`Коннектор: ${brokerInfo.name}`}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-medium border ${brokerInfo.badgeColor} shrink-0`}
+              title={`Коннектор адаптера: ${brokerInfo.name}`}
             >
               <span>{brokerId === 'paper' ? '🎮' : '⚡'}</span>
               <span>{brokerInfo.shortName}</span>
             </span>
+          </div>
+
+          {/* Right: Info button with floating configuration tooltip */}
+          <div className="relative group/info shrink-0">
+            <div 
+              tabIndex={0}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-gray-100 hover:bg-gray-200/80 dark:bg-slate-800 dark:hover:bg-slate-700/80 text-gray-600 dark:text-slate-300 border border-gray-200/70 dark:border-slate-700/70 cursor-help transition-colors select-none"
+              title="Наведите для просмотра рабочей конфигурации"
+            >
+              <Info className="w-3 h-3 text-indigo-500 dark:text-indigo-400" />
+              <span>Инфо</span>
+            </div>
+
+            {/* Tooltip Card */}
+            <div className="absolute right-0 top-full mt-1.5 hidden group-hover/info:block z-40 w-64 p-3 rounded-2xl bg-slate-900/95 text-slate-100 text-xs shadow-2xl backdrop-blur-md border border-slate-700 pointer-events-none animate-in fade-in zoom-in-95 duration-150">
+              <div className="text-[11px] font-bold text-white border-b border-slate-800 pb-1.5 mb-2 flex items-center justify-between">
+                <span>Рабочая конфигурация</span>
+                <span className="text-[9px] px-1.5 py-0.5 rounded font-mono uppercase bg-slate-800 text-slate-300">
+                  {isMultik ? 'MULTIK' : 'ANTIGEIL'}
+                </span>
+              </div>
+
+              {isMultik ? (
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Режим торговли:</span>
+                    <span className="font-semibold text-purple-300">{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Таймфрейм:</span>
+                    <span className="font-mono text-slate-200">{config.timeframe || 'M5'}</span>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-slate-400 shrink-0">Стратегии:</span>
+                    <span className="font-medium text-emerald-400 text-right truncate">
+                      {config.strategies?.join(' + ') || 'ma_cross'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Лимит объема:</span>
+                    <span className="font-mono text-slate-200">{config.maxPositionPercent || 50}% депо</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Защита позиции:</span>
+                    <span className="font-mono text-rose-300">{multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</span>
+                  </div>
+                  {config.dailyLossLimitRub ? (
+                    <div className="flex justify-between items-center">
+                      <span className="text-slate-400">Лимит потерь дня:</span>
+                      <span className="font-mono text-rose-300">-{config.dailyLossLimitRub} ₽</span>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Выделенный бюджет (E):</span>
+                    <span className="font-mono font-semibold text-slate-200">{(config.E || 50000).toLocaleString('ru-RU')} ₽</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Шаг докупки (P):</span>
+                    <span className="font-mono text-rose-300">-{config.P}%</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Множитель объема (C):</span>
+                    <span className="font-mono text-amber-300">{config.C}x</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Тейк-профит (Z):</span>
+                    <span className="font-mono text-emerald-400">+{config.Z}%</span>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

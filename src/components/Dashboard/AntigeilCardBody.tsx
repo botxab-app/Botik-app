@@ -228,16 +228,6 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
         </div>
       </div>
 
-      {/* 3. CLEAN GRID PARAMETERS */}
-      <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
-        <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
-          Сетка: <strong className="font-semibold text-gray-800 dark:text-slate-200 font-mono">шаг -{config.P}% • множитель {config.C}x</strong>
-        </span>
-        <span className="text-[10px] text-gray-400 font-mono">
-          Тейк: <strong className="text-emerald-600 dark:text-emerald-400">+{config.Z}%</strong>
-        </span>
-      </div>
-
     </div>
   );
 };
