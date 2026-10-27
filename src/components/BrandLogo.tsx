@@ -243,13 +243,13 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
 
   const getTextClasses = () => {
     if (variant === 'light') {
-      return `text-transparent bg-clip-text bg-gradient-to-r from-slate-800 via-slate-700 to-sky-600 drop-shadow-none`;
+      return `text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 via-blue-600 to-cyan-500 drop-shadow-none`;
     }
     if (variant === 'dark') {
       return `text-transparent bg-clip-text bg-gradient-to-r from-white via-[#F1F5F9] to-[#38BDF8] drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
     }
     // auto mode: responsive to light and dark theme
-    return `text-transparent bg-clip-text bg-gradient-to-r from-slate-800 via-slate-700 to-sky-600 drop-shadow-none dark:from-white dark:via-[#F1F5F9] dark:to-[#38BDF8] dark:drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
+    return `text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 via-blue-600 to-cyan-500 drop-shadow-none dark:from-white dark:via-[#F1F5F9] dark:to-[#38BDF8] dark:drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
   };
 
   const getSubtitleClasses = () => {

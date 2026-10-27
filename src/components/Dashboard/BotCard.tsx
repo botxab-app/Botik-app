@@ -427,10 +427,10 @@ export const BotCard: React.FC<BotCardProps> = ({
             </div>
 
             {/* Tooltip Card */}
-            <div className="absolute right-0 top-full mt-1.5 hidden group-hover/info:block z-40 w-64 p-3 rounded-2xl bg-slate-900/95 text-slate-100 text-xs shadow-2xl backdrop-blur-md border border-slate-700 pointer-events-none animate-in fade-in zoom-in-95 duration-150">
-              <div className="text-[11px] font-bold text-white border-b border-slate-800 pb-1.5 mb-2 flex items-center justify-between">
+            <div className="absolute right-0 top-full mt-1.5 hidden group-hover/info:block z-40 w-64 p-3 rounded-2xl bg-white/95 dark:bg-slate-900/95 text-gray-800 dark:text-slate-100 text-xs shadow-xl dark:shadow-2xl backdrop-blur-md border border-gray-200/90 dark:border-slate-700 pointer-events-none animate-in fade-in zoom-in-95 duration-150">
+              <div className="text-[11px] font-bold text-gray-900 dark:text-white border-b border-gray-100 dark:border-slate-800 pb-1.5 mb-2 flex items-center justify-between">
                 <span>Рабочая конфигурация</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded font-mono uppercase bg-slate-800 text-slate-300">
+                <span className="text-[9px] px-1.5 py-0.5 rounded font-mono uppercase bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
                   {isMultik ? 'MULTIK' : 'ANTIGEIL'}
                 </span>
               </div>
@@ -438,51 +438,51 @@ export const BotCard: React.FC<BotCardProps> = ({
               {isMultik ? (
                 <div className="space-y-1.5 text-[11px]">
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Режим торговли:</span>
-                    <span className="font-semibold text-purple-300">{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
+                    <span className="text-gray-500 dark:text-slate-400">Режим торговли:</span>
+                    <span className="font-semibold text-purple-600 dark:text-purple-300">{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Таймфрейм:</span>
-                    <span className="font-mono text-slate-200">{config.timeframe || 'M5'}</span>
+                    <span className="text-gray-500 dark:text-slate-400">Таймфрейм:</span>
+                    <span className="font-mono text-gray-800 dark:text-slate-200">{config.timeframe || 'M5'}</span>
                   </div>
                   <div className="flex justify-between items-center gap-2">
-                    <span className="text-slate-400 shrink-0">Стратегии:</span>
-                    <span className="font-medium text-emerald-400 text-right truncate">
+                    <span className="text-gray-500 dark:text-slate-400 shrink-0">Стратегии:</span>
+                    <span className="font-medium text-emerald-600 dark:text-emerald-400 text-right truncate">
                       {config.strategies?.join(' + ') || 'ma_cross'}
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Лимит объема:</span>
-                    <span className="font-mono text-slate-200">{config.maxPositionPercent || 50}% депо</span>
+                    <span className="text-gray-500 dark:text-slate-400">Лимит объема:</span>
+                    <span className="font-mono text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}% депо</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Защита позиции:</span>
-                    <span className="font-mono text-rose-300">{multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</span>
+                    <span className="text-gray-500 dark:text-slate-400">Защита позиции:</span>
+                    <span className="font-mono text-rose-600 dark:text-rose-300">{multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</span>
                   </div>
                   {config.dailyLossLimitRub ? (
                     <div className="flex justify-between items-center">
-                      <span className="text-slate-400">Лимит потерь дня:</span>
-                      <span className="font-mono text-rose-300">-{config.dailyLossLimitRub} ₽</span>
+                      <span className="text-gray-500 dark:text-slate-400">Лимит потерь дня:</span>
+                      <span className="font-mono text-rose-600 dark:text-rose-300">-{config.dailyLossLimitRub} ₽</span>
                     </div>
                   ) : null}
                 </div>
               ) : (
                 <div className="space-y-1.5 text-[11px]">
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Выделенный бюджет (E):</span>
-                    <span className="font-mono font-semibold text-slate-200">{(config.E || 50000).toLocaleString('ru-RU')} ₽</span>
+                    <span className="text-gray-500 dark:text-slate-400">Выделенный бюджет (E):</span>
+                    <span className="font-mono font-semibold text-gray-900 dark:text-slate-200">{(config.E || 50000).toLocaleString('ru-RU')} ₽</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Шаг докупки (P):</span>
-                    <span className="font-mono text-rose-300">-{config.P}%</span>
+                    <span className="text-gray-500 dark:text-slate-400">Шаг докупки (P):</span>
+                    <span className="font-mono font-semibold text-rose-600 dark:text-rose-300">-{config.P}%</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Множитель объема (C):</span>
-                    <span className="font-mono text-amber-300">{config.C}x</span>
+                    <span className="text-gray-500 dark:text-slate-400">Множитель объема (C):</span>
+                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">{config.C}x</span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-400">Тейк-профит (Z):</span>
-                    <span className="font-mono text-emerald-400">+{config.Z}%</span>
+                    <span className="text-gray-500 dark:text-slate-400">Тейк-профит (Z):</span>
+                    <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">+{config.Z}%</span>
                   </div>
                 </div>
               )}
