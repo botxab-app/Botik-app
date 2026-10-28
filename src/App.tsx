@@ -194,9 +194,18 @@ export default function App() {
         return;
       }
       if (Array.isArray(data.bots)) {
-        const normalizedBots = normalizeBotConfigs(data.bots);
-        setConfigs(normalizedBots);
-        saveConfigs(normalizedBots, currentUser.id);
+        const localBots = loadSavedConfigs(currentUser.id);
+        // Reconciliation: Если сервер вернул пустой список (например, после рестарта БД),
+        // но у пользователя в localStorage есть сохраненные боты — сохраняем их и синхронизируем на сервер
+        if (data.bots.length === 0 && localBots.length > 0) {
+          const normalizedLocal = normalizeBotConfigs(localBots);
+          setConfigs(normalizedLocal);
+          botApiService.saveUserData(currentUser.id, { bots: normalizedLocal });
+        } else {
+          const normalizedBots = normalizeBotConfigs(data.bots);
+          setConfigs(normalizedBots);
+          saveConfigs(normalizedBots, currentUser.id);
+        }
       }
       if (typeof data.globalRefreshToken === 'string' || data.hasToken) {
         setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');

@@ -486,8 +486,15 @@ class BotProcessManager {
                 try {
                   const botExists = userStore.findBotById(bId);
                   if (!botExists && cfg && cfg.id) {
-                    const ownerId = cfg.userId || 'user-admin-kravkin';
-                    userStore.addOrUpdateBot(ownerId, cfg);
+                    let ownerId = cfg.userId;
+                    if (!ownerId && cfg.userEmail) {
+                      const allU = userStore.getUsers();
+                      const uMatch = allU.find(u => u.email.toLowerCase() === cfg.userEmail.toLowerCase());
+                      if (uMatch) ownerId = uMatch.id;
+                    }
+                    if (ownerId) {
+                      userStore.addOrUpdateBot(ownerId, cfg);
+                    }
                   }
                   userStore.updateBotStatusInPostgres(bId, 'running', p).catch(() => {});
                 } catch (_) {}
@@ -1152,7 +1159,7 @@ class BotProcessManager {
     return { success: true, message: `Робот ${botId} не запущен.` };
   }
 
-  public getBotProcessStatus(botId: string, ticker: string = 'SBER', name: string = ''): BotProcessInfo {
+  public getBotProcessStatus(botId: string, ticker: string = '', name: string = ''): BotProcessInfo {
     const item = this.processes.get(botId);
     let isRunning = false;
     let pid: number | null = null;
@@ -1230,13 +1237,40 @@ class BotProcessManager {
       }
     }
 
+    // Надежное определение реального тикера и названия без хардкода SBER
+    let resolvedTicker = (ticker && ticker !== 'SBER') ? ticker : '';
+    let resolvedName = (name && name !== 'Робот SBER') ? name : '';
+
+    if (!resolvedTicker && userBot?.ticker) resolvedTicker = userBot.ticker;
+    if (!resolvedName && userBot?.name) resolvedName = userBot.name;
+
+    if (!resolvedTicker && item?.config?.ticker) resolvedTicker = item.config.ticker;
+    if (!resolvedName && item?.config?.name) resolvedName = item.config.name;
+
+    if (!resolvedTicker || !resolvedName) {
+      const cfgPath = path.join(this.getBotWorkdir(botId), 'config.json');
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+          if (!resolvedTicker && diskCfg.ticker) resolvedTicker = diskCfg.ticker;
+          if (!resolvedName && diskCfg.name) resolvedName = diskCfg.name;
+        } catch (_) {}
+      }
+    }
+
+    if (!resolvedTicker && state?.ticker) resolvedTicker = state.ticker;
+    if (!resolvedName && state?.name) resolvedName = state.name;
+
+    if (!resolvedTicker) resolvedTicker = ticker || 'UNKNOWN';
+    if (!resolvedName) resolvedName = name || `Робот ${resolvedTicker}`;
+
     const botLogs = this.getLogs(botId, 50);
     const lastLog = botLogs.length > 0 ? botLogs[botLogs.length - 1].message : '';
 
     return {
       botId,
-      ticker,
-      name: name || `Робот ${ticker}`,
+      ticker: resolvedTicker,
+      name: resolvedName,
       pid: pid || (state?.pid || null),
       status: isRunning ? 'running' : 'stopped',
       startedAt,
@@ -1427,19 +1461,21 @@ class BotProcessManager {
 
     const fleet: Array<any> = [];
     for (const entry of activeEntries) {
-      const status = this.getBotProcessStatus(entry.botId);
+      const item = this.processes.get(entry.botId);
+      const status = this.getBotProcessStatus(entry.botId, item?.config?.ticker, item?.config?.name);
       const res = resourceMap.get(entry.pid) || this.getProcessResourceUsage(entry.pid);
       fleet.push({
         botId: entry.botId,
         pid: entry.pid,
         startedAt: entry.startedAt.toISOString(),
         uptimeSeconds: Math.floor((Date.now() - entry.startedAt.getTime()) / 1000),
-        ticker: status.ticker || (status.state as any)?.ticker || 'UNKNOWN',
-        name: status.name || (status.state as any)?.name || entry.botId,
+        ticker: status.ticker || item?.config?.ticker || (status.state as any)?.ticker || 'UNKNOWN',
+        name: status.name || item?.config?.name || (status.state as any)?.name || entry.botId,
         lastLog: status.lastLog || '',
         cpuPercent: res.cpuPercent,
         memoryRssMb: res.memoryRssMb,
-        state: status.state
+        state: status.state,
+        config: item?.config
       });
     }
     return fleet;

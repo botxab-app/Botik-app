@@ -499,32 +499,10 @@ class UserStore {
           } catch (_) {}
         }
 
-        // 2. Prune ghost bots: If PostgreSQL contains inactive orphan bots from old directories
-        const protectedBotIds = new Set(['bot-sber-1', 'bot-gazp-1']);
-        const ghostBotIdsToDelete = new Set<string>();
-
-        // If user has a flood of ghost bots (> 5 bots), prune the inactive ones without living processes
-        if (botsRes.rows.length > 5) {
-          for (const b of botsRes.rows) {
-            if (!protectedBotIds.has(b.id) && !activeProcessBotIds.has(b.id)) {
-              ghostBotIdsToDelete.add(b.id);
-            }
-          }
-          if (ghostBotIdsToDelete.size > 0) {
-            console.log(`[UserStore] Auto-pruning ${ghostBotIdsToDelete.size} inactive ghost bot(s) from PostgreSQL...`);
-            for (const gId of ghostBotIdsToDelete) {
-              query('DELETE FROM bots WHERE id = $1', [gId]).catch(() => {});
-              const cfgPath = path.join(botDataDir, gId, 'config.json');
-              if (fs.existsSync(cfgPath)) {
-                try { fs.unlinkSync(cfgPath); } catch (_) {}
-              }
-            }
-          }
-        }
-
+        // 2. Self-Healing & Reconciliation: NEVER delete user bots on startup!
+        // A stopped bot is a valid configured bot. We only discover and auto-heal missing bots.
         const botsByUserId = new Map<string, any[]>();
         for (const b of botsRes.rows) {
-          if (ghostBotIdsToDelete.has(b.id)) continue; // Skip ghost bots!
           const list = botsByUserId.get(b.user_id) || [];
           const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
           if (b.state) {
@@ -558,39 +536,79 @@ class UserStore {
           botsByUserId.set(b.user_id, list);
         }
 
-        // 3. Auto-healing: ONLY discover bots from bot_data if they are ACTIVELY RUNNING in Linux
+        // 3. Auto-healing: Discover bots from bot_data and active_bots.json that are missing from PostgreSQL
+        const botDataDirsToScan = new Set<string>(activeProcessBotIds);
         if (fs.existsSync(botDataDir)) {
           try {
-            for (const d of activeProcessBotIds) {
-              const cfgPath = path.join(botDataDir, d, 'config.json');
-              if (fs.existsSync(cfgPath)) {
-                try {
-                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-                  if (cfg && cfg.id && !botsRes.rows.some((r: any) => r.id === cfg.id)) {
-                    let ownerId = cfg.userId;
-                    if (!ownerId && cfg.userEmail) {
-                      const u = usersRes.rows.find((r: any) => r.email.toLowerCase() === cfg.userEmail.toLowerCase());
-                      if (u) ownerId = u.id;
-                    }
-                    if (!ownerId) {
-                      const kravkin = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
-                      ownerId = kravkin ? kravkin.id : usersRes.rows[0]?.id;
-                    }
-                    if (ownerId) {
-                      console.log(`[UserStore] Auto-healing ACTIVE bot ${cfg.id} (${cfg.name || cfg.ticker}) into PostgreSQL...`);
-                      if (cfg.botType === 'multik' && cfg.E !== 0) {
-                        cfg.E = 0;
-                      }
-                      const list = botsByUserId.get(ownerId) || [];
-                      list.push(cfg);
-                      botsByUserId.set(ownerId, list);
-                      this.syncBotToPostgres(ownerId, cfg).catch(() => {});
-                    }
-                  }
-                } catch (_) {}
+            const allDiskDirs = fs.readdirSync(botDataDir);
+            for (const d of allDiskDirs) {
+              if (d.startsWith('bot-')) {
+                botDataDirsToScan.add(d);
               }
             }
           } catch (_) {}
+        }
+
+        // Also check active_bots.json for known bots
+        const activeBotsFile = path.join(process.cwd(), 'state', 'active_bots.json');
+        if (fs.existsSync(activeBotsFile)) {
+          try {
+            const rawAct = JSON.parse(fs.readFileSync(activeBotsFile, 'utf-8'));
+            if (Array.isArray(rawAct)) {
+              for (const r of rawAct) {
+                if (r.botId) botDataDirsToScan.add(r.botId);
+              }
+            }
+          } catch (_) {}
+        }
+
+        for (const d of botDataDirsToScan) {
+          const cfgPath = path.join(botDataDir, d, 'config.json');
+          let cfg: any = null;
+          if (fs.existsSync(cfgPath)) {
+            try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')); } catch (_) {}
+          }
+          if (!cfg) {
+            // Check state.json
+            const stPath = path.join(botDataDir, d, 'state.json');
+            if (fs.existsSync(stPath)) {
+              try {
+                const st = JSON.parse(fs.readFileSync(stPath, 'utf-8'));
+                if (st && st.bot_id) {
+                  cfg = {
+                    id: st.bot_id,
+                    ticker: st.ticker || 'UNKNOWN',
+                    name: st.name || `Робот ${st.ticker || st.bot_id}`,
+                    botType: st.bot_type || 'multik'
+                  };
+                }
+              } catch (_) {}
+            }
+          }
+
+          if (cfg && cfg.id && !botsRes.rows.some((r: any) => r.id === cfg.id)) {
+            let ownerId = cfg.userId;
+            if (!ownerId && cfg.userEmail) {
+              const u = usersRes.rows.find((r: any) => r.email.toLowerCase() === cfg.userEmail.toLowerCase());
+              if (u) ownerId = u.id;
+            }
+            if (!ownerId) {
+              const kravkin = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
+              ownerId = kravkin ? kravkin.id : usersRes.rows[0]?.id;
+            }
+            if (ownerId) {
+              console.log(`[UserStore] Auto-healing bot ${cfg.id} (${cfg.name || cfg.ticker}) to user ${ownerId} in PostgreSQL...`);
+              if (cfg.botType === 'multik' && cfg.E !== 0) {
+                cfg.E = 0;
+              }
+              const list = botsByUserId.get(ownerId) || [];
+              if (!list.some(existing => existing.id === cfg.id)) {
+                list.push(cfg);
+                botsByUserId.set(ownerId, list);
+              }
+              this.syncBotToPostgres(ownerId, cfg).catch(() => {});
+            }
+          }
         }
 
         // 4. Deduplicate bots: ensure kravkin3's bots are NOT cloned into admin@botik.online
@@ -815,67 +833,67 @@ class UserStore {
   }
 
   /**
-   * Принудительно очищает призрачных неактивных ботов, оставляя только работающие процессы и системные шаблоны
+   * Безопасно очищает устаревшие файлы сирот/призраков на диске, не удаляя настроенные роботы пользователей
    */
   public async cleanGhostBots(): Promise<{ deletedCount: number; deletedIds: string[] }> {
     const users = this.getUsers();
     const deletedIds: string[] = [];
-    const protectedIds = new Set(['bot-sber-1', 'bot-gazp-1']);
 
-    const activeProcessBotIds = new Set<string>();
+    // Собираем все легитимные ID ботов всех пользователей
+    const allKnownUserBotIds = new Set<string>(['bot-sber-1', 'bot-gazp-1']);
+    for (const u of users) {
+      if (Array.isArray(u.bots)) {
+        for (const b of u.bots) {
+          if (b && b.id) allKnownUserBotIds.add(b.id);
+        }
+      }
+    }
+
     const botDataDir = path.join(process.cwd(), 'bot_data');
     if (fs.existsSync(botDataDir)) {
       try {
         const dirs = fs.readdirSync(botDataDir);
         for (const d of dirs) {
-          const pidPath = path.join(botDataDir, d, 'bot.pid');
-          if (fs.existsSync(pidPath)) {
-            try {
-              const pid = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
-              if (pid) {
-                process.kill(pid, 0);
-                activeProcessBotIds.add(d);
-              }
-            } catch (_) {}
+          // Если папка не принадлежит ни одному известному боту пользователя
+          if (!allKnownUserBotIds.has(d)) {
+            const pidPath = path.join(botDataDir, d, 'bot.pid');
+            let isAlive = false;
+            if (fs.existsSync(pidPath)) {
+              try {
+                const pid = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
+                if (pid) {
+                  process.kill(pid, 0);
+                  isAlive = true;
+                }
+              } catch (_) {}
+            }
+
+            // Если процесс мертв и папка безнадзорна — удаляем только мертвые сиротские данные
+            if (!isAlive) {
+              deletedIds.push(d);
+              try {
+                const cfgPath = path.join(botDataDir, d, 'config.json');
+                if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+                if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+              } catch (_) {}
+            }
           }
         }
       } catch (_) {}
     }
 
-    for (const u of users) {
-      if (!Array.isArray(u.bots)) continue;
-      const originalCount = u.bots.length;
-      const filteredBots = u.bots.filter((b: any) => {
-        if (!b || !b.id) return false;
-        if (protectedIds.has(b.id)) return true;
-        if (activeProcessBotIds.has(b.id)) return true;
-        deletedIds.push(b.id);
-        return false;
-      });
-
-      if (filteredBots.length !== originalCount) {
-        u.bots = filteredBots;
-        this.syncUserToPostgres(u).catch(() => {});
-      }
-    }
-
-    this.saveUsers(users);
-
     if (isPostgresConfigured() && deletedIds.length > 0) {
       try {
         for (const botId of deletedIds) {
-          await query('DELETE FROM bots WHERE id = $1', [botId]);
-          const cfgPath = path.join(botDataDir, botId, 'config.json');
-          if (fs.existsSync(cfgPath)) {
-            try { fs.unlinkSync(cfgPath); } catch (_) {}
-          }
+          // Удаляем только записи в таблице bots, которые не принадлежат ни одному зарегистрированному пользователю
+          await query('DELETE FROM bots WHERE id = $1 AND user_id NOT IN (SELECT id FROM users)', [botId]);
         }
       } catch (err: any) {
-        console.error('[UserStore] Error pruning ghost bots from PostgreSQL:', err.message);
+        console.error('[UserStore] Error pruning orphan records from PostgreSQL:', err.message);
       }
     }
 
-    console.log(`[UserStore] Очищено ${deletedIds.length} призрачных/неактивных ботов.`);
+    console.log(`[UserStore] Очищено ${deletedIds.length} безнадзорных дисковых данных сирот.`);
     return { deletedCount: deletedIds.length, deletedIds };
   }
 

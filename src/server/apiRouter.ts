@@ -673,6 +673,19 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       }
     }
 
+    if (user?.id) {
+      try {
+        userStore.addOrUpdateBot(user.id, {
+          id: botId,
+          ...body,
+          userId: user.id,
+          userEmail: user.email,
+          ticker: body.ticker || 'SBER',
+          name: body.name || `Робот ${body.ticker || 'SBER'}`
+        });
+      } catch (_) {}
+    }
+
     const result = botProcessManager.startBot({
       id: botId,
       ...body,
@@ -2271,38 +2284,114 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
       }
     }
 
-    // Include any active orphan processes running in OS that were not mapped to user bots
+    // Include active processes and auto-adopt them to their registered owners if unmapped
     const mappedBotIds = new Set(allFleetItems.map((item) => item.botId));
     for (const [activeBotId, live] of activeFleetMap.entries()) {
       if (!mappedBotIds.has(activeBotId)) {
-        const orphanBotType = live.config?.botType || (live.config?.strategies ? 'multik' : 'antigeil');
-        allFleetItems.unshift({
-          botId: activeBotId,
-          userId: 'system-orphan',
-          userEmail: 'Активный процесс ОС (сирота)',
-          userName: 'Фоновый процесс Python',
-          name: live.name || `Робот ${live.ticker || activeBotId}`,
-          ticker: live.ticker || 'UNKNOWN',
-          botType: orphanBotType,
-          tradeMode: live.config?.tradeMode,
-          timeframe: live.config?.timeframe,
-          strategies: live.config?.strategies,
-          maxPositionPercent: live.config?.maxPositionPercent,
-          dailyLossLimit: live.config?.dailyLossLimit,
-          E: live.config?.E ?? 0,
-          P: live.config?.P ?? 0,
-          Z: live.config?.Z ?? 0,
-          C: live.config?.C ?? 0,
-          orderType: live.config?.orderType || 'market',
-          isRunning: true,
-          pid: live.pid || null,
-          uptimeSeconds: live.uptimeSeconds || 0,
-          startedAt: live.startedAt || null,
-          lastLog: live.lastLog || '',
-          cpuPercent: live.cpuPercent || 0,
-          memoryRssMb: live.memoryRssMb || 0,
-          state: live.state || null
-        });
+        let ownerId = live.config?.userId;
+        let ownerEmail = live.config?.userEmail;
+        let botConfig = live.config;
+
+        const workdir = path.join(process.cwd(), 'bot_data', activeBotId);
+        const cfgPath = path.join(workdir, 'config.json');
+        if (fs.existsSync(cfgPath)) {
+          try {
+            const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            if (!ownerId && diskCfg.userId) ownerId = diskCfg.userId;
+            if (!ownerEmail && diskCfg.userEmail) ownerEmail = diskCfg.userEmail;
+            if (!botConfig) botConfig = diskCfg;
+          } catch (_) {}
+        }
+
+        // Check if this bot belongs to a registered user
+        const matchedUser = rawUsers.find(
+          (u) => (ownerId && u.id === ownerId) || (ownerEmail && u.email.toLowerCase() === ownerEmail.toLowerCase())
+        );
+
+        const realTicker = live.ticker && live.ticker !== 'UNKNOWN' && live.ticker !== 'SBER'
+          ? live.ticker
+          : botConfig?.ticker || live.ticker || 'UNKNOWN';
+        const realName = live.name && !live.name.includes('Робот SBER')
+          ? live.name
+          : botConfig?.name || `Робот ${realTicker}`;
+
+        if (matchedUser) {
+          // AUTO-ADOPT: Restore bot into userStore and PostgreSQL
+          const restoredBot = {
+            id: activeBotId,
+            ...(botConfig || {}),
+            userId: matchedUser.id,
+            userEmail: matchedUser.email,
+            ticker: realTicker,
+            name: realName,
+            botType: live.config?.botType || botConfig?.botType || (botConfig?.strategies ? 'multik' : 'antigeil'),
+            isRunning: true,
+            pid: live.pid,
+            updatedAt: new Date().toISOString()
+          };
+
+          try {
+            userStore.addOrUpdateBot(matchedUser.id, restoredBot);
+          } catch (_) {}
+
+          allFleetItems.push({
+            botId: activeBotId,
+            userId: matchedUser.id,
+            userEmail: matchedUser.email,
+            userName: matchedUser.name,
+            name: realName,
+            ticker: realTicker,
+            botType: restoredBot.botType,
+            tradeMode: restoredBot.tradeMode,
+            timeframe: restoredBot.timeframe,
+            strategies: restoredBot.strategies,
+            maxPositionPercent: restoredBot.maxPositionPercent,
+            dailyLossLimit: restoredBot.dailyLossLimit,
+            E: restoredBot.E ?? 0,
+            P: restoredBot.P ?? 0,
+            Z: restoredBot.Z ?? 0,
+            C: restoredBot.C ?? 0,
+            orderType: restoredBot.orderType || 'market',
+            isRunning: true,
+            pid: live.pid || null,
+            uptimeSeconds: live.uptimeSeconds || 0,
+            startedAt: live.startedAt || null,
+            lastLog: live.lastLog || '',
+            cpuPercent: live.cpuPercent || 0,
+            memoryRssMb: live.memoryRssMb || 0,
+            state: live.state || null
+          });
+        } else {
+          // Unassigned orphan
+          const orphanBotType = live.config?.botType || botConfig?.botType || (live.config?.strategies ? 'multik' : 'antigeil');
+          allFleetItems.unshift({
+            botId: activeBotId,
+            userId: 'system-orphan',
+            userEmail: 'Активный процесс ОС (сирота)',
+            userName: 'Фоновый процесс Python',
+            name: realName,
+            ticker: realTicker,
+            botType: orphanBotType,
+            tradeMode: live.config?.tradeMode || botConfig?.tradeMode,
+            timeframe: live.config?.timeframe || botConfig?.timeframe,
+            strategies: live.config?.strategies || botConfig?.strategies,
+            maxPositionPercent: live.config?.maxPositionPercent || botConfig?.maxPositionPercent,
+            dailyLossLimit: live.config?.dailyLossLimit || botConfig?.dailyLossLimit,
+            E: live.config?.E ?? botConfig?.E ?? 0,
+            P: live.config?.P ?? botConfig?.P ?? 0,
+            Z: live.config?.Z ?? botConfig?.Z ?? 0,
+            C: live.config?.C ?? botConfig?.C ?? 0,
+            orderType: live.config?.orderType || botConfig?.orderType || 'market',
+            isRunning: true,
+            pid: live.pid || null,
+            uptimeSeconds: live.uptimeSeconds || 0,
+            startedAt: live.startedAt || null,
+            lastLog: live.lastLog || '',
+            cpuPercent: live.cpuPercent || 0,
+            memoryRssMb: live.memoryRssMb || 0,
+            state: live.state || null
+          });
+        }
       }
     }
 
