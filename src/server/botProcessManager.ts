@@ -208,27 +208,54 @@ class BotProcessManager {
   }
 
   /**
-   * Удаляет изолированные файлы секретов и конфигурацию робота при удалении бота
+   * Полностью удаляет изолированный каталог бота на диске (bot_data/<botId>),
+   * включая state.json, bot.log, .secrets.json, config.json, а также логи и кеш в памяти.
    */
   public deleteBotData(botId: string): void {
+    if (!botId) return;
+
+    // 1. Очищаем таймеры автоперезапуска и статистику сбоев
+    const crash = this.crashStats.get(botId);
+    if (crash?.timer) {
+      clearTimeout(crash.timer);
+    }
+    this.crashStats.delete(botId);
+
+    // 2. Очищаем буфер логов в оперативной памяти
+    this.logs.delete(botId);
+
+    // 3. Удаляем процесс из активных, если он остался в карте
+    if (this.processes.has(botId)) {
+      this.processes.delete(botId);
+      this.saveActiveBots();
+    }
+
+    // 4. Удаляем изолированную рабочую директорию бота на диске bot_data/<botId> со всеми файлами
     try {
       const workdir = path.join(process.cwd(), 'bot_data', botId);
       if (fs.existsSync(workdir)) {
-        const secretsPath = this.getBotSecretsPath(botId);
-        if (fs.existsSync(secretsPath)) {
-          try { fs.unlinkSync(secretsPath); } catch (_) {}
-        }
-        const cfgPath = path.join(workdir, 'config.json');
-        if (fs.existsSync(cfgPath)) {
-          try { fs.unlinkSync(cfgPath); } catch (_) {}
-        }
-        const pidPath = path.join(workdir, 'bot.pid');
-        if (fs.existsSync(pidPath)) {
-          try { fs.unlinkSync(pidPath); } catch (_) {}
-        }
+        fs.rmSync(workdir, { recursive: true, force: true });
+      }
+    } catch (e: any) {
+      console.warn(`[BotProcessManager] Предупреждение при удалении папки bot_data/${botId}:`, e.message);
+    }
+
+    // 5. Удаляем устаревшие архивные файлы (если существовали)
+    try {
+      const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
+      if (fs.existsSync(legacyState)) {
+        fs.unlinkSync(legacyState);
+      }
+    } catch (_) {}
+
+    try {
+      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+      if (fs.existsSync(legacyLog)) {
+        fs.unlinkSync(legacyLog);
       }
     } catch (_) {}
   }
+
 
   /**
    * Проверяет живой ли процесс ОС по PID и принадлежит ли он торговому роботу Python

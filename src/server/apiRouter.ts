@@ -1046,11 +1046,10 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
         if (fs.existsSync(cfgPath)) {
           try {
             const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-            // Strict ownership matching: never steal bots to another admin
+            // Strict ownership matching: only add if explicitly owned by this user
             const isOwner =
               (cfg.userId && cfg.userId === userId) ||
-              (cfg.userEmail && cfg.userEmail.toLowerCase() === caller.user.email.toLowerCase()) ||
-              (!cfg.userId && !cfg.userEmail && caller.user.email.toLowerCase() === 'kravkin3@gmail.com');
+              (cfg.userEmail && cfg.userEmail.toLowerCase() === caller.user.email.toLowerCase());
 
             if (isOwner) {
               userBots.push(cfg);
@@ -2304,14 +2303,19 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
         }
 
         // Check if this bot belongs to a registered user
-        const matchedUser = rawUsers.find(
+        let matchedUser = rawUsers.find(
           (u) => (ownerId && u.id === ownerId) || (ownerEmail && u.email.toLowerCase() === ownerEmail.toLowerCase())
         );
 
-        const realTicker = live.ticker && live.ticker !== 'UNKNOWN' && live.ticker !== 'SBER'
+        if (!matchedUser) {
+          // Check if activeBotId is present in any registered user's bots list
+          matchedUser = rawUsers.find((u) => Array.isArray(u.bots) && u.bots.some((b: any) => b.id === activeBotId));
+        }
+
+        const realTicker = live.ticker && live.ticker !== 'UNKNOWN'
           ? live.ticker
           : botConfig?.ticker || live.ticker || 'UNKNOWN';
-        const realName = live.name && !live.name.includes('Робот SBER')
+        const realName = live.name
           ? live.name
           : botConfig?.name || `Робот ${realTicker}`;
 
@@ -2332,6 +2336,10 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
 
           try {
             userStore.addOrUpdateBot(matchedUser.id, restoredBot);
+            if (fs.existsSync(workdir)) {
+              const cfgToSave = { ...(botConfig || {}), ...restoredBot };
+              fs.writeFileSync(cfgPath, JSON.stringify(cfgToSave, null, 2), { encoding: 'utf-8', mode: 0o600 });
+            }
           } catch (_) {}
 
           allFleetItems.push({

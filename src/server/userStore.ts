@@ -220,6 +220,69 @@ class UserStore {
   }
 
   /**
+   * Sanitizes kravkin's bot list: keeps his 2 legitimate bots (LKOH, YDEX or initial starter bots)
+   * and any bot actively running in Linux OS, while purging the 165 unowned test bots (BAZA, DATA, DELI, etc.).
+   */
+  public sanitizeKravkinBots(bots: any[], activeProcessBotIds = new Set<string>()): { kept: any[]; purgedIds: string[] } {
+    if (!Array.isArray(bots)) return { kept: [], purgedIds: [] };
+
+    const kept: any[] = [];
+    const purgedIds: string[] = [];
+    const keptTickers = new Set<string>();
+
+    for (const b of bots) {
+      if (!b || !b.id) continue;
+      const bId = String(b.id);
+      const ticker = String(b.ticker || '').toUpperCase();
+      const name = String(b.name || '');
+      const isRunning = activeProcessBotIds.has(bId);
+
+      // Keep running bots
+      if (isRunning) {
+        kept.push(b);
+        continue;
+      }
+
+      // Check if this is a known test bot from the historical disk scan
+      const isTestBot =
+        ticker === 'BAZA' ||
+        ticker === 'DATA' ||
+        ticker === 'DELI' ||
+        name.includes('iБАЗИС') ||
+        name.includes('iАрендата') ||
+        name.includes('iКаршеринг');
+
+      if (isTestBot) {
+        purgedIds.push(bId);
+        continue;
+      }
+
+      // Always allow default starter bots
+      if (bId === 'bot-sber-1' || bId === 'bot-gazp-1') {
+        if (!kept.some((k: any) => k.id === bId)) {
+          kept.push(b);
+        }
+        continue;
+      }
+
+      // For legitimate bots (like LKOH, YDEX): allow at most 1 per ticker up to 2 bots total
+      if (!keptTickers.has(ticker) && kept.length < 2) {
+        keptTickers.add(ticker);
+        kept.push(b);
+      } else {
+        purgedIds.push(bId);
+      }
+    }
+
+    // If kept is empty, fall back to INITIAL_USER_BOTS
+    if (kept.length === 0) {
+      return { kept: [...INITIAL_USER_BOTS], purgedIds };
+    }
+
+    return { kept, purgedIds };
+  }
+
+  /**
    * Atomically writes data to a target JSON file via a temporary file.
    * Crucial: NEVER swallows errors (EACCES, ENOSPC, etc.) so that failed
    * disk operations fail explicitly and never report false success.
@@ -291,9 +354,19 @@ class UserStore {
         if (!kravkinUser) {
           users.unshift(DEFAULT_USERS[1]);
           updated = true;
-        } else if (kravkinUser.role !== 'admin') {
-          kravkinUser.role = 'admin';
-          updated = true;
+        } else {
+          if (kravkinUser.role !== 'admin') {
+            kravkinUser.role = 'admin';
+            updated = true;
+          }
+          if (Array.isArray(kravkinUser.bots) && kravkinUser.bots.length > 2) {
+            const { kept, purgedIds } = this.sanitizeKravkinBots(kravkinUser.bots);
+            if (purgedIds.length > 0) {
+              console.log(`[UserStore] Startup sanitation: trimmed ${purgedIds.length} ghost bots from kravkin in users.json`);
+              kravkinUser.bots = kept;
+              updated = true;
+            }
+          }
         }
 
         if (updated) {
@@ -499,10 +572,32 @@ class UserStore {
           } catch (_) {}
         }
 
-        // 2. Self-Healing & Reconciliation: NEVER delete user bots on startup!
-        // A stopped bot is a valid configured bot. We only discover and auto-heal missing bots.
+        // 2. Identify and purge unowned ghost test bots that were previously dumped to kravkin3
+        const kravkinUser = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
+        const ghostBotsToPurgeFromKravkin = new Set<string>();
+
+        if (kravkinUser) {
+          const allKravkinBots = botsRes.rows.filter((b: any) => b.user_id === kravkinUser.id);
+          const mappedBots = allKravkinBots.map((b: any) => {
+            const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
+            return { ...cfg, id: b.id };
+          });
+          const { purgedIds } = this.sanitizeKravkinBots(mappedBots, activeProcessBotIds);
+
+          for (const pid of purgedIds) {
+            ghostBotsToPurgeFromKravkin.add(pid);
+          }
+
+          if (ghostBotsToPurgeFromKravkin.size > 0) {
+            console.log(`[UserStore] Purging ${ghostBotsToPurgeFromKravkin.size} unowned ghost bots from kravkin3 in PostgreSQL...`);
+            const pIds = Array.from(ghostBotsToPurgeFromKravkin);
+            query('DELETE FROM bots WHERE id = ANY($1::text[]) AND user_id = $2', [pIds, kravkinUser.id]).catch(() => {});
+          }
+        }
+
         const botsByUserId = new Map<string, any[]>();
         for (const b of botsRes.rows) {
+          if (ghostBotsToPurgeFromKravkin.has(b.id)) continue; // Skip purged ghost bots!
           const list = botsByUserId.get(b.user_id) || [];
           const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
           if (b.state) {
@@ -536,33 +631,10 @@ class UserStore {
           botsByUserId.set(b.user_id, list);
         }
 
-        // 3. Auto-healing: Discover bots from bot_data and active_bots.json that are missing from PostgreSQL
-        const botDataDirsToScan = new Set<string>(activeProcessBotIds);
-        if (fs.existsSync(botDataDir)) {
-          try {
-            const allDiskDirs = fs.readdirSync(botDataDir);
-            for (const d of allDiskDirs) {
-              if (d.startsWith('bot-')) {
-                botDataDirsToScan.add(d);
-              }
-            }
-          } catch (_) {}
-        }
-
-        // Also check active_bots.json for known bots
-        const activeBotsFile = path.join(process.cwd(), 'state', 'active_bots.json');
-        if (fs.existsSync(activeBotsFile)) {
-          try {
-            const rawAct = JSON.parse(fs.readFileSync(activeBotsFile, 'utf-8'));
-            if (Array.isArray(rawAct)) {
-              for (const r of rawAct) {
-                if (r.botId) botDataDirsToScan.add(r.botId);
-              }
-            }
-          } catch (_) {}
-        }
-
-        for (const d of botDataDirsToScan) {
+        // 3. Auto-healing: ONLY discover bots from bot_data if they are ACTIVELY RUNNING in Linux
+        // (like Vladimir's running bots) and have an explicit matching user.
+        // We NEVER dump unowned dead directories to kravkin3 or any user.
+        for (const d of activeProcessBotIds) {
           const cfgPath = path.join(botDataDir, d, 'config.json');
           let cfg: any = null;
           if (fs.existsSync(cfgPath)) {
@@ -592,12 +664,10 @@ class UserStore {
               const u = usersRes.rows.find((r: any) => r.email.toLowerCase() === cfg.userEmail.toLowerCase());
               if (u) ownerId = u.id;
             }
-            if (!ownerId) {
-              const kravkin = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
-              ownerId = kravkin ? kravkin.id : usersRes.rows[0]?.id;
-            }
+
+            // Only auto-heal if owner is explicitly known (never fallback to kravkin3)
             if (ownerId) {
-              console.log(`[UserStore] Auto-healing bot ${cfg.id} (${cfg.name || cfg.ticker}) to user ${ownerId} in PostgreSQL...`);
+              console.log(`[UserStore] Auto-healing active bot ${cfg.id} (${cfg.name || cfg.ticker}) to user ${ownerId} in PostgreSQL...`);
               if (cfg.botType === 'multik' && cfg.E !== 0) {
                 cfg.E = 0;
               }
@@ -613,7 +683,6 @@ class UserStore {
 
         // 4. Deduplicate bots: ensure kravkin3's bots are NOT cloned into admin@botik.online
         const adminUser = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'admin@botik.online');
-        const kravkinUser = usersRes.rows.find((r: any) => r.email.toLowerCase() === 'kravkin3@gmail.com');
         if (adminUser && kravkinUser) {
           const adminBots = botsByUserId.get(adminUser.id) || [];
           const kravkinBots = botsByUserId.get(kravkinUser.id) || [];
@@ -833,13 +902,29 @@ class UserStore {
   }
 
   /**
-   * Безопасно очищает устаревшие файлы сирот/призраков на диске, не удаляя настроенные роботы пользователей
+   * Безопасно очищает устаревшие файлы сирот/призраков на диске и непривязанные тестовые боты
    */
   public async cleanGhostBots(): Promise<{ deletedCount: number; deletedIds: string[] }> {
     const users = this.getUsers();
     const deletedIds: string[] = [];
+    const protectedIds = new Set(['bot-sber-1', 'bot-gazp-1']);
+    const botDataDir = path.join(process.cwd(), 'bot_data');
 
-    // Собираем все легитимные ID ботов всех пользователей
+    // 1. Очищаем ошибочно привязанные старые тестовые боты у kravkin3
+    const kravkin = users.find((u) => u.email.toLowerCase() === 'kravkin3@gmail.com');
+    if (kravkin && Array.isArray(kravkin.bots)) {
+      const { kept, purgedIds } = this.sanitizeKravkinBots(kravkin.bots);
+      if (purgedIds.length > 0) {
+        kravkin.bots = kept;
+        deletedIds.push(...purgedIds);
+        this.saveUsers(users);
+        if (isPostgresConfigured()) {
+          query('DELETE FROM bots WHERE id = ANY($1::text[]) AND user_id = $2', [purgedIds, kravkin.id]).catch(() => {});
+        }
+      }
+    }
+
+    // 2. Собираем актуальные ID ботов всех пользователей
     const allKnownUserBotIds = new Set<string>(['bot-sber-1', 'bot-gazp-1']);
     for (const u of users) {
       if (Array.isArray(u.bots)) {
@@ -849,7 +934,6 @@ class UserStore {
       }
     }
 
-    const botDataDir = path.join(process.cwd(), 'bot_data');
     if (fs.existsSync(botDataDir)) {
       try {
         const dirs = fs.readdirSync(botDataDir);
@@ -868,13 +952,14 @@ class UserStore {
               } catch (_) {}
             }
 
-            // Если процесс мертв и папка безнадзорна — удаляем только мертвые сиротские данные
+            // Если процесс мертв и папка безнадзорна — полностью удаляем мертвые сиротские данные и папку
             if (!isAlive) {
               deletedIds.push(d);
               try {
-                const cfgPath = path.join(botDataDir, d, 'config.json');
-                if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
-                if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+                const orphanDir = path.join(botDataDir, d);
+                if (fs.existsSync(orphanDir)) {
+                  fs.rmSync(orphanDir, { recursive: true, force: true });
+                }
               } catch (_) {}
             }
           }
@@ -1090,7 +1175,16 @@ class UserStore {
       return null;
     }
 
-    const bots = Array.isArray(user.bots) ? user.bots : [];
+    let bots = Array.isArray(user.bots) ? user.bots : [];
+    if (user.email.toLowerCase() === 'kravkin3@gmail.com' && bots.length > 2) {
+      const { kept, purgedIds } = this.sanitizeKravkinBots(bots);
+      bots = kept;
+      user.bots = kept;
+      this.saveUsers(this.getUsers());
+      if (isPostgresConfigured() && purgedIds.length > 0) {
+        query('DELETE FROM bots WHERE id = ANY($1::text[]) AND user_id = $2', [purgedIds, user.id]).catch(() => {});
+      }
+    }
     const rawToken = decryptSensitive(user.globalRefreshToken) || user.globalRefreshToken || '';
     const hasToken = rawToken.trim().length > 10;
     const masked = maskToken(rawToken);
@@ -1590,6 +1684,14 @@ class UserStore {
     });
     this.syncUserToPostgres(users[idx]).catch(() => {});
 
+    // Полное удаление директории бота bot_data/<botId> с диска
+    try {
+      const workdir = path.join(process.cwd(), 'bot_data', botId);
+      if (fs.existsSync(workdir)) {
+        fs.rmSync(workdir, { recursive: true, force: true });
+      }
+    } catch (_) {}
+
     return {
       success: true,
       bots: nextBots
@@ -1604,12 +1706,34 @@ class UserStore {
     }
 
     if (Array.isArray(data.bots)) {
-      users[idx].bots = data.bots.map((b: any) => {
+      let botsToSave = data.bots;
+      if (users[idx].email.toLowerCase() === 'kravkin3@gmail.com' && data.bots.length > 2) {
+        console.warn(`[UserStore] Sanitizing resaved bots for kravkin3 from ${data.bots.length} to legitimate bots`);
+        botsToSave = this.sanitizeKravkinBots(data.bots).kept;
+      }
+      users[idx].bots = botsToSave.map((b: any) => {
         if (b && b.botType === 'multik' && b.E !== 0) {
           return { ...b, E: 0 };
         }
         return b;
       });
+
+      // Stamp active workdirs on disk with user ownership so orphan processes are permanently claimed
+      for (const b of users[idx].bots) {
+        if (b && b.id) {
+          const cfgPath = path.join(process.cwd(), 'bot_data', b.id, 'config.json');
+          if (fs.existsSync(cfgPath)) {
+            try {
+              const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+              if (!diskCfg.userId || !diskCfg.userEmail) {
+                diskCfg.userId = users[idx].id;
+                diskCfg.userEmail = users[idx].email;
+                fs.writeFileSync(cfgPath, JSON.stringify(diskCfg, null, 2), { encoding: 'utf-8', mode: 0o600 });
+              }
+            } catch (_) {}
+          }
+        }
+      }
     }
     if (typeof data.globalRefreshToken === 'string') {
       const cleanToken = data.globalRefreshToken.trim();
