@@ -837,14 +837,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               <Play className="w-3.5 h-3.5 fill-current" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenLogs(config)}
-                            className="p-1.5 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-                            title="Логи процесса"
-                          >
-                            <Terminal className="w-3.5 h-3.5" />
-                          </button>
+                          {currentUser?.role === 'admin' && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenLogs(config)}
+                              className="p-1.5 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                              title="Логи процесса"
+                            >
+                              <Terminal className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleCardEditClick(config)}

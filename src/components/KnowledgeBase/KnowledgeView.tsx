@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   BookOpen, 
   HelpCircle, 
@@ -46,15 +46,47 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
   const [activeCategory, setActiveCategory] = useState<SectionCategory>('all');
   const [selectedBrokerTab, setSelectedBrokerTab] = useState<'all' | 'bcs' | 'tinkoff' | 'finam' | 'alor'>('all');
   const [isClaiming, setIsClaiming] = useState(false);
+  const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(Boolean(currentUser?.id));
   const [claimSuccess, setClaimSuccess] = useState(false);
   const [claimMessage, setClaimMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setIsCheckingStatus(false);
+      return;
+    }
+
+    let isMounted = true;
+    bonusApiService.getStatus()
+      .then((status) => {
+        if (!isMounted) return;
+        if (status?.activities) {
+          const guideActivity = status.activities.find((a) => a.code === 'READ_GUIDE');
+          if (guideActivity?.completed) {
+            setClaimSuccess(true);
+            setClaimMessage('Начислено +30 бонусов на кошелек!');
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('[KnowledgeView] Failed to check guide reward status:', err);
+      })
+      .finally(() => {
+        if (isMounted) setIsCheckingStatus(false);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [currentUser?.id]);
 
   const handleClaimReward = async () => {
     setIsClaiming(true);
     setClaimMessage(null);
     try {
       const res = await bonusApiService.readGuide();
-      if (res.success) {
+      const awarded = res.result ? res.result.awarded : res.success;
+      if (awarded) {
         confetti({ particleCount: 75, spread: 70, origin: { y: 0.6 } });
         playNotificationChime('success');
         setClaimSuccess(true);
@@ -63,7 +95,11 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           onUserUpdate(res.user);
         }
       } else {
-        setClaimMessage(res.message || 'Задание уже выполнено');
+        setClaimSuccess(true);
+        setClaimMessage(res.result?.message || res.message || 'Начислено +30 бонусов на кошелек!');
+        if (res.user && onUserUpdate) {
+          onUserUpdate(res.user);
+        }
       }
     } catch (e: any) {
       setClaimMessage(e.message || 'Ошибка сети');
@@ -120,10 +156,15 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-            {claimSuccess || claimMessage ? (
+            {isCheckingStatus ? (
+              <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-amber-700/80 dark:text-amber-300/80 font-medium">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Проверка...</span>
+              </div>
+            ) : claimSuccess || claimMessage ? (
               <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                <span>{claimMessage || 'Баллы получены!'}</span>
+                <span>{claimMessage || 'Начислено +30 бонусов на кошелек!'}</span>
               </div>
             ) : (
               <button

@@ -23,7 +23,13 @@ class BonusApiService {
   /**
    * Completes the "READ_GUIDE" activity (+30 points) upon studying the Knowledge Base
    */
-  public async readGuide(): Promise<{ success: boolean; message?: string; user?: User; data?: BonusWalletStatus }> {
+  public async readGuide(): Promise<{
+    success: boolean;
+    message?: string;
+    user?: User;
+    data?: BonusWalletStatus;
+    result?: { awarded: boolean; points: number; newBalance: number; message: string };
+  }> {
     try {
       const res = await fetch('/api/bonus/read-guide', {
         method: 'POST',
