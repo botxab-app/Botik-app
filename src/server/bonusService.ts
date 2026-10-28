@@ -419,7 +419,7 @@ class BonusService {
     userId: string,
     targetRole: 'plus' | 'pro',
     pointsToSpend: number
-  ): Promise<{ success: boolean; newRole?: string; balanceAfter: number; message: string; error?: string }> {
+  ): Promise<{ success: boolean; newRole?: string; planExpiresAt?: string | null; balanceAfter: number; message: string; error?: string }> {
     const user = userStore.findById(userId);
     if (!user) {
       return { success: false, balanceAfter: 0, message: '', error: 'Пользователь не найден' };
@@ -448,16 +448,19 @@ class BonusService {
       return { success: false, balanceAfter: currentBalance, message: '', error: spendRes.error };
     }
 
-    // Upgrade user role if not already admin
+    // Upgrade user role and activate 30-day subscription if not already admin
+    let updatedExpiresAt: string | null = null;
     if (user.role !== 'admin') {
-      userStore.updateUserRole(userId, targetRole);
+      const updatedUser = userStore.activateOrExtendSubscription(userId, targetRole, 30);
+      updatedExpiresAt = updatedUser.planExpiresAt || null;
     }
 
     return {
       success: true,
       newRole: user.role === 'admin' ? 'admin' : targetRole,
+      planExpiresAt: updatedExpiresAt,
       balanceAfter: spendRes.balanceAfter,
-      message: `Поздравляем! Тариф «${planName}» успешно активирован. Списано ${pointsToSpend} бонусов.`
+      message: `Поздравляем! Тариф «${planName}» успешно активирован на 30 дней. Списано ${pointsToSpend} бонусов.`
     };
   }
 }

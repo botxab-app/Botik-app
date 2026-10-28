@@ -148,6 +148,9 @@ export async function initPostgresSchema(): Promise<boolean> {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username VARCHAR(128);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS notification_preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_balance NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_started_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_status VARCHAR(32) DEFAULT 'free';
 
       CREATE TABLE IF NOT EXISTS bonus_transactions (
         id VARCHAR(128) PRIMARY KEY,

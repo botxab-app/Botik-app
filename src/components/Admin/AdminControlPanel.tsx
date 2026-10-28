@@ -189,16 +189,29 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     }
   };
 
-  // User management controls
   const handleChangeRole = async (targetUserId: string, newRole: 'trader' | 'plus' | 'pro' | 'admin') => {
     if (!currentUser) return;
     setActionLoading(`role-${targetUserId}`);
     try {
       await adminApiService.updateUserRole(currentUser.id, targetUserId, newRole);
-      showNotification(`Роль пользователя обновлена на ${newRole.toUpperCase()}`);
+      showNotification(`Роль пользователя обновлена на ${newRole.toUpperCase()} (на 30 дней для платных тарифов)`);
       await loadData(true);
     } catch (err: any) {
       setError(err.message || 'Ошибка смены роли');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleExtendSubscription = async (targetUserId: string, days: number = 30) => {
+    if (!currentUser) return;
+    setActionLoading(`sub-${targetUserId}`);
+    try {
+      const res = await adminApiService.extendSubscription(currentUser.id, targetUserId, days);
+      showNotification(res.message || `Подписка успешно продлена на ${days} дн.`);
+      await loadData(true);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка продления подписки');
     } finally {
       setActionLoading(null);
     }
@@ -1126,7 +1139,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-col gap-1">
                           <select
                             value={u.role}
                             disabled={actionLoading === `role-${u.id}` || u.id === currentUser.id}
@@ -1146,6 +1159,29 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                             <option value="pro">PRO — 2 490 ₽/мес (безлимит)</option>
                             <option value="admin">Администратор (Полный доступ)</option>
                           </select>
+                          {u.role !== 'trader' && u.role !== 'admin' && (
+                            <div className="flex items-center gap-1.5 text-[11px]">
+                              {u.planExpiresAt ? (
+                                <>
+                                  <Clock className="w-3 h-3 text-amber-500 shrink-0" />
+                                  <span className="text-gray-500 dark:text-slate-400">
+                                    до {new Date(u.planExpiresAt).toLocaleDateString('ru-RU')}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExtendSubscription(u.id, 30)}
+                                    disabled={actionLoading === `sub-${u.id}`}
+                                    className="text-[10px] text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 font-semibold underline cursor-pointer ml-1"
+                                    title="Продлить подписку на 30 дней"
+                                  >
+                                    {actionLoading === `sub-${u.id}` ? '...' : '+30 дн.'}
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-gray-400 text-[10px]">Бессрочно</span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </td>
 

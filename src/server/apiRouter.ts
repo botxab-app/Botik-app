@@ -83,6 +83,13 @@ function resolveCallerUser(req: Request): { user: any | null; isCryptographicall
         const userTokenVersion = u.tokenVersion || 0;
         const sessionTokenVersion = verified.tokenVersion || 0;
         if (sessionTokenVersion === userTokenVersion) {
+          // Lazy subscription expiration check: auto-downgrade if 30-day period ended
+          if (u.role !== 'admin' && u.role !== 'trader' && u.planExpiresAt) {
+            const exp = new Date(u.planExpiresAt).getTime();
+            if (!isNaN(exp) && exp < Date.now()) {
+              userStore.downgradeExpiredUser(u.id);
+            }
+          }
           return { user: u, isCryptographicallyVerified: true };
         }
       }
@@ -2500,20 +2507,50 @@ apiRouter.get('/admin/users', (req: Request, res: Response) => {
   }
 });
 
-// 32. Admin: Update User Role
+// 32. Admin: Update User Role (with 30-day default subscription duration for plus/pro)
 apiRouter.post('/admin/users/:id/role', (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
 
   try {
     const userId = req.params.id;
-    const { role } = req.body || {};
+    const { role, durationDays = 30 } = req.body || {};
     if (!['trader', 'plus', 'pro', 'admin'].includes(role)) {
       return res.status(400).json({ success: false, error: 'Недопустимая роль. Доступны: trader, plus, pro, admin' });
     }
-    const updated = userStore.updateUserRole(userId, role);
+    const days = typeof durationDays === 'number' && durationDays > 0 ? durationDays : 30;
+    const updated = userStore.updateUserRole(userId, role, days);
     res.json({ success: true, user: updated });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// 32b. Admin: Extend or Activate Subscription by Days
+apiRouter.post('/admin/users/:id/subscription', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const userId = req.params.id;
+    const { days = 30, role } = req.body || {};
+    const user = userStore.findById(userId);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+
+    const targetRole = role || (user.role === 'trader' ? 'plus' : user.role);
+    if (targetRole !== 'plus' && targetRole !== 'pro') {
+      return res.status(400).json({ success: false, error: 'Подписка активируется для тарифов Plus и PRO' });
+    }
+
+    const numDays = Math.max(1, Number(days) || 30);
+    const updated = userStore.activateOrExtendSubscription(userId, targetRole, numDays);
+    res.json({
+      success: true,
+      user: userStore.sanitize(updated),
+      message: `Подписка «${targetRole.toUpperCase()}» успешно продлена на ${numDays} дн. (до ${new Date(updated.planExpiresAt!).toLocaleDateString('ru-RU')})`
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

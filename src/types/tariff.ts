@@ -133,3 +133,40 @@ export function getUserRoleBadge(role?: UserRole | string | null): TariffBadgeCo
   return USER_ROLE_BADGES.trader;
 }
 
+/**
+ * Returns the number of full days remaining until plan expires.
+ * Returns null if no expiration date is set (e.g. permanent trader/admin).
+ */
+export function getDaysRemaining(expiresAt?: string | null): number | null {
+  if (!expiresAt) return null;
+  const expireMs = new Date(expiresAt).getTime();
+  if (isNaN(expireMs)) return null;
+  const diffMs = expireMs - Date.now();
+  if (diffMs <= 0) return 0;
+  return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+}
+
+/**
+ * Formats ISO date into human-readable Russian date format (e.g. 28 ноября 2026)
+ */
+export function formatPlanExpiresDate(expiresAt?: string | null): string {
+  if (!expiresAt) return '';
+  const date = new Date(expiresAt);
+  if (isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('ru-RU', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric'
+  });
+}
+
+/**
+ * Checks whether user has an active paid subscription (or is admin / permanent)
+ */
+export function isSubscriptionActive(user?: { role?: UserRole; planExpiresAt?: string | null } | null): boolean {
+  if (!user) return false;
+  if (user.role === 'admin' || user.role === 'trader') return true;
+  if (!user.planExpiresAt) return true; // legacy or manually set without expire
+  return new Date(user.planExpiresAt).getTime() > Date.now();
+}
+

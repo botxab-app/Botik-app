@@ -14,6 +14,9 @@ export interface User {
   sessionToken?: string;
   hasToken?: boolean;
   maskedToken?: string;
+  planExpiresAt?: string | null;
+  planStartedAt?: string | null;
+  subscriptionStatus?: 'active' | 'grace_period' | 'expired' | 'free';
 }
 
 export interface AuthState {

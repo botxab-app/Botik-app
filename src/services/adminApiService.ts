@@ -80,6 +80,9 @@ export interface AdminUserItem {
   totalPnlRub?: number;
   realizedPnlRub?: number;
   unrealizedPnlRub?: number;
+  planExpiresAt?: string | null;
+  planStartedAt?: string | null;
+  subscriptionStatus?: string;
 }
 
 export interface BroadcastCampaignItem {
@@ -287,18 +290,37 @@ class AdminApiService {
     return data.data;
   }
 
-  public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'plus' | 'pro' | 'admin'): Promise<AdminUserItem> {
+  public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'plus' | 'pro' | 'admin', durationDays?: number): Promise<AdminUserItem> {
     const res = await fetch(`${this.baseUrl}/users/${targetUserId}/role`, {
       method: 'POST',
       headers: this.getHeaders(adminUserId),
       credentials: 'include',
-      body: JSON.stringify({ role }),
+      body: JSON.stringify({ role, durationDays }),
     });
     const data = await res.json();
     if (!data.success) {
       throw new Error(data.error || 'Не удалось изменить роль пользователя');
     }
     return data.user;
+  }
+
+  public async extendSubscription(
+    adminUserId: string,
+    targetUserId: string,
+    days: number = 30,
+    role?: 'plus' | 'pro'
+  ): Promise<{ success: boolean; user: AdminUserItem; message: string }> {
+    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/subscription`, {
+      method: 'POST',
+      headers: this.getHeaders(adminUserId),
+      credentials: 'include',
+      body: JSON.stringify({ days, role }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Не удалось продлить подписку');
+    }
+    return data;
   }
 
   public async updateUserBalance(adminUserId: string, targetUserId: string, balance: number): Promise<AdminUserItem> {

@@ -12,7 +12,8 @@ import {
   Mail,
   User as UserIcon,
   Layers,
-  ArrowRight
+  ArrowRight,
+  Clock
 } from 'lucide-react';
 import { User, UserRole } from '../../types/auth';
 import { TariffPlan, SELECTABLE_TARIFFS, getTariffByRole } from '../../types/tariff';
@@ -308,6 +309,16 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* 30-Day Period Notice */}
+              {selectedPlan.id !== 'trader' && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/50 flex items-start gap-2.5 text-xs text-indigo-950 dark:text-indigo-200">
+                  <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                  <div className="leading-relaxed">
+                    <strong>Период действия:</strong> Платный тариф действует <strong>1 месяц (30 дней)</strong>. При отсутствии продления доступ автоматически возвращается на Базовый тариф (1 робот). Все ваши настройки и пресеты сохраняются.
+                  </div>
+                </div>
+              )}
 
               {/* Bonus points redemption banner */}
               {userBonusBalance > 0 && selectedPlan.priceRub > 0 && (

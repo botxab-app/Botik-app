@@ -14,6 +14,8 @@ import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
+import { botProcessManager } from './src/server/botProcessManager.js';
+import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -91,6 +93,43 @@ try {
 userStore.initializePostgres().catch((err: any) => {
   console.warn('[Botik Server] Database bootstrap notice:', err?.message || err);
 });
+
+// Recurring check for expired 30-day subscriptions (runs on startup + every 10 minutes)
+const runSubscriptionCheck = async () => {
+  try {
+    await userStore.checkAndDowngradeExpiredUsers(async (expiredUser, prevRole) => {
+      // Safe stop of Multik bots if user was downgraded from PRO
+      if (prevRole === 'pro' && Array.isArray(expiredUser.bots)) {
+        for (const b of expiredUser.bots) {
+          if (b && b.botType === 'multik') {
+            botProcessManager.stopBot(b.id);
+          }
+        }
+      }
+      // Send alert notification
+      await notificationDispatcher.emitEvent({
+        botId: 'system',
+        userId: expiredUser.id,
+        category: 'system',
+        severity: 'warn',
+        title: 'Срок действия тарифа завершен',
+        message: `Срок действия тарифа ${prevRole === 'pro' ? 'PRO' : 'Plus'} истек. Ваш аккаунт переведен на Базовый тариф (лимит: 1 робот). Для продления перейдите в профиль.`,
+        details: {
+          'Предыдущий тариф': prevRole.toUpperCase(),
+          'Текущий тариф': 'Базовый',
+        }
+      });
+    });
+  } catch (err: any) {
+    console.warn('[SubscriptionWorker] Check error:', err?.message || err);
+  }
+};
+
+setTimeout(runSubscriptionCheck, 5000);
+const subscriptionInterval = setInterval(runSubscriptionCheck, 10 * 60 * 1000);
+if (typeof subscriptionInterval.unref === 'function') {
+  subscriptionInterval.unref();
+}
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);

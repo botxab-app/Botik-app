@@ -37,6 +37,9 @@ export interface StoredUser {
   telegramChatId?: string;
   telegramUsername?: string;
   notificationPreferences?: UserNotificationPreferences;
+  planExpiresAt?: string | null;
+  planStartedAt?: string | null;
+  subscriptionStatus?: 'active' | 'grace_period' | 'expired' | 'free';
 }
 
 export interface PendingRegistrationRecord {
@@ -769,7 +772,10 @@ class UserStore {
             tokenVersion: row.token_version || 0,
             telegramChatId,
             telegramUsername,
-            notificationPreferences: parsedNotificationPrefs
+            notificationPreferences: parsedNotificationPrefs,
+            planExpiresAt: row.plan_expires_at ? new Date(row.plan_expires_at).toISOString() : mem?.planExpiresAt || null,
+            planStartedAt: row.plan_started_at ? new Date(row.plan_started_at).toISOString() : mem?.planStartedAt || null,
+            subscriptionStatus: row.subscription_status || mem?.subscriptionStatus || (row.role === 'trader' ? 'free' : 'active')
           };
         });
 
@@ -989,8 +995,9 @@ class UserStore {
         `INSERT INTO users (
           id, email, name, avatar, password_hash, role, demo_balance,
           bcs_connected, email_verified, global_refresh_token, broker_tokens,
-          broker_keys, custom_presets, token_version, telegram_chat_id, telegram_username, notification_preferences, bonus_balance, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
+          broker_keys, custom_presets, token_version, telegram_chat_id, telegram_username, notification_preferences, bonus_balance,
+          plan_expires_at, plan_started_at, subscription_status, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW())
         ON CONFLICT (id) DO UPDATE SET
           email = EXCLUDED.email,
           name = EXCLUDED.name,
@@ -1009,6 +1016,9 @@ class UserStore {
           telegram_username = EXCLUDED.telegram_username,
           notification_preferences = EXCLUDED.notification_preferences,
           bonus_balance = EXCLUDED.bonus_balance,
+          plan_expires_at = EXCLUDED.plan_expires_at,
+          plan_started_at = EXCLUDED.plan_started_at,
+          subscription_status = EXCLUDED.subscription_status,
           updated_at = NOW()`,
         [
           user.id,
@@ -1029,6 +1039,9 @@ class UserStore {
           user.telegramUsername || null,
           JSON.stringify(user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES),
           typeof user.bonusBalance === 'number' ? user.bonusBalance : 0,
+          user.planExpiresAt ? new Date(user.planExpiresAt) : null,
+          user.planStartedAt ? new Date(user.planStartedAt) : null,
+          user.subscriptionStatus || (user.role === 'trader' ? 'free' : 'active'),
           user.createdAt ? new Date(user.createdAt) : new Date()
         ]
       );
@@ -1796,6 +1809,9 @@ class UserStore {
     const rawToken = decryptSensitive(globalRefreshToken) || globalRefreshToken || '';
     return {
       ...safeUser,
+      planExpiresAt: user.planExpiresAt || null,
+      planStartedAt: user.planStartedAt || null,
+      subscriptionStatus: user.subscriptionStatus || (user.role === 'trader' ? 'free' : 'active'),
       bonusBalance: typeof user.bonusBalance === 'number' ? user.bonusBalance : 0,
       hasToken: rawToken.trim().length > 10,
       maskedToken: maskToken(rawToken),
@@ -1988,14 +2004,132 @@ class UserStore {
   }
 
   /**
-   * Admin: Update user role ('trader' | 'plus' | 'pro' | 'admin')
+   * Activates or extends paid subscription for 30 days (or custom duration)
    */
-  public updateUserRole(userId: string, role: 'trader' | 'plus' | 'pro' | 'admin') {
+  public activateOrExtendSubscription(
+    userId: string,
+    targetRole: 'plus' | 'pro',
+    durationDays: number = 30
+  ): StoredUser {
     const users = this.getUsers();
     const idx = users.findIndex((u) => u.id === userId);
     if (idx === -1) throw new Error('Пользователь не найден');
-    users[idx].role = role;
+
+    const user = users[idx];
+    const now = Date.now();
+    const durationMs = durationDays * 24 * 60 * 60 * 1000;
+
+    // If user already on a paid plan and expiration date is in the future, extend from current expiration
+    let baseTime = now;
+    if (user.planExpiresAt) {
+      const currentExpire = new Date(user.planExpiresAt).getTime();
+      if (!isNaN(currentExpire) && currentExpire > now) {
+        baseTime = currentExpire;
+      }
+    }
+
+    user.role = targetRole;
+    user.planStartedAt = new Date(now).toISOString();
+    user.planExpiresAt = new Date(baseTime + durationMs).toISOString();
+    user.subscriptionStatus = 'active';
+
     this.saveUsers(users);
+    this.syncUserToPostgres(user).catch((err) => {
+      console.error(`[UserStore] Error syncing activated subscription for ${user.email}:`, err.message);
+    });
+
+    console.log(`[UserStore] Subscription activated for ${user.email}: role=${targetRole}, expiresAt=${user.planExpiresAt}`);
+    return user;
+  }
+
+  /**
+   * Downgrades an expired subscription back to base 'trader' plan
+   */
+  public downgradeExpiredUser(userId: string): { downgraded: boolean; user?: StoredUser } {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === userId);
+    if (idx === -1) return { downgraded: false };
+
+    const user = users[idx];
+    if (user.role === 'admin' || user.role === 'trader') {
+      return { downgraded: false, user };
+    }
+
+    if (!user.planExpiresAt) {
+      return { downgraded: false, user };
+    }
+
+    const expireTime = new Date(user.planExpiresAt).getTime();
+    if (isNaN(expireTime) || expireTime > Date.now()) {
+      return { downgraded: false, user };
+    }
+
+    const prevRole = user.role;
+    user.role = 'trader';
+    user.subscriptionStatus = 'expired';
+
+    this.saveUsers(users);
+    this.syncUserToPostgres(user).catch((err) => {
+      console.error(`[UserStore] Error syncing downgraded user ${user.email}:`, err.message);
+    });
+
+    console.log(`[UserStore] Subscription EXPIRED for ${user.email} (was ${prevRole}). Downgraded to 'trader'.`);
+    return { downgraded: true, user };
+  }
+
+  /**
+   * Scans all users and downgrades any whose paid plan has expired
+   */
+  public async checkAndDowngradeExpiredUsers(
+    onDowngradedUser?: (user: StoredUser, previousRole: string) => void | Promise<void>
+  ): Promise<number> {
+    const users = this.getUsers();
+    const now = Date.now();
+    let count = 0;
+
+    for (const u of users) {
+      if ((u.role === 'plus' || u.role === 'pro') && u.planExpiresAt) {
+        const exp = new Date(u.planExpiresAt).getTime();
+        if (!isNaN(exp) && exp < now) {
+          const prevRole = u.role;
+          u.role = 'trader';
+          u.subscriptionStatus = 'expired';
+          count++;
+          this.syncUserToPostgres(u).catch(() => {});
+          console.log(`[SubscriptionCron] User ${u.email} plan expired (${u.planExpiresAt}). Reverted to 'trader'.`);
+          if (onDowngradedUser) {
+            try {
+              await onDowngradedUser(u, prevRole);
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    if (count > 0) {
+      this.saveUsers(users);
+    }
+    return count;
+  }
+
+  /**
+   * Admin: Update user role ('trader' | 'plus' | 'pro' | 'admin')
+   */
+  public updateUserRole(userId: string, role: 'trader' | 'plus' | 'pro' | 'admin', durationDays: number = 30) {
+    const users = this.getUsers();
+    const idx = users.findIndex((u) => u.id === userId);
+    if (idx === -1) throw new Error('Пользователь не найден');
+
+    if (role === 'plus' || role === 'pro') {
+      this.activateOrExtendSubscription(userId, role, durationDays);
+    } else {
+      users[idx].role = role;
+      users[idx].planExpiresAt = null;
+      users[idx].subscriptionStatus = role === 'admin' ? 'active' : 'free';
+      this.saveUsers(users);
+      this.syncUserToPostgres(users[idx]).catch(() => {});
+    }
+
     return this.sanitize(users[idx]);
   }
 

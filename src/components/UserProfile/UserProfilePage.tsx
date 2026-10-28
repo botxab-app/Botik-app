@@ -26,7 +26,7 @@ import {
 import { User } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BotConfig, BrokerType, SUPPORTED_BROKERS } from '../../types/bot';
-import { getTariffByRole, getUserRoleBadge } from '../../types/tariff';
+import { getTariffByRole, getUserRoleBadge, getDaysRemaining, formatPlanExpiresDate } from '../../types/tariff';
 import { ChangePlanModal } from './ChangePlanModal';
 import { loadBrokerTokens } from '../../services/botStorage';
 import { NotificationSettingsTab } from './NotificationSettingsTab';
@@ -888,19 +888,49 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                     <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
                       {currentTariff.description}
                     </p>
+                    {currentUser?.planExpiresAt && (currentUser.role === 'plus' || currentUser.role === 'pro') && (
+                      <div className="mt-2.5 flex items-center gap-2 flex-wrap text-xs">
+                        <span className="text-gray-500 dark:text-slate-400">Срок действия:</span>
+                        <span className="font-semibold text-gray-900 dark:text-white">
+                          до {formatPlanExpiresDate(currentUser.planExpiresAt)}
+                        </span>
+                        {getDaysRemaining(currentUser.planExpiresAt) !== null && (
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            getDaysRemaining(currentUser.planExpiresAt)! <= 3
+                              ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300'
+                              : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                          }`}>
+                            {getDaysRemaining(currentUser.planExpiresAt) === 0
+                              ? 'Истекает сегодня'
+                              : `осталось ${getDaysRemaining(currentUser.planExpiresAt)} дн.`}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0">
+                  <div className="flex items-center gap-2.5 self-start sm:self-auto shrink-0 flex-wrap">
                     <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
                       Активен
                     </span>
+                    {(currentUser?.role === 'plus' || currentUser?.role === 'pro') && (
+                      <button
+                        type="button"
+                        onClick={() => setIsChangePlanOpen(true)}
+                        className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                        title="Продлить текущий тариф еще на 30 дней"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Продлить (+30 дн.)</span>
+                      </button>
+                    )}
                     <button
                       id="open-change-plan-modal-card-btn"
                       onClick={() => setIsChangePlanOpen(true)}
-                      className="px-3.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-transparent text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                      className="px-3.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-slate-700 text-xs font-semibold rounded-xl shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <Zap className="w-3.5 h-3.5 text-cyan-500" />
-                      <span>Сменить тариф</span>
+                      <span>{currentUser?.role === 'trader' ? 'Улучшить тариф' : 'Сменить тариф'}</span>
                     </button>
                   </div>
                 </div>
