@@ -9,8 +9,8 @@ import { analyticsStore } from './analyticsStore';
 import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { telegramService } from './notifications/telegramService';
-import { DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 import { bonusService } from './bonusService';
+import { dailyDigestService } from './notifications/dailyDigestService';
 
 export const apiRouter = express.Router();
 
@@ -3129,6 +3129,26 @@ apiRouter.post('/notifications/test', async (req: Request, res: Response) => {
   }
 });
 
+// Trigger daily digest manually on demand (for testing or immediate portfolio summary)
+apiRouter.post('/notifications/daily-digest/trigger', async (req: Request, res: Response) => {
+  const { user } = resolveCallerUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const today = new Date().toISOString().substring(0, 10);
+    const sent = await dailyDigestService.generateDigestForUser(user.id, 'manual', today);
+    if (sent) {
+      res.json({ success: true, message: 'Сводка портфеля успешно сформирована и отправлена в Telegram / In-App' });
+    } else {
+      res.status(400).json({ success: false, message: 'У пользователя отсутствуют настроенные роботы для сводки' });
+    }
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Get user notification history
 apiRouter.get('/notifications/history', (req: Request, res: Response) => {
   const { user } = resolveCallerUser(req);
@@ -3262,12 +3282,12 @@ apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
     const rawIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || '';
     const isLocal = rawIp.includes('127.0.0.1') || rawIp.includes('::1') || rawIp.includes('localhost') || !rawIp;
 
-    if (!isLocal) {
-      const secret = req.headers['x-internal-secret'];
-      const expectedSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
-      if (secret !== expectedSecret) {
-        return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
-      }
+    const secret = req.headers['x-internal-secret'];
+    const expectedSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
+    const isSecretValid = secret === expectedSecret;
+
+    if (!isLocal && !isSecretValid) {
+      return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
     }
 
     const event = req.body;

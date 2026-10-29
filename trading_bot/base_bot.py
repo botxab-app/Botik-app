@@ -40,7 +40,7 @@ from builtins import isinstance
 from dataclasses import dataclass, asdict
 
 try:
-    from .common import logger, clean_emoji
+    from .common import logger, clean_emoji, emit_trading_event
     from .candle_subscriber import LastCandleSubscriber
     from .tinkoff_subscriber import TinkoffStreamSubscriber
     try:
@@ -1441,6 +1441,45 @@ class BCSBaseBot:
                 })
                 self._save_realized_pl_state()
                 self._save_daily_loss_state()
+
+                bot_id_val = getattr(self, 'bot_id', self.ticker)
+                bot_name_val = getattr(self, 'name', self.ticker)
+                broker_val = getattr(self, 'broker_name', 'БКС')
+
+                if pl > 0:
+                    emit_trading_event(
+                        bot_id=bot_id_val,
+                        category="take_profit",
+                        severity="success",
+                        title=f"🎯 {bot_name_val}: Фиксация прибыли",
+                        message=f"Закрытие позиции {self.ticker}: профит +{pl:.2f} ₽ (объём {quantity} шт. по {price:.2f} ₽). Итоговый накопленный P&L: {self.realized_pl:.2f} ₽.",
+                        ticker=self.ticker,
+                        bot_name=bot_name_val,
+                        broker=broker_val,
+                        details={
+                            "price": price,
+                            "quantity": quantity,
+                            "profitRub": pl,
+                            "tradeType": "take_profit"
+                        }
+                    )
+                else:
+                    emit_trading_event(
+                        bot_id=bot_id_val,
+                        category="trades",
+                        severity="info",
+                        title=f"📤 {bot_name_val}: Закрытие позиции",
+                        message=f"Закрытие позиции {self.ticker}: результат {pl:.2f} ₽ (объём {quantity} шт. по {price:.2f} ₽). Накопленный P&L: {self.realized_pl:.2f} ₽.",
+                        ticker=self.ticker,
+                        bot_name=bot_name_val,
+                        broker=broker_val,
+                        details={
+                            "price": price,
+                            "quantity": quantity,
+                            "profitRub": pl,
+                            "tradeType": "sell"
+                        }
+                    )
         except Exception:
             pass
 
@@ -1479,10 +1518,26 @@ class BCSBaseBot:
         if self.daily_loss_limit is None or self.daily_loss_limit <= 0:
             return False, 0.0
 
+        was_exceeded = bool(getattr(self, 'daily_loss_exceeded', False))
         current_loss = abs(min(0.0, self.daily_realized_pl))
         if current_loss >= self.daily_loss_limit:
             self.daily_loss_exceeded = True
             self._save_daily_loss_state()
+            if not was_exceeded:
+                emit_trading_event(
+                    bot_id=getattr(self, 'bot_id', self.ticker),
+                    category="risk_alerts",
+                    severity="error",
+                    title=f"⛔ {getattr(self, 'name', self.ticker)}: Превышен суточный лимит потерь",
+                    message=f"Текущий убыток дня составил {current_loss:.2f} ₽ (лимит: {self.daily_loss_limit:.2f} ₽). Новые сделки заблокированы до следующей торговой сессии.",
+                    ticker=self.ticker,
+                    bot_name=getattr(self, 'name', self.ticker),
+                    broker=getattr(self, 'broker_name', 'БКС'),
+                    details={
+                        "currentLoss": current_loss,
+                        "limit": self.daily_loss_limit
+                    }
+                )
             return True, current_loss
         return False, current_loss
 

@@ -11,7 +11,7 @@ from datetime import datetime, time, timedelta, timezone
 import uuid
 
 try:
-    from .common import logger
+    from .common import logger, emit_trading_event
     from .base_bot import BCSBaseBot
     from .strategies import SignalCombiner, DivergenceTrackerPrice
     from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
@@ -25,7 +25,7 @@ try:
         valid_indicator_candles
     )
 except ImportError:
-    from common import logger
+    from common import logger, emit_trading_event
     from base_bot import BCSBaseBot
     from strategies import SignalCombiner, DivergenceTrackerPrice
     from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
@@ -701,6 +701,16 @@ class MABot(BCSBaseBot):
         if not self.ensure_valid_token():
             if not self._connection_state.get('recovery_mode', False):
                 self._enter_recovery_mode("Ошибка авторизации токена БКС")
+                emit_trading_event(
+                    bot_id=getattr(self, 'bot_id', self.ticker),
+                    category="broker",
+                    severity="error",
+                    title=f"⚠️ {getattr(self, 'name', self.ticker)}: Ошибка токена БКС",
+                    message="Не удалось подтвердить авторизацию токена брокера. Проверьте актуальность токена в профиле.",
+                    ticker=self.ticker,
+                    bot_name=getattr(self, 'name', self.ticker),
+                    broker=getattr(self, 'broker_name', 'БКС')
+                )
             return False
 
         if self._connection_state.get('recovery_mode', False):
@@ -747,6 +757,17 @@ class MABot(BCSBaseBot):
                                 f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
                                 f"Отмена всех заявок на бирже и защитное закрытие LONG позиции!"
                             )
+                            emit_trading_event(
+                                bot_id=getattr(self, 'bot_id', self.ticker),
+                                category="risk_alerts",
+                                severity="warn",
+                                title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
+                                message=f"Отклонение цены против позиции LONG на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                ticker=self.ticker,
+                                bot_name=getattr(self, 'name', self.ticker),
+                                broker=getattr(self, 'broker_name', 'БКС'),
+                                details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
+                            )
                             self.cancel_all_orders()
                             self.close_long()
                             self.last_signal = 'SELL'
@@ -762,6 +783,17 @@ class MABot(BCSBaseBot):
                                 f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
                                 f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
                                 f"Отмена всех заявок на бирже и защитное закрытие SHORT позиции!"
+                            )
+                            emit_trading_event(
+                                bot_id=getattr(self, 'bot_id', self.ticker),
+                                category="risk_alerts",
+                                severity="warn",
+                                title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
+                                message=f"Отклонение цены против позиции SHORT на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                ticker=self.ticker,
+                                bot_name=getattr(self, 'name', self.ticker),
+                                broker=getattr(self, 'broker_name', 'БКС'),
+                                details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                             )
                             self.cancel_all_orders()
                             self.close_short()
@@ -834,8 +866,19 @@ class MABot(BCSBaseBot):
                                     )
                                     self._last_loss_limit_warn = time_module.time()
                             elif not self.has_pending_orders() and self.can_open_new_position(is_short=False):
-                                self.open_long(self.max_position_percent)
-                                self.last_signal = 'BUY'
+                                if self.open_long(self.max_position_percent):
+                                    self.last_signal = 'BUY'
+                                    emit_trading_event(
+                                        bot_id=getattr(self, 'bot_id', self.ticker),
+                                        category="trades",
+                                        severity="info",
+                                        title=f"🔺 {getattr(self, 'name', self.ticker)}: Сигнал BUY",
+                                        message=f"Подтверждён сигнал на вход в LONG по стратегиям: {', '.join(self.strategies)}. Заявка выставлена по цене ~{curr_p:.4f} ₽.",
+                                        ticker=self.ticker,
+                                        bot_name=getattr(self, 'name', self.ticker),
+                                        broker=getattr(self, 'broker_name', 'БКС'),
+                                        details={"signal": "BUY", "strategies": self.strategies, "price": curr_p}
+                                    )
 
                     elif signal == 'SELL':
                         if self.position_open:
@@ -866,8 +909,19 @@ class MABot(BCSBaseBot):
                                     )
                                     self._last_loss_limit_warn = time_module.time()
                             elif not self.has_pending_orders() and self.can_open_new_position(is_short=True):
-                                self.open_short(self.max_position_percent)
-                                self.last_signal = 'SELL'
+                                if self.open_short(self.max_position_percent):
+                                    self.last_signal = 'SELL'
+                                    emit_trading_event(
+                                        bot_id=getattr(self, 'bot_id', self.ticker),
+                                        category="trades",
+                                        severity="info",
+                                        title=f"🔻 {getattr(self, 'name', self.ticker)}: Сигнал SELL (Шорт)",
+                                        message=f"Подтверждён сигнал на вход в SHORT по стратегиям: {', '.join(self.strategies)}. Заявка выставлена по цене ~{curr_p:.4f} ₽.",
+                                        ticker=self.ticker,
+                                        bot_name=getattr(self, 'name', self.ticker),
+                                        broker=getattr(self, 'broker_name', 'БКС'),
+                                        details={"signal": "SELL", "strategies": self.strategies, "price": curr_p}
+                                    )
 
                 self.save_state()
                 time_module.sleep(5)

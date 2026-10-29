@@ -40,6 +40,7 @@ export const NotificationSettingsTab: React.FC = () => {
   // Testing states
   const [testingChannel, setTestingChannel] = useState<'telegram' | 'email' | 'in_app' | null>(null);
   const [testResult, setTestResult] = useState<{ channel: string; msg: string; success: boolean } | null>(null);
+  const [isTriggeringDigest, setIsTriggeringDigest] = useState(false);
 
   const fetchSettings = async () => {
     setLoading(true);
@@ -141,6 +142,24 @@ export const NotificationSettingsTab: React.FC = () => {
       setTestResult({ channel, msg: err.message || 'Ошибка отправки', success: false });
     } finally {
       setTestingChannel(null);
+    }
+  };
+
+  const handleTriggerDailyDigest = async () => {
+    setIsTriggeringDigest(true);
+    setSuccessMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await notificationService.triggerDailyDigest();
+      setSuccessMsg(res.message || 'Сводка портфеля сформирована и отправлена!');
+      if (prefs.inApp.soundEnabled) {
+        playNotificationChime('info');
+      }
+      setTimeout(() => setSuccessMsg(null), 5000);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Ошибка формирования сводки');
+    } finally {
+      setIsTriggeringDigest(false);
     }
   };
 
@@ -604,7 +623,16 @@ export const NotificationSettingsTab: React.FC = () => {
                     </div>
                     <div>
                       <div className="font-semibold text-gray-900 dark:text-white">Суточный дайджест доходности</div>
-                      <div className="text-[11px] text-gray-400 dark:text-slate-500">Итоговая сводка реализованного профита и открытых позиций в конце торговой сессии</div>
+                      <div className="text-[11px] text-gray-400 dark:text-slate-500">Итоговая сводка реализованного профита и открытых позиций в конце сессий MOEX (18:50 и 23:50 МСК)</div>
+                      <button
+                        type="button"
+                        onClick={handleTriggerDailyDigest}
+                        disabled={isTriggeringDigest}
+                        className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-semibold bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/60 border border-purple-200 dark:border-purple-800 transition-colors"
+                      >
+                        {isTriggeringDigest ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                        <span>Запросить сводку прямо сейчас</span>
+                      </button>
                     </div>
                   </div>
                 </td>

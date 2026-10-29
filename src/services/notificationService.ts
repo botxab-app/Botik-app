@@ -190,6 +190,18 @@ class NotificationService {
       eventSource.close();
     };
   }
+
+  public async triggerDailyDigest(): Promise<{ success: boolean; message: string }> {
+    const res = await fetch('/api/notifications/daily-digest/trigger', {
+      method: 'POST',
+      headers: this.getHeaders(),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || data.message || 'Ошибка генерации суточного дайджеста');
+    }
+    return data;
+  }
 }
 
 export const notificationService = new NotificationService();

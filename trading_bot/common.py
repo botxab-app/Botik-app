@@ -324,6 +324,9 @@ def emit_trading_event(bot_id: str, category: str, severity: str, title: str, me
         try:
             import json
             import urllib.request
+            import os
+            port = os.environ.get("PORT", "3000")
+            secret = os.environ.get("INTERNAL_API_SECRET", "botik_local_secret_2026")
             payload = {
                 "botId": bot_id,
                 "category": category,
@@ -336,17 +339,31 @@ def emit_trading_event(bot_id: str, category: str, severity: str, title: str, me
                 "details": details or {},
             }
             data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                "http://127.0.0.1:3000/api/internal/bot-event",
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as _:
-                pass
+            # Попытка отправки на 127.0.0.1, затем localhost
+            target_urls = [
+                f"http://127.0.0.1:{port}/api/internal/bot-event",
+                f"http://localhost:{port}/api/internal/bot-event"
+            ]
+            for url in target_urls:
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        data=data,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Internal-Secret": secret,
+                        },
+                        method="POST"
+                    )
+                    with urllib.request.urlopen(req, timeout=2.5) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    continue
         except Exception:
             pass
 
     t = threading.Thread(target=_send, daemon=True)
     t.start()
+
 

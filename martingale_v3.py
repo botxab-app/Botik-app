@@ -53,6 +53,16 @@ except Exception:
     except Exception:
         HAS_EXCHANGE_ADAPTER = False
 
+# ====================== ДИСПЕТЧЕР УВЕДОМЛЕНИЙ ======================
+try:
+    from trading_bot.common import emit_trading_event
+except Exception:
+    try:
+        from common import emit_trading_event
+    except Exception:
+        def emit_trading_event(*args, **kwargs):
+            pass
+
 # ====================== ОБЩИЙ SSL КОНТЕКСТ ======================
 # Предотвращает фрагментацию кучи и рост RAM при повторной инициализации контекстов OpenSSL
 _SHARED_SSL_CONTEXT = None
@@ -2740,6 +2750,21 @@ class LongBot:
                 f"⏱️ [{self.name}] Сбой шлюза {broker_title} ({err_msg}). "
                 f"Попытка #{self.network_error_count}. Повтор через {int(delay)} сек..."
             )
+
+        is_auth_error = any(term in str(err_msg).lower() for term in ('401', 'unauthorized', 'token', 'invalid token', 'auth', 'forbidden', '403'))
+        if is_auth_error or self.network_error_count in (3, 5):
+            emit_trading_event(
+                bot_id=self.bot_id,
+                category="broker",
+                severity="error" if is_auth_error else "warn",
+                title=f"⚠️ {self.name}: Сбой шлюза {broker_title}",
+                message=f"{'Сбой авторизации или истечение токена' if is_auth_error else 'Разрыв биржевого соединения со шлюзом'}: {err_msg} (попытка #{self.network_error_count}).",
+                ticker=self.ticker,
+                bot_name=self.name,
+                broker=broker_title,
+                details={"errorCode": str(err_msg)[:120], "attempt": self.network_error_count}
+            )
+
         self.save_state()
 
     def _reset_network_failure(self):
@@ -2894,6 +2919,24 @@ class LongBot:
 
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
+        broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        emit_trading_event(
+            bot_id=self.bot_id,
+            category="trades",
+            severity="info",
+            title=f"🛒 {self.name}: Старт цикла #{self.cycles_completed + 1}",
+            message=f"Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽.",
+            ticker=self.ticker,
+            bot_name=self.name,
+            broker=broker_name,
+            details={
+                "price": price,
+                "quantity": qty,
+                "step": 0,
+                "tradeType": "buy",
+                "totalInvested": cost,
+            }
+        )
         self.save_state()
 
         # Включение WebSocket БКС ТОЛЬКО ПОСЛЕ успешного исполнения стартовой заявки
@@ -3048,6 +3091,24 @@ class LongBot:
 
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
+        broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        emit_trading_event(
+            bot_id=self.bot_id,
+            category="trades",
+            severity="info",
+            title=f"⚡ {self.name}: Усреднение шаг #{self.current_step}",
+            message=f"Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽).",
+            ticker=self.ticker,
+            bot_name=self.name,
+            broker=broker_name,
+            details={
+                "price": price,
+                "quantity": buy_qty,
+                "step": self.current_step,
+                "tradeType": "buy",
+                "totalInvested": self.current_invested,
+            }
+        )
         self.save_state()
 
     def execute_take_profit(self, price: float):
@@ -3147,6 +3208,25 @@ class LongBot:
 
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.{scale_val}f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
+        broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        emit_trading_event(
+            bot_id=self.bot_id,
+            category="take_profit",
+            severity="success",
+            title=f"🎯 {self.name}: Тейк-профит исполнен!",
+            message=f"Продажа {qty_to_sell} акций ({lots_to_sell} лот) по цене {price:.{scale_val}f} ₽. Прибыль цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽ (цикл #{self.cycles_completed}).",
+            ticker=self.ticker,
+            bot_name=self.name,
+            broker=broker_name,
+            details={
+                "price": price,
+                "quantity": qty_to_sell,
+                "profitRub": profit,
+                "profitPercent": profit_pct,
+                "step": self.current_step,
+                "tradeType": "take_profit",
+            }
+        )
 
         self.position_open = False
         self.current_step = 0

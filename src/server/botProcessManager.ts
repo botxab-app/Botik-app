@@ -145,6 +145,71 @@ class BotProcessManager {
 
     // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery & Auto-recovery)
     this.recoverRunningBots();
+
+    // Фоновый Watchdog супервизор: проверка жизнеспособности PID каждые 20 секунд
+    const watchdogInterval = setInterval(() => {
+      this.checkAndRecoverDeadProcesses();
+    }, 20000);
+    if (typeof watchdogInterval.unref === 'function') {
+      watchdogInterval.unref();
+    }
+  }
+
+  /**
+   * Watchdog: проверяет процессы, которые должны работать (desiredState === 'running').
+   * Если PID перестал отвечать (падение, OOM killer ОС), супервизор отправляет алерт и перезапускает робота.
+   */
+  private checkAndRecoverDeadProcesses() {
+    for (const [botId, item] of Array.from(this.processes.entries())) {
+      if (item.desiredState === 'running' && item.pid) {
+        if (!this.isPidAlive(item.pid)) {
+          console.warn(`[BotProcessManager:Watchdog] Обнаружено падение процесса бота ${botId} (PID: ${item.pid})`);
+          this.processes.delete(botId);
+          this.saveActiveBots();
+          userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
+
+          const cfg = item.config;
+          const stats = this.crashStats.get(botId) || { count: 0, lastCrash: 0 };
+          stats.count += 1;
+          stats.lastCrash = Date.now();
+          this.crashStats.set(botId, stats);
+
+          // Отправляем алерт об аварийном сбое
+          notificationDispatcher.emitEvent({
+            botId,
+            userId: (cfg as any)?.userId,
+            botName: cfg?.name || `Робот ${botId}`,
+            ticker: cfg?.ticker || 'MOEX',
+            broker: cfg?.broker,
+            category: 'system',
+            severity: 'error',
+            title: `⚠️ Аварийное завершение процесса: ${cfg?.name || botId}`,
+            message: `Фоновый процесс Python (PID: ${item.pid}) неожиданно прекратил работу. Супервизор инициировал автовосстановление (попытка #${stats.count}).`,
+            details: {
+              lastPid: item.pid,
+              attempt: stats.count
+            }
+          }).catch(() => {});
+
+          // Автоперезапуск бота
+          if (cfg) {
+            const broker = cfg.broker || 'bcs';
+            const userId = (cfg as any)?.userId;
+            const keyId = cfg.keyId;
+            const token = this.getAvailableToken(botId, broker, userId, keyId);
+            if (token) {
+              const delay = Math.min(60000, 3000 * Math.pow(2, Math.min(stats.count - 1, 4)));
+              setTimeout(() => {
+                this.startBot({
+                  ...cfg,
+                  token
+                });
+              }, delay);
+            }
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -1011,6 +1076,7 @@ class BotProcessManager {
       userStore.updateBotStatusInPostgres(botId, 'running', pid).catch(() => {});
 
       // Dispatch bot start notification
+      const isAutoRestart = (this.crashStats.get(botId)?.count || 0) > 0;
       notificationDispatcher.emitEvent({
         botId,
         userId: (config as any).userId,
@@ -1018,13 +1084,18 @@ class BotProcessManager {
         ticker: config.ticker || 'MOEX',
         broker: broker,
         category: 'system',
-        severity: 'info',
-        title: `🚀 Запуск робота: ${config.name || config.ticker || botId}`,
-        message: `Робот успешно запущен в автономном режиме на брокере ${broker.toUpperCase()} (PID: ${pid}).`,
+        severity: isAutoRestart ? 'warn' : 'info',
+        title: isAutoRestart
+          ? `🔄 Авторестарт робота: ${config.name || config.ticker || botId}`
+          : `🚀 Запуск робота: ${config.name || config.ticker || botId}`,
+        message: isAutoRestart
+          ? `Робот успешно перезапущен супервизором и возобновил работу на брокере ${broker.toUpperCase()} (PID: ${pid}).`
+          : `Робот успешно запущен в автономном режиме на брокере ${broker.toUpperCase()} (PID: ${pid}).`,
         details: {
           broker: broker.toUpperCase(),
           pid,
           timeframe: config.timeframe || 'M5',
+          isAutoRestart,
         }
       }).catch(() => {});
 

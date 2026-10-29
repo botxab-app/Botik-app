@@ -16,6 +16,7 @@ import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
+import { dailyDigestService } from './src/server/notifications/dailyDigestService.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
 
 const __filename = fileURLToPath(import.meta.url);
