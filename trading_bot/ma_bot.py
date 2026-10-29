@@ -658,6 +658,34 @@ class MABot(BCSBaseBot):
         if not raw_p or raw_p <= 0:
             return False
         p = self.adjust_price_to_step(raw_p, side='buy')
+
+        # Контроль баланса перед выставлением ордера
+        min_required_cash = self.lot_size * p
+        cash = self.get_available_cash()
+        now = time_module.time()
+        if cash is not None and cash < min_required_cash:
+            scale = getattr(self, 'price_scale', 2) or 2
+            logger.warning(
+                f"⚠️ [Multik] Недостаточно средств для открытия LONG ({self.ticker}): "
+                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f} ₽)."
+            )
+            if now - getattr(self, '_last_insufficient_cash_notif', 0.0) > 1800.0:
+                self._last_insufficient_cash_notif = now
+                emit_trading_event(
+                    bot_id=getattr(self, 'bot_id', self.ticker),
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
+                    message=f"Для открытия позиции LONG требуется минимум {min_required_cash:,.2f} ₽ (1 лот), на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
+                    ticker=self.ticker,
+                    bot_name=getattr(self, 'name', self.ticker),
+                    broker=getattr(self, 'broker_name', 'БКС'),
+                    details={"availableRub": cash, "requiredRub": min_required_cash, "operation": "open_long"}
+                )
+            return False
+        else:
+            self._last_insufficient_cash_notif = 0.0
+
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False
@@ -680,6 +708,34 @@ class MABot(BCSBaseBot):
         if not raw_p or raw_p <= 0:
             return False
         p = self.adjust_price_to_step(raw_p, side='sell')
+
+        # Контроль баланса/обеспечения перед выставлением ордера
+        min_required_cash = self.lot_size * p
+        cash = self.get_available_cash()
+        now = time_module.time()
+        if cash is not None and cash < min_required_cash:
+            scale = getattr(self, 'price_scale', 2) or 2
+            logger.warning(
+                f"⚠️ [Multik] Недостаточно средств для открытия SHORT ({self.ticker}): "
+                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f} ₽)."
+            )
+            if now - getattr(self, '_last_insufficient_cash_notif', 0.0) > 1800.0:
+                self._last_insufficient_cash_notif = now
+                emit_trading_event(
+                    bot_id=getattr(self, 'bot_id', self.ticker),
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
+                    message=f"Для открытия позиции SHORT требуется минимум {min_required_cash:,.2f} ₽ (1 лот), на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
+                    ticker=self.ticker,
+                    bot_name=getattr(self, 'name', self.ticker),
+                    broker=getattr(self, 'broker_name', 'БКС'),
+                    details={"availableRub": cash, "requiredRub": min_required_cash, "operation": "open_short"}
+                )
+            return False
+        else:
+            self._last_insufficient_cash_notif = 0.0
+
         qty = self.calculate_quantity(p, percent)
         if qty <= 0:
             return False

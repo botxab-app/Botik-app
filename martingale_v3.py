@@ -2701,8 +2701,28 @@ class LongBot:
                         f"⚠️ [{self.name}] Недостаточно средств ({broker_title}) для {operation_name}: "
                         f"доступно {live_balance:,.2f} ₽, нужно {required_cost:,.2f} ₽. Докупка отложена."
                     )
+                # Отправка уведомления: при первом обнаружении и не чаще 1 раза в 30 мин во избежание спама
+                if now - getattr(self, '_last_low_balance_notif', 0.0) > 1800.0:
+                    self._last_low_balance_notif = now
+                    emit_trading_event(
+                        bot_id=self.bot_id,
+                        category="risk_alerts",
+                        severity="warn",
+                        title=f"⚠️ {self.name}: Недостаточно средств",
+                        message=f"Для выполнения операции ({operation_name}) требуется {required_cost:,.2f} ₽, на счёте {broker_title} доступно {live_balance:,.2f} ₽. Заявка отложена до пополнения баланса.",
+                        ticker=self.ticker,
+                        bot_name=self.name,
+                        broker=broker_title,
+                        details={
+                            "availableRub": live_balance,
+                            "requiredRub": required_cost,
+                            "operation": operation_name
+                        }
+                    )
                 self.save_state()
                 return False
+            else:
+                self._last_low_balance_notif = 0.0
             return True
 
         # Если шлюз баланса брокера ответил ошибкой или таймаутом:
@@ -2714,6 +2734,23 @@ class LongBot:
                 logger.warning(
                     f"⚠️ [{self.name}] Недостаточно средств ({broker_title}) для {operation_name}: "
                     f"доступно {self.free_cash:,.2f} ₽, нужно {required_cost:,.2f} ₽. Докупка отложена."
+                )
+            if now - getattr(self, '_last_low_balance_notif', 0.0) > 1800.0:
+                self._last_low_balance_notif = now
+                emit_trading_event(
+                    bot_id=self.bot_id,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {self.name}: Недостаточно средств",
+                    message=f"Для выполнения операции ({operation_name}) требуется {required_cost:,.2f} ₽, на счёте {broker_title} доступно {self.free_cash:,.2f} ₽. Заявка отложена до пополнения баланса.",
+                    ticker=self.ticker,
+                    bot_name=self.name,
+                    broker=broker_title,
+                    details={
+                        "availableRub": self.free_cash,
+                        "requiredRub": required_cost,
+                        "operation": operation_name
+                    }
                 )
             self.save_state()
             return False
@@ -2815,6 +2852,17 @@ class LongBot:
                 f"❌ [{self.name}] Стоимость стартовой заявки ({cost:,.2f} ₽) превышает бюджет кошелька E ({self.E:,.2f} ₽). "
                 f"Запуск отменен."
             )
+            emit_trading_event(
+                bot_id=self.bot_id,
+                category="risk_alerts",
+                severity="error",
+                title=f"⛔ {self.name}: Превышен бюджет кошелька E",
+                message=f"Стоимость стартовой заявки ({cost:,.2f} ₽) превышает выделенный бюджет ({self.E:,.2f} ₽).",
+                ticker=self.ticker,
+                bot_name=self.name,
+                broker=getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС',
+                details={"costRub": cost, "walletBudgetRub": self.E}
+            )
             return
 
         cost_pct = (cost / self.E) * 100.0 if self.E > 0 else 100.0
@@ -2853,6 +2901,19 @@ class LongBot:
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
                     logger.warning(f"⏳ [{self.name}] Старт отложен: {broker_name} отклонил заявку ({err}). Повторная попытка через 45 сек...")
+                    if now - getattr(self, '_last_reject_notif', 0.0) > 600.0:
+                        self._last_reject_notif = now
+                        emit_trading_event(
+                            bot_id=self.bot_id,
+                            category="risk_alerts",
+                            severity="warn",
+                            title=f"⚠️ {self.name}: Заявка отклонена брокером",
+                            message=f"Шлюз {broker_name} отклонил стартовую заявку ({err}). Повторная попытка через 45 сек...",
+                            ticker=self.ticker,
+                            bot_name=self.name,
+                            broker=broker_name,
+                            details={"errorCode": str(err)[:120]}
+                        )
                 self.save_state()
                 return
 
@@ -2970,6 +3031,19 @@ class LongBot:
         max_lots_by_E = int((self.E - self.current_invested) // (self.lot_size * price))
         if max_lots_by_E <= 0:
             logger.warning(f"⚠️ [{self.name}] Достигнут лимит кошелька E ({self.E:,.0f} ₽). Докупка пропущена.")
+            if now - getattr(self, '_last_budget_limit_notif', 0.0) > 1800.0:
+                self._last_budget_limit_notif = now
+                emit_trading_event(
+                    bot_id=self.bot_id,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {self.name}: Достигнут лимит кошелька E",
+                    message=f"В позицию инвестировано {self.current_invested:,.2f} ₽ из выделенного бюджета {self.E:,.2f} ₽. Дальнейшие усреднения приостановлены до закрытия позиции по тейк-профиту.",
+                    ticker=self.ticker,
+                    bot_name=self.name,
+                    broker=getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС',
+                    details={"investedRub": self.current_invested, "budgetRub": self.E}
+                )
             return
 
         possible_lots = int(new_capital // (self.lot_size * price))

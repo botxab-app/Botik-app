@@ -1971,6 +1971,23 @@ class BCSBaseBot:
                 cid = res.client_order_id or res.order_id
                 self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'is_short': is_short, 'is_closing': is_closing})
                 return cid
+            else:
+                err_text = str(res.error_message or '')
+                is_funds_err = any(t in err_text.lower() for t in ('недостаточно средств', 'insufficient funds', 'превышен лимит', 'limit exceeded', '12'))
+                now_ts = time_module.time()
+                if is_funds_err and (now_ts - getattr(self, '_last_order_funds_err_notif', 0.0) > 1800.0):
+                    self._last_order_funds_err_notif = now_ts
+                    emit_trading_event(
+                        bot_id=getattr(self, 'bot_id', self.ticker),
+                        category="risk_alerts",
+                        severity="warn",
+                        title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
+                        message=f"Брокер {getattr(self, 'broker_name', 'БКС')} отклонил рыночную заявку: {err_text or 'Недостаточно средств на счёте'}. Вход отложен.",
+                        ticker=self.ticker,
+                        bot_name=getattr(self, 'name', self.ticker),
+                        broker=getattr(self, 'broker_name', 'БКС'),
+                        details={"errorCode": err_text[:120]}
+                    )
             return None
         return self._send_order_request(side, quantity, "1", is_short=is_short, is_closing=is_closing)
 
@@ -1984,6 +2001,23 @@ class BCSBaseBot:
                 cid = res.client_order_id or res.order_id
                 self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': p, 'is_short': is_short, 'is_closing': is_closing})
                 return cid
+            else:
+                err_text = str(res.error_message or '')
+                is_funds_err = any(t in err_text.lower() for t in ('недостаточно средств', 'insufficient funds', 'превышен лимит', 'limit exceeded', '12'))
+                now_ts = time_module.time()
+                if is_funds_err and (now_ts - getattr(self, '_last_order_funds_err_notif', 0.0) > 1800.0):
+                    self._last_order_funds_err_notif = now_ts
+                    emit_trading_event(
+                        bot_id=getattr(self, 'bot_id', self.ticker),
+                        category="risk_alerts",
+                        severity="warn",
+                        title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
+                        message=f"Брокер {getattr(self, 'broker_name', 'БКС')} отклонил лимитную заявку: {err_text or 'Недостаточно средств на счёте'}. Вход отложен.",
+                        ticker=self.ticker,
+                        bot_name=getattr(self, 'name', self.ticker),
+                        broker=getattr(self, 'broker_name', 'БКС'),
+                        details={"errorCode": err_text[:120]}
+                    )
             return None
         return self._send_order_request(side, quantity, "2", price, is_short=is_short, is_closing=is_closing)
 
