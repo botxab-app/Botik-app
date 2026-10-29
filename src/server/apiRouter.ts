@@ -820,6 +820,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
       }
 
       const resStart = botProcessManager.startBot({
+        ...b,
         id: b.id,
         userId: user?.id,
         ticker: b.ticker,
@@ -828,6 +829,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         tradeMode: b.tradeMode,
         timeframe: b.timeframe,
         strategies: b.strategies,
+        strategyWeights: b.strategyWeights,
         signalCombineMode: b.signalCombineMode,
         fastPeriod: b.fastPeriod,
         slowPeriod: b.slowPeriod,
@@ -846,6 +848,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         rsiOversold: b.rsiOversold,
         maxPositionPercent: b.maxPositionPercent,
         dailyLossLimit: b.dailyLossLimit,
+        adverseExitPercent: b.adverseExitPercent,
         openTestPosition: b.openTestPosition,
         E: b.E,
         P: b.P,

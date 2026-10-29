@@ -138,11 +138,29 @@ class FinamAdapter(BaseExchangeAdapter):
         self._auth_verified: bool = False
         self.workdir = workdir
         self._last_error: Optional[str] = None
+        self.clock_drift_seconds: Optional[float] = None
+        self.last_clock_sync_time: float = 0.0
 
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._cached_stream_price: Optional[float] = None
+        self._cached_stream_price_time: float = 0.0
+        self.stream_subscriber: Optional[Any] = None
+
+    def get_jwt_token(self, force: bool = False) -> Optional[str]:
+        """Возвращает актуальный JWT токен, при необходимости обновляя его через sessions."""
+        if self.authenticate(force=force):
+            return self.jwt_token
+        return None
+
+    def update_cached_stream_price(self, price: float) -> None:
+        """Обновляет тиковую цену, полученную из WebSocket стрима Финам."""
+        if price and price > 0:
+            self._cached_stream_price = price
+            self._cached_stream_price_time = time_module.time()
+
 
     def _reset_session(self) -> None:
         """Пересоздает HTTP сессию requests для сброса разорванных или подвисших сокетов Envoy."""
@@ -188,6 +206,9 @@ class FinamAdapter(BaseExchangeAdapter):
         now = time_module.time()
         # Проверяем срок жизни токена: если до конца действия больше 120 секунд — повторный обмен не требуется
         if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
+            # Периодическая сверка часов (раз в 5 минут) в фоновом режиме
+            if now - self.last_clock_sync_time >= 300:
+                self.sync_server_clock()
             return True
 
         # Случай 1: Передан уже готовый JWT токен (начинается с ey...)
@@ -198,6 +219,7 @@ class FinamAdapter(BaseExchangeAdapter):
             exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
             logger.info(f"🔑 [Финам Adapter] Использован прямой JWT токен Финам (действителен до {exp_str})")
             self._fetch_account_details_if_needed()
+            self.sync_server_clock()
             return True
 
         # Случай 2: Секретный ключ (Secret Key / tapi_sk_...) -> запрос сессии POST /v1/sessions
@@ -224,6 +246,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         logger.info(f"🟢 [Финам Adapter] Сессионный JWT токен Финам успешно получен/обновлен! Действует до {exp_str}")
 
                         self._fetch_account_details_if_needed()
+                        self.sync_server_clock()
                         return True
 
             err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
@@ -256,6 +279,75 @@ class FinamAdapter(BaseExchangeAdapter):
                     logger.info(f"📋 [Финам Adapter] Автоматически определен счет клиента: {self.client_id}")
         except Exception as det_err:
             logger.debug(f"[Финам Adapter] Запрос деталей сессии: {det_err}")
+
+    def get_server_clock(self) -> Optional[datetime]:
+        """
+        Запрашивает эталонное время торгового сервера Финам через REST API (AssetsService/Clock):
+        GET /v1/assets/clock
+        Спецификация: https://api.finam.ru/docs/rest/#assetsservice_clock
+        Возвращает datetime в таймзоне UTC или None при ошибке/отсутствии связи.
+        """
+        if not self.jwt_token:
+            return None
+        try:
+            url = f"{self.BASE_URL}/assets/clock"
+            resp = self.session.get(url, headers=self._headers(), timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                raw_ts = data.get("timestamp")
+                if raw_ts:
+                    # Строка формата ISO 8601 (например "2026-10-27T11:14:19.123456Z" или "2026-10-27T11:14:19Z")
+                    cleaned_ts = str(raw_ts).replace("Z", "+00:00")
+                    server_dt = datetime.fromisoformat(cleaned_ts)
+                    if server_dt.tzinfo is None:
+                        server_dt = server_dt.replace(tzinfo=timezone.utc)
+                    return server_dt
+            elif resp.status_code == 401:
+                logger.debug("[Финам Adapter] 401 при запросе assets/clock")
+        except Exception as e:
+            logger.debug(f"[Финам Adapter] Ошибка запроса assets/clock: {e}")
+        return None
+
+    def sync_server_clock(self, max_allowed_drift_sec: float = 5.0) -> Optional[float]:
+        """
+        Сверяет локальные системные часы машины с эталонным сервером Финам через AssetsService/Clock.
+        Фиксирует дрифт часов (в секундах) и выдает диагностическое предупреждение при расхождении.
+        """
+        # Предотвращаем спам запросами часов чаще, чем раз в 5 минут
+        now = time_module.time()
+        if self.clock_drift_seconds is not None and (now - self.last_clock_sync_time < 300):
+            return self.clock_drift_seconds
+
+        server_dt = self.get_server_clock()
+        if not server_dt:
+            return None
+
+        local_dt = datetime.now(timezone.utc)
+        drift = (server_dt - local_dt).total_seconds()
+        self.clock_drift_seconds = drift
+        self.last_clock_sync_time = now
+
+        if abs(drift) > max_allowed_drift_sec:
+            logger.warning(
+                f"⚠️ [Финам Adapter] Рассинхронизация системных часов: локальное время хоста отличается от сервера Финам на {drift:+.1f} сек! "
+                f"(Хост: {local_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}, Сервер Финам: {server_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}). "
+                f"Рекомендуется проверить службу синхронизации времени NTP на сервере."
+            )
+        else:
+            logger.info(
+                f"⏱️ [Финам Adapter] Часы синхронизированы с сервером Финам (AssetsService/Clock): дрифт {drift:+.2f} сек "
+                f"(Сервер: {server_dt.strftime('%H:%M:%S UTC')})"
+            )
+        return drift
+
+    def get_synced_now(self) -> datetime:
+        """
+        Возвращает текущее время UTC с учетом зафиксированного сдвига часов сервера Финам.
+        """
+        now = datetime.now(timezone.utc)
+        if self.clock_drift_seconds is not None:
+            return now + timedelta(seconds=self.clock_drift_seconds)
+        return now
 
     def _request_api(
         self,
@@ -512,7 +604,13 @@ class FinamAdapter(BaseExchangeAdapter):
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX"
 
-        # 1. Приоритетный источник: живая котировка из Trade API Финам (без 15-минутной задержки)
+        # 0. Приоритетный источник: мгновенная тиковая цена из WebSocket стрима Финам
+        now = time_module.time()
+        if self._cached_stream_price and self._cached_stream_price > 0:
+            if (now - self._cached_stream_price_time) <= 15.0:
+                return self._cached_stream_price
+
+        # 1. Запасной источник: котировка из Trade API Финам через REST
         if self.authenticate():
             try:
                 resp = self._request_api("GET", f"instruments/{symbol}/quotes/latest", timeout=5)

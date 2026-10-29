@@ -1234,6 +1234,7 @@ export default function App() {
           <>
             {activeTab === 'wizard' && (
               <StepWizard
+                key={editingConfig?.id || 'new-wizard'}
                 initialConfig={editingConfig || undefined}
                 onSave={handleSaveConfig}
                 onCancel={() => {

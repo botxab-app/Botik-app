@@ -47,6 +47,10 @@ try:
         from .alor_subscriber import AlorStreamSubscriber
     except ImportError:
         AlorStreamSubscriber = None
+    try:
+        from .finam_subscriber import FinamStreamSubscriber
+    except ImportError:
+        FinamStreamSubscriber = None
     from .utils import is_empty_candle, check_ticker_exists
     from .adapters import (
         BaseExchangeAdapter,
@@ -70,6 +74,10 @@ except ImportError:
         from alor_subscriber import AlorStreamSubscriber
     except ImportError:
         AlorStreamSubscriber = None
+    try:
+        from finam_subscriber import FinamStreamSubscriber
+    except ImportError:
+        FinamStreamSubscriber = None
     from utils import is_empty_candle, check_ticker_exists
     from adapters import (
         BaseExchangeAdapter,
@@ -792,6 +800,24 @@ class BCSBaseBot:
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
                 logger.info(f"🚀 [Алор] WebSocket Market Data Stream успешно запущен для {instruments} (ТФ: {time_frame})")
+                return
+
+        if getattr(self, "broker_id", "bcs") == "finam":
+            if FinamStreamSubscriber is not None:
+                token_provider = getattr(self.adapter, "get_jwt_token", None) or (lambda: getattr(self.adapter, "jwt_token", "") or self.refresh_token)
+                acc_id = getattr(self.adapter, "client_id", None) or getattr(self, "account_id", None)
+                self.candle_subscriber = FinamStreamSubscriber(
+                    token_provider=token_provider,
+                    account_id=acc_id,
+                    on_candle_update=self._on_candle_update,
+                    on_price_update=self._on_price_update,
+                    on_orderbook_update=self._on_orderbook_update
+                )
+                self.candle_subscriber.start(instruments, time_frame)
+                self.ws_connected = True
+                if hasattr(self.adapter, 'stream_subscriber'):
+                    self.adapter.stream_subscriber = self.candle_subscriber
+                logger.info(f"🚀 [Финам] WebSocket Stream успешно запущен для {instruments} (ТФ: {time_frame})")
                 return
 
         self.candle_subscriber = LastCandleSubscriber(

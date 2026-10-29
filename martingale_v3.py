@@ -1886,6 +1886,34 @@ class LongBot:
             except Exception as e:
                 logger.warning(f"⚠️ [{self.name}] Ошибка фонового клиента БКС: {e}")
 
+        # Если брокер Финам и есть авторизованный адаптер, запускаем официальный Finam WebSocket стрим
+        if self.broker == "finam" and not self.paper_mode and self.adapter:
+            try:
+                try:
+                    from trading_bot.finam_subscriber import FinamStreamSubscriber
+                except ImportError:
+                    from finam_subscriber import FinamStreamSubscriber
+                if FinamStreamSubscriber:
+                    token_provider = getattr(self.adapter, "get_jwt_token", None) or (lambda: getattr(self.adapter, "jwt_token", "") or self.refresh_token)
+                    acc_id = getattr(self.adapter, "client_id", None) or self.account_id
+                    def _on_finam_price(p: float):
+                        if p and p > 0:
+                            self.cached_price = p
+                            self.price_source = "finam_ws"
+                            if hasattr(self.adapter, "update_cached_stream_price"):
+                                self.adapter.update_cached_stream_price(p)
+
+                    self.finam_ws_client = FinamStreamSubscriber(
+                        token_provider=token_provider,
+                        account_id=acc_id,
+                        on_price_update=_on_finam_price
+                    )
+                    self.finam_ws_client.start([{"ticker": self.ticker}], time_frame="M1")
+                    self.adapter.stream_subscriber = self.finam_ws_client
+                    logger.info(f"⚡ [{self.name}] Запущен официальный WebSocket стрим Финам (AsyncAPI v1) для {self.ticker}")
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать WebSocket Финам: {e}")
+
         # 3. Загрузка характеристик акции
         self._load_instrument_info()
 
@@ -3471,6 +3499,11 @@ class LongBot:
         if getattr(self, 'bcs_client', None):
             try:
                 self.bcs_client.stop()
+            except Exception:
+                pass
+        if getattr(self, 'finam_ws_client', None):
+            try:
+                self.finam_ws_client.stop()
             except Exception:
                 pass
         self._release_pid_lock()

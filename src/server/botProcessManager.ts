@@ -698,9 +698,15 @@ class BotProcessManager {
       level = 'action';
     }
 
+    const nowIso = new Date().toISOString();
+    const defaultDate = nowIso.substring(0, 10);
+    const defaultTime = nowIso.substring(11, 19);
+
+    const dateMatch = cleanedLine.match(/\b\d{4}-\d{2}-\d{2}\b/);
     const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
-    const rawTime = timeMatch ? timeMatch[0] : new Date().toISOString().substring(11, 19);
-    const timestamp = `${rawTime} UTC`;
+    const logDate = dateMatch ? dateMatch[0] : defaultDate;
+    const logTime = timeMatch ? timeMatch[0] : defaultTime;
+    const timestamp = `${logDate} ${logTime} UTC`;
 
     const entry: LogEntry = {
       id: `${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
@@ -721,7 +727,7 @@ class BotProcessManager {
 
     // Сохраняем системную запись в постоянный файл лога bot_data/<id>/bot.log и зеркалируем в logs/bot_<id>.log
     try {
-      const formattedLog = `${timestamp} - LongBot - ${level.toUpperCase()} - ${cleanedLine}\n`;
+      const formattedLog = `${timestamp} | ${level.toUpperCase().padEnd(8)} | ServerSupervisor | ${cleanedLine}\n`;
       const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
       fs.appendFileSync(workdirLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
       const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
@@ -788,6 +794,7 @@ class BotProcessManager {
           level = 'action';
         }
 
+        const dateMatch = cleanedLine.match(/\b\d{4}-\d{2}-\d{2}\b/);
         const timeMatch = cleanedLine.match(/\b\d{2}:\d{2}:\d{2}\b/);
         let rawTime: string;
         if (timeMatch) {
@@ -797,7 +804,7 @@ class BotProcessManager {
           // Строка без времени (например, стектрейс или лог адаптера) наследует время соседней записи
           rawTime = lastKnownTime;
         }
-        const timestamp = `${rawTime} UTC`;
+        const timestamp = dateMatch ? `${dateMatch[0]} ${rawTime} UTC` : `${rawTime} UTC`;
 
         return {
           id: `file_${start}_${idx}_${botId}`,
@@ -834,6 +841,40 @@ class BotProcessManager {
     try {
       // Изолированный рабочий каталог бота (Идея №4: workdir sandbox)
       const workdir = this.getBotWorkdir(botId);
+
+      // Читаем ранее сохраненную конфигурацию бота, чтобы защитить пользовательские настройки (MACD, стопы, веса) от сброса в дефолты
+      let persistedConfig: Record<string, any> = {};
+      const cfgPath = path.join(workdir, 'config.json');
+      if (fs.existsSync(cfgPath)) {
+        try {
+          persistedConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+        } catch (_) {}
+      }
+      if (!persistedConfig.macdFast || persistedConfig.adverseExitPercent === undefined) {
+        try {
+          const owner = userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId));
+          const userBot = owner?.bots?.find(b => b.id === botId);
+          if (userBot) {
+            persistedConfig = { ...userBot, ...persistedConfig };
+          }
+        } catch (_) {}
+      }
+
+      // Безопасное объединение: сохраняем кастомные параметры индикаторов и лимитов, если они не были явно переопределены
+      config = {
+        ...persistedConfig,
+        ...config,
+        macdFast: config.macdFast !== undefined ? config.macdFast : persistedConfig.macdFast,
+        macdSlow: config.macdSlow !== undefined ? config.macdSlow : persistedConfig.macdSlow,
+        macdSignal: config.macdSignal !== undefined ? config.macdSignal : persistedConfig.macdSignal,
+        adverseExitPercent: config.adverseExitPercent !== undefined ? config.adverseExitPercent : persistedConfig.adverseExitPercent,
+        strategyWeights: config.strategyWeights !== undefined ? config.strategyWeights : persistedConfig.strategyWeights,
+        brokerAccountId: config.brokerAccountId || persistedConfig.brokerAccountId,
+        fastPeriod: config.fastPeriod !== undefined ? config.fastPeriod : persistedConfig.fastPeriod,
+        slowPeriod: config.slowPeriod !== undefined ? config.slowPeriod : persistedConfig.slowPeriod,
+        maxPositionPercent: config.maxPositionPercent !== undefined ? config.maxPositionPercent : persistedConfig.maxPositionPercent,
+        dailyLossLimit: config.dailyLossLimit !== undefined ? config.dailyLossLimit : persistedConfig.dailyLossLimit,
+      };
 
       // Сохраняем изолированную конфигурацию бота без чувствительных токенов
       try {
