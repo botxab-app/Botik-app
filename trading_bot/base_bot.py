@@ -2068,6 +2068,24 @@ class BCSBaseBot:
     def has_pending_orders(self) -> bool:
         return bool(self.active_orders)
 
+    def has_pending_buy_orders(self) -> bool:
+        with self._active_order_lock:
+            for oid in self.active_orders:
+                meta = self._active_order_meta.get(oid, {})
+                side = str(meta.get('side', '')).lower()
+                if side in ('buy', 'long', '1'):
+                    return True
+        return False
+
+    def has_pending_sell_orders(self) -> bool:
+        with self._active_order_lock:
+            for oid in self.active_orders:
+                meta = self._active_order_meta.get(oid, {})
+                side = str(meta.get('side', '')).lower()
+                if side in ('sell', 'short', '2'):
+                    return True
+        return False
+
     def can_open_new_position(self, is_short: bool = False) -> bool:
         if self._connection_state.get('recovery_mode') or self._connection_state.get('position_frozen'):
             return False
@@ -2076,7 +2094,10 @@ class BCSBaseBot:
             return False
         if is_short and getattr(self, '_short_disabled', False):
             return False
-        return not self.has_pending_orders()
+        if is_short:
+            return not self.has_pending_sell_orders()
+        else:
+            return not self.has_pending_buy_orders()
 
     def _load_risk_reference_equity(self) -> None:
         try:
@@ -2235,6 +2256,27 @@ class BCSBaseBot:
                             cancelled += 1
             except Exception as e:
                 logger.debug(f"Ошибка отмены удаленных заявок: {e}")
+        return cancelled
+
+    def cancel_orders_by_side(self, side: str) -> int:
+        """Отменяет активные заявки конкретной стороны (buy или sell) для предотвращения встречных ордеров."""
+        target_side = str(side or '').lower()
+        is_buy_target = target_side in ('buy', 'long', '1')
+        to_cancel = []
+        with self._active_order_lock:
+            for oid in self.active_orders:
+                meta = self._active_order_meta.get(oid, {})
+                s = str(meta.get('side', '')).lower()
+                is_buy = s in ('buy', 'long', '1')
+                if (is_buy_target and is_buy) or (not is_buy_target and not is_buy):
+                    to_cancel.append(oid)
+        cancelled = 0
+        for order_id in to_cancel:
+            try:
+                if self.cancel_order(order_id):
+                    cancelled += 1
+            except Exception as e:
+                logger.debug(f"Ошибка отмены заявки {order_id} ({side}): {e}")
         return cancelled
 
     def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:

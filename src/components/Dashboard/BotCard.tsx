@@ -459,10 +459,12 @@ export const BotCard: React.FC<BotCardProps> = ({
                     <span className="text-gray-500 dark:text-slate-400">Защита позиции:</span>
                     <span className="font-mono text-rose-600 dark:text-rose-300">{multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</span>
                   </div>
-                  {config.dailyLossLimitRub ? (
+                  {(multikState?.daily_loss_limit || config.dailyLossLimitRub) ? (
                     <div className="flex justify-between items-center">
                       <span className="text-gray-500 dark:text-slate-400">Лимит потерь дня:</span>
-                      <span className="font-mono text-rose-600 dark:text-rose-300">-{config.dailyLossLimitRub} ₽</span>
+                      <span className="font-mono text-rose-600 dark:text-rose-300">
+                        -{multikState?.daily_loss_limit ?? config.dailyLossLimitRub} ₽
+                      </span>
                     </div>
                   ) : null}
                 </div>

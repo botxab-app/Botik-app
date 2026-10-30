@@ -159,6 +159,7 @@ class MABot(BCSBaseBot):
         self.required_confirmations = 1
         self.adverse_exit_percent = max(0.0, float(adverse_exit_percent))
         self.pending_signal = None
+        self._latched_macd_signal: Optional[str] = None
         self._state_lock = threading.Lock()
 
         if self.ticker:
@@ -498,8 +499,16 @@ class MABot(BCSBaseBot):
 
             if self.use_macd or getattr(self, 'use_macd_hist', False):
                 macd_data = self.calculate_macd_optimized(valid, self.macd_fast, self.macd_slow, self.macd_signal)
-                self.macd_line = macd_data['macd_line']
-                self.signal_line = macd_data['signal_line']
+                new_macd = macd_data['macd_line']
+                new_sig = macd_data['signal_line']
+                # Фиксация момента пересечения (latch), чтобы тики в фоновом потоке не затерли сигнал до опроса основным циклом
+                if self.macd_line is not None and self.signal_line is not None and new_macd is not None and new_sig is not None:
+                    if self.macd_line <= self.signal_line and new_macd > new_sig:
+                        self._latched_macd_signal = 'BUY'
+                    elif self.macd_line >= self.signal_line and new_macd < new_sig:
+                        self._latched_macd_signal = 'SELL'
+                self.macd_line = new_macd
+                self.signal_line = new_sig
                 self.histogram = macd_data['histogram']
                 if self.histogram is not None:
                     hist_series = macd_data.get('histogram_series')
@@ -544,6 +553,10 @@ class MABot(BCSBaseBot):
         return result.get('signal')
 
     def check_signal_macd(self) -> Optional[str]:
+        if getattr(self, '_latched_macd_signal', None):
+            sig = self._latched_macd_signal
+            self._latched_macd_signal = None
+            return sig
         if self.prev_macd_line is None or self.prev_signal_line is None or self.macd_line is None or self.signal_line is None:
             return None
         if self.prev_macd_line <= self.prev_signal_line and self.macd_line > self.signal_line:
@@ -651,9 +664,9 @@ class MABot(BCSBaseBot):
         return max(1, lots) * self.lot_size
 
     def open_long(self, percent: float, limit_price: Optional[float] = None) -> bool:
-        if self.has_pending_orders():
+        if self.has_pending_buy_orders():
             return False
-        self.cancel_all_orders()
+        self.cancel_orders_by_side('sell')
         raw_p = limit_price or self.get_current_price()
         if not raw_p or raw_p <= 0:
             return False
@@ -701,9 +714,9 @@ class MABot(BCSBaseBot):
     def open_short(self, percent: float, limit_price: Optional[float] = None) -> bool:
         if getattr(self, '_short_disabled', False):
             return False
-        if self.has_pending_orders():
+        if self.has_pending_sell_orders():
             return False
-        self.cancel_all_orders()
+        self.cancel_orders_by_side('buy')
         raw_p = limit_price or self.get_current_price()
         if not raw_p or raw_p <= 0:
             return False
@@ -876,9 +889,9 @@ class MABot(BCSBaseBot):
                             self.save_state()
                             time_module.sleep(2)
                             continue
-                        elif self.has_pending_orders():
+                        elif self.has_pending_buy_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вниз: отмена неисполненных лимитных заявок на покупку")
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('buy')
                     elif b_side == 'BUY':
                         if self.short_position_open:
                             logger.warning(
@@ -891,9 +904,9 @@ class MABot(BCSBaseBot):
                             self.save_state()
                             time_module.sleep(2)
                             continue
-                        elif self.has_pending_orders():
+                        elif self.has_pending_sell_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вверх: отмена неисполненных лимитных заявок на продажу")
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('sell')
 
                 if signal and curr_p:
                     if not connection_ready:
@@ -910,9 +923,11 @@ class MABot(BCSBaseBot):
                                 logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
                                 self.close_short()
                                 self.last_signal = 'BUY'
-                        elif self.has_pending_orders():
-                            # Отменяем старые неисполненные встречные ордера перед новым входом
-                            self.cancel_all_orders()
+                        else:
+                            # Отменяем старые неисполненные встречные ордера на продажу перед новым входом в лонг
+                            if self.has_pending_sell_orders():
+                                logger.info("🔺 Сигнал BUY: отмена неисполненных встречных заявок на продажу при развороте тренда")
+                                self.cancel_orders_by_side('sell')
 
                         if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
                             if self.daily_loss_exceeded:
@@ -921,7 +936,9 @@ class MABot(BCSBaseBot):
                                         f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
                                     )
                                     self._last_loss_limit_warn = time_module.time()
-                            elif not self.has_pending_orders() and self.can_open_new_position(is_short=False):
+                            elif self.has_pending_buy_orders():
+                                logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
+                            elif self.can_open_new_position(is_short=False):
                                 if self.open_long(self.max_position_percent):
                                     self.last_signal = 'BUY'
                                     emit_trading_event(
@@ -945,9 +962,11 @@ class MABot(BCSBaseBot):
                                 logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
                                 self.close_long()
                                 self.last_signal = 'SELL'
-                        elif self.has_pending_orders():
-                            logger.info("🔻 Сигнал SELL: отмена неисполненных лимитных заявок на покупку при развороте тренда")
-                            self.cancel_all_orders()
+                        else:
+                            # Отменяем старые неисполненные встречные ордера на покупку при развороте тренда вниз
+                            if self.has_pending_buy_orders():
+                                logger.info("🔻 Сигнал SELL: отмена неисполненных встречных заявок на покупку при развороте тренда")
+                                self.cancel_orders_by_side('buy')
 
                         # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
                         if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
@@ -964,7 +983,9 @@ class MABot(BCSBaseBot):
                                         f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
                                     )
                                     self._last_loss_limit_warn = time_module.time()
-                            elif not self.has_pending_orders() and self.can_open_new_position(is_short=True):
+                            elif self.has_pending_sell_orders():
+                                logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
+                            elif self.can_open_new_position(is_short=True):
                                 if self.open_short(self.max_position_percent):
                                     self.last_signal = 'SELL'
                                     emit_trading_event(

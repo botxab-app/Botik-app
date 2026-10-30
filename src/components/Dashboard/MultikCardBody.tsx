@@ -527,17 +527,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
       </div>
 
       {/* 2. ACTIVE POSITION & DAILY STATUS (IF ACTIVE) */}
-      {(currentInvested > 0 || dailyLossLimit > 0 || dailyRealizedPl !== 0) && (
+      {(currentInvested > 0 || dailyRealizedPl !== 0) && (
         <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
             {currentInvested > 0 && (
               <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
                 В сделке: {currentInvested.toFixed(0)} ₽
-              </span>
-            )}
-            {dailyLossLimit > 0 && (
-              <span className="px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/60 font-mono">
-                Лимит дня: -{dailyLossLimit} ₽
               </span>
             )}
           </div>
