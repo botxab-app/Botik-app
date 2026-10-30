@@ -64,6 +64,17 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cardPreviewRef = useRef<HTMLDivElement>(null);
+  const logoImageRef = useRef<HTMLImageElement | null>(null);
+
+  // Preload brand logo for high-res canvas exports
+  useEffect(() => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.src = '/assets/aistudio/botik_white_28c929b8.png';
+    img.onload = () => {
+      logoImageRef.current = img;
+    };
+  }, []);
 
   // Initialize trader name from currentUser: prioritize real name/nickname (e.g. "Nastya")
   useEffect(() => {
@@ -303,10 +314,17 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
 
-    // Brand Name & Subtitle
-    ctx.font = '900 32px "Plus Jakarta Sans", system-ui, sans-serif';
-    ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
-    ctx.fillText('BOTIK', iconX + iconSize + 16, headerY);
+    // Brand Logo Image or Typography Fallback
+    const cachedLogo = logoImageRef.current;
+    if (cachedLogo && cachedLogo.naturalWidth > 0) {
+      const logoH = 26;
+      const logoW = (cachedLogo.naturalWidth / cachedLogo.naturalHeight) * logoH;
+      ctx.drawImage(cachedLogo, iconX + iconSize + 16, headerY - 24, logoW, logoH);
+    } else {
+      ctx.font = '900 32px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
+      ctx.fillText('BOTIK', iconX + iconSize + 16, headerY);
+    }
 
     ctx.font = '700 13px system-ui, sans-serif';
     ctx.fillStyle = isLight ? '#059669' : '#34D399';
@@ -1120,9 +1138,19 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                     )}
                   </div>
                   <div>
-                    <span className={`font-extrabold tracking-wider ${aspectRatio === '16:9' ? 'text-sm sm:text-base' : 'text-base sm:text-lg'} block leading-none`}>
-                      BOTIK
-                    </span>
+                    <img
+                      src="/assets/aistudio/botik_white_28c929b8.png"
+                      alt="BOTIK"
+                      className={`${
+                        aspectRatio === '16:9' ? 'h-4 sm:h-[18px]' : 'h-5 sm:h-6'
+                      } w-auto object-contain select-none block ${
+                        selectedTheme === 'light'
+                          ? 'filter brightness-0'
+                          : 'drop-shadow-[0_0_12px_rgba(99,102,241,0.35)] brightness-105'
+                      }`}
+                      crossOrigin="anonymous"
+                      draggable={false}
+                    />
                     <span className="text-[11px] font-semibold text-emerald-400 dark:text-emerald-400 block mt-1 tracking-normal">
                       {displayTraderLabel}
                     </span>

@@ -134,7 +134,9 @@ class EmailService {
 <body>
   <div class="container">
     <div class="header">
-      <h1 class="logo-text">BOTIK</h1>
+      <div style="text-align: center; margin-bottom: 8px;">
+        <img src="cid:botiklogo" alt="BOTIK" height="32" style="height: 32px; width: auto; max-width: 170px; display: inline-block; border: 0;" />
+      </div>
       <div class="subtitle">Интеллектуальная торговая платформа и роботы БКС</div>
     </div>
     <div class="content">
@@ -190,7 +192,9 @@ class EmailService {
 </head>
 <body>
   <div class="container">
-    <div class="logo">BOTIK</div>
+    <div style="text-align: center; margin-bottom: 20px;">
+      <img src="cid:botiklogo" alt="BOTIK" height="28" style="height: 28px; width: auto; max-width: 160px; display: inline-block; border: 0;" />
+    </div>
     <p>Был получен запрос на восстановление пароля для вашей учетной записи.</p>
     <div class="code">${code}</div>
     <p style="font-size: 13px; color: #94a3b8;">Код действителен 10 минут. Если вы не отправляли данный запрос, проигнорируйте письмо.</p>
@@ -264,8 +268,17 @@ class EmailService {
 <body>
   <div class="container">
     <div class="header">
-      <div class="logo-text">BOTIK • СЛУЖБА ПОДДЕРЖКИ</div>
-      <div class="subtitle">Новое входящее обращение пользователя</div>
+      <table cellpadding="0" cellspacing="0" border="0" width="100%">
+        <tr>
+          <td align="left" valign="middle">
+            <img src="cid:botiklogo" alt="BOTIK" height="24" style="height: 24px; width: auto; max-width: 140px; display: block; border: 0;" />
+          </td>
+          <td align="right" valign="middle">
+            <span style="font-size: 13px; font-weight: 700; color: #38bdf8; letter-spacing: 1px;">СЛУЖБА ПОДДЕРЖКИ</span>
+          </td>
+        </tr>
+      </table>
+      <div class="subtitle" style="margin-top: 6px;">Новое входящее обращение пользователя</div>
       <div class="badge">${category}</div>
     </div>
     <div class="content">
@@ -392,7 +405,9 @@ ${params.message}
 <body>
   <div class="container">
     <div class="header">
-      <div class="logo-text">BOTIK</div>
+      <div style="text-align: center; margin-bottom: 8px;">
+        <img src="cid:botiklogo" alt="BOTIK" height="32" style="height: 32px; width: auto; max-width: 170px; display: inline-block; border: 0;" />
+      </div>
       <div class="subtitle">Интеллектуальная торговая платформа и торговые роботы БКС</div>
     </div>
     <div class="content">
@@ -458,12 +473,18 @@ ${params.message}
 </head>
 <body style="margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc;">
   <div style="max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
-    <div style="padding: 24px 28px; background: linear-gradient(180deg, rgba(6,182,212,0.18) 0%, rgba(17,30,59,0) 100%); border-bottom: 1px solid #1e3a6a; display: flex; align-items: center; justify-content: space-between;">
-      <div>
-        <span style="font-size: 22px; font-weight: 900; letter-spacing: 2px; color: #38bdf8;">BOTIK</span>
-        <span style="display: block; font-size: 12px; color: #94a3b8; margin-top: 2px;">Торговая платформа MOEX</span>
-      </div>
-      <span style="background-color: ${badgeColor}22; color: ${badgeColor}; border: 1px solid ${badgeColor}; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">${badgeLabel}</span>
+    <div style="padding: 22px 28px; background: linear-gradient(180deg, rgba(6,182,212,0.18) 0%, rgba(17,30,59,0) 100%); border-bottom: 1px solid #1e3a6a;">
+      <table cellpadding="0" cellspacing="0" border="0" width="100%">
+        <tr>
+          <td align="left" valign="middle">
+            <img src="cid:botiklogo" alt="BOTIK" height="26" style="height: 26px; width: auto; max-width: 150px; display: block; border: 0;" />
+            <span style="display: block; font-size: 11px; color: #94a3b8; margin-top: 4px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">Торговая платформа MOEX</span>
+          </td>
+          <td align="right" valign="middle">
+            <span style="background-color: ${badgeColor}22; color: ${badgeColor}; border: 1px solid ${badgeColor}; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; display: inline-block; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">${badgeLabel}</span>
+          </td>
+        </tr>
+      </table>
     </div>
     <div style="padding: 28px 32px 36px;">
       <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${recipientName}!</div>
@@ -512,6 +533,19 @@ ${params.message}
       };
       if (replyTo) {
         mailOpts.replyTo = replyTo;
+      }
+
+      // Automatically embed official BOTIK brand logo as inline CID attachment
+      const logoPath = path.join(process.cwd(), 'public/assets/aistudio/botik_white_28c929b8.png');
+      if (html.includes('cid:botiklogo') && fs.existsSync(logoPath)) {
+        mailOpts.attachments = [
+          {
+            filename: 'botik_logo.png',
+            path: logoPath,
+            cid: 'botiklogo',
+            contentDisposition: 'inline',
+          },
+        ];
       }
 
       const info = await transporter.sendMail(mailOpts);
