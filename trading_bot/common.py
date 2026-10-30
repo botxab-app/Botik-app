@@ -9,6 +9,7 @@ from logging.handlers import RotatingFileHandler
 from builtins import isinstance
 import re
 from datetime import datetime
+from typing import Optional, Dict, Any, List
 
 # ====================== НАСТРОЙКА ВЫВОДА UTF-8 ======================
 if sys.platform == 'win32':
@@ -313,22 +314,29 @@ def remove_all_emoji(text: str) -> str:
     return emoji_pattern.sub('', text)
 
 
-def emit_trading_event(bot_id: str, category: str, severity: str, title: str, message: str,
-                       ticker: str = "", bot_name: str = "", broker: str = "", details: dict = None):
+def emit_trading_event(bot_id: str = "", category: str = "trades", severity: str = "info",
+                       title: str = "", message: str = "", ticker: str = "",
+                       bot_name: str = "", broker: str = "", details: dict = None,
+                       user_id: Optional[str] = None):
     """
     Асинхронно отправляет торговое событие в диспетчер уведомлений Node.js.
-    Выполняется в фоновом потоке, не блокируя торговый цикл ни на миллисекунду.
+    Выполняется в фоновом потоке, не блокируя торговый цикл.
     """
     import threading
+    effective_bot_id = str(bot_id or os.environ.get("BOT_ID") or ticker or "").strip()
+    effective_user_id = str(user_id or os.environ.get("USER_ID") or "").strip()
+
     def _send():
         try:
             import json
             import urllib.request
             import os
+            import sys
             port = os.environ.get("PORT", "3000")
             secret = os.environ.get("INTERNAL_API_SECRET", "botik_local_secret_2026")
             payload = {
-                "botId": bot_id,
+                "botId": effective_bot_id,
+                "userId": effective_user_id or None,
                 "category": category,
                 "severity": severity,
                 "title": title,
@@ -339,11 +347,18 @@ def emit_trading_event(bot_id: str, category: str, severity: str, title: str, me
                 "details": details or {},
             }
             data = json.dumps(payload).encode("utf-8")
-            # Попытка отправки на 127.0.0.1, затем localhost
-            target_urls = [
-                f"http://127.0.0.1:{port}/api/internal/bot-event",
-                f"http://localhost:{port}/api/internal/bot-event"
-            ]
+            
+            # Приоритет URL: кастомный BOT_EVENT_URL -> 127.0.0.1 -> localhost
+            target_urls = []
+            env_url = os.environ.get("BOT_EVENT_URL", "").strip()
+            if env_url:
+                target_urls.append(env_url)
+            target_urls.append(f"http://127.0.0.1:{port}/api/internal/bot-event")
+            target_urls.append(f"http://localhost:{port}/api/internal/bot-event")
+
+            sent_successfully = False
+            last_err = None
+
             for url in target_urls:
                 try:
                     req = urllib.request.Request(
@@ -355,13 +370,26 @@ def emit_trading_event(bot_id: str, category: str, severity: str, title: str, me
                         },
                         method="POST"
                     )
-                    with urllib.request.urlopen(req, timeout=2.5) as resp:
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
                         if resp.status == 200:
+                            sent_successfully = True
                             break
-                except Exception:
+                        else:
+                            last_err = f"HTTP {resp.status}"
+                except Exception as err:
+                    last_err = err
                     continue
-        except Exception:
-            pass
+
+            if not sent_successfully:
+                try:
+                    logger.warning(f"⚠️ [NotificationDispatcher] Ошибка отправки события '{title}' на сервер Node.js: {last_err}")
+                except Exception:
+                    sys.stderr.write(f"⚠️ [NotificationDispatcher] Ошибка отправки события '{title}': {last_err}\n")
+        except Exception as e:
+            try:
+                logger.warning(f"⚠️ [NotificationDispatcher] Критический сбой отправки события: {e}")
+            except Exception:
+                pass
 
     t = threading.Thread(target=_send, daemon=True)
     t.start()

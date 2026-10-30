@@ -8,6 +8,14 @@ import json
 import sys
 import io
 import os
+
+_script_dir = os.path.dirname(os.path.abspath(__file__))
+if _script_dir and _script_dir not in sys.path:
+    sys.path.insert(0, _script_dir)
+_parent_dir = os.path.dirname(_script_dir)
+if _parent_dir and _parent_dir not in sys.path:
+    sys.path.insert(0, _parent_dir)
+
 import argparse
 import re
 from datetime import datetime, timedelta, time, timezone
@@ -59,9 +67,9 @@ try:
 except Exception:
     try:
         from common import emit_trading_event
-    except Exception:
+    except Exception as _notif_err:
         def emit_trading_event(*args, **kwargs):
-            pass
+            logging.getLogger("martingale").warning(f"⚠️ [NotificationDispatcher] emit_trading_event недоступен: {_notif_err}")
 
 # ====================== ОБЩИЙ SSL КОНТЕКСТ ======================
 # Предотвращает фрагментацию кучи и рост RAM при повторной инициализации контекстов OpenSSL

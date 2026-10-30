@@ -3,6 +3,7 @@ import path from 'path';
 import { Response } from 'express';
 import { 
   SystemTradingEvent, 
+  NotificationCategory,
   NotificationHistoryItem, 
   UserNotificationPreferences, 
   DEFAULT_NOTIFICATION_PREFERENCES 
@@ -118,7 +119,25 @@ export class NotificationDispatcher {
   public async emitEvent(rawEvent: SystemTradingEvent): Promise<void> {
     const id = rawEvent.id || `notif_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const timestamp = rawEvent.timestamp || new Date().toISOString();
-    const event: SystemTradingEvent = { ...rawEvent, id, timestamp };
+
+    // Нормализация категории (например: trade -> trades, risk -> risk_alerts)
+    let normalizedCategory: NotificationCategory = 'system';
+    const rawCat = String(rawEvent.category || '').toLowerCase();
+    if (rawCat === 'trades' || rawCat === 'trade' || rawCat === 'grid_order' || rawCat === 'order') {
+      normalizedCategory = 'trades';
+    } else if (rawCat === 'take_profit' || rawCat === 'profit' || rawCat === 'cycle_close' || rawCat === 'cycle_closed') {
+      normalizedCategory = 'take_profit';
+    } else if (rawCat === 'risk_alerts' || rawCat === 'risk' || rawCat === 'insufficient_funds' || rawCat === 'adverse_exit' || rawCat === 'error' || rawCat === 'warn') {
+      normalizedCategory = 'risk_alerts';
+    } else if (rawCat === 'broker' || rawCat === 'token') {
+      normalizedCategory = 'broker';
+    } else if (rawCat === 'daily_digest' || rawCat === 'digest') {
+      normalizedCategory = 'daily_digest';
+    } else {
+      normalizedCategory = 'system';
+    }
+
+    const event: SystemTradingEvent = { ...rawEvent, id, timestamp, category: normalizedCategory };
 
     // 1. Resolve user
     let user = event.userId ? userStore.findById(event.userId) : null;
@@ -179,12 +198,22 @@ export class NotificationDispatcher {
     }
 
     // 4. Dispatch Telegram
-    if (prefs.telegram?.enabled && prefs.telegram.categories[event.category] && user.telegramChatId) {
-      this.dispatchTelegram(user.telegramChatId, event);
+    const tgChatId = user.telegramChatId || prefs.telegram?.chatId || (process.env.TELEGRAM_CHAT_ID ? process.env.TELEGRAM_CHAT_ID.trim() : undefined);
+    const isTgEnabled = prefs.telegram?.enabled !== false;
+    const isCategoryAllowedInTg = prefs.telegram?.categories 
+      ? prefs.telegram.categories[event.category] !== false 
+      : true;
+
+    if (isTgEnabled && isCategoryAllowedInTg && tgChatId) {
+      this.dispatchTelegram(tgChatId, event);
     }
 
     // 5. Dispatch Email
-    if (prefs.email?.enabled && prefs.email.categories[event.category] && user.email) {
+    const isEmailEnabled = prefs.email?.enabled !== false;
+    const isCategoryAllowedInEmail = prefs.email?.categories 
+      ? prefs.email.categories[event.category] === true 
+      : false;
+    if (isEmailEnabled && isCategoryAllowedInEmail && user.email) {
       this.dispatchEmail(user.email, user.name, event);
     }
   }

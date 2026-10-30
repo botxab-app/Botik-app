@@ -1039,9 +1039,23 @@ class BotProcessManager {
       // Security standard: Principle of Least Privilege - sanitize child process environment.
       // Whitelist only necessary runtime system variables, strip sensitive platform secrets (APP_SECRET_KEY, SMTP_*).
       const safeEnvKeys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP'];
+      const currentPort = process.env.PORT || '3000';
+      const internalSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
+      const ownerUserId = (config as any).userId || (config as any).ownerId || 'user-admin-kravkin';
+      const rootDir = process.cwd();
+      const pythonPaths = [rootDir, path.join(rootDir, 'trading_bot')];
+      if (process.env.PYTHONPATH) {
+        pythonPaths.push(process.env.PYTHONPATH);
+      }
+
       const childEnv: Record<string, string> = {
         PYTHONUNBUFFERED: '1',
         BROKER: broker,
+        PORT: currentPort,
+        INTERNAL_API_SECRET: internalSecret,
+        BOT_ID: botId,
+        USER_ID: ownerUserId,
+        PYTHONPATH: pythonPaths.join(path.delimiter),
       };
 
       for (const key of safeEnvKeys) {
