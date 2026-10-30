@@ -42,6 +42,43 @@ from .base import (
 logger = logging.getLogger("BCSAdapter")
 
 
+KNOWN_LOT_SIZES: Dict[str, int] = {
+    "SNGS": 100,
+    "SNGSP": 100,
+    "GAZP": 10,
+    "VTBR": 10000,
+    "MOEX": 10,
+    "ALRS": 10,
+    "NLMK": 10,
+    "TATN": 1,
+    "TATNP": 1,
+    "FLOT": 10,
+    "MAGN": 10,
+    "MTSS": 10,
+    "AFLT": 10,
+    "IRAO": 100,
+    "FEES": 10000,
+    "HYDR": 1000,
+    "RUAL": 10,
+    "SELG": 10,
+    "SBER": 10,
+    "SBERP": 10,
+    "ROSN": 1,
+    "LKOH": 1,
+    "GMKN": 1,
+    "YDEX": 1,
+    "YNDX": 1,
+    "NVTK": 1,
+    "MGNT": 1,
+    "PLZL": 1,
+    "PIKK": 1,
+    "OZON": 1,
+    "VKCO": 1,
+    "T": 1,
+    "TCSG": 1,
+}
+
+
 class BcsAdapter(BaseExchangeAdapter):
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
@@ -332,6 +369,91 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS спецификации {ticker}: {e}")
         return None
 
+    @staticmethod
+    def _extract_secondary_boards(item: Dict[str, Any]) -> List[str]:
+        sb = item.get("secondaryBoards")
+        if not sb:
+            return []
+        res = []
+        if isinstance(sb, list):
+            for entry in sb:
+                if isinstance(entry, str):
+                    s = entry.strip().upper()
+                    if s:
+                        res.append(s)
+                elif isinstance(entry, dict):
+                    val = entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
+                    if val:
+                        res.append(str(val).strip().upper())
+        elif isinstance(sb, str) and sb.strip():
+            parts = [p.strip().upper() for p in sb.replace(",", " ").split() if p.strip()]
+            res.extend(parts)
+        return res
+
+    @staticmethod
+    def _is_small_or_spb(val: str) -> bool:
+        v = str(val or "").upper().strip()
+        return any(term in v for term in ("SMALL", "SMAL", "SPB", "SPBEX", "СПБ"))
+
+    @classmethod
+    def _is_pure_moex(cls, val: str) -> bool:
+        v = str(val or "").upper().strip()
+        if cls._is_small_or_spb(v):
+            return False
+        return v in ("MOEX", "TQBR") or "MOEX" in v.split("_") or "MOEX" in v.split()
+
+    def _select_moex_instrument(self, items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Выбирает спецификацию инструмента для основной секции Мосбиржи MOEX (TQBR).
+        Если secondaryBoards отсутствует — считаем, что площадка по умолчанию одна.
+        Если параметров secondaryBoards несколько — выбираем строго MOEX (исключая small moex и SPB).
+        """
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+
+        # 1. Поиск по secondaryBoards: строго MOEX (без small moex и SPB)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            boards = self._extract_secondary_boards(it)
+            if boards:
+                has_moex = any(self._is_pure_moex(b) for b in boards)
+                has_small = any(self._is_small_or_spb(b) for b in boards)
+                if has_moex and not has_small:
+                    logger.info(f"[BCS Adapter] Найден инструмент по secondaryBoards: {boards} (MOEX)")
+                    return it
+
+        # 2. Поиск по classCode / board == TQBR или MOEX (без small/spb)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            c_code = str(it.get("classCode") or "").upper().strip()
+            board = str(it.get("board") or "").upper().strip()
+            if (c_code == "TQBR" or self._is_pure_moex(board)) and not self._is_small_or_spb(c_code) and not self._is_small_or_spb(board):
+                logger.info(f"[BCS Adapter] Найден инструмент по classCode/board: {c_code or board} (TQBR/MOEX)")
+                return it
+
+        # 3. Отфильтровываем любые элементы со SMALL/SMAL или SPB
+        valid_items = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            c_code = str(it.get("classCode") or "").upper().strip()
+            board = str(it.get("board") or "").upper().strip()
+            boards = self._extract_secondary_boards(it)
+            if self._is_small_or_spb(c_code) or self._is_small_or_spb(board) or any(self._is_small_or_spb(b) for b in boards):
+                continue
+            valid_items.append(it)
+
+        if valid_items:
+            logger.info("[BCS Adapter] Выбран стандартный инструмент MOEX (отфильтрованы small moex / SPB)")
+            return valid_items[0]
+
+        # 4. Если secondaryBoards отсутствует у всех и явных меток нет — площадка по умолчанию одна (items[0])
+        return items[0]
+
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
         if clean in self._ticker_info_cache:
@@ -350,10 +472,20 @@ class BcsAdapter(BaseExchangeAdapter):
                     data = resp.json()
                     items = data if isinstance(data, list) else data.get("instruments", [])
                     if items:
-                        item = items[0]
+                        item = self._select_moex_instrument(items) or items[0]
                         step = float(item.get("minimumStep") or item.get("priceStep") or 0.0)
                         scale = int(item.get("scale") or 0)
                         lot = int(item.get("lotSize") or 1)
+
+                        # Если лот вернулся равным 1, но бумага на Мосбирже (TQBR) торгуется пакетами (например SNGS = 100),
+                        # сверяем с эталонным справочником KNOWN_LOT_SIZES
+                        if clean in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[clean]:
+                            logger.warning(
+                                f"⚠️ [BCS Adapter] Лот для {clean} из ответа БКС равен {lot}, но на MOEX TQBR должен быть {KNOWN_LOT_SIZES[clean]}. "
+                                f"Устанавливаем эталонный размер лота {KNOWN_LOT_SIZES[clean]} шт."
+                            )
+                            lot = KNOWN_LOT_SIZES[clean]
+
                         if step <= 0:
                             step = 0.01
                         if scale <= 0:
@@ -370,15 +502,18 @@ class BcsAdapter(BaseExchangeAdapter):
             except Exception as e:
                 logger.debug(f"[BCS Adapter] Ошибка запроса инструментов БКС: {e}")
 
-        # Fallback к MOEX ISS для гарантированной точности шага цены биржи (например DATA -> 0.02)
-        if not info or info.price_step <= 0 or info.price_step == 0.01:
+        # Fallback к MOEX ISS для гарантированной точности шага цены и размера лота на TQBR
+        if not info or info.price_step <= 0 or info.price_step == 0.01 or (clean in KNOWN_LOT_SIZES and info.lot_size < KNOWN_LOT_SIZES[clean]):
             moex_meta = self._fetch_moex_instrument_info(clean)
             if moex_meta:
                 moex_step = float(moex_meta.get("min_step") or 0.0)
+                moex_lot = int(moex_meta.get("lot_size") or 1)
+                if clean in KNOWN_LOT_SIZES:
+                    moex_lot = max(moex_lot, KNOWN_LOT_SIZES[clean])
                 if moex_step > 0:
                     info = TickerInfo(
                         ticker=clean,
-                        lot_size=moex_meta.get("lot_size", 1),
+                        lot_size=max(1, moex_lot),
                         price_step=moex_step,
                         price_scale=moex_meta.get("scale", 2),
                         can_short=info.can_short if info else True,
@@ -387,7 +522,8 @@ class BcsAdapter(BaseExchangeAdapter):
                     )
 
         if not info:
-            info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
+            default_lot = KNOWN_LOT_SIZES.get(clean, 1)
+            info = TickerInfo(ticker=clean, lot_size=default_lot, price_step=0.01, price_scale=2, class_code="TQBR")
 
         self._ticker_info_cache[clean] = info
         return info

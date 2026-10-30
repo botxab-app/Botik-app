@@ -39,6 +39,8 @@ logger = logging.getLogger("FinamAdapter")
 
 
 KNOWN_LOT_SIZES: Dict[str, int] = {
+    "SNGS": 100,
+    "SNGSP": 100,
     "SBER": 1,
     "SBERP": 1,
     "GAZP": 10,

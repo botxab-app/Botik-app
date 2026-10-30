@@ -92,6 +92,43 @@ except ImportError:
     )
 
 
+KNOWN_LOT_SIZES: Dict[str, int] = {
+    "SNGS": 100,
+    "SNGSP": 100,
+    "GAZP": 10,
+    "VTBR": 10000,
+    "MOEX": 10,
+    "ALRS": 10,
+    "NLMK": 10,
+    "TATN": 1,
+    "TATNP": 1,
+    "FLOT": 10,
+    "MAGN": 10,
+    "MTSS": 10,
+    "AFLT": 10,
+    "IRAO": 100,
+    "FEES": 10000,
+    "HYDR": 1000,
+    "RUAL": 10,
+    "SELG": 10,
+    "SBER": 10,
+    "SBERP": 10,
+    "ROSN": 1,
+    "LKOH": 1,
+    "GMKN": 1,
+    "YDEX": 1,
+    "YNDX": 1,
+    "NVTK": 1,
+    "MGNT": 1,
+    "PLZL": 1,
+    "PIKK": 1,
+    "OZON": 1,
+    "VKCO": 1,
+    "T": 1,
+    "TCSG": 1,
+}
+
+
 @dataclass
 class OrderBookLevel:
     price: float
@@ -1593,6 +1630,82 @@ class BCSBaseBot:
     def _get_position_settle_code(self) -> Optional[str]:
         return self._normalize_settle_code(getattr(self, "settle_code", "T1")) or 'T1'
 
+    @staticmethod
+    def _extract_secondary_boards(item: Dict[str, Any]) -> List[str]:
+        sb = item.get("secondaryBoards")
+        if not sb:
+            return []
+        res = []
+        if isinstance(sb, list):
+            for entry in sb:
+                if isinstance(entry, str):
+                    s = entry.strip().upper()
+                    if s:
+                        res.append(s)
+                elif isinstance(entry, dict):
+                    val = entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
+                    if val:
+                        res.append(str(val).strip().upper())
+        elif isinstance(sb, str) and sb.strip():
+            parts = [p.strip().upper() for p in sb.replace(",", " ").split() if p.strip()]
+            res.extend(parts)
+        return res
+
+    @staticmethod
+    def _is_small_or_spb(val: str) -> bool:
+        v = str(val or "").upper().strip()
+        return any(term in v for term in ("SMALL", "SMAL", "SPB", "SPBEX", "СПБ"))
+
+    @classmethod
+    def _is_pure_moex(cls, val: str) -> bool:
+        v = str(val or "").upper().strip()
+        if cls._is_small_or_spb(v):
+            return False
+        return v in ("MOEX", "TQBR") or "MOEX" in v.split("_") or "MOEX" in v.split()
+
+    def _select_moex_instrument(self, items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+
+        # 1. Поиск по secondaryBoards: строго MOEX (без small moex и SPB)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            boards = self._extract_secondary_boards(it)
+            if boards:
+                has_moex = any(self._is_pure_moex(b) for b in boards)
+                has_small = any(self._is_small_or_spb(b) for b in boards)
+                if has_moex and not has_small:
+                    return it
+
+        # 2. Поиск по classCode / board == TQBR или MOEX (без small/spb)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            c_code = str(it.get("classCode") or "").upper().strip()
+            board = str(it.get("board") or "").upper().strip()
+            if (c_code == "TQBR" or self._is_pure_moex(board)) and not self._is_small_or_spb(c_code) and not self._is_small_or_spb(board):
+                return it
+
+        # 3. Отфильтровываем любые элементы со SMALL/SMAL или SPB
+        valid_items = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            c_code = str(it.get("classCode") or "").upper().strip()
+            board = str(it.get("board") or "").upper().strip()
+            boards = self._extract_secondary_boards(it)
+            if self._is_small_or_spb(c_code) or self._is_small_or_spb(board) or any(self._is_small_or_spb(b) for b in boards):
+                continue
+            valid_items.append(it)
+
+        if valid_items:
+            return valid_items[0]
+
+        return items[0]
+
     def get_instrument_info(self, ticker: str) -> Optional[Dict]:
         ticker = str(ticker or "").strip().upper()
         if not ticker:
@@ -1600,7 +1713,10 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             info = self.adapter.get_ticker_info(ticker)
             if info:
-                self.lot_size = max(1, int(info.lot_size or 1))
+                lot = max(1, int(info.lot_size or 1))
+                if ticker in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[ticker]:
+                    lot = KNOWN_LOT_SIZES[ticker]
+                self.lot_size = lot
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
@@ -1627,8 +1743,11 @@ class BCSBaseBot:
                 data = resp.json()
                 items = data if isinstance(data, list) else data.get("instruments", [])
                 if items:
-                    item = items[0]
-                    self.lot_size = max(1, int(item.get("lotSize") or 1))
+                    item = self._select_moex_instrument(items) or items[0]
+                    lot = max(1, int(item.get("lotSize") or 1))
+                    if ticker in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[ticker]:
+                        lot = KNOWN_LOT_SIZES[ticker]
+                    self.lot_size = lot
                     step = item.get("minimumStep") or item.get("priceStep")
                     if step:
                         self.minimum_step = float(step)

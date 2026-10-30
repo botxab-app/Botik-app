@@ -199,8 +199,7 @@ export const BotikChatBubbleIcon = BotikRobotMascot;
 
 /**
  * BrandLogo Component
- * Matches the uploaded header logo image:
- * [Word "BOTIK" on the LEFT with white-to-cyan gradient] + [Illuminated Robot Mascot on the RIGHT]
+ * Renders the official BOTIK logo across all pages, headers, and footers in light and dark themes.
  */
 export const BrandLogo: React.FC<BrandLogoProps> = ({
   size = 'md',
@@ -208,48 +207,38 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   showSubtitle = false,
   subtitle,
   badge,
-  iconPosition = 'right',
   className = '',
   onClick,
-  showIcon = false,
 }) => {
-  // Scaling configuration
+  // Scaling configuration for the logo image matching original font cap-height 1:1
   const config = {
     sm: {
-      text: 'text-xl sm:text-[22px]',
-      icon: 'w-6 h-6 sm:w-7 sm:h-7',
-      gap: 'gap-1.5 sm:gap-2',
+      img: 'h-3.5 sm:h-4',
       subtext: 'text-[9px]',
     },
     md: {
-      text: 'text-2xl sm:text-[28px]',
-      icon: 'w-8 h-8 sm:w-9 sm:h-9',
-      gap: 'gap-2 sm:gap-2.5',
+      img: 'h-5 sm:h-[21px]',
       subtext: 'text-[10px] sm:text-xs',
     },
     lg: {
-      text: 'text-3xl sm:text-4xl',
-      icon: 'w-10 h-10 sm:w-12 sm:h-12',
-      gap: 'gap-2.5 sm:gap-3',
+      img: 'h-6 sm:h-7',
       subtext: 'text-xs sm:text-sm',
     },
     xl: {
-      text: 'text-4xl sm:text-5xl',
-      icon: 'w-12 h-12 sm:w-15 sm:h-15',
-      gap: 'gap-3 sm:gap-4',
+      img: 'h-8 sm:h-9',
       subtext: 'text-sm sm:text-base',
     },
   }[size];
 
-  const getTextClasses = () => {
+  const getImageClasses = () => {
     if (variant === 'light') {
-      return `text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 via-blue-600 to-cyan-500 drop-shadow-none`;
+      return '';
     }
     if (variant === 'dark') {
-      return `text-transparent bg-clip-text bg-gradient-to-r from-white via-[#F1F5F9] to-[#38BDF8] drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
+      return 'drop-shadow-[0_0_14px_rgba(99,102,241,0.35)] brightness-105';
     }
     // auto mode: responsive to light and dark theme
-    return `text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 via-blue-600 to-cyan-500 drop-shadow-none dark:from-white dark:via-[#F1F5F9] dark:to-[#38BDF8] dark:drop-shadow-[0_0_18px_rgba(56,189,248,0.45)]`;
+    return 'dark:drop-shadow-[0_0_14px_rgba(99,102,241,0.35)] dark:brightness-105';
   };
 
   const getSubtitleClasses = () => {
@@ -258,50 +247,34 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
     return 'text-slate-500 dark:text-slate-400';
   };
 
-  const mascotElement = (
-    <div
-      key="mascot"
-      className="shrink-0 flex items-center justify-center group-hover:scale-105 transition-transform duration-200 drop-shadow-[0_2px_8px_rgba(14,165,233,0.25)] dark:drop-shadow-[0_0_12px_rgba(0,240,255,0.4)]"
-    >
-      <BotikRobotMascot className={config.icon} />
-    </div>
-  );
-
-  const textElement = (
-    <div key="text" className="flex flex-col justify-center">
-      <div className="flex items-center gap-1.5">
-        <span
-          className={`font-black uppercase tracking-[0.04em] ${config.text} ${getTextClasses()} leading-none transition-all duration-200`}
-          style={{
-            fontFamily:
-              "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
-          }}
-        >
-          BOTIK
-        </span>
-
-        {badge && <div className="shrink-0 ml-1.5">{badge}</div>}
-      </div>
-
-      {showSubtitle && subtitle && (
-        <span
-          className={`font-medium tracking-wide ${config.subtext} ${getSubtitleClasses()} mt-0.5`}
-        >
-          {subtitle}
-        </span>
-      )}
-    </div>
-  );
-
   return (
     <div
       onClick={onClick}
-      className={`inline-flex items-center ${config.gap} group select-none ${
+      className={`inline-flex items-center gap-2 group select-none ${
         onClick ? 'cursor-pointer' : ''
       } ${className}`}
     >
-      {showIcon ? (iconPosition === 'left' ? [mascotElement, textElement] : [textElement, mascotElement]) : textElement}
+      <div className="flex flex-col justify-center">
+        <div className="flex items-center gap-2">
+          <img
+            src="/assets/aistudio/botik_white_28c929b8.png"
+            alt="BOTIK"
+            className={`${config.img} w-auto object-contain select-none transition-transform duration-200 group-hover:scale-[1.02] ${getImageClasses()}`}
+            draggable={false}
+          />
+          {badge && <div className="shrink-0">{badge}</div>}
+        </div>
+
+        {showSubtitle && subtitle && (
+          <span
+            className={`font-medium tracking-wide ${config.subtext} ${getSubtitleClasses()} mt-0.5`}
+          >
+            {subtitle}
+          </span>
+        )}
+      </div>
     </div>
   );
 };
+
 
