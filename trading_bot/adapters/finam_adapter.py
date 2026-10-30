@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 Finam Trade API Adapter
-Реализация адаптера для брокера Финам на базе официального Finam Invest API (api.finam.ru/v1).
-Спецификация: https://api.finam.ru/docs/rest/
-Поддерживает двухэтапную JWT авторизацию через /v1/sessions, периодическое обновление JWT (срок жизни 15 мин),
-управление портфелями (/v1/accounts/{id}), подачу и отмену заявок (/v1/accounts/{id}/orders).
+Реализация гибридного адаптера для брокера Финам:
+1. Основной высокопроизводительный протокол: gRPC (HTTP/2) на базе официального SDK finam-sdk (finam_trade_api).
+   Документация и спецификация: https://github.com/FinamWeb/finam-trade-api
+2. Резервный протокол: REST API v1 (https://api.finam.ru/v1) с двухэтапной JWT авторизацией.
+3. Автоматическое определение счета, сверка эталонных часов биржи (AssetsService.Clock),
+   подача, отмена и сверка статусов заявок через OrdersService, портфель и баланс через AccountsService.
 """
 
 import base64
@@ -23,6 +25,41 @@ except ImportError:
         from ..http_client import requests, HTTPAdapter
     except ImportError:
         from trading_bot.http_client import requests, HTTPAdapter
+
+# Официальный gRPC SDK Финам
+try:
+    import grpc
+    from finam_trade_api import FinamClient, from_rpc_error
+    from finam_trade_api.orders import (
+        Order as GrpcOrder,
+        CancelOrderRequest,
+        OrdersRequest,
+        GetOrderRequest,
+        Side as GrpcSide,
+        OrderType as GrpcOrderType,
+        OrderStatus as GrpcOrderStatus,
+        TimeInForce as GrpcTimeInForce,
+    )
+    from finam_trade_api.accounts import GetAccountRequest
+    from finam_trade_api.market_data import (
+        BarsRequest,
+        QuoteRequest,
+        OrderBookRequest,
+        TimeFrame as GrpcTimeFrame,
+    )
+    from finam_trade_api.assets import (
+        ClockRequest,
+        ScheduleRequest,
+        GetAssetRequest,
+    )
+    from finam_trade_api.auth_messages import TokenDetailsRequest
+    from google.type.decimal_pb2 import Decimal as ProtoDecimal
+    GRPC_AVAILABLE = True
+except ImportError:
+    GRPC_AVAILABLE = False
+    FinamClient = None
+    grpc = None
+    ProtoDecimal = None
 
 from .base import (
     BaseExchangeAdapter,
@@ -84,9 +121,7 @@ KNOWN_LOT_SIZES: Dict[str, int] = {
 
 
 def _extract_jwt_expiry(token: str) -> float:
-    """Извлекает unix timestamp окончания действия (exp) из полезной нагрузки JWT.
-    Если не удается распарсить — по умолчанию отводит 15 минут (900 сек).
-    """
+    """Извлекает unix timestamp окончания действия (exp) из полезной нагрузки JWT."""
     try:
         parts = token.split(".")
         if len(parts) >= 2:
@@ -104,9 +139,7 @@ def _extract_jwt_expiry(token: str) -> float:
 
 
 def _to_decimal(val: Any, default: float = 0.0) -> float:
-    """Безопасное извлечение вещественного числа из форматов Finam Invest API:
-    число, строка, словарь вида {'value': '123.45'} или {'units': '100', 'nanos': 0}.
-    """
+    """Безопасное извлечение вещественного числа из форматов Finam Trade API (JSON/dict/число)."""
     if val is None or val == "":
         return default
     if isinstance(val, (int, float)):
@@ -124,15 +157,65 @@ def _to_decimal(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _proto_decimal_to_float(dec: Any, default: float = 0.0) -> float:
+    """Извлекает float из Protobuf Google Type Decimal / Money."""
+    if dec is None:
+        return default
+    if hasattr(dec, "value") and dec.value:
+        try:
+            return float(dec.value)
+        except (ValueError, TypeError):
+            pass
+    if hasattr(dec, "units"):
+        units = float(dec.units or 0)
+        nanos = float(dec.nanos or 0) / 1e9
+        return units + nanos
+    return _to_decimal(dec, default)
+
+
+def _map_grpc_order_status(raw_status: Any) -> OrderStatus:
+    """Маппинг статусов заявок Protobuf gRPC в доменную модель OrderStatus."""
+    if raw_status is None:
+        return OrderStatus.UNKNOWN
+
+    status_name = ""
+    if isinstance(raw_status, int) and GRPC_AVAILABLE:
+        try:
+            status_name = GrpcOrderStatus.DESCRIPTOR.values_by_number[raw_status].name
+        except Exception:
+            status_name = str(raw_status)
+    elif hasattr(raw_status, "name"):
+        status_name = raw_status.name
+    else:
+        status_name = str(raw_status).upper()
+
+    if "FILLED" in status_name and "PARTIAL" not in status_name:
+        return OrderStatus.FILLED
+    if "EXECUTED" in status_name:
+        return OrderStatus.FILLED
+    if "PARTIAL" in status_name:
+        return OrderStatus.PARTIALLY_FILLED
+    if "CANCEL" in status_name or "REPLACED" in status_name or "DONE_FOR_DAY" in status_name or "EXPIRED" in status_name:
+        return OrderStatus.CANCELLED
+    if "REJECT" in status_name or "DENIED" in status_name or "FAILED" in status_name or "DISABLED" in status_name:
+        return OrderStatus.REJECTED
+    if "NEW" in status_name or "WAIT" in status_name or "WATCHING" in status_name or "FORWARDING" in status_name:
+        return OrderStatus.NEW
+
+    return OrderStatus.UNKNOWN
+
+
 class FinamAdapter(BaseExchangeAdapter):
     """
-    Адаптер для взаимодействия с брокером Финам (REST API v1 api.finam.ru).
+    Адаптер для взаимодействия с брокером Финам:
+    - Приоритет: официальный gRPC клиент finam-sdk (HTTP/2, двунаправленные каналы).
+    - Резерв: REST API v1 (api.finam.ru/v1) с периодическим обновлением JWT.
     """
     BASE_URL = "https://api.finam.ru/v1"
 
     def __init__(self, api_token: str, client_id: Optional[str] = None, workdir: str = "."):
         self._broker_id = "finam"
-        self._broker_name = "Финам (Trade API)"
+        self._broker_name = "Финам (Trade API gRPC)"
         self.api_token = (api_token or "").strip()
         self.client_id = (client_id or "").strip()
         self.jwt_token: Optional[str] = None
@@ -143,6 +226,10 @@ class FinamAdapter(BaseExchangeAdapter):
         self.clock_drift_seconds: Optional[float] = None
         self.last_clock_sync_time: float = 0.0
 
+        # Флаг использования gRPC vs REST fallback
+        self._use_grpc: bool = False
+        self._grpc_client: Optional[Any] = None
+
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
@@ -151,21 +238,35 @@ class FinamAdapter(BaseExchangeAdapter):
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
 
+    def get_grpc_client(self) -> Optional[Any]:
+        """Возвращает инициализированный gRPC клиент FinamClient при его наличии."""
+        if self._use_grpc and self._grpc_client:
+            return self._grpc_client
+        if self.authenticate():
+            return self._grpc_client
+        return None
+
     def get_jwt_token(self, force: bool = False) -> Optional[str]:
-        """Возвращает актуальный JWT токен, при необходимости обновляя его через sessions."""
+        """Возвращает актуальный JWT токен, при необходимости обновляя его."""
         if self.authenticate(force=force):
+            if self._use_grpc and self._grpc_client:
+                try:
+                    tok = self._grpc_client.get_token()
+                    if tok:
+                        self.jwt_token = tok
+                except Exception:
+                    pass
             return self.jwt_token
         return None
 
     def update_cached_stream_price(self, price: float) -> None:
-        """Обновляет тиковую цену, полученную из WebSocket стрима Финам."""
+        """Обновляет тиковую цену, полученную из gRPC / WebSocket стрима Финам."""
         if price and price > 0:
             self._cached_stream_price = price
             self._cached_stream_price_time = time_module.time()
 
-
     def _reset_session(self) -> None:
-        """Пересоздает HTTP сессию requests для сброса разорванных или подвисших сокетов Envoy."""
+        """Пересоздает HTTP сессию requests для сброса разорванных сокетов Envoy."""
         try:
             self.session.close()
         except Exception:
@@ -180,7 +281,9 @@ class FinamAdapter(BaseExchangeAdapter):
 
     @property
     def broker_name(self) -> str:
-        return self._broker_name
+        if self._use_grpc:
+            return "Финам (Trade API gRPC)"
+        return "Финам (Trade API REST)"
 
     def _headers(self) -> Dict[str, str]:
         token = self.jwt_token or self.api_token
@@ -195,25 +298,70 @@ class FinamAdapter(BaseExchangeAdapter):
 
     def authenticate(self, force: bool = False) -> bool:
         """
-        Выполняет авторизацию в Finam Invest API (https://api.finam.ru/docs/rest/#authservice_auth).
-        1. Если force=False и JWT еще действует (с запасом 120 сек) — использует текущий токен.
-        2. Если передан Secret Key (или токен истек) — запрашивает новый JWT через POST /v1/sessions.
-        3. Если передан готовый JWT токен (начинается с ey...) — использует его, вычисляя срок жизни exp.
-        4. Если client_id не указан — запрашивает детали сессии через /v1/sessions/details для автоопределения счета.
+        Выполняет авторизацию в Finam Trade API:
+        1. Если доступен пакет finam-sdk и токен не является статичным JWT — создается FinamClient (gRPC).
+        2. Фоновый поток TokenManager в finam-sdk автоматически поддерживает и обновляет JWT.
+        3. Если gRPC недоступен или токен передан в виде чистого JWT (ey...) — используется REST sessions.
         """
         if not self.api_token:
-            logger.error("❌ [Финам Adapter] API токен Финам / Secret Key не указан!")
+            logger.error("❌ [Финам Adapter] API токен / Secret Key не указан!")
             return False
 
+        # Шаг 1: Пробуем официальный gRPC клиент finam-sdk (если токен - это Secret Key, а не чистый JWT)
+        if GRPC_AVAILABLE and not self.api_token.startswith("ey"):
+            if self._grpc_client is not None and not force:
+                try:
+                    tok = self._grpc_client.get_token()
+                    if tok:
+                        self.jwt_token = tok
+                        self._use_grpc = True
+                        self._auth_verified = True
+                        return True
+                except Exception:
+                    pass
+
+            try:
+                if self._grpc_client is not None:
+                    try:
+                        self._grpc_client.close()
+                    except Exception:
+                        pass
+                    self._grpc_client = None
+
+                logger.info("🔌 [Финам gRPC] Инициализация защищенного gRPC канала FinamClient...")
+                client = FinamClient(secret=self.api_token)
+                tok = client.get_token()
+                if tok:
+                    self._grpc_client = client
+                    self._use_grpc = True
+                    self.jwt_token = tok
+                    self.jwt_expiry = _extract_jwt_expiry(tok)
+                    self._auth_verified = True
+                    logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
+
+                    # Автоопределение счёта клиента через TokenDetails
+                    try:
+                        det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
+                        if det and det.account_ids and not self.client_id:
+                            self.client_id = str(det.account_ids[0]).strip()
+                            logger.info(f"📋 [Финам gRPC] Автоматически определен счет клиента: {self.client_id}")
+                    except Exception as det_err:
+                        logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
+
+                    self.sync_server_clock()
+                    return True
+            except Exception as grpc_err:
+                logger.warning(f"⚠️ [Финам Adapter] Не удалось подключиться через gRPC ({grpc_err}). Переход на REST fallback...")
+                self._use_grpc = False
+                self._grpc_client = None
+
+        # Шаг 2: Резервный REST API fallback
         now = time_module.time()
-        # Проверяем срок жизни токена: если до конца действия больше 120 секунд — повторный обмен не требуется
         if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
-            # Периодическая сверка часов (раз в 5 минут) в фоновом режиме
             if now - self.last_clock_sync_time >= 300:
                 self.sync_server_clock()
             return True
 
-        # Случай 1: Передан уже готовый JWT токен (начинается с ey...)
         if self.api_token.startswith("ey"):
             self.jwt_token = self.api_token
             self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
@@ -224,7 +372,6 @@ class FinamAdapter(BaseExchangeAdapter):
             self.sync_server_clock()
             return True
 
-        # Случай 2: Секретный ключ (Secret Key / tapi_sk_...) -> запрос сессии POST /v1/sessions
         try:
             url = f"{self.BASE_URL}/sessions"
             payload = {"secret": self.api_token}
@@ -245,24 +392,22 @@ class FinamAdapter(BaseExchangeAdapter):
                         self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
                         self._auth_verified = True
                         exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
-                        logger.info(f"🟢 [Финам Adapter] Сессионный JWT токен Финам успешно получен/обновлен! Действует до {exp_str}")
-
+                        logger.info(f"🟢 [Финам REST] Сессионный JWT токен получен (действует до {exp_str})")
                         self._fetch_account_details_if_needed()
                         self.sync_server_clock()
                         return True
 
             err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
-            logger.error(f"❌ [Финам Adapter] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
+            logger.error(f"❌ [Финам REST] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
         except Exception as e:
-            logger.error(f"❌ [Финам Adapter] Исключение при подключении к sessions: {e}")
+            logger.error(f"❌ [Финам REST] Исключение при подключении к sessions: {e}")
 
-        # Сброс токена при неудачной попытке обмена
         self.jwt_token = None
         self._auth_verified = False
         return False
 
     def _fetch_account_details_if_needed(self) -> None:
-        """Запрашивает детали сессии для автоопределения торгового счета, если client_id не указан."""
+        """Запрашивает детали сессии для автоопределения торгового счета через REST."""
         if self.client_id or not self.jwt_token:
             return
         try:
@@ -278,17 +423,22 @@ class FinamAdapter(BaseExchangeAdapter):
                 accounts = det_data.get("account_ids") or det_data.get("accountIds") or det_data.get("accounts") or []
                 if accounts and not self.client_id:
                     self.client_id = str(accounts[0]).strip()
-                    logger.info(f"📋 [Финам Adapter] Автоматически определен счет клиента: {self.client_id}")
+                    logger.info(f"📋 [Финам REST] Автоматически определен счет клиента: {self.client_id}")
         except Exception as det_err:
-            logger.debug(f"[Финам Adapter] Запрос деталей сессии: {det_err}")
+            logger.debug(f"[Финам REST] Запрос деталей сессии: {det_err}")
 
     def get_server_clock(self) -> Optional[datetime]:
-        """
-        Запрашивает эталонное время торгового сервера Финам через REST API (AssetsService/Clock):
-        GET /v1/assets/clock
-        Спецификация: https://api.finam.ru/docs/rest/#assetsservice_clock
-        Возвращает datetime в таймзоне UTC или None при ошибке/отсутствии связи.
-        """
+        """Запрашивает эталонное время торгового сервера Финам через gRPC или REST."""
+        # 1. Попытка через gRPC AssetsService.Clock
+        if self._use_grpc and self._grpc_client:
+            try:
+                clk = self._grpc_client.assets.Clock(ClockRequest())
+                if hasattr(clk, "timestamp") and clk.timestamp:
+                    return clk.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] Clock error: {e}")
+
+        # 2. Попытка через REST AssetsService/Clock
         if not self.jwt_token:
             return None
         try:
@@ -298,24 +448,17 @@ class FinamAdapter(BaseExchangeAdapter):
                 data = resp.json()
                 raw_ts = data.get("timestamp")
                 if raw_ts:
-                    # Строка формата ISO 8601 (например "2026-10-27T11:14:19.123456Z" или "2026-10-27T11:14:19Z")
                     cleaned_ts = str(raw_ts).replace("Z", "+00:00")
                     server_dt = datetime.fromisoformat(cleaned_ts)
                     if server_dt.tzinfo is None:
                         server_dt = server_dt.replace(tzinfo=timezone.utc)
                     return server_dt
-            elif resp.status_code == 401:
-                logger.debug("[Финам Adapter] 401 при запросе assets/clock")
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка запроса assets/clock: {e}")
+        except Exception:
+            pass
         return None
 
     def sync_server_clock(self, max_allowed_drift_sec: float = 5.0) -> Optional[float]:
-        """
-        Сверяет локальные системные часы машины с эталонным сервером Финам через AssetsService/Clock.
-        Фиксирует дрифт часов (в секундах) и выдает диагностическое предупреждение при расхождении.
-        """
-        # Предотвращаем спам запросами часов чаще, чем раз в 5 минут
+        """Сверяет локальные системные часы машины с эталонным сервером Финам."""
         now = time_module.time()
         if self.clock_drift_seconds is not None and (now - self.last_clock_sync_time < 300):
             return self.clock_drift_seconds
@@ -329,23 +472,18 @@ class FinamAdapter(BaseExchangeAdapter):
         self.clock_drift_seconds = drift
         self.last_clock_sync_time = now
 
+        proto_label = "gRPC" if self._use_grpc else "REST"
         if abs(drift) > max_allowed_drift_sec:
             logger.warning(
-                f"⚠️ [Финам Adapter] Рассинхронизация системных часов: локальное время хоста отличается от сервера Финам на {drift:+.1f} сек! "
-                f"(Хост: {local_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}, Сервер Финам: {server_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}). "
-                f"Рекомендуется проверить службу синхронизации времени NTP на сервере."
+                f"⚠️ [Финам {proto_label}] Рассинхронизация системных часов: сдвиг {drift:+.1f} сек "
+                f"(Хост: {local_dt.strftime('%H:%M:%S UTC')}, Сервер: {server_dt.strftime('%H:%M:%S UTC')})."
             )
         else:
-            logger.info(
-                f"⏱️ [Финам Adapter] Часы синхронизированы с сервером Финам (AssetsService/Clock): дрифт {drift:+.2f} сек "
-                f"(Сервер: {server_dt.strftime('%H:%M:%S UTC')})"
-            )
+            logger.info(f"⏱️ [Финам {proto_label}] Часы синхронизированы: сдвиг {drift:+.2f} сек (Сервер: {server_dt.strftime('%H:%M:%S UTC')})")
         return drift
 
     def get_synced_now(self) -> datetime:
-        """
-        Возвращает текущее время UTC с учетом зафиксированного сдвига часов сервера Финам.
-        """
+        """Возвращает текущее время UTC с учетом сдвига часов сервера Финам."""
         now = datetime.now(timezone.utc)
         if self.clock_drift_seconds is not None:
             return now + timedelta(seconds=self.clock_drift_seconds)
@@ -359,13 +497,10 @@ class FinamAdapter(BaseExchangeAdapter):
         timeout: int = 10,
         extra_headers: Optional[Dict[str, str]] = None
     ) -> Optional[requests.Response]:
-        """
-        Выполняет HTTP запрос к API Финам с автоматической проверкой актуальности токена,
-        защитой от сброса Keep-Alive сокетов балансировщиком Envoy и повтором при HTTP 401.
-        """
+        """Выполняет HTTP запрос к REST API Финам с защитой от сброса Keep-Alive Envoy."""
         self._last_error = None
         if not self.authenticate():
-            self._last_error = "Не удалось подтвердить JWT авторизацию в Финам"
+            self._last_error = "Не удалось подтвердить авторизацию в Финам"
             return None
         url = f"{self.BASE_URL}/{path.lstrip('/')}"
         headers = self._headers()
@@ -376,7 +511,7 @@ class FinamAdapter(BaseExchangeAdapter):
             try:
                 resp = self.session.request(method, url, json=json_data, headers=headers, timeout=timeout)
                 if resp.status_code == 401:
-                    logger.warning("⚠️ [Финам Adapter] Получен HTTP 401 Unauthorized (JWT истек), выполняем принудительное обновление токена...")
+                    logger.warning("⚠️ [Финам REST] HTTP 401 Unauthorized, обновление токена...")
                     if self.authenticate(force=True):
                         headers = self._headers()
                         if extra_headers:
@@ -386,48 +521,64 @@ class FinamAdapter(BaseExchangeAdapter):
             except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as conn_err:
                 err_msg = f"{type(conn_err).__name__}: {conn_err}"
                 self._last_error = err_msg
-                logger.warning(f"⚠️ [Финам Adapter] Сброс сокета Envoy ({method} {url}, попытка {attempt + 1}): {err_msg}. Переподключение...")
+                logger.warning(f"⚠️ [Финам REST] Сброс сокета ({method} {url}, попытка {attempt + 1}): {err_msg}")
                 self._reset_session()
                 if attempt == 1:
-                    logger.error(f"[Финам Adapter] Повторный сбой соединения {method} {url}: {err_msg}")
                     return None
             except Exception as e:
                 err_msg = f"{type(e).__name__}: {e}"
                 self._last_error = err_msg
-                logger.error(f"[Финам Adapter] Ошибка сети при запросе {method} {url}: {err_msg}")
+                logger.error(f"[Финам REST] Ошибка сети {method} {url}: {err_msg}")
                 return None
         return None
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
-        """
-        Запрашивает актуальный портфель и доступные средства:
-        GET /v1/accounts/{account_id}
-        """
+        """Запрашивает актуальный портфель и доступные средства через gRPC AccountsService или REST."""
         if not self.authenticate():
             return None
         if not self.client_id:
             logger.warning("⚠️ [Финам Adapter] Не указан account_id для запроса баланса")
             return None
 
-        try:
-            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if resp is None:
-                return None
-
-            if resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                if not raw_text:
-                    logger.warning("⚠️ [Финам Adapter] Пустой ответ (HTTP 200, 0 байт) при запросе баланса")
-                    return None
-                try:
-                    data = resp.json()
-                except Exception as json_err:
-                    logger.error(f"[Финам Adapter] Ошибка парсинга JSON баланса: {json_err}. Ответ: {raw_text[:200]}")
-                    return None
-
+        # 1. Попытка через gRPC AccountsService.GetAccount
+        if self._use_grpc and self._grpc_client:
+            try:
+                acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
+                equity = _proto_decimal_to_float(acc_resp.equity)
                 rub_val = 0.0
 
-                # 1. Раздел cash: [{"currency_code": "RUB", "units": "10000", "nanos": 0}]
+                if acc_resp.cash:
+                    for c in acc_resp.cash:
+                        cur = str(getattr(c, "currency_code", "") or "").upper()
+                        if cur == "RUB" or not cur:
+                            rub_val = _proto_decimal_to_float(c)
+                            break
+
+                if rub_val == 0.0 and acc_resp.portfolio_mc:
+                    rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
+
+                if rub_val == 0.0 and equity > 0:
+                    rub_val = equity
+                if equity == 0.0 and rub_val > 0:
+                    equity = rub_val
+
+                return AccountBalance(
+                    currency="RUB",
+                    available=rub_val,
+                    blocked=max(0.0, equity - rub_val),
+                    total=equity,
+                    settle_terms={"T1": rub_val},
+                    broker=self._broker_id
+                )
+            except Exception as e:
+                logger.warning(f"[Финам gRPC] Ошибка get_balance: {e}. Переход на REST...")
+
+        # 2. Резерв через REST /v1/accounts/{account_id}
+        try:
+            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
+            if resp and resp.status_code == 200 and resp.text.strip():
+                data = resp.json()
+                rub_val = 0.0
                 cash_items = data.get("cash", [])
                 if isinstance(cash_items, list):
                     for c in cash_items:
@@ -437,13 +588,11 @@ class FinamAdapter(BaseExchangeAdapter):
                                 rub_val = _to_decimal(c)
                                 break
 
-                # 2. Раздел portfolio_mc / portfolio_forts (available_cash)
                 if rub_val == 0.0:
                     mc = data.get("portfolio_mc", {})
                     if isinstance(mc, dict) and "available_cash" in mc:
                         rub_val = _to_decimal(mc.get("available_cash"))
 
-                # 3. Общая оценка портфеля (equity)
                 equity = _to_decimal(data.get("equity"))
                 if rub_val == 0.0 and equity > 0:
                     rub_val = equity
@@ -458,10 +607,9 @@ class FinamAdapter(BaseExchangeAdapter):
                     settle_terms={"T1": rub_val},
                     broker=self._broker_id
                 )
-            else:
-                logger.error(f"[Финам Adapter] Ошибка получения баланса (HTTP {resp.status_code}): {resp.text[:300]}")
         except Exception as e:
-            logger.error(f"[Финам Adapter] Исключение при получении баланса: {e}")
+            logger.error(f"[Финам REST] Ошибка получения баланса: {e}")
+
         return None
 
     def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[Optional[float], Optional[float]]:
@@ -476,32 +624,42 @@ class FinamAdapter(BaseExchangeAdapter):
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> Optional[List[Position]]:
-        """
-        Запрашивает список открытых позиций по счету:
-        GET /v1/accounts/{account_id}
-        """
-        if not self.authenticate():
-            return None
-        if not self.client_id:
-            logger.warning("⚠️ [Финам Adapter] Не указан account_id для запроса позиций")
+        """Запрашивает список открытых позиций через gRPC AccountsService или REST."""
+        if not self.authenticate() or not self.client_id:
             return None
 
+        # 1. Попытка через gRPC AccountsService.GetAccount
+        if self._use_grpc and self._grpc_client:
+            try:
+                acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
+                positions = []
+                for pos in acc_resp.positions:
+                    sym = str(pos.symbol or "").strip().upper()
+                    ticker = sym.split("@")[0]
+                    if not ticker:
+                        continue
+                    qty = _proto_decimal_to_float(pos.quantity)
+                    avg_p = _proto_decimal_to_float(pos.average_price)
+                    cur_p = _proto_decimal_to_float(pos.current_price) or avg_p
+                    pnl = _proto_decimal_to_float(pos.unrealized_pnl)
+                    positions.append(Position(
+                        ticker=ticker,
+                        quantity=qty,
+                        average_price=avg_p,
+                        current_price=cur_p,
+                        unrealized_pnl=pnl,
+                        currency="RUB",
+                        broker=self._broker_id
+                    ))
+                return positions
+            except Exception as e:
+                logger.warning(f"[Финам gRPC] Ошибка get_positions: {e}. Переход на REST...")
+
+        # 2. Резерв через REST
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if resp is None:
-                return None
-
-            if resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                if not raw_text:
-                    logger.warning("⚠️ [Финам Adapter] Пустой ответ (HTTP 200, 0 байт) при запросе позиций")
-                    return None
-                try:
-                    data = resp.json()
-                except Exception as json_err:
-                    logger.error(f"[Финам Adapter] Ошибка парсинга JSON позиций: {json_err}. Ответ: {raw_text[:200]}")
-                    return None
-
+            if resp and resp.status_code == 200 and resp.text.strip():
+                data = resp.json()
                 positions_raw = data.get("positions", []) if isinstance(data, dict) else []
                 positions = []
                 for pos in (positions_raw if isinstance(positions_raw, list) else []):
@@ -525,12 +683,10 @@ class FinamAdapter(BaseExchangeAdapter):
                         broker=self._broker_id
                     ))
                 return positions
-            else:
-                logger.error(f"[Финам Adapter] Ошибка получения позиций (HTTP {resp.status_code}): {resp.text[:300]}")
-                return None
         except Exception as e:
-            logger.error(f"[Финам Adapter] Исключение при получении позиций: {e}")
-            return None
+            logger.error(f"[Финам REST] Ошибка получения позиций: {e}")
+
+        return None
 
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         clean = ticker.split("@")[0].strip().upper()
@@ -565,36 +721,28 @@ class FinamAdapter(BaseExchangeAdapter):
                     )
                     self._ticker_info_cache[clean] = info
                     return info
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка запроса MOEX ISS для {clean}: {e}")
+        except Exception:
+            pass
 
-        # 2. Резервное получение через API Финам
-        if self.authenticate():
+        # 2. Попытка через gRPC AssetsService.GetAsset
+        if self._use_grpc and self._grpc_client:
             try:
                 symbol = f"{clean}@MISX"
-                # Пробуем эндпоинты instruments / assets
-                resp = self._request_api("GET", f"instruments/{symbol}", timeout=5)
-                if not resp or resp.status_code != 200:
-                    resp = self._request_api("GET", f"assets/{symbol}", timeout=5)
-                if resp and resp.status_code == 200:
-                    raw_text = resp.text.strip() if resp.text else ""
-                    if raw_text:
-                        item = resp.json()
-                        raw_lot = item.get("lot_size") or item.get("lotSize")
-                        lot_val = int(_to_decimal(raw_lot)) if raw_lot else (known_lot or 1)
-                        if lot_val <= 0:
-                            lot_val = known_lot or 1
-                        info = TickerInfo(
-                            ticker=clean,
-                            lot_size=lot_val,
-                            price_step=float(_to_decimal(item.get("min_step") or item.get("minStep") or 0.01)),
-                            price_scale=int(_to_decimal(item.get("decimals") or item.get("scale") or 2)),
-                            can_short=bool(item.get("short_enabled", True)),
-                            class_code="TQBR",
-                            name=str(item.get("name") or clean)
-                        )
-                        self._ticker_info_cache[clean] = info
-                        return info
+                req = GetAssetRequest(symbol=symbol, account_id=self.client_id or "")
+                ast = self._grpc_client.assets.GetAsset(req)
+                if ast and ast.asset:
+                    lot_val = int(ast.asset.lot_size) if ast.asset.lot_size > 0 else (known_lot or 1)
+                    info = TickerInfo(
+                        ticker=clean,
+                        lot_size=lot_val,
+                        price_step=_proto_decimal_to_float(ast.asset.min_step, 0.01),
+                        price_scale=int(ast.asset.decimals or 2),
+                        can_short=True,
+                        class_code="TQBR",
+                        name=str(ast.asset.name or clean)
+                    )
+                    self._ticker_info_cache[clean] = info
+                    return info
             except Exception:
                 pass
 
@@ -606,13 +754,32 @@ class FinamAdapter(BaseExchangeAdapter):
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX"
 
-        # 0. Приоритетный источник: мгновенная тиковая цена из WebSocket стрима Финам
+        # 0. Приоритетный источник: мгновенная цена из стрима Финам
         now = time_module.time()
         if self._cached_stream_price and self._cached_stream_price > 0:
             if (now - self._cached_stream_price_time) <= 15.0:
                 return self._cached_stream_price
 
-        # 1. Запасной источник: котировка из Trade API Финам через REST
+        # 1. Попытка через gRPC MarketDataService.LastQuote
+        if self._use_grpc and self._grpc_client:
+            try:
+                q_resp = self._grpc_client.market_data.LastQuote(QuoteRequest(symbol=symbol))
+                if q_resp and q_resp.quote:
+                    p = _proto_decimal_to_float(q_resp.quote.last) or _proto_decimal_to_float(q_resp.quote.close)
+                    if p > 0:
+                        return p
+                    b = _proto_decimal_to_float(q_resp.quote.bid)
+                    a = _proto_decimal_to_float(q_resp.quote.ask)
+                    if b > 0 and a > 0:
+                        return (b + a) / 2.0
+                    elif b > 0:
+                        return b
+                    elif a > 0:
+                        return a
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] LastQuote error for {symbol}: {e}")
+
+        # 2. Попытка через REST Trade API Финам
         if self.authenticate():
             try:
                 resp = self._request_api("GET", f"instruments/{symbol}/quotes/latest", timeout=5)
@@ -625,27 +792,10 @@ class FinamAdapter(BaseExchangeAdapter):
                         val = float(_to_decimal(p))
                         if val > 0:
                             return val
-            except Exception as e:
-                logger.debug(f"[Финам Adapter] quotes/latest для {symbol}: {e}")
+            except Exception:
+                pass
 
-            try:
-                resp = self._request_api("GET", f"instruments/{symbol}/orderbook", timeout=5)
-                if resp and resp.status_code == 200:
-                    ob = resp.json()
-                    bids = ob.get("bids", [])
-                    asks = ob.get("asks", [])
-                    b_p = float(_to_decimal(bids[0].get("price") if isinstance(bids[0], dict) else bids[0][0])) if bids else 0.0
-                    a_p = float(_to_decimal(asks[0].get("price") if isinstance(asks[0], dict) else asks[0][0])) if asks else 0.0
-                    if b_p > 0 and a_p > 0:
-                        return (b_p + a_p) / 2.0
-                    elif b_p > 0:
-                        return b_p
-                    elif a_p > 0:
-                        return a_p
-            except Exception as e:
-                logger.debug(f"[Финам Adapter] orderbook для {symbol}: {e}")
-
-        # 2. Резервный источник: котировка MOEX ISS
+        # 3. Резервный источник: котировка MOEX ISS
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -660,11 +810,46 @@ class FinamAdapter(BaseExchangeAdapter):
                         return float(p)
         except Exception:
             pass
+
         return None
 
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.split("@")[0].strip().upper()
-        # Для таймфреймов, отсутствующих в MOEX ISS (M5, M15, M30), запрашиваем M1 и точно агрегируем в нужный интервал
+        symbol = f"{clean}@MISX"
+
+        # 1. Попытка через gRPC MarketDataService.Bars
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                tf_map = {
+                    1: GrpcTimeFrame.TIME_FRAME_M1,
+                    5: GrpcTimeFrame.TIME_FRAME_M5,
+                    15: GrpcTimeFrame.TIME_FRAME_M15,
+                    30: GrpcTimeFrame.TIME_FRAME_M30,
+                    60: GrpcTimeFrame.TIME_FRAME_H1,
+                    240: GrpcTimeFrame.TIME_FRAME_H4,
+                    1440: GrpcTimeFrame.TIME_FRAME_D,
+                }
+                grpc_tf = tf_map.get(interval_minutes, GrpcTimeFrame.TIME_FRAME_M5)
+                bars_resp = self._grpc_client.market_data.Bars(BarsRequest(symbol=symbol, timeframe=grpc_tf))
+                if bars_resp and bars_resp.bars:
+                    result_bars = []
+                    for b in bars_resp.bars:
+                        dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
+                        result_bars.append({
+                            "time": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "open": _proto_decimal_to_float(b.open),
+                            "high": _proto_decimal_to_float(b.high),
+                            "low": _proto_decimal_to_float(b.low),
+                            "close": _proto_decimal_to_float(b.close),
+                            "volume": int(_proto_decimal_to_float(b.volume, 0))
+                        })
+                    if result_bars:
+                        result_bars.sort(key=lambda x: str(x.get("time") or ""))
+                        return result_bars[-count:] if len(result_bars) > count else result_bars
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] Bars query fallback to MOEX: {e}")
+
+        # 2. Резерв через MOEX ISS с точной внутридневной агрегацией
         needs_resampling = interval_minutes in (2, 3, 5, 15, 30) or (interval_minutes > 1 and interval_minutes not in (10, 60, 1440))
         target_interval = interval_minutes
 
@@ -686,7 +871,6 @@ class FinamAdapter(BaseExchangeAdapter):
             all_raw_bars: List[Dict[str, Any]] = []
             start_offset = 0
 
-            # Используем iss.reverse=true, чтобы ВСЕГДА гарантированно начинать с текущей минуты
             while len(all_raw_bars) < needed_raw:
                 params = {"interval": moex_interval, "iss.reverse": "true", "start": start_offset}
                 resp = requests.get(url, params=params, timeout=10)
@@ -703,8 +887,6 @@ class FinamAdapter(BaseExchangeAdapter):
                     iso_time = ""
                     if t_val:
                         try:
-                            # MOEX ISSbegin format is 'YYYY-MM-DD HH:MM:SS' in Moscow Time (UTC+3)
-                            # Конвертируем в единый UTC ISO формат (YYYY-MM-DDTHH:MM:SSZ)
                             dt_msk = datetime.strptime(str(t_val)[:19], "%Y-%m-%d %H:%M:%S")
                             dt_utc = dt_msk - timedelta(hours=3)
                             iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -748,14 +930,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         v = c["volume"]
 
                         if b_key not in buckets:
-                            buckets[b_key] = {
-                                "time": b_key,
-                                "open": o,
-                                "high": h,
-                                "low": l,
-                                "close": cl,
-                                "volume": v
-                            }
+                            buckets[b_key] = {"time": b_key, "open": o, "high": h, "low": l, "close": cl, "volume": v}
                         else:
                             b = buckets[b_key]
                             b["high"] = max(b["high"], h)
@@ -771,7 +946,7 @@ class FinamAdapter(BaseExchangeAdapter):
             else:
                 return all_raw_bars[-count:] if len(all_raw_bars) > count else all_raw_bars
         except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка загрузки свечей для {clean}: {e}")
+            logger.debug(f"[Финам Adapter] Ошибка загрузки свечей MOEX: {e}")
             return None
 
     def place_market_order(
@@ -802,17 +977,14 @@ class FinamAdapter(BaseExchangeAdapter):
         price: Optional[float] = None,
         client_order_id: Optional[str] = None
     ) -> OrderResult:
-        """
-        Выставление торговой заявки в Finam Invest API:
-        POST /v1/accounts/{account_id}/orders
-        """
+        """Выставление торговой заявки в Finam Trade API через gRPC OrdersService (с REST fallback)."""
         if not self.authenticate():
             return OrderResult(
                 success=False,
                 order_id="",
                 client_order_id=client_order_id or "",
                 status=OrderStatus.REJECTED,
-                error_message="Не удалось авторизоваться в Финам Invest API",
+                error_message="Не удалось авторизоваться в Финам",
                 broker=self._broker_id
             )
         if not self.client_id:
@@ -821,29 +993,82 @@ class FinamAdapter(BaseExchangeAdapter):
                 order_id="",
                 client_order_id=client_order_id or "",
                 status=OrderStatus.REJECTED,
-                error_message="Не указан account_id для выставления заявки в Финам",
+                error_message="Не указан account_id для заявки в Финам",
                 broker=self._broker_id
             )
 
-        # Финам строго требует: длина client_order_id не должна превышать 20 символов
+        # Ограничение длины client_order_id у Финам (не более 20 символов)
         raw_cid = client_order_id or uuid.uuid4().hex[:16]
         cid = raw_cid.replace("-", "")[:20]
 
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX" if "@" not in ticker else ticker
-        side_val = "SIDE_BUY" if side.is_buy() else "SIDE_SELL"
-        type_val = "ORDER_TYPE_LIMIT" if order_type == OrderType.LIMIT else "ORDER_TYPE_MARKET"
 
         info = self.get_ticker_info(clean)
         scale = info.price_scale if info else 2
         lot_sz = max(1, int(info.lot_size or 1)) if info else 1
 
-        # Гарантируем кратность объёма лоту биржи (например, для SGZH 1 лот = 100 шт.)
         if quantity < lot_sz:
             adj_quantity = lot_sz
         else:
             adj_quantity = max(lot_sz, (quantity // lot_sz) * lot_sz)
 
+        # 1. Основной путь: отправка через gRPC OrdersService.PlaceOrder
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                grpc_side = GrpcSide.SIDE_BUY if side.is_buy() else GrpcSide.SIDE_SELL
+                grpc_type = GrpcOrderType.ORDER_TYPE_LIMIT if order_type == OrderType.LIMIT else GrpcOrderType.ORDER_TYPE_MARKET
+
+                order_kwargs = {
+                    "account_id": self.client_id,
+                    "symbol": symbol,
+                    "quantity": ProtoDecimal(value=str(adj_quantity)),
+                    "side": grpc_side,
+                    "type": grpc_type,
+                    "time_in_force": GrpcTimeInForce.TIME_IN_FORCE_DAY,
+                    "client_order_id": cid,
+                }
+                if order_type == OrderType.LIMIT:
+                    if price is None or price <= 0:
+                        cur_p = self.get_ticker_price(clean)
+                        if cur_p and cur_p > 0:
+                            price = cur_p
+                    if price is not None and price > 0:
+                        order_kwargs["limit_price"] = ProtoDecimal(value=f"{price:.{scale}f}")
+
+                req = GrpcOrder(**order_kwargs)
+                state = self._grpc_client.orders.PlaceOrder(req)
+                oid = str(state.order_id or cid)
+                logger.info(f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
+                return OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=OrderStatus.NEW,
+                    executed_qty=0.0,
+                    avg_price=price or 0.0,
+                    broker=self._broker_id,
+                    raw_data={"order_id": oid, "client_order_id": cid, "status": state.status}
+                )
+            except Exception as e:
+                err_msg = str(e)
+                logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {err_msg}")
+                # Если ошибка сетевая/gRPC недоступен — пробуем REST fallback
+                if "UNAVAILABLE" in err_msg or "DeadlineExceeded" in err_msg:
+                    logger.warning("[Финам Adapter] Повтор отправки через резервный REST...")
+                else:
+                    return OrderResult(
+                        success=False,
+                        order_id="",
+                        client_order_id=cid,
+                        status=OrderStatus.REJECTED,
+                        error_message=f"Ошибка Финам gRPC: {err_msg}",
+                        broker=self._broker_id
+                    )
+
+        # 2. Резервный путь: отправка через REST POST /v1/accounts/{id}/orders
+        side_val = "SIDE_BUY" if side.is_buy() else "SIDE_SELL"
+        type_val = "ORDER_TYPE_LIMIT" if order_type == OrderType.LIMIT else "ORDER_TYPE_MARKET"
         payload: Dict[str, Any] = {
             "symbol": symbol,
             "quantity": {"value": str(adj_quantity)},
@@ -869,8 +1094,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 extra_headers={"Connection": "close"}
             )
             if resp is None:
-                network_err = f"Ошибка сети Финам: {self._last_error or 'разрыв соединения / таймаут сокета'}"
-                logger.error(f"❌ [Финам Adapter] {network_err}")
+                network_err = f"Ошибка сети Финам REST: {self._last_error or 'разрыв соединения'}"
                 return OrderResult(
                     success=False,
                     order_id="",
@@ -881,15 +1105,9 @@ class FinamAdapter(BaseExchangeAdapter):
                 )
 
             if resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                res = {}
-                if raw_text:
-                    try:
-                        res = resp.json()
-                    except Exception:
-                        pass
+                res = resp.json() if resp.text.strip() else {}
                 oid = str(res.get("order_id") or res.get("orderId") or cid)
-                logger.info(f"⚡ [Финам Adapter] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
+                logger.info(f"⚡ [Финам REST] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
                 return OrderResult(
                     success=True,
                     order_id=oid,
@@ -904,25 +1122,16 @@ class FinamAdapter(BaseExchangeAdapter):
                 err_msg = ""
                 try:
                     err_json = resp.json()
-                    if isinstance(err_json, dict):
-                        msg = err_json.get("message") or err_json.get("error") or err_json.get("description")
-                        code = err_json.get("code")
-                        if msg:
-                            err_msg = f"{msg} (код {code})" if code is not None else str(msg)
-                        else:
-                            err_msg = json.dumps(err_json, ensure_ascii=False)
+                    msg = err_json.get("message") or err_json.get("error") or err_json.get("description")
+                    err_msg = str(msg) if msg else resp.text[:200]
                 except Exception:
-                    err_msg = resp.text[:300] if resp.text else f"status {resp.status_code}"
-                if not err_msg:
-                    err_msg = f"HTTP {resp.status_code}"
-
-                logger.error(f"❌ [Финам Adapter] Ошибка создания заявки (HTTP {resp.status_code}): {err_msg}")
+                    err_msg = resp.text[:200]
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка Финам (HTTP {resp.status_code}): {err_msg}",
+                    error_message=f"Ошибка Финам REST ({resp.status_code}): {err_msg}",
                     broker=self._broker_id
                 )
         except Exception as e:
@@ -936,12 +1145,21 @@ class FinamAdapter(BaseExchangeAdapter):
             )
 
     def cancel_order(self, order_id: str) -> bool:
-        """
-        Отмена заявки:
-        DELETE /v1/accounts/{account_id}/orders/{order_id}
-        """
-        if not self.authenticate() or not self.client_id:
+        """Отмена активной заявки через gRPC OrdersService.CancelOrder или REST."""
+        if not self.authenticate() or not self.client_id or not order_id:
             return False
+
+        # 1. Попытка через gRPC
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                req = CancelOrderRequest(account_id=self.client_id, order_id=str(order_id).strip())
+                self._grpc_client.orders.CancelOrder(req)
+                logger.info(f"🛑 [Финам gRPC] Заявка {order_id} успешно отменена")
+                return True
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] Ошибка CancelOrder: {e}")
+
+        # 2. Резерв через REST
         try:
             resp = self._request_api("DELETE", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
             return bool(resp and resp.status_code == 200)
@@ -949,44 +1167,60 @@ class FinamAdapter(BaseExchangeAdapter):
             return False
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        """
-        Проверка статуса заявки:
-        1. Прямой запрос GET /v1/accounts/{account_id}/orders/{order_id}
-        2. Резервный поиск по списку всех заявок счета GET /v1/accounts/{account_id}/orders
-        """
+        """Проверка статуса заявки через gRPC OrdersService или REST."""
         if not self.authenticate() or not self.client_id or not order_id:
             return None
-        data = None
+
         clean_id = str(order_id).strip()
         c_target = str(client_order_id or clean_id).strip()
 
-        # 1. Попытка прямого запроса
+        # 1. Попытка через gRPC OrdersService.GetOrder
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                req = GetOrderRequest(account_id=self.client_id, order_id=clean_id)
+                state = self._grpc_client.orders.GetOrder(req)
+                if state:
+                    status = _map_grpc_order_status(state.status)
+                    exec_qty = _proto_decimal_to_float(state.executed_quantity)
+                    avg_p = 0.0
+                    if state.order and state.order.limit_price:
+                        avg_p = _proto_decimal_to_float(state.order.limit_price)
+                    return OrderResult(
+                        success=True,
+                        order_id=str(state.order_id or clean_id),
+                        client_order_id=str(client_order_id or getattr(state.order, "client_order_id", "") or clean_id),
+                        status=status,
+                        executed_qty=exec_qty,
+                        avg_price=avg_p,
+                        broker=self._broker_id,
+                        raw_data={"order_id": state.order_id, "status": state.status}
+                    )
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] GetOrder {clean_id} error: {e}")
+
+        # 2. Резерв через REST
+        data = None
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{clean_id}", timeout=8)
-            if resp and resp.status_code == 200:
-                raw_text = resp.text.strip() if resp.text else ""
-                if raw_text:
-                    data = resp.json()
+            if resp and resp.status_code == 200 and resp.text.strip():
+                data = resp.json()
         except Exception:
             pass
 
-        # 2. Резервный поиск по списку всех заявок счёта
         if not data or not isinstance(data, dict):
             try:
                 resp = self._request_api("GET", f"accounts/{self.client_id}/orders", timeout=10)
-                if resp and resp.status_code == 200:
-                    raw_text = resp.text.strip() if resp.text else ""
-                    if raw_text:
-                        raw_json = resp.json()
-                        orders = raw_json.get("orders", []) if isinstance(raw_json, dict) else (raw_json if isinstance(raw_json, list) else [])
-                        for o in (orders if isinstance(orders, list) else []):
-                            if not isinstance(o, dict):
-                                continue
-                            oid = str(o.get("order_id") or o.get("orderId") or "").strip()
-                            cid = str(o.get("client_order_id") or o.get("clientOrderId") or "").strip()
-                            if oid == clean_id or cid == clean_id or (c_target and cid == c_target):
-                                data = o
-                                break
+                if resp and resp.status_code == 200 and resp.text.strip():
+                    raw_json = resp.json()
+                    orders = raw_json.get("orders", []) if isinstance(raw_json, dict) else (raw_json if isinstance(raw_json, list) else [])
+                    for o in (orders if isinstance(orders, list) else []):
+                        if not isinstance(o, dict):
+                            continue
+                        oid = str(o.get("order_id") or o.get("orderId") or "").strip()
+                        cid = str(o.get("client_order_id") or o.get("clientOrderId") or "").strip()
+                        if oid == clean_id or cid == clean_id or (c_target and cid == c_target):
+                            data = o
+                            break
             except Exception:
                 pass
 
@@ -1012,7 +1246,7 @@ class FinamAdapter(BaseExchangeAdapter):
         return OrderResult(
             success=True,
             order_id=str(data.get("order_id") or data.get("orderId") or clean_id),
-            client_order_id=str(client_order_id or data.get("client_order_id") or data.get("clientOrderId") or clean_id),
+            client_order_id=str(client_order_id or data.get("client_order_id") or clean_id),
             status=status,
             executed_qty=exec_qty,
             avg_price=avg_p,
@@ -1021,79 +1255,113 @@ class FinamAdapter(BaseExchangeAdapter):
         )
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
-        """
-        Получение списка активных заявок по счету:
-        GET /v1/accounts/{account_id}/orders
-        """
+        """Получение списка активных заявок через gRPC OrdersService.GetOrders или REST."""
         if not self.authenticate() or not self.client_id:
             return []
+
+        clean = (ticker or "").split("@")[0].strip().upper()
+
+        # 1. Попытка через gRPC OrdersService.GetOrders
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                orders_resp = self._grpc_client.orders.GetOrders(OrdersRequest(account_id=self.client_id))
+                results = []
+                for st in getattr(orders_resp, "orders", []):
+                    sym = str(getattr(st.order, "symbol", "") or "").split("@")[0].strip().upper()
+                    if clean and sym != clean:
+                        continue
+                    oid = str(st.order_id or "")
+                    cid = str(getattr(st.order, "client_order_id", "") or oid)
+                    status = _map_grpc_order_status(st.status)
+                    results.append(OrderResult(
+                        success=True,
+                        order_id=oid,
+                        client_order_id=cid,
+                        status=status,
+                        broker=self._broker_id,
+                        raw_data={"order_id": oid, "status": st.status}
+                    ))
+                return results
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] GetOrders error: {e}")
+
+        # 2. Резерв через REST
         try:
             resp = self._request_api("GET", f"accounts/{self.client_id}/orders", timeout=10)
-            if resp is None or resp.status_code != 200:
-                return []
-            raw_text = resp.text.strip() if resp.text else ""
-            if not raw_text:
-                return []
-            try:
+            if resp and resp.status_code == 200 and resp.text.strip():
                 data = resp.json()
-            except Exception:
-                return []
-            orders = data.get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-            clean = (ticker or "").split("@")[0].strip().upper()
-            results = []
-            for o in (orders if isinstance(orders, list) else []):
-                sym = str(o.get("symbol") or "").split("@")[0].strip().upper()
-                if clean and sym != clean:
-                    continue
-                oid = str(o.get("order_id") or o.get("orderId") or "")
-                results.append(OrderResult(
-                    success=True,
-                    order_id=oid,
-                    client_order_id=str(o.get("client_order_id") or oid),
-                    status=OrderStatus.NEW,
-                    broker=self._broker_id,
-                    raw_data=o
-                ))
-            return results
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка запроса активных заявок: {e}")
+                orders = data.get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                results = []
+                for o in (orders if isinstance(orders, list) else []):
+                    sym = str(o.get("symbol") or "").split("@")[0].strip().upper()
+                    if clean and sym != clean:
+                        continue
+                    oid = str(o.get("order_id") or o.get("orderId") or "")
+                    results.append(OrderResult(
+                        success=True,
+                        order_id=oid,
+                        client_order_id=str(o.get("client_order_id") or oid),
+                        status=OrderStatus.NEW,
+                        broker=self._broker_id,
+                        raw_data=o
+                    ))
+                return results
+        except Exception:
+            pass
+
         return []
 
     def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
-        """
-        Запрашивает расписание торгов инструмента через Finam AssetsService/Schedule (кэш 60 сек).
-        Документация: https://api.finam.ru/docs/rest/assetsservice_schedule.md
-        """
+        """Запрашивает расписание торгов инструмента через gRPC AssetsService.Schedule или REST."""
         if not self.authenticate():
             return None
         clean = ticker.split("@")[0].strip().upper()
-        now_ts = time_module.time()
+        symbol = f"{clean}@MISX"
+
         if not hasattr(self, "_schedule_cache"):
             self._schedule_cache = {}
 
+        now_ts = time_module.time()
         cached = self._schedule_cache.get(clean)
         if cached and (now_ts - cached[0] < 60.0):
             return cached[1]
 
-        symbol = f"{clean}@MISX"
+        # 1. Попытка через gRPC AssetsService.Schedule
+        if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            try:
+                sch_resp = self._grpc_client.assets.Schedule(ScheduleRequest(symbol=symbol))
+                if sch_resp:
+                    sessions = []
+                    for s in getattr(sch_resp, "sessions", []):
+                        st_dt = s.start.ToDatetime().replace(tzinfo=timezone.utc) if s.start else None
+                        et_dt = s.end.ToDatetime().replace(tzinfo=timezone.utc) if s.end else None
+                        sessions.append({
+                            "start": st_dt.isoformat() if st_dt else "",
+                            "end": et_dt.isoformat() if et_dt else ""
+                        })
+                    res = {"symbol": symbol, "sessions": sessions}
+                    self._schedule_cache[clean] = (now_ts, res)
+                    return res
+            except Exception:
+                pass
+
+        # 2. Резерв через REST
         try:
             resp = self._request_api("GET", f"assets/{symbol}/schedule", timeout=6)
             if resp and resp.status_code == 200:
                 data = resp.json()
                 self._schedule_cache[clean] = (now_ts, data)
                 return data
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка запроса расписания {symbol}: {e}")
+        except Exception:
+            pass
+
         return cached[1] if cached else None
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """
-        Проверяет доступность торговой сессии через Finam AssetsService / MOEX ISS.
-        """
+        """Проверяет доступность торговой сессии через расписание Финам / MOEX ISS."""
         clean = (ticker or "SBER").split("@")[0].strip().upper()
         sched = self.get_trading_schedule(clean, "TQBR")
         if sched and isinstance(sched, dict):
-            # Проверяем сессии Финам
             sessions = sched.get("sessions") or sched.get("schedule", [])
             if sessions and isinstance(sessions, list):
                 now_utc = datetime.now(timezone.utc)
@@ -1106,11 +1374,10 @@ class FinamAdapter(BaseExchangeAdapter):
                             st_dt = datetime.fromisoformat(st_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
                             et_dt = datetime.fromisoformat(et_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
                             if (st_dt <= et_dt and st_dt <= now_t <= et_dt) or (st_dt > et_dt and (now_t >= st_dt or now_t <= et_dt)):
-                                return True, "Финам API: торговая сессия открыта"
+                                return True, "Финам Trade API: торговая сессия открыта"
                         except Exception:
                             pass
 
-        # Резервный источник: проверка через MOEX ISS
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -1122,7 +1389,7 @@ class FinamAdapter(BaseExchangeAdapter):
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                return True, f"MOEX ISS: торги активны (статус {moex_st})"
             elif moex_st == "N":
                 return False, "MOEX ISS: торги закрыты (статус N)"
 

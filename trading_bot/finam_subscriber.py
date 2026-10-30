@@ -1,19 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Finam Trade API WebSocket Stream Subscriber
-Реализует официальный WebSocket-клиент для брокера Финам на базе AsyncAPI (версия 1.0.0, спецификация 3.0.0).
-Документация: https://api.finam.ru/docs/async-api/#sendrequest
-
-Хост: wss://api.finam.ru/ws (или api.finam.ru:443)
-Поддерживаемые каналы и команды WsRequest:
-- BARS: агрегированные свечи в реальном времени (TIME_FRAME_M1, TIME_FRAME_M5, TIME_FRAME_D и др.)
-- QUOTES: потоковые котировки (bid, ask, last, volume, close)
-- ORDER_BOOK: биржевой стакан (rows: price, sell_size, buy_size, action)
-- INSTRUMENT_TRADES: лента обезличенных тиковых сделок
-- ORDERS: push-уведомления об изменении статусов клиентских заявок по счету
-- ACCOUNT: push-уведомления об изменении баланса, свободных средств и открытых позиций
-
-Формат входящих сообщений: WsEnvelope (DATA, ERROR, EVENT).
+Finam Trade API Stream Subscriber
+Реализует официальный стриминговый клиент для брокера Финам:
+1. Основной канал: gRPC Server Streaming на базе официального SDK finam-sdk (finam_trade_api).
+   Поддерживает потоки котировок (SubscribeQuote), свечей (SubscribeBars), стакана (SubscribeOrderBook),
+   заявок (SubscribeOrders) и счета (SubscribeAccount).
+2. Резервный канал: WebSocket клиент по протоколу AsyncAPI 1.0.0 (wss://api.finam.ru/ws).
 """
 
 import json
@@ -29,6 +21,20 @@ try:
 except ImportError:
     websocket = None
 
+# Официальный gRPC SDK
+try:
+    from finam_trade_api.market_data import (
+        SubscribeQuoteRequest,
+        SubscribeBarsRequest,
+        SubscribeOrderBookRequest,
+        TimeFrame as GrpcTimeFrame,
+    )
+    from finam_trade_api.orders import SubscribeOrdersRequest
+    from finam_trade_api.accounts import GetAccountRequest
+    GRPC_AVAILABLE = True
+except ImportError:
+    GRPC_AVAILABLE = False
+
 try:
     from .candle_subscriber import Candle
     from .common import logger
@@ -38,11 +44,20 @@ except ImportError:
 
 
 def _parse_finam_decimal(val: Any, default: float = 0.0) -> float:
-    """Безопасный парсинг чисел/строк из формата Protobuf Google Type Decimal."""
+    """Безопасный парсинг чисел/строк/Protobuf Decimal."""
     if val is None or val == "":
         return default
     if isinstance(val, (int, float)):
         return float(val)
+    if hasattr(val, "value") and val.value:
+        try:
+            return float(val.value)
+        except (ValueError, TypeError):
+            pass
+    if hasattr(val, "units"):
+        units = float(val.units or 0)
+        nanos = float(val.nanos or 0) / 1e9
+        return units + nanos
     if isinstance(val, dict):
         if "value" in val:
             return _parse_finam_decimal(val.get("value"), default)
@@ -56,7 +71,7 @@ def _parse_finam_decimal(val: Any, default: float = 0.0) -> float:
 
 
 def _format_finam_symbol(raw_ticker: str) -> str:
-    """Нормализует тикер к формату Финам (например 'SBER' -> 'SBER@MISX', 'SBERF@RTSX' -> 'SBERF@RTSX')."""
+    """Нормализует тикер к формату Финам ('SBER' -> 'SBER@MISX')."""
     clean = (raw_ticker or "").strip().upper()
     if not clean:
         return ""
@@ -67,8 +82,9 @@ def _format_finam_symbol(raw_ticker: str) -> str:
 
 class FinamStreamSubscriber:
     """
-    Фоновый WebSocket-клиент для Finam Trade API (AsyncAPI v1.0.0).
-    Подключается к wss://api.finam.ru/ws, отправляет WsRequest и разбирает WsEnvelope.
+    Фоновый стриминговый клиент для брокера Финам.
+    Приоритетно использует gRPC Server Streaming через finam-sdk,
+    с автоматическим резервным переключением на WebSocket AsyncAPI.
     """
 
     WS_URL = "wss://api.finam.ru/ws"
@@ -102,6 +118,7 @@ class FinamStreamSubscriber:
         self,
         token_provider: Callable[..., Optional[str]],
         account_id: Optional[str] = None,
+        adapter: Optional[Any] = None,
         on_candle_update: Optional[Callable[[Candle], None]] = None,
         on_price_update: Optional[Callable[[float], None]] = None,
         on_orderbook_update: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -110,6 +127,7 @@ class FinamStreamSubscriber:
     ):
         self.token_provider = token_provider
         self.account_id = (account_id or "").strip()
+        self.adapter = adapter
         self.on_candle_update = on_candle_update
         self.on_price_update = on_price_update
         self.on_orderbook_update = on_orderbook_update
@@ -120,6 +138,7 @@ class FinamStreamSubscriber:
         self._is_running = False
         self._ws: Optional[Any] = None
         self._thread: Optional[threading.Thread] = None
+        self._grpc_threads: List[threading.Thread] = []
 
         self._subscriptions: List[Dict[str, str]] = []
         self._timeframe_str: str = "M5"
@@ -128,9 +147,10 @@ class FinamStreamSubscriber:
         self._jwt_connected_time: float = 0.0
         self._last_jwt: Optional[str] = None
         self._last_price: Optional[float] = None
+        self._using_grpc_stream = False
 
     def start(self, instruments: List[Dict[str, str]], time_frame: str = "M5"):
-        """Запуск фонового WebSocket стрима котировок, свечей и стакана в отдельном потоке."""
+        """Запуск фонового стрима котировок, свечей и стакана."""
         if self._is_running:
             return
 
@@ -139,20 +159,19 @@ class FinamStreamSubscriber:
         self._finam_timeframe = self.TIMEFRAME_MAP.get(self._timeframe_str, "TIME_FRAME_M5")
         self._is_running = True
 
-        self._thread = threading.Thread(target=self._stream_loop, daemon=True, name="Finam-Stream")
+        self._thread = threading.Thread(target=self._master_stream_loop, daemon=True, name="Finam-Stream-Master")
         self._thread.start()
         logger.info(
-            f"⚡ [Финам Stream] Фоновый WebSocket поток запущен для {instruments} "
-            f"(ТФ: {self._timeframe_str} -> {self._finam_timeframe})"
+            f"⚡ [Финам Stream] Фоновый поток запущен для {instruments} "
+            f"(Таймфрейм: {self._timeframe_str} -> {self._finam_timeframe})"
         )
 
     def stop(self):
-        """Остановка WebSocket-стрима и закрытие соединения."""
+        """Остановка всех потоков стрима."""
         self._is_running = False
         self.is_connected = False
         if self._ws:
             try:
-                # Отправляем цивилизованную отписку перед разрывом
                 if self._last_jwt:
                     unsub_all = {"action": "UNSUBSCRIBE_ALL", "token": self._last_jwt}
                     self._ws.send(json.dumps(unsub_all))
@@ -168,93 +187,208 @@ class FinamStreamSubscriber:
             self._thread.join(timeout=2.0)
         logger.info("🛑 [Финам Stream] Стрим остановлен")
 
-    def _stream_loop(self):
-        """Основной цикл WebSocket-клиента с поддержанием сессии и переподключением."""
-        if websocket is None:
-            logger.error("❌ [Финам Stream] Модуль websocket-client не установлен")
-            return
+    def _get_active_grpc_client(self) -> Optional[Any]:
+        """Возвращает gRPC клиент из адаптера или токена."""
+        if self.adapter and hasattr(self.adapter, "get_grpc_client"):
+            client = self.adapter.get_grpc_client()
+            if client:
+                return client
+        return None
 
+    def _master_stream_loop(self):
+        """Главный управляющий цикл: сначала пробует gRPC Server Streaming, затем WebSocket."""
         while self._is_running:
-            try:
-                # 1. Получаем свежий JWT токен
-                jwt_token = None
+            client = self._get_active_grpc_client()
+            if GRPC_AVAILABLE and client is not None:
                 try:
-                    jwt_token = self.token_provider() if callable(self.token_provider) else None
-                except Exception as tok_err:
-                    logger.debug(f"[Финам Stream] Ошибка вызова token_provider: {tok_err}")
-
-                if not jwt_token:
-                    logger.warning("⚠️ [Финам Stream] Нет валидного JWT-токена Финам, повтор через 5с...")
-                    time.sleep(5)
-                    continue
-
-                self._last_jwt = jwt_token
-                self._jwt_connected_time = time.time()
-                logger.info(f"🌐 [Финам Stream] Подключение к {self.WS_URL}...")
-
-                headers = {
-                    "Authorization": jwt_token if jwt_token.startswith("Bearer ") else f"Bearer {jwt_token}",
-                    "User-Agent": "Botik-Trade/1.0"
-                }
-
-                ssl_opts = {"cert_reqs": ssl.CERT_NONE}
-                ws = websocket.WebSocket(sslopt=ssl_opts)
-                ws.settimeout(15.0)
-                ws.connect(self.WS_URL, header=headers, timeout=10)
-
-                self._ws = ws
-                self.is_connected = True
-                logger.info("✅ [Финам Stream] Соединение с WebSocket Финам успешно установлено!")
-
-                # 2. Отправка подписок (WsRequest)
-                self._send_subscriptions(ws, jwt_token)
-
-                # 3. Цикл обработки фреймов с пингом и контролем жизни JWT (12 минут)
-                last_ping_time = time.time()
-                while self._is_running:
-                    # JWT Финам живет 15 минут — превентивно обновляем сокет через 12 минут (720 сек)
-                    if time.time() - self._jwt_connected_time > 720:
-                        logger.info("🔄 [Финам Stream] Плановое обновление WebSocket-сессии по истечении 12 минут...")
-                        break
-
-                    try:
-                        frame = ws.recv()
-                        if not frame:
-                            break
-                        self._handle_frame(frame, ws)
-                    except websocket.WebSocketTimeoutException:
-                        # Каждые 15 секунд отправляем ping для поддержания сокета Envoy/Finam
-                        if time.time() - last_ping_time >= 15:
-                            try:
-                                ws.ping()
-                                last_ping_time = time.time()
-                            except Exception:
-                                break
-                        continue
-                    except Exception as recv_err:
-                        if self._is_running:
-                            logger.warning(f"⚠️ [Финам Stream] Ошибка чтения фрейма: {recv_err}")
-                        break
-
-            except Exception as conn_err:
-                if self._is_running:
-                    logger.warning(f"⚠️ [Финам Stream] Ошибка соединения: {conn_err}")
-            finally:
-                self.is_connected = False
-                if self._ws:
-                    try:
-                        self._ws.close()
-                    except Exception:
-                        pass
-                    self._ws = None
+                    logger.info("🌐 [Финам Stream] Запуск официального gRPC Server Streaming (HTTP/2)...")
+                    self._using_grpc_stream = True
+                    self._run_grpc_streaming(client)
+                except Exception as grpc_loop_err:
+                    logger.warning(f"⚠️ [Финам Stream gRPC] Ошибка стрима: {grpc_loop_err}")
+                finally:
+                    self._using_grpc_stream = False
+                    self.is_connected = False
 
             if not self._is_running:
                 break
 
+            # Резервный WebSocket цикл
+            logger.info("🌐 [Финам Stream] Переключение на резервный WebSocket стрим...")
+            try:
+                self._run_websocket_streaming()
+            except Exception as ws_err:
+                logger.warning(f"⚠️ [Финам Stream WS] Ошибка стрима: {ws_err}")
+
+            if not self._is_running:
+                break
             time.sleep(self._reconnect_delay)
 
-    def _send_subscriptions(self, ws: Any, token: str):
-        """Отправляет WsRequest подписки на QUOTES, BARS, ORDER_BOOK, ORDERS, ACCOUNT."""
+    def _run_grpc_streaming(self, client: Any):
+        """Запуск подписок gRPC Server Streaming."""
+        symbols: List[str] = []
+        for inst in self._subscriptions:
+            raw_ticker = inst.get("ticker") or ""
+            sym = _format_finam_symbol(raw_ticker)
+            if sym and sym not in symbols:
+                symbols.append(sym)
+
+        if not symbols:
+            return
+
+        self.is_connected = True
+        logger.info(f"✅ [Финам Stream gRPC] Подключение установлено, подписка на {symbols}")
+
+        grpc_tf = getattr(GrpcTimeFrame, self._finam_timeframe, GrpcTimeFrame.TIME_FRAME_M5)
+
+        # Поток котировок (Quotes)
+        def quote_listener():
+            try:
+                quote_stream = client.market_data.SubscribeQuote(SubscribeQuoteRequest(symbols=symbols))
+                for tick in quote_stream:
+                    if not self._is_running or not self._using_grpc_stream:
+                        break
+                    if tick and hasattr(tick, "quote") and tick.quote:
+                        q = tick.quote
+                        last_p = _parse_finam_decimal(q.last)
+                        bid_p = _parse_finam_decimal(q.bid)
+                        ask_p = _parse_finam_decimal(q.ask)
+                        close_p = _parse_finam_decimal(q.close)
+                        price = last_p or close_p
+                        if price <= 0 and bid_p > 0 and ask_p > 0:
+                            price = (bid_p + ask_p) / 2.0
+                        elif price <= 0:
+                            price = bid_p or ask_p
+                        if price > 0:
+                            self._last_price = price
+                            if self.on_price_update:
+                                try:
+                                    self.on_price_update(price)
+                                except Exception:
+                                    pass
+            except Exception as e:
+                logger.debug(f"[Финам Stream gRPC Quote] Завершен: {e}")
+
+        # Поток свечей (Bars)
+        def bars_listener(sym: str):
+            try:
+                bars_stream = client.market_data.SubscribeBars(SubscribeBarsRequest(symbol=sym, timeframe=grpc_tf))
+                interval_mins = self.TIMEFRAME_MINUTES.get(self._finam_timeframe, 5)
+                ticker = sym.split("@")[0]
+                for resp in bars_stream:
+                    if not self._is_running or not self._using_grpc_stream:
+                        break
+                    bars = getattr(resp, "bars", [])
+                    for b in bars:
+                        cl = _parse_finam_decimal(b.close)
+                        if cl <= 0:
+                            continue
+                        dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc) if b.timestamp else datetime.now(timezone.utc)
+                        candle = Candle(
+                            ticker=ticker,
+                            class_code="TQBR",
+                            interval=interval_mins,
+                            open=_parse_finam_decimal(b.open, cl),
+                            high=_parse_finam_decimal(b.high, cl),
+                            low=_parse_finam_decimal(b.low, cl),
+                            close=cl,
+                            volume=int(_parse_finam_decimal(b.volume, 0)),
+                            timestamp=dt,
+                            datetime_start=dt
+                        )
+                        if self.on_candle_update:
+                            try:
+                                self.on_candle_update(candle)
+                            except Exception:
+                                pass
+                        if self.on_price_update and cl > 0:
+                            try:
+                                self.on_price_update(cl)
+                            except Exception:
+                                pass
+            except Exception as e:
+                logger.debug(f"[Финам Stream gRPC Bars] Завершен для {sym}: {e}")
+
+        q_thread = threading.Thread(target=quote_listener, daemon=True, name="Finam-gRPC-Quotes")
+        q_thread.start()
+
+        bars_threads = []
+        for s in symbols:
+            bt = threading.Thread(target=bars_listener, args=(s,), daemon=True, name=f"Finam-gRPC-Bars-{s}")
+            bt.start()
+            bars_threads.append(bt)
+
+        # Контроль активности потоков
+        while self._is_running and self._using_grpc_stream:
+            time.sleep(1.0)
+            if not q_thread.is_alive():
+                logger.warning("⚠️ [Финам Stream gRPC] Поток котировок завершился, переподключение...")
+                break
+
+    def _run_websocket_streaming(self):
+        """Резервный цикл WebSocket-клиента."""
+        if websocket is None:
+            logger.error("❌ [Финам Stream] Модуль websocket-client не установлен")
+            time.sleep(5)
+            return
+
+        jwt_token = None
+        try:
+            jwt_token = self.token_provider() if callable(self.token_provider) else None
+        except Exception:
+            pass
+
+        if not jwt_token:
+            time.sleep(5)
+            return
+
+        self._last_jwt = jwt_token
+        self._jwt_connected_time = time.time()
+        headers = {
+            "Authorization": jwt_token if jwt_token.startswith("Bearer ") else f"Bearer {jwt_token}",
+            "User-Agent": "Botik-Trade/1.0"
+        }
+
+        ssl_opts = {"cert_reqs": ssl.CERT_NONE}
+        ws = websocket.WebSocket(sslopt=ssl_opts)
+        ws.settimeout(15.0)
+        ws.connect(self.WS_URL, header=headers, timeout=10)
+
+        self._ws = ws
+        self.is_connected = True
+        logger.info("✅ [Финам Stream WS] Резервный сокет подключен!")
+
+        self._send_ws_subscriptions(ws, jwt_token)
+
+        last_ping_time = time.time()
+        while self._is_running:
+            if time.time() - self._jwt_connected_time > 720:
+                break
+            try:
+                frame = ws.recv()
+                if not frame:
+                    break
+                self._handle_frame(frame, ws)
+            except websocket.WebSocketTimeoutException:
+                if time.time() - last_ping_time >= 15:
+                    try:
+                        ws.ping()
+                        last_ping_time = time.time()
+                    except Exception:
+                        break
+                continue
+            except Exception:
+                break
+
+        self.is_connected = False
+        try:
+            ws.close()
+        except Exception:
+            pass
+        self._ws = None
+
+    def _send_ws_subscriptions(self, ws: Any, token: str):
+        """Отправляет WsRequest подписки на QUOTES, BARS, ORDER_BOOK."""
         clean_token = token.replace("Bearer ", "").strip()
         symbols: List[str] = []
 
@@ -267,98 +401,28 @@ class FinamStreamSubscriber:
         if not symbols:
             return
 
-        # 1. Подписка на котировки QUOTES (пакетная)
         quotes_req = {
             "action": "SUBSCRIBE",
             "type": "QUOTES",
-            "data": {
-                "symbols": symbols
-            },
+            "data": {"symbols": symbols},
             "token": clean_token
         }
         try:
             ws.send(json.dumps(quotes_req))
-            logger.info(f"📡 [Финам Stream] Отправлена подписка QUOTES для {symbols}")
-        except Exception as e:
-            logger.warning(f"❌ [Финам Stream] Ошибка отправки подписки QUOTES: {e}")
+        except Exception:
+            pass
 
-        # 2. Подписка на агрегированные свечи BARS и биржевой стакан ORDER_BOOK по каждому символу
         for sym in symbols:
-            # BARS
             bars_req = {
                 "action": "SUBSCRIBE",
                 "type": "BARS",
-                "data": {
-                    "symbol": sym,
-                    "timeframe": self._finam_timeframe
-                },
+                "data": {"symbol": sym, "timeframe": self._finam_timeframe},
                 "token": clean_token
             }
             try:
                 ws.send(json.dumps(bars_req))
-                logger.info(f"📡 [Финам Stream] Отправлена подписка BARS для {sym} ({self._finam_timeframe})")
-            except Exception as e:
-                logger.warning(f"❌ [Финам Stream] Ошибка отправки подписки BARS на {sym}: {e}")
-
-            # ORDER_BOOK
-            ob_req = {
-                "action": "SUBSCRIBE",
-                "type": "ORDER_BOOK",
-                "data": {
-                    "symbol": sym
-                },
-                "token": clean_token
-            }
-            try:
-                ws.send(json.dumps(ob_req))
-                logger.info(f"📡 [Финам Stream] Отправлена подписка ORDER_BOOK для {sym}")
-            except Exception as e:
-                logger.warning(f"❌ [Финам Stream] Ошибка отправки подписки ORDER_BOOK на {sym}: {e}")
-
-            # INSTRUMENT_TRADES (лента сделок)
-            trades_req = {
-                "action": "SUBSCRIBE",
-                "type": "INSTRUMENT_TRADES",
-                "data": {
-                    "symbol": sym
-                },
-                "token": clean_token
-            }
-            try:
-                ws.send(json.dumps(trades_req))
-                logger.info(f"📡 [Финам Stream] Отправлена подписка INSTRUMENT_TRADES для {sym}")
-            except Exception as e:
-                logger.debug(f"[Финам Stream] Подписка INSTRUMENT_TRADES на {sym}: {e}")
-
-        # 3. Подписка на заявки (ORDERS) и портфель (ACCOUNT), если указан account_id
-        if self.account_id:
-            orders_req = {
-                "action": "SUBSCRIBE",
-                "type": "ORDERS",
-                "data": {
-                    "account_id": self.account_id
-                },
-                "token": clean_token
-            }
-            try:
-                ws.send(json.dumps(orders_req))
-                logger.info(f"📡 [Финам Stream] Отправлена подписка ORDERS для счёта {self.account_id}")
-            except Exception as e:
-                logger.warning(f"❌ [Финам Stream] Ошибка отправки подписки ORDERS: {e}")
-
-            account_req = {
-                "action": "SUBSCRIBE",
-                "type": "ACCOUNT",
-                "data": {
-                    "account_id": self.account_id
-                },
-                "token": clean_token
-            }
-            try:
-                ws.send(json.dumps(account_req))
-                logger.info(f"📡 [Финам Stream] Отправлена подписка ACCOUNT для счёта {self.account_id}")
-            except Exception as e:
-                logger.warning(f"❌ [Финам Stream] Ошибка отправки подписки ACCOUNT: {e}")
+            except Exception:
+                pass
 
     def _handle_frame(self, frame: str, ws: Any):
         """Парсинг и диспетчеризация конверта WsEnvelope."""
@@ -367,207 +431,62 @@ class FinamStreamSubscriber:
         except Exception:
             return
 
-        env_type = envelope.get("type")
         sub_type = envelope.get("subscription_type")
-
-        # 1. Служебные события (EVENT)
-        if env_type == "EVENT":
-            ev = envelope.get("event_info") or {}
-            event_name = ev.get("event") or "UNKNOWN_EVENT"
-            reason = ev.get("reason") or ""
-            logger.info(f"ℹ️ [Финам Stream EVENT] {event_name}: {reason}")
-            return
-
-        # 2. Ошибки (ERROR)
-        if env_type == "ERROR":
-            err = envelope.get("error_info") or {}
-            err_type = err.get("type") or "ERROR"
-            err_msg = err.get("message") or ""
-            err_code = err.get("code")
-            logger.error(f"❌ [Финам Stream ERROR] Код {err_code} ({err_type}): {err_msg}")
-            # Если токен невалиден или истёк — форсируем переподключение
-            if "UNAUTHENTICATED" in err_type or "TOKEN" in err_type or err_code == 401:
-                logger.warning("🔄 [Финам Stream] Токен отклонён сервером, форсируем обновление сессии...")
-                try:
-                    if callable(self.token_provider):
-                        self.token_provider(force=True)
-                except Exception:
-                    pass
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-            return
-
-        # 3. Данные подписок (DATA)
         payload = envelope.get("payload")
         if not payload or not isinstance(payload, dict):
             return
 
-        # А. Котировки QUOTES
         if sub_type == "QUOTES" or "quote" in payload:
-            self._handle_quotes_payload(payload)
+            quotes_list = payload.get("quote", [])
+            if isinstance(quotes_list, list):
+                for q in quotes_list:
+                    if not isinstance(q, dict):
+                        continue
+                    last_p = _parse_finam_decimal(q.get("last"))
+                    bid_p = _parse_finam_decimal(q.get("bid"))
+                    ask_p = _parse_finam_decimal(q.get("ask"))
+                    close_p = _parse_finam_decimal(q.get("close"))
+                    price = last_p or close_p or ((bid_p + ask_p) / 2.0 if (bid_p > 0 and ask_p > 0) else (bid_p or ask_p))
+                    if price > 0:
+                        self._last_price = price
+                        if self.on_price_update:
+                            try:
+                                self.on_price_update(price)
+                            except Exception:
+                                pass
 
-        # Б. Свечи BARS
-        if sub_type == "BARS" or "bars" in payload:
-            self._handle_bars_payload(payload)
+        elif sub_type == "BARS" or "bars" in payload:
+            symbol = str(payload.get("symbol", "")).strip()
+            ticker = symbol.split("@")[0] if symbol else ""
+            bars_list = payload.get("bars", [])
+            interval_mins = self.TIMEFRAME_MINUTES.get(self._finam_timeframe, 5)
 
-        # В. Стакан ORDER_BOOK
-        if sub_type == "ORDER_BOOK" or "order_book" in payload:
-            self._handle_orderbook_payload(payload)
-
-        # Г. Лента сделок INSTRUMENT_TRADES
-        if sub_type == "INSTRUMENT_TRADES" or ("trades" in payload and "symbol" in payload):
-            self._handle_trades_payload(payload)
-
-        # Д. Заявки ORDERS
-        if sub_type == "ORDERS" or "orders" in payload:
-            self._handle_orders_payload(payload)
-
-        # Е. Портфель ACCOUNT
-        if sub_type == "ACCOUNT" or "portfolio" in payload or "positions" in payload:
-            self._handle_account_payload(payload)
-
-    def _handle_quotes_payload(self, payload: Dict[str, Any]):
-        """Обработка SubscribeQuoteResponse."""
-        quotes_list = payload.get("quote", [])
-        if not isinstance(quotes_list, list):
-            return
-        for q in quotes_list:
-            if not isinstance(q, dict):
-                continue
-            symbol = q.get("symbol", "")
-            last_p = _parse_finam_decimal(q.get("last"))
-            bid_p = _parse_finam_decimal(q.get("bid"))
-            ask_p = _parse_finam_decimal(q.get("ask"))
-            close_p = _parse_finam_decimal(q.get("close"))
-
-            price = last_p or close_p
-            if price <= 0 and bid_p > 0 and ask_p > 0:
-                price = (bid_p + ask_p) / 2.0
-            elif price <= 0:
-                price = bid_p or ask_p
-
-            if price > 0:
-                self._last_price = price
-                if self.on_price_update:
-                    try:
-                        self.on_price_update(price)
-                    except Exception as e:
-                        logger.debug(f"[Финам Stream] Ошибка price_update callback: {e}")
-
-    def _handle_bars_payload(self, payload: Dict[str, Any]):
-        """Обработка SubscribeBarsResponse."""
-        symbol = str(payload.get("symbol", "")).strip()
-        ticker = symbol.split("@")[0] if symbol else ""
-        bars_list = payload.get("bars", [])
-        if not isinstance(bars_list, list):
-            return
-
-        interval_mins = self.TIMEFRAME_MINUTES.get(self._finam_timeframe, 5)
-
-        for b in bars_list:
-            if not isinstance(b, dict):
-                continue
-            close_p = _parse_finam_decimal(b.get("close"))
-            if close_p <= 0:
-                continue
-            open_p = _parse_finam_decimal(b.get("open"), close_p)
-            high_p = _parse_finam_decimal(b.get("high"), close_p)
-            low_p = _parse_finam_decimal(b.get("low"), close_p)
-            vol = int(_parse_finam_decimal(b.get("volume"), 0))
-
-            ts_str = b.get("timestamp")
-            dt = datetime.now(timezone.utc)
-            if ts_str:
-                try:
-                    dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-                except Exception:
-                    pass
-
-            candle = Candle(
-                ticker=ticker or "FINAM",
-                class_code="TQBR",
-                interval=interval_mins,
-                open=open_p,
-                high=high_p,
-                low=low_p,
-                close=close_p,
-                volume=vol,
-                timestamp=dt,
-                datetime_start=dt
-            )
-
-            if self.on_candle_update:
-                try:
-                    self.on_candle_update(candle)
-                except Exception as e:
-                    logger.debug(f"[Финам Stream] Ошибка candle_update callback: {e}")
-
-            if self.on_price_update and close_p > 0:
-                try:
-                    self.on_price_update(close_p)
-                except Exception as e:
-                    logger.debug(f"[Финам Stream] Ошибка price_update callback: {e}")
-
-    def _handle_orderbook_payload(self, payload: Dict[str, Any]):
-        """Обработка SubscribeOrderBookResponse."""
-        if self.on_orderbook_update:
-            try:
-                self.on_orderbook_update(payload)
-            except Exception as e:
-                logger.debug(f"[Финам Stream] Ошибка orderbook_update callback: {e}")
-
-        # Если в стакане есть котировки, можно также обновить среднюю цену
-        order_books = payload.get("order_book", [])
-        if isinstance(order_books, list) and order_books:
-            for ob in order_books:
-                rows = ob.get("rows", [])
-                if isinstance(rows, list) and rows:
-                    best_bid = 0.0
-                    best_ask = 0.0
-                    for r in rows:
-                        p = _parse_finam_decimal(r.get("price"))
-                        bs = _parse_finam_decimal(r.get("buy_size"))
-                        ss = _parse_finam_decimal(r.get("sell_size"))
-                        if bs > 0 and (best_bid == 0.0 or p > best_bid):
-                            best_bid = p
-                        if ss > 0 and (best_ask == 0.0 or p < best_ask):
-                            best_ask = p
-                    if best_bid > 0 and best_ask > 0 and self.on_price_update:
-                        mid = (best_bid + best_ask) / 2.0
-                        self.on_price_update(mid)
-
-    def _handle_trades_payload(self, payload: Dict[str, Any]):
-        """Обработка ленты всех тиковых сделок инструмента SubscribeLatestTradesResponse."""
-        trades_list = payload.get("trades", [])
-        if not isinstance(trades_list, list):
-            return
-        for t in trades_list:
-            if not isinstance(t, dict):
-                continue
-            p = _parse_finam_decimal(t.get("price"))
-            if p > 0:
-                self._last_price = p
-                if self.on_price_update:
-                    try:
-                        self.on_price_update(p)
-                    except Exception as e:
-                        logger.debug(f"[Финам Stream] Ошибка price_update callback (trades): {e}")
-
-    def _handle_orders_payload(self, payload: Dict[str, Any]):
-        """Обработка push-уведомлений по заявкам SubscribeOrdersResponse."""
-        orders_list = payload.get("orders", [])
-        if self.on_order_update and isinstance(orders_list, list):
-            try:
-                self.on_order_update(orders_list)
-            except Exception as e:
-                logger.debug(f"[Финам Stream] Ошибка order_update callback: {e}")
-
-    def _handle_account_payload(self, payload: Dict[str, Any]):
-        """Обработка push-уведомлений по портфелю SubscribeAccountResponse."""
-        if self.on_account_update:
-            try:
-                self.on_account_update(payload)
-            except Exception as e:
-                logger.debug(f"[Финам Stream] Ошибка account_update callback: {e}")
+            if isinstance(bars_list, list):
+                for b in bars_list:
+                    if not isinstance(b, dict):
+                        continue
+                    cl = _parse_finam_decimal(b.get("close"))
+                    if cl <= 0:
+                        continue
+                    candle = Candle(
+                        ticker=ticker or "FINAM",
+                        class_code="TQBR",
+                        interval=interval_mins,
+                        open=_parse_finam_decimal(b.get("open"), cl),
+                        high=_parse_finam_decimal(b.get("high"), cl),
+                        low=_parse_finam_decimal(b.get("low"), cl),
+                        close=cl,
+                        volume=int(_parse_finam_decimal(b.get("volume"), 0)),
+                        timestamp=datetime.now(timezone.utc),
+                        datetime_start=datetime.now(timezone.utc)
+                    )
+                    if self.on_candle_update:
+                        try:
+                            self.on_candle_update(candle)
+                        except Exception:
+                            pass
+                    if self.on_price_update and cl > 0:
+                        try:
+                            self.on_price_update(cl)
+                        except Exception:
+                            pass

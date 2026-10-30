@@ -13,6 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Устанавливаем Python-зависимости (включая gRPC finam-sdk)
+COPY requirements.txt ./
+RUN pip3 install --no-cache-dir -r requirements.txt
+
 # Создаем рабочую директорию
 WORKDIR /app
 

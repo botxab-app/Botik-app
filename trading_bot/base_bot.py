@@ -846,6 +846,7 @@ class BCSBaseBot:
                 self.candle_subscriber = FinamStreamSubscriber(
                     token_provider=token_provider,
                     account_id=acc_id,
+                    adapter=self.adapter,
                     on_candle_update=self._on_candle_update,
                     on_price_update=self._on_price_update,
                     on_orderbook_update=self._on_orderbook_update
@@ -854,7 +855,7 @@ class BCSBaseBot:
                 self.ws_connected = True
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
-                logger.info(f"🚀 [Финам] WebSocket Stream успешно запущен для {instruments} (ТФ: {time_frame})")
+                logger.info(f"🚀 [Финам] gRPC / WebSocket Stream успешно запущен для {instruments} (ТФ: {time_frame})")
                 return
 
         self.candle_subscriber = LastCandleSubscriber(

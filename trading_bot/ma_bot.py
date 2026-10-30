@@ -790,7 +790,7 @@ class MABot(BCSBaseBot):
     def run(self):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
-        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "alor"):
+        if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "alor", "finam"):
             self.start_candle_subscription(
                 [{"ticker": self.ticker, "classCode": self.class_code}], 
                 time_frame=self.candle_timeframe,
