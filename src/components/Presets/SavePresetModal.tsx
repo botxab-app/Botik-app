@@ -15,6 +15,7 @@ import {
   Lock
 } from 'lucide-react';
 import { BotConfig, BotState, PresetConfig } from '../../types/bot';
+import { BotProcessStatus } from '../../services/botApiService';
 
 interface SavePresetModalProps {
   isOpen: boolean;
@@ -22,6 +23,7 @@ interface SavePresetModalProps {
   botConfig: BotConfig | null;
   availableBots?: BotConfig[];
   botStates?: Record<string, BotState>;
+  processStatuses?: Record<string, BotProcessStatus>;
   onSavePreset: (
     preset: PresetConfig,
     publishToMarketplace?: boolean,
@@ -67,6 +69,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   botConfig,
   availableBots = [],
   botStates = {},
+  processStatuses = {},
   onSavePreset
 }) => {
   const [selectedBotId, setSelectedBotId] = useState<string>('');
@@ -87,6 +90,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
   const isMultik = effectiveBot?.botType === 'multik';
   const currentBotState = effectiveBot ? botStates[effectiveBot.id] : undefined;
+  const currentProcState = effectiveBot ? processStatuses[effectiveBot.id]?.state : undefined;
 
   useEffect(() => {
     if (botConfig) {
@@ -151,15 +155,30 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
       : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
 
-    const livePnlPct = currentBotState?.totalPnlPct && currentBotState.totalPnlPct > 0
-      ? Number(currentBotState.totalPnlPct.toFixed(2))
+    const realizedProfitRub = currentProcState?.total_realized_profit ?? currentBotState?.totalPnlRub ?? 0;
+    const computedPnlFromRub = effectiveBot.E > 0 && realizedProfitRub > 0
+      ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
       : undefined;
-    const liveTradesCount = currentBotState?.tradesCount && currentBotState.tradesCount > 0
-      ? currentBotState.tradesCount
-      : undefined;
-    const liveCyclesCompleted = currentBotState?.cyclesCompleted && currentBotState.cyclesCompleted > 0
-      ? currentBotState.cyclesCompleted
-      : undefined;
+
+    const livePnlPct = computedPnlFromRub ?? (
+      currentBotState?.totalPnlPct && currentBotState.totalPnlPct > 0
+        ? Number(currentBotState.totalPnlPct.toFixed(2))
+        : undefined
+    );
+    const liveTradesCount =
+      (currentProcState?.multik_state?.trades_count && currentProcState.multik_state.trades_count > 0
+        ? currentProcState.multik_state.trades_count
+        : undefined) ??
+      (currentBotState?.tradesCount && currentBotState.tradesCount > 0
+        ? currentBotState.tradesCount
+        : undefined);
+    const liveCyclesCompleted =
+      (currentProcState?.cycles_completed && currentProcState.cycles_completed > 0
+        ? currentProcState.cycles_completed
+        : undefined) ??
+      (currentBotState?.cyclesCompleted && currentBotState.cyclesCompleted > 0
+        ? currentBotState.cyclesCompleted
+        : undefined);
 
     const newPreset: PresetConfig = {
       id: `custom-${Date.now()}`,

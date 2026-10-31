@@ -33,6 +33,7 @@ interface PresetsViewProps {
   onUserUpdate?: (user: User) => void;
   onCustomPresetsUpdate?: (presets: PresetConfig[]) => void;
   onOpenBonusWallet?: () => void;
+  marketplaceRefreshKey?: number;
 }
 
 export const PresetsView: React.FC<PresetsViewProps> = ({ 
@@ -44,7 +45,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   currentUser,
   onUserUpdate,
   onCustomPresetsUpdate,
-  onOpenBonusWallet
+  onOpenBonusWallet,
+  marketplaceRefreshKey = 0
 }) => {
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'antigeil'>('all');
@@ -62,14 +64,48 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
   const loadMarketplace = async () => {
     setIsLoadingMarketplace(true);
-    const items = await botApiService.getMarketplacePresets(currentUser?.id);
+    let items = await botApiService.getMarketplacePresets(currentUser?.id);
+
+    // Reconcile any local customPresets that have isMarketplace: true (e.g. "Робот DCA (Русагро)")
+    // but aren't yet on the server showcase
+    if (currentUser?.id && customPresets.length > 0) {
+      const missingOnServer = customPresets.filter(
+        (cp) =>
+          cp.isMarketplace &&
+          !cp.purchasedFromId &&
+          !items.some(
+            (m) =>
+              m.id === cp.marketplaceId ||
+              (m.authorId === currentUser.id && m.name === cp.name && m.ticker === cp.ticker)
+          )
+      );
+
+      if (missingOnServer.length > 0) {
+        for (const missing of missingOnServer) {
+          const pubRes = await botApiService.publishPresetToMarketplace(
+            missing,
+            missing.priceBonus ?? 25,
+            {
+              pnlPct: missing.pnlPct,
+              tradesCount: missing.tradesCount,
+              cyclesCompleted: missing.cyclesCompleted,
+            },
+            currentUser.id
+          );
+          if (pubRes.success && Array.isArray(pubRes.marketplacePresets)) {
+            items = pubRes.marketplacePresets;
+          }
+        }
+      }
+    }
+
     setMarketplacePresets(items);
     setIsLoadingMarketplace(false);
   };
 
   useEffect(() => {
     loadMarketplace();
-  }, [currentUser?.id, customPresets.length]);
+  }, [currentUser?.id, customPresets.length, marketplaceRefreshKey]);
 
   const filteredMarketplace = useMemo(() => {
     const list = marketplacePresets.filter((item) => {

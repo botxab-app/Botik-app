@@ -138,6 +138,7 @@ export default function App() {
   });
   const [savePresetModalBot, setSavePresetModalBot] = useState<BotConfig | null>(null);
   const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
+  const [marketplaceRefreshKey, setMarketplaceRefreshKey] = useState<number>(0);
 
   // URL route synchronization (/cp <-> activeTab)
   useEffect(() => {
@@ -1046,6 +1047,7 @@ export default function App() {
         setCustomPresets(pubRes.customPresets);
         saveCustomPresets(pubRes.customPresets, currentUser.id);
       }
+      setMarketplaceRefreshKey((k) => k + 1);
     }
 
     try {
@@ -1300,6 +1302,7 @@ export default function App() {
                   saveCustomPresets(updatedPresets, currentUser?.id);
                 }}
                 onOpenBonusWallet={handleOpenBonusWallet}
+                marketplaceRefreshKey={marketplaceRefreshKey}
               />
             )}
 
@@ -1403,6 +1406,7 @@ export default function App() {
         botConfig={savePresetModalBot}
         availableBots={configs}
         botStates={states}
+        processStatuses={processStatuses}
         onSavePreset={handleSaveCustomPreset}
       />
 

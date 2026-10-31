@@ -404,9 +404,87 @@ class MarketplaceService {
   }
 
   /**
+   * Reconciles any user customPresets that were marked isMarketplace: true
+   * (for example, saved while server routes were reloading) so they appear on the showcase immediately
+   */
+  public syncUserMarketplacePresets(userId?: string): void {
+    try {
+      const users = userId ? [userStore.findById(userId)].filter(Boolean) : userStore.getAllUsers();
+      let changed = false;
+
+      for (const u of users) {
+        if (!u || !Array.isArray(u.customPresets)) continue;
+        for (const preset of u.customPresets) {
+          if (!preset || !preset.isMarketplace) continue;
+
+          const alreadyExists = Array.from(this.cache.values()).some(
+            (r) =>
+              r.id === preset.marketplaceId ||
+              (r.authorId === u.id && r.presetConfig.id === preset.id)
+          );
+
+          if (!alreadyExists) {
+            const metrics = this.resolveBotMetrics(
+              preset.sourceBotId,
+              preset.recommendedWallet,
+              preset.pnlPct,
+              preset.tradesCount,
+              preset.cyclesCompleted
+            );
+            const now = preset.createdAt || new Date().toISOString();
+            const mktId = preset.marketplaceId || `mkt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+            const cleanPrice = Math.max(0, Math.min(5000, Math.round(Number(preset.priceBonus) || 0)));
+
+            const enrichedPreset: PresetConfig = {
+              ...preset,
+              isCustom: true,
+              isMarketplace: true,
+              marketplaceId: mktId,
+              priceBonus: cleanPrice,
+              authorId: u.id,
+              authorName: u.name || 'Трейдер',
+              pnlPct: metrics.pnlPct,
+              tradesCount: metrics.tradesCount,
+              cyclesCompleted: metrics.cyclesCompleted,
+            };
+
+            const rec: MarketplacePresetRecord = {
+              id: mktId,
+              authorId: u.id,
+              authorName: u.name || 'Трейдер',
+              priceBonus: cleanPrice,
+              pnlPct: metrics.pnlPct,
+              tradesCount: metrics.tradesCount,
+              cyclesCompleted: metrics.cyclesCompleted,
+              purchasesCount: preset.purchasesCount || 1,
+              sparkline: buildSmoothSparkline(metrics.pnlPct),
+              presetConfig: enrichedPreset,
+              purchasedBy: [u.id],
+              createdAt: now,
+              updatedAt: new Date().toISOString(),
+            };
+
+            this.cache.set(mktId, rec);
+            this.upsertPostgres(rec).catch(() => {});
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        this.saveToDisk();
+      }
+    } catch (e) {
+      console.warn('[MarketplaceService] syncUserMarketplacePresets warning:', e);
+    }
+  }
+
+  /**
    * Returns all marketplace presets with sensitive parameters stripped for unpurchased items
    */
   public getPublicPresets(callerUserId?: string): PublicMarketplacePreset[] {
+    this.syncUserMarketplacePresets(callerUserId);
+
     const list = Array.from(this.cache.values()).sort(
       (a, b) => b.purchasesCount - a.purchasesCount || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
