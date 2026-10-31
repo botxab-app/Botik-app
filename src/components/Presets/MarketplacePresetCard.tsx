@@ -1,0 +1,275 @@
+import React, { useMemo } from 'react';
+import {
+  Zap,
+  ShieldCheck,
+  Scale,
+  Target,
+  Sliders,
+  Users,
+  Sparkles,
+  Check,
+  Trash2,
+  Lock
+} from 'lucide-react';
+import { PublicMarketplacePreset } from '../../types/bot';
+
+interface MarketplacePresetCardProps {
+  item: PublicMarketplacePreset;
+  onCopyOrBuy: (item: PublicMarketplacePreset) => void;
+  onUnpublish?: (marketplaceId: string) => void;
+  isBuying?: boolean;
+}
+
+export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
+  item,
+  onCopyOrBuy,
+  onUnpublish,
+  isBuying = false
+}) => {
+  const isMultik = item.botType === 'multik';
+  const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
+  const formattedPnl = `${item.pnlPct >= 0 ? '+' : ''}${Number(item.pnlPct || 0).toFixed(2)}%`;
+
+  // Generate SVG path for the green PnL area chart matching the user's screenshots
+  const { linePath, areaPath } = useMemo(() => {
+    const pts = Array.isArray(item.sparkline) && item.sparkline.length >= 2
+      ? item.sparkline
+      : [4, 12, 22, 31, 45, 58, 74, 92, Number(item.pnlPct || 50)];
+
+    const width = 156;
+    const height = 56;
+    const padTop = 6;
+    const padBottom = 4;
+
+    const minVal = Math.min(0, ...pts);
+    const maxVal = Math.max(...pts, minVal + 1);
+    const range = maxVal - minVal || 1;
+
+    const coords = pts.map((val, idx) => {
+      const x = (idx / (pts.length - 1)) * width;
+      const y = height - padBottom - ((val - minVal) / range) * (height - padTop - padBottom);
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
+    });
+
+    if (coords.length === 0) {
+      return { linePath: '', areaPath: '' };
+    }
+
+    let d = `M ${coords[0].x},${coords[0].y}`;
+    for (let i = 1; i < coords.length; i++) {
+      const prev = coords[i - 1];
+      const curr = coords[i];
+      const midX = Number(((prev.x + curr.x) / 2).toFixed(1));
+      d += ` Q ${prev.x},${prev.y} ${midX},${Number(((prev.y + curr.y) / 2).toFixed(1))}`;
+    }
+    const last = coords[coords.length - 1];
+    d += ` T ${last.x},${last.y}`;
+
+    const area = `${d} L ${width},${height} L 0,${height} Z`;
+    return { linePath: d, areaPath: area };
+  }, [item.sparkline, item.pnlPct]);
+
+  const renderIcon = () => {
+    switch (item.icon) {
+      case 'ShieldCheck':
+        return <ShieldCheck className="w-5 h-5 text-amber-400" />;
+      case 'Scale':
+        return <Scale className="w-5 h-5 text-amber-400" />;
+      case 'Target':
+        return <Target className="w-5 h-5 text-amber-400" />;
+      case 'Sliders':
+        return <Sliders className="w-5 h-5 text-amber-400" />;
+      default:
+        return <Zap className="w-5 h-5 text-amber-400" />;
+    }
+  };
+
+  const formatDealsCount = (n: number) => {
+    const abs = Math.abs(n) % 100;
+    const n1 = abs % 10;
+    if (abs > 10 && abs < 20) return `${n} сделок`;
+    if (n1 > 1 && n1 < 5) return `${n} сделки`;
+    if (n1 === 1) return `${n} сделка`;
+    return `${n} сделок`;
+  };
+
+  const formatCyclesCount = (n: number) => {
+    const abs = Math.abs(n) % 100;
+    const n1 = abs % 10;
+    if (abs > 10 && abs < 20) return `${n} циклов`;
+    if (n1 > 1 && n1 < 5) return `${n} цикла`;
+    if (n1 === 1) return `${n} цикл`;
+    return `${n} циклов`;
+  };
+
+  const gradientId = `pnl-grad-${item.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  return (
+    <div className="bg-[#080D1A] border border-[#162038] hover:border-[#24355A] rounded-[24px] overflow-hidden shadow-lg transition-all duration-200 flex flex-col justify-between select-none group">
+      {/* TOP & MIDDLE BODY */}
+      <div className="p-5 pb-4 space-y-4">
+        {/* ROW 1: ICON + NAME + UNPUBLISH (IF AUTHOR) */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-[#131836] border border-[#232B59] flex items-center justify-center shrink-0 shadow-inner">
+              {renderIcon()}
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-[17px] font-bold text-white tracking-tight truncate">
+                {item.name}
+              </h3>
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-400 truncate">
+                <span>Автор: {item.authorName}</span>
+                {!isUnlocked && (
+                  <span className="inline-flex items-center gap-0.5 text-amber-400/90 font-medium">
+                    • <Lock className="w-2.5 h-2.5 inline" /> Параметры скрыты
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {item.isAuthor && onUnpublish && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onUnpublish(item.id);
+              }}
+              title="Снять шаблон с продажи в Маркетплейсе"
+              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {/* ROW 2: BADGES (MULTIK / ANTIGEIL + TICKER) AND PURCHASES COUNTER */}
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <div className="flex items-center gap-2">
+            {isMultik ? (
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#201335] text-[#C084FC] border border-[#4C2882]">
+                MULTIK
+              </span>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#0F1B3D] text-[#60A5FA] border border-[#1E3A8A]">
+                ANTIGEIL
+              </span>
+            )}
+            <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#0F1D2E] text-slate-200 border border-[#1E344E]">
+              {item.ticker}
+            </span>
+          </div>
+
+          <div
+            className="flex items-center gap-1.5 text-slate-300 font-semibold text-sm"
+            title="Количество покупок и копирований участниками"
+          >
+            <Users className="w-4 h-4 text-slate-400 stroke-[1.8]" />
+            <span>{item.purchasesCount}</span>
+          </div>
+        </div>
+
+        {/* ROW 3: BIG PNL% + SPARKLINE AREA CHART */}
+        <div className="flex items-end justify-between gap-3 pt-1 pb-2">
+          <div>
+            <div className="text-[30px] leading-none font-extrabold text-[#16C784] tracking-tight">
+              {formattedPnl}
+            </div>
+            <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide mt-1.5">
+              PNL% (TOTAL)
+            </div>
+          </div>
+
+          {/* RIGHT SPARKLINE */}
+          <div className="w-[156px] h-[56px] shrink-0 overflow-hidden">
+            <svg
+              viewBox="0 0 156 56"
+              className="w-full h-full overflow-visible"
+              preserveAspectRatio="none"
+            >
+              <defs>
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#16C784" stopOpacity="0.45" />
+                  <stop offset="100%" stopColor="#16C784" stopOpacity="0.0" />
+                </linearGradient>
+              </defs>
+              <path d={areaPath} fill={`url(#${gradientId})`} />
+              <path
+                d={linePath}
+                fill="none"
+                stroke="#16C784"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+        </div>
+
+        {/* DIVIDER */}
+        <div className="border-t border-[#152036]" />
+
+        {/* ROW 4: POLYMORPHIC METRICS (MULTIK VS ANTIGEIL) */}
+        {isMultik ? (
+          <div className="space-y-1.5 text-[13px]">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Исполнено сделок:</span>
+              <span className="text-slate-100 font-semibold">
+                {formatDealsCount(item.tradesCount)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Лимит:</span>
+              <span className="text-slate-100 font-semibold">
+                {item.maxPositionPercent || 50}% депозита
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-1.5 text-[13px]">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Закрыто циклов:</span>
+              <span className="text-slate-100 font-semibold">
+                {formatCyclesCount(item.cyclesCompleted)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Бюджет (E):</span>
+              <span className="text-slate-100 font-semibold">
+                {(item.recommendedWallet || 50000).toLocaleString('ru-RU')}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* BOTTOM ACTION BAR: СКОПИРОВАТЬ */}
+      <button
+        type="button"
+        disabled={isBuying}
+        onClick={() => onCopyOrBuy(item)}
+        className="w-full py-3.5 px-4 bg-[#0B1324] hover:bg-[#111D36] active:bg-[#162647] border-t border-[#152036] text-slate-200 hover:text-white font-semibold text-sm tracking-wide uppercase transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+      >
+        {isBuying ? (
+          <span>ОБРАБОТКА...</span>
+        ) : isUnlocked ? (
+          <>
+            <Check className="w-4 h-4 text-[#16C784]" />
+            <span>СКОПИРОВАТЬ {item.isAuthor ? '(МОЙ СЕТАП)' : '(КУПЛЕНО)'}</span>
+          </>
+        ) : item.priceBonus > 0 ? (
+          <>
+            <span>СКОПИРОВАТЬ</span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 normal-case">
+              <Sparkles className="w-3 h-3 text-amber-400" />
+              {item.priceBonus} б.
+            </span>
+          </>
+        ) : (
+          <span>СКОПИРОВАТЬ (БЕСПЛАТНО)</span>
+        )}
+      </button>
+    </div>
+  );
+};

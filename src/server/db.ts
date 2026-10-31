@@ -205,6 +205,22 @@ export async function initPostgresSchema(): Promise<boolean> {
         expires_at BIGINT NOT NULL,
         attempts INT NOT NULL DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS marketplace_presets (
+        id VARCHAR(128) PRIMARY KEY,
+        author_id VARCHAR(128) NOT NULL,
+        author_name VARCHAR(255) NOT NULL,
+        price_bonus NUMERIC(10, 2) NOT NULL DEFAULT 0,
+        pnl_pct NUMERIC(10, 2) NOT NULL DEFAULT 0,
+        trades_count INT NOT NULL DEFAULT 0,
+        cycles_completed INT NOT NULL DEFAULT 0,
+        purchases_count INT NOT NULL DEFAULT 0,
+        sparkline JSONB NOT NULL DEFAULT '[]'::jsonb,
+        preset_config JSONB NOT NULL,
+        purchased_by JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // 2. Create indexes
@@ -217,6 +233,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id);
       CREATE INDEX IF NOT EXISTS idx_bonus_tx_created_at ON bonus_transactions(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
+      CREATE INDEX IF NOT EXISTS idx_marketplace_presets_created ON marketplace_presets(created_at DESC);
     `);
 
     isConnected = true;

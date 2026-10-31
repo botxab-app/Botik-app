@@ -1,4 +1,4 @@
-import { BotConfig, BrokerApiKeyProfile, BrokerType } from '../types/bot';
+import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
 
 export interface ServerSystemInfo {
   nodeVersion: string;
@@ -528,6 +528,97 @@ export const botApiService = {
         success: false,
         message: e.message || 'Ошибка сети при отправке обращения'
       };
+    }
+  },
+
+  // 16. Get public marketplace presets (secret strategy parameters omitted unless purchased/owned)
+  async getMarketplacePresets(userId?: string): Promise<PublicMarketplacePreset[]> {
+    try {
+      const res = await fetch('/api/marketplace/presets', {
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      if (!res.ok) return [];
+      const json = await res.json();
+      return Array.isArray(json.data) ? json.data : [];
+    } catch (e) {
+      console.warn('API /api/marketplace/presets error:', e);
+      return [];
+    }
+  },
+
+  // 17. Publish a preset to Marketplace
+  async publishPresetToMarketplace(
+    preset: PresetConfig,
+    priceBonus: number,
+    liveMetrics?: { pnlPct?: number; tradesCount?: number; cyclesCompleted?: number },
+    userId?: string
+  ): Promise<{
+    success: boolean;
+    data?: PublicMarketplacePreset;
+    customPresets?: PresetConfig[];
+    marketplacePresets?: PublicMarketplacePreset[];
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/marketplace/publish', {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
+        body: JSON.stringify({ preset, priceBonus, liveMetrics })
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка сети при публикации в Маркетплейс' };
+    }
+  },
+
+  // 18. Buy / Copy a preset from Marketplace for bonus points
+  async buyMarketplacePreset(
+    marketplaceId: string,
+    userId?: string
+  ): Promise<{
+    success: boolean;
+    preset?: PresetConfig;
+    alreadyOwned?: boolean;
+    balanceAfter?: number;
+    message?: string;
+    error?: string;
+    user?: any;
+    customPresets?: PresetConfig[];
+    marketplacePresets?: PublicMarketplacePreset[];
+  }> {
+    try {
+      const res = await fetch(`/api/marketplace/buy/${encodeURIComponent(marketplaceId)}`, {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка сети при покупке шаблона' };
+    }
+  },
+
+  // 19. Unpublish preset from Marketplace
+  async unpublishMarketplacePreset(
+    marketplaceId: string,
+    userId?: string
+  ): Promise<{
+    success: boolean;
+    customPresets?: PresetConfig[];
+    marketplacePresets?: PublicMarketplacePreset[];
+    error?: string;
+  }> {
+    try {
+      const res = await fetch(`/api/marketplace/${encodeURIComponent(marketplaceId)}`, {
+        method: 'DELETE',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      return await res.json();
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка снятия с публикации' };
     }
   }
 };

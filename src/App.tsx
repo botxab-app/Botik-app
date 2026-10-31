@@ -1008,8 +1008,13 @@ export default function App() {
     setShowSavePresetModal(true);
   };
 
-  // Save Custom Preset
-  const handleSaveCustomPreset = (newPreset: PresetConfig) => {
+  // Save Custom Preset (and optionally publish to Marketplace)
+  const handleSaveCustomPreset = async (
+    newPreset: PresetConfig,
+    publishToMarketplace = false,
+    priceBonus = 0,
+    liveMetrics?: { pnlPct?: number; tradesCount?: number; cyclesCompleted?: number }
+  ) => {
     setCustomPresets((prev) => {
       const existingIdx = prev.findIndex((p) => p.id === newPreset.id);
       let next: PresetConfig[];
@@ -1020,7 +1025,7 @@ export default function App() {
         next = [newPreset, ...prev];
       }
       saveCustomPresets(next, currentUser?.id);
-      if (currentUser?.id) {
+      if (currentUser?.id && !publishToMarketplace) {
         botApiService.saveUserData(currentUser.id, {
           bots: configs,
           globalRefreshToken,
@@ -1029,6 +1034,20 @@ export default function App() {
       }
       return next;
     });
+
+    if (publishToMarketplace && currentUser?.id) {
+      const pubRes = await botApiService.publishPresetToMarketplace(
+        newPreset,
+        priceBonus,
+        liveMetrics,
+        currentUser.id
+      );
+      if (pubRes.success && Array.isArray(pubRes.customPresets)) {
+        setCustomPresets(pubRes.customPresets);
+        saveCustomPresets(pubRes.customPresets, currentUser.id);
+      }
+    }
+
     try {
       confetti({ particleCount: 40, spread: 60, origin: { y: 0.6 } });
     } catch (e) {
@@ -1274,6 +1293,13 @@ export default function App() {
                 onDeleteCustomPreset={handleDeleteCustomPreset}
                 onOpenCreatePreset={() => handleOpenSavePresetModal()}
                 availableBotsCount={configs.length}
+                currentUser={currentUser}
+                onUserUpdate={(updated) => setCurrentUser(updated)}
+                onCustomPresetsUpdate={(updatedPresets) => {
+                  setCustomPresets(updatedPresets);
+                  saveCustomPresets(updatedPresets, currentUser?.id);
+                }}
+                onOpenBonusWallet={handleOpenBonusWallet}
               />
             )}
 
@@ -1376,6 +1402,7 @@ export default function App() {
         }}
         botConfig={savePresetModalBot}
         availableBots={configs}
+        botStates={states}
         onSavePreset={handleSaveCustomPreset}
       />
 

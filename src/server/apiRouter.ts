@@ -11,6 +11,7 @@ import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { telegramService } from './notifications/telegramService';
 import { bonusService } from './bonusService';
 import { dailyDigestService } from './notifications/dailyDigestService';
+import { marketplaceService } from './marketplaceService';
 
 export const apiRouter = express.Router();
 
@@ -3305,4 +3306,109 @@ apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err?.message || 'Internal error' });
   }
 });
+
+// --- Marketplace Presets API Endpoints ---
+
+// 1. Get all public marketplace presets (secret parameters stripped unless caller owns/purchased)
+apiRouter.get('/marketplace/presets', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    const items = marketplaceService.getPublicPresets(caller.user?.id);
+    res.json({ success: true, data: items });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки витрины Маркетплейса' });
+  }
+});
+
+// 2. Publish a preset to the Marketplace
+apiRouter.post('/marketplace/publish', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для публикации в Маркетплейсе' });
+    }
+
+    const { preset, priceBonus, liveMetrics } = req.body || {};
+    if (!preset || !preset.name) {
+      return res.status(400).json({ success: false, error: 'Некорректные данные шаблона' });
+    }
+
+    const result = await marketplaceService.publishPreset(
+      caller.user.id,
+      preset,
+      Number(priceBonus) || 0,
+      liveMetrics
+    );
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    const updatedUser = userStore.findById(caller.user.id);
+    res.json({
+      success: true,
+      data: result.item,
+      customPresets: updatedUser?.customPresets || [],
+      marketplacePresets: marketplaceService.getPublicPresets(caller.user.id)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка публикации шаблона' });
+  }
+});
+
+// 3. Buy / Copy a preset from the Marketplace using bonus points
+apiRouter.post('/marketplace/buy/:id', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Войдите в аккаунт для покупки шаблона за бонусы' });
+    }
+
+    const marketplaceId = req.params.id;
+    const result = await marketplaceService.buyPreset(caller.user.id, marketplaceId);
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    const updatedUser = userStore.findById(caller.user.id);
+    res.json({
+      success: true,
+      preset: result.preset,
+      alreadyOwned: result.alreadyOwned,
+      balanceAfter: result.balanceAfter,
+      message: result.message,
+      user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
+      customPresets: updatedUser?.customPresets || [],
+      marketplacePresets: marketplaceService.getPublicPresets(caller.user.id)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка покупки шаблона' });
+  }
+});
+
+// 4. Unpublish a preset from the Marketplace
+apiRouter.delete('/marketplace/:id', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const result = await marketplaceService.unpublishPreset(caller.user.id, req.params.id);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    const updatedUser = userStore.findById(caller.user.id);
+    res.json({
+      success: true,
+      customPresets: updatedUser?.customPresets || [],
+      marketplacePresets: marketplaceService.getPublicPresets(caller.user.id)
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка удаления из Маркетплейса' });
+  }
+});
+
 

@@ -287,6 +287,72 @@ class BonusService {
   }
 
   /**
+   * Credits bonus points to a user's wallet (e.g. from selling a preset on the Marketplace)
+   */
+  public async creditBonusPoints(
+    userId: string,
+    amount: number,
+    category: string,
+    description: string,
+    metadata?: Record<string, any>
+  ): Promise<{ success: boolean; balanceAfter: number; error?: string }> {
+    const user = userStore.findById(userId);
+    if (!user) {
+      return { success: false, balanceAfter: 0, error: 'Пользователь не найден' };
+    }
+
+    const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
+    const cleanAmount = Math.round(amount * 100) / 100;
+
+    if (cleanAmount <= 0) {
+      return { success: false, balanceAfter: currentBalance, error: 'Сумма начисления должна быть больше нуля' };
+    }
+
+    const newBalance = Math.round((currentBalance + cleanAmount) * 100) / 100;
+    const now = new Date().toISOString();
+
+    userStore.updateUserBonusBalance(userId, newBalance);
+
+    const txId = `tx-credit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const tx: BonusTransaction = {
+      id: txId,
+      userId,
+      amount: cleanAmount,
+      balanceAfter: newBalance,
+      type: 'credit',
+      category,
+      description,
+      metadata: metadata || {},
+      createdAt: now
+    };
+
+    this.transactionsCache.unshift(tx);
+    if (this.transactionsCache.length > 5000) {
+      this.transactionsCache = this.transactionsCache.slice(0, 5000);
+    }
+    this.saveTransactionsJson();
+
+    if (isPostgresConfigured()) {
+      try {
+        await query(
+          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [tx.id, tx.userId, tx.amount, tx.balanceAfter, tx.type, tx.category, tx.description, JSON.stringify(tx.metadata || {}), tx.createdAt]
+        );
+      } catch (err: any) {
+        console.error(`[BonusService] PG credit transaction insert error:`, err.message);
+      }
+    }
+
+    console.log(`[BonusService] Credited +${cleanAmount} points to ${user.email} (${category}). New balance: ${newBalance}`);
+
+    return {
+      success: true,
+      balanceAfter: newBalance
+    };
+  }
+
+  /**
    * Retrieves full bonus wallet status, activities completion and transaction history.
    * Also performs automatic recognition for existing activities (e.g. if email already verified or telegram linked).
    */

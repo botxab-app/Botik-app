@@ -9,16 +9,25 @@ import {
   Target, 
   Check, 
   Bot,
-  AlertCircle 
+  AlertCircle,
+  Store,
+  Sparkles,
+  Lock
 } from 'lucide-react';
-import { BotConfig, PresetConfig } from '../../types/bot';
+import { BotConfig, BotState, PresetConfig } from '../../types/bot';
 
 interface SavePresetModalProps {
   isOpen: boolean;
   onClose: () => void;
   botConfig: BotConfig | null;
   availableBots?: BotConfig[];
-  onSavePreset: (preset: PresetConfig) => void;
+  botStates?: Record<string, BotState>;
+  onSavePreset: (
+    preset: PresetConfig,
+    publishToMarketplace?: boolean,
+    priceBonus?: number,
+    liveMetrics?: { pnlPct?: number; tradesCount?: number; cyclesCompleted?: number }
+  ) => void;
 }
 
 const BADGE_PRESETS = [
@@ -29,6 +38,8 @@ const BADGE_PRESETS = [
   'Скальпинг',
   'Сбалансированный'
 ];
+
+const PRICE_PRESETS = [0, 15, 25, 50, 100];
 
 const ICONS = [
   { id: 'Sliders', label: 'Ползунки', Icon: Sliders },
@@ -55,6 +66,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   onClose,
   botConfig,
   availableBots = [],
+  botStates = {},
   onSavePreset
 }) => {
   const [selectedBotId, setSelectedBotId] = useState<string>('');
@@ -64,6 +76,8 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   const [selectedIcon, setSelectedIcon] = useState('Sliders');
   const [riskLevel, setRiskLevel] = useState<'low' | 'medium' | 'high'>('medium');
   const [customTag, setCustomTag] = useState('');
+  const [publishToMarketplace, setPublishToMarketplace] = useState<boolean>(false);
+  const [priceBonus, setPriceBonus] = useState<number>(25);
 
   // Determine which bot is currently active
   const effectiveBot = 
@@ -72,6 +86,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     (availableBots.length > 0 ? availableBots[0] : null);
 
   const isMultik = effectiveBot?.botType === 'multik';
+  const currentBotState = effectiveBot ? botStates[effectiveBot.id] : undefined;
 
   useEffect(() => {
     if (botConfig) {
@@ -84,12 +99,12 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   useEffect(() => {
     if (isOpen && effectiveBot) {
       const isBotMultik = effectiveBot.botType === 'multik';
-      setName(`Шаблон: ${effectiveBot.name}`);
+      setName(`${effectiveBot.name}`);
       
       if (isBotMultik) {
         const stratStr = formatStrategyNames(effectiveBot.strategies);
         setDescription(`Мультистратегия Multik (${effectiveBot.timeframe || 'M5'}, ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, ${stratStr}) на базе ${effectiveBot.ticker}`);
-        setBadge('Multik Сетап');
+        setBadge('Скальпинг');
         setSelectedIcon('Zap');
         if (effectiveBot.timeframe === 'M1' || (effectiveBot.strategies?.length || 0) >= 3) {
           setRiskLevel('high');
@@ -136,6 +151,16 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
       : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
 
+    const livePnlPct = currentBotState?.totalPnlPct && currentBotState.totalPnlPct > 0
+      ? Number(currentBotState.totalPnlPct.toFixed(2))
+      : undefined;
+    const liveTradesCount = currentBotState?.tradesCount && currentBotState.tradesCount > 0
+      ? currentBotState.tradesCount
+      : undefined;
+    const liveCyclesCompleted = currentBotState?.cyclesCompleted && currentBotState.cyclesCompleted > 0
+      ? currentBotState.cyclesCompleted
+      : undefined;
+
     const newPreset: PresetConfig = {
       id: `custom-${Date.now()}`,
       name: trimmedName,
@@ -155,10 +180,15 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       sourceBotId: effectiveBot.id,
       botType: effectiveBot.botType || 'antigeil',
       createdAt: new Date().toISOString(),
+      isMarketplace: publishToMarketplace,
+      priceBonus: publishToMarketplace ? priceBonus : 0,
+      pnlPct: livePnlPct,
+      tradesCount: liveTradesCount,
+      cyclesCompleted: liveCyclesCompleted,
       ...(isBotMultik ? {
         tradeMode: effectiveBot.tradeMode || 'both',
         timeframe: effectiveBot.timeframe || 'M5',
-        maxPositionPercent: effectiveBot.maxPositionPercent,
+        maxPositionPercent: effectiveBot.maxPositionPercent || 50,
         dailyLossLimit: effectiveBot.dailyLossLimit,
         adverseExitPercent: effectiveBot.adverseExitPercent,
         strategies: effectiveBot.strategies,
@@ -184,7 +214,11 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       } : {})
     };
 
-    onSavePreset(newPreset);
+    onSavePreset(newPreset, publishToMarketplace, priceBonus, {
+      pnlPct: livePnlPct,
+      tradesCount: liveTradesCount,
+      cyclesCompleted: liveCyclesCompleted
+    });
     onClose();
   };
 
@@ -205,9 +239,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
               <BookmarkPlus className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-gray-900 dark:text-white">Сохранить как шаблон</h2>
+              <h2 className="text-lg font-bold text-gray-900 dark:text-white">Сохранить шаблон / Маркетплейс</h2>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Создайте многоразовый шаблон {isMultik ? 'мультистратегии Multik' : 'стратегии Martingale'} из конфигурации робота
+                Сохраните сетап {isMultik ? 'Multik' : 'Antigeil'} для себя или выставьте на продажу за бонусы
               </p>
             </div>
           </div>
@@ -291,27 +325,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                     </span>
                   </div>
                   <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
-                    <span className="text-[9px] text-gray-400 block font-sans">Позиция</span>
-                    <span className="font-bold text-emerald-600 dark:text-emerald-400">{effectiveBot.maxPositionPercent || 100}%</span>
+                    <span className="text-[9px] text-gray-400 block font-sans">Лимит</span>
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400">{effectiveBot.maxPositionPercent || 50}%</span>
                   </div>
-                </div>
-
-                {/* Multik active indicators list */}
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
-                  <span className="text-gray-500 dark:text-slate-400 font-medium">Индикаторы:</span>
-                  {(effectiveBot.strategies || ['ma_cross']).map((strat) => (
-                    <span
-                      key={strat}
-                      className="px-2 py-0.5 rounded-md bg-purple-100/80 dark:bg-purple-900/40 text-purple-800 dark:text-purple-300 font-semibold"
-                    >
-                      {strat === 'ma_cross' ? 'MA Пересечение' : strat.startsWith('ma_divergence') ? 'MA Расхождение' : strat === 'macd' ? 'MACD' : strat === 'macd_hist' ? 'MACD Hist' : strat === 'rsi' ? 'RSI' : strat}
-                    </span>
-                  ))}
-                  {effectiveBot.signalCombineMode && (
-                    <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 font-mono">
-                      логика: {effectiveBot.signalCombineMode}
-                    </span>
-                  )}
                 </div>
               </div>
             ) : (
@@ -350,16 +366,107 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
               </div>
             )}
 
+            {/* MARKETPLACE PUBLISH TOGGLE */}
+            <div className={`p-3.5 rounded-2xl border transition-all ${
+              publishToMarketplace
+                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800/70'
+                : 'bg-gray-50 dark:bg-slate-800/60 border-gray-200 dark:border-slate-700/80'
+            }`}>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                    publishToMarketplace
+                      ? 'bg-amber-500 text-white shadow-xs'
+                      : 'bg-gray-200 dark:bg-slate-700 text-gray-500 dark:text-slate-400'
+                  }`}>
+                    <Store className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
+                      <span>Выставить на продажу в Маркетплейсе</span>
+                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                        За бонусы
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-500 dark:text-slate-400">
+                      Точные параметры стратегии будут скрыты от других участников до покупки
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setPublishToMarketplace(!publishToMarketplace)}
+                  className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                    publishToMarketplace ? 'bg-amber-500' : 'bg-gray-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white shadow-xs transform transition-transform ${
+                    publishToMarketplace ? 'translate-x-5' : 'translate-x-0'
+                  }`} />
+                </button>
+              </div>
+
+              {publishToMarketplace && (
+                <div className="mt-3 pt-3 border-t border-amber-200/70 dark:border-amber-900/50 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <label className="font-semibold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Цена копирования (в бонусных баллах):</span>
+                    </label>
+                    <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                      100% баллов идут вам на баланс
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {PRICE_PRESETS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => setPriceBonus(p)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                          priceBonus === p
+                            ? 'bg-amber-500 text-white shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-gray-700 dark:text-slate-300 border border-amber-200 dark:border-slate-700 hover:border-amber-400'
+                        }`}
+                      >
+                        {p === 0 ? 'Бесплатно' : `${p} б.`}
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1 ml-auto">
+                      <input
+                        type="number"
+                        min={0}
+                        max={2000}
+                        value={priceBonus}
+                        onChange={(e) => setPriceBonus(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                        className="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-center font-bold text-gray-900 dark:text-white outline-hidden"
+                      />
+                      <span className="text-gray-500 dark:text-slate-400 font-semibold">б.</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 text-[11px] text-amber-800 dark:text-amber-300/90 bg-amber-100/60 dark:bg-amber-950/50 px-2.5 py-1.5 rounded-lg">
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      На витрине участники увидят только карточку с PnL%, тикером {effectiveBot.ticker}, числом {isMultik ? 'сделок и лимитом депозита' : 'циклов и бюджетом E'}.
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* TEMPLATE NAME */}
             <div className="space-y-1.5">
               <label className="font-semibold text-gray-700 dark:text-slate-300">
-                Название шаблона *
+                Название шаблона (на карточке) *
               </label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Например: Агрессивный Сбер или Мой Скальпер"
+                placeholder="Например: Быстрый Скальпер"
                 required
                 className="w-full px-3 py-2 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:ring-2 focus:ring-indigo-500 outline-hidden font-medium"
               />
@@ -386,13 +493,6 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   </button>
                 ))}
               </div>
-              <input
-                type="text"
-                value={badge}
-                onChange={(e) => setBadge(e.target.value)}
-                placeholder="Или введите свой бейдж..."
-                className="w-full px-3 py-1.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:ring-2 focus:ring-indigo-500 outline-hidden"
-              />
             </div>
 
             {/* RISK LEVEL & ICON */}
@@ -414,7 +514,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold text-gray-700 dark:text-slate-300">
-                  Иконка шаблона
+                  Иконка карточки
                 </label>
                 <div className="flex gap-1.5">
                   {ICONS.map(({ id, Icon }) => (
@@ -460,10 +560,23 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
               </button>
               <button
                 type="submit"
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-sm transition-all cursor-pointer"
+                className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-semibold shadow-sm transition-all cursor-pointer ${
+                  publishToMarketplace
+                    ? 'bg-amber-500 hover:bg-amber-600'
+                    : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
               >
-                <Check className="w-4 h-4" />
-                <span>Сохранить в шаблоны</span>
+                {publishToMarketplace ? (
+                  <>
+                    <Store className="w-4 h-4" />
+                    <span>Опубликовать в Маркетплейсе</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>Сохранить в шаблоны</span>
+                  </>
+                )}
               </button>
             </div>
 

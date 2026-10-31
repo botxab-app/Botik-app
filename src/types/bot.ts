@@ -231,6 +231,43 @@ export interface PresetConfig {
   rsiOverbought?: number;
   rsiOversold?: number;
   openTestPosition?: boolean;
+  // Marketplace fields
+  isMarketplace?: boolean;
+  marketplaceId?: string;
+  priceBonus?: number;
+  authorId?: string;
+  authorName?: string;
+  purchasedFromId?: string;
+  pnlPct?: number;
+  tradesCount?: number;
+  cyclesCompleted?: number;
+  purchasesCount?: number;
+  sparkline?: number[];
+}
+
+export interface PublicMarketplacePreset {
+  id: string;
+  name: string;
+  icon: string;
+  botType: 'antigeil' | 'multik';
+  ticker: string;
+  badge: string;
+  description: string;
+  authorId: string;
+  authorName: string;
+  priceBonus: number;
+  pnlPct: number;
+  tradesCount: number;
+  cyclesCompleted: number;
+  recommendedWallet: number;
+  maxPositionPercent: number;
+  purchasesCount: number;
+  sparkline: number[];
+  createdAt: string;
+  isPurchased?: boolean;
+  isAuthor?: boolean;
+  // Full preset config is ONLY attached when isPurchased === true or isAuthor === true
+  fullPreset?: PresetConfig;
 }
 
 export interface GridProjectionStep {
