@@ -104,10 +104,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     if (isOpen && effectiveBot) {
       const isBotMultik = effectiveBot.botType === 'multik';
       setName(`${effectiveBot.name}`);
+      setDescription('');
       
       if (isBotMultik) {
-        const stratStr = formatStrategyNames(effectiveBot.strategies);
-        setDescription(`Мультистратегия Multik (${effectiveBot.timeframe || 'M5'}, ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, ${stratStr}) на базе ${effectiveBot.ticker}`);
         setBadge('Скальпинг');
         setSelectedIcon('Zap');
         if (effectiveBot.timeframe === 'M1' || (effectiveBot.strategies?.length || 0) >= 3) {
@@ -118,7 +117,6 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
           setRiskLevel('medium');
         }
       } else {
-        setDescription(`Стратегия Martingale v3 на основе робота ${effectiveBot.ticker} (P: -${effectiveBot.P}%, Z: +${effectiveBot.Z}%, C: ${effectiveBot.C}x)`);
         setBadge('Мой сетап');
         setSelectedIcon('Sliders');
         if (effectiveBot.P >= 2.5) {
@@ -184,7 +182,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       id: `custom-${Date.now()}`,
       name: trimmedName,
       badge: trimmedBadge,
-      description: description.trim() || (isBotMultik ? `Шаблон Multik для ${effectiveBot.ticker}` : `Шаблон на базе параметров ${effectiveBot.ticker}`),
+      description: description.trim(),
       icon: selectedIcon,
       explanation: explanationText,
       recommendedWallet: effectiveBot.E,
@@ -450,7 +448,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                             : 'bg-white dark:bg-slate-900 text-gray-700 dark:text-slate-300 border border-amber-200 dark:border-slate-700 hover:border-amber-400'
                         }`}
                       >
-                        {p === 0 ? 'Бесплатно' : `${p} б.`}
+                        {p === 0 ? 'Бесплатно' : p}
                       </button>
                     ))}
                     <div className="flex items-center gap-1 ml-auto">
@@ -462,7 +460,6 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                         onChange={(e) => setPriceBonus(Math.max(0, parseInt(e.target.value, 10) || 0))}
                         className="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-center font-bold text-gray-900 dark:text-white outline-hidden"
                       />
-                      <span className="text-gray-500 dark:text-slate-400 font-semibold">б.</span>
                     </div>
                   </div>
 

@@ -15,7 +15,11 @@ import {
   AlertCircle,
   Lock,
   TrendingUp,
-  Users
+  Users,
+  X,
+  FileText,
+  Pencil,
+  Check
 } from 'lucide-react';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
 import { PresetConfig, PublicMarketplacePreset } from '../../types/bot';
@@ -61,9 +65,18 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     message: string;
   } | null>(null);
   const [confirmBuyItem, setConfirmBuyItem] = useState<PublicMarketplacePreset | null>(null);
+  const [selectedDetailsItem, setSelectedDetailsItem] = useState<PublicMarketplacePreset | null>(null);
+  const [editingPreset, setEditingPreset] = useState<PresetConfig | null>(null);
+  const [editName, setEditName] = useState<string>('');
+  const [editBadge, setEditBadge] = useState<string>('');
+  const [editDescription, setEditDescription] = useState<string>('');
+  const [editPriceBonus, setEditPriceBonus] = useState<number>(25);
+  const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
 
-  const loadMarketplace = async () => {
-    setIsLoadingMarketplace(true);
+  const loadMarketplace = async (silent = false) => {
+    if (!silent) {
+      setIsLoadingMarketplace(true);
+    }
     let items = await botApiService.getMarketplacePresets(currentUser?.id);
 
     // Reconcile any local customPresets that have isMarketplace: true (e.g. "Робот DCA (Русагро)")
@@ -100,11 +113,32 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     }
 
     setMarketplacePresets(items);
-    setIsLoadingMarketplace(false);
+    if (!silent) {
+      setIsLoadingMarketplace(false);
+    }
   };
 
   useEffect(() => {
-    loadMarketplace();
+    loadMarketplace(false);
+
+    const interval = setInterval(() => {
+      loadMarketplace(true);
+    }, 10000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        loadMarketplace(true);
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, [currentUser?.id, customPresets.length, marketplaceRefreshKey]);
 
   const filteredMarketplace = useMemo(() => {
@@ -239,7 +273,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       }
       setStatusBanner({
         type: 'success',
-        message: `Шаблон «${preset.name}» опубликован в Маркетплейсе за ${price > 0 ? `${price} б.` : 'бесплатно'}!`
+        message: `Шаблон «${preset.name}» опубликован в Маркетплейсе за ${price > 0 ? price : 'бесплатно'}!`
       });
       setActiveFilter('marketplace');
     } else {
@@ -250,47 +284,107 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     }
   };
 
+  const handleOpenEditCustomPreset = (preset: PresetConfig) => {
+    setEditingPreset(preset);
+    setEditName(preset.name || '');
+    setEditBadge(preset.badge || (preset.botType === 'multik' ? 'Скальпинг' : 'Мой сетап'));
+    setEditDescription(preset.description || '');
+    setEditPriceBonus(preset.priceBonus ?? 25);
+  };
+
+  const handleSaveEditedCustomPreset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPreset) return;
+
+    setIsSavingEdit(true);
+    setStatusBanner(null);
+
+    const isPurchasedCopy = Boolean(
+      editingPreset.purchasedFromId &&
+      editingPreset.authorId &&
+      editingPreset.authorId !== currentUser?.id
+    );
+
+    const updatedPreset: PresetConfig = {
+      ...editingPreset,
+      name: editName.trim() || editingPreset.name,
+      badge: editBadge.trim() || editingPreset.badge || 'Мой сетап',
+      description: editDescription.trim(),
+      ...(editingPreset.isMarketplace && !isPurchasedCopy
+        ? { priceBonus: Math.max(0, Math.min(5000, Math.round(Number(editPriceBonus) || 0))) }
+        : {})
+    };
+
+    const nextList = customPresets.map((p) => (p.id === updatedPreset.id ? updatedPreset : p));
+    if (onCustomPresetsUpdate) {
+      onCustomPresetsUpdate(nextList);
+    }
+
+    // If this preset is also published on the Marketplace by the current user, sync changes to Marketplace showcase
+    if (updatedPreset.isMarketplace && !isPurchasedCopy && currentUser?.id) {
+      const pubRes = await botApiService.publishPresetToMarketplace(
+        updatedPreset,
+        updatedPreset.priceBonus ?? 0,
+        {
+          pnlPct: updatedPreset.pnlPct,
+          tradesCount: updatedPreset.tradesCount,
+          cyclesCompleted: updatedPreset.cyclesCompleted
+        },
+        currentUser.id
+      );
+
+      if (pubRes.success) {
+        if (Array.isArray(pubRes.customPresets) && onCustomPresetsUpdate) {
+          onCustomPresetsUpdate(pubRes.customPresets);
+        }
+        if (Array.isArray(pubRes.marketplacePresets)) {
+          setMarketplacePresets(pubRes.marketplacePresets);
+        } else {
+          loadMarketplace(true);
+        }
+      }
+    }
+
+    setIsSavingEdit(false);
+    setEditingPreset(null);
+    setStatusBanner({
+      type: 'success',
+      message: updatedPreset.isMarketplace && !isPurchasedCopy
+        ? `Шаблон «${updatedPreset.name}» и его карточка в Маркетплейсе успешно обновлены!`
+        : `Шаблон «${updatedPreset.name}» успешно обновлен!`
+    });
+  };
+
   const hasCustom = customPresets.length > 0;
 
   return (
     <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6">
       
-      {/* HEADER WITH ACTION BUTTON & BONUS BALANCE */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* HEADER WITH ACTION BUTTON */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
-            <Store className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
+          <h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+            <Store className="w-6 h-6 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <span>Маркетплейс и шаблоны стратегий</span>
           </h1>
-          <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
+          <p className="text-xs sm:text-sm text-gray-500 dark:text-slate-400 mt-1">
             Покупайте проверенные настройки топ-участников за бонусы или выставляйте свои сетапы на продажу
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 flex-wrap">
-          {currentUser && (
-            <button
-              type="button"
-              onClick={onOpenBonusWallet}
-              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 font-bold text-xs hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors cursor-pointer"
-              title="Открыть бонусный кошелек"
-            >
-              <Sparkles className="w-4 h-4 text-amber-500" />
-              <span>Баланс: {currentUser.bonusBalance ?? 0} б.</span>
-            </button>
-          )}
-
-          {onOpenCreatePreset && availableBotsCount > 0 && (
+        {onOpenCreatePreset && availableBotsCount > 0 && (
+          <div className="flex items-center shrink-0">
             <button
               type="button"
               onClick={onOpenCreatePreset}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap"
+              title="Продать или сохранить шаблон из настроек вашего робота"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-600 dark:hover:bg-indigo-600 text-indigo-700 dark:text-indigo-300 hover:text-white dark:hover:text-white border border-indigo-200 dark:border-indigo-800/80 hover:border-indigo-600 font-bold text-xs shadow-2xs transition-all cursor-pointer whitespace-nowrap"
             >
-              <BookmarkPlus className="w-4 h-4" />
-              <span>Продать / Сохранить шаблон из робота</span>
+              <BookmarkPlus className="w-4 h-4 shrink-0" />
+              <span>+ Продать / Сохранить</span>
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* STATUS FEEDBACK BANNER */}
@@ -322,71 +416,70 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         </div>
       )}
 
-      {/* MAIN TABS BAR */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-200 dark:border-slate-800 pb-3">
-        <div className="flex items-center gap-2 flex-wrap">
+      {/* MAIN TABS BAR & SUB-FILTERS */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-gray-200 dark:border-slate-800 pb-3">
+        {/* 1st Level Tabs: Compact Variant A (fits 1 row on mobile without scroll), borderless in dark mode */}
+        <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 w-full sm:w-auto">
           <button
             type="button"
             onClick={() => setActiveFilter('marketplace')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'marketplace'
-                ? 'bg-indigo-600 text-white shadow-2xs'
-                : 'bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
-            <Store className="w-3.5 h-3.5" />
-            <span>Маркетплейс ({marketplacePresets.length})</span>
+            <span>Витрина ({marketplacePresets.length})</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveFilter('custom')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'custom'
-                ? 'bg-emerald-600 text-white shadow-2xs'
-                : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
-            <Bookmark className="w-3.5 h-3.5" />
-            <span>Мои и купленные ({customPresets.length})</span>
+            <span>Мои ({customPresets.length})</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveFilter('system')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'system'
-                ? 'bg-indigo-600 text-white shadow-2xs'
-                : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
-            Базовые ({DEFAULT_PRESETS.length})
+            <span>Базовые ({DEFAULT_PRESETS.length})</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveFilter('all')}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'all'
-                ? 'bg-slate-700 text-white shadow-2xs'
-                : 'bg-gray-100 dark:bg-slate-800/60 text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
             }`}
           >
-            Все сразу
+            <span>Все</span>
           </button>
         </div>
 
-        {/* SUB-FILTERS FOR MARKETPLACE */}
+        {/* SUB-FILTERS FOR MARKETPLACE: Borderless and without contrast container backgrounds */}
         {(activeFilter === 'marketplace' || activeFilter === 'all') && (
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="inline-flex items-center bg-gray-100 dark:bg-slate-800/90 p-1 rounded-xl text-[11px] font-bold">
+          <div className="flex items-center justify-between sm:justify-start lg:justify-end gap-2">
+            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => setBotTypeFilter('all')}
                 className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                   botTypeFilter === 'all'
-                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400'
+                    ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
                 Все
@@ -396,8 +489,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 onClick={() => setBotTypeFilter('multik')}
                 className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                   botTypeFilter === 'multik'
-                    ? 'bg-purple-600 text-white shadow-2xs'
-                    : 'text-purple-600 dark:text-purple-400'
+                    ? 'bg-purple-600 text-white'
+                    : 'text-purple-600 dark:text-purple-400 hover:text-purple-700'
                 }`}
               >
                 MULTIK
@@ -407,37 +500,37 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 onClick={() => setBotTypeFilter('antigeil')}
                 className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                   botTypeFilter === 'antigeil'
-                    ? 'bg-blue-600 text-white shadow-2xs'
-                    : 'text-blue-600 dark:text-blue-400'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-blue-600 dark:text-blue-400 hover:text-blue-700'
                 }`}
               >
                 ANTIGEIL
               </button>
             </div>
 
-            <div className="inline-flex items-center bg-gray-100 dark:bg-slate-800/90 p-1 rounded-xl text-[11px] font-bold">
+            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => setSortBy('popular')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                   sortBy === 'popular'
-                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400'
+                    ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
-                <Users className="w-3 h-3" />
+                <Users className="w-3 h-3 shrink-0" />
                 <span>Популярные</span>
               </button>
               <button
                 type="button"
                 onClick={() => setSortBy('pnl')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                   sortBy === 'pnl'
-                    ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-2xs'
-                    : 'text-gray-500 dark:text-slate-400'
+                    ? 'bg-gray-200/70 dark:bg-slate-800 text-emerald-600 dark:text-emerald-400'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
-                <TrendingUp className="w-3 h-3" />
+                <TrendingUp className="w-3 h-3 shrink-0" />
                 <span>По PNL%</span>
               </button>
             </div>
@@ -467,7 +560,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               {[1, 2, 3].map((n) => (
                 <div
                   key={n}
-                  className="h-[270px] rounded-[24px] bg-slate-900/60 border border-slate-800 animate-pulse p-5"
+                  className="h-[270px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5"
                 />
               ))}
             </div>
@@ -485,6 +578,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   key={item.id}
                   item={item}
                   onCopyOrBuy={handleCardCopyOrBuy}
+                  onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
                   onUnpublish={handleUnpublishFromMarketplace}
                   isBuying={buyingId === item.id}
                 />
@@ -562,7 +656,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                               {preset.name}
                             </h3>
                             <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-1">
-                              {preset.description}
+                              {preset.description || (isMultik ? `Шаблон Multik для ${preset.ticker}` : `Шаблон на базе параметров ${preset.ticker}`)}
                             </span>
                           </div>
                         </div>
@@ -574,8 +668,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             </span>
                           )}
                           {preset.isMarketplace && !isPurchasedCopy && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
-                              На продаже ({preset.priceBonus || 0} б.)
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 inline-flex items-center gap-0.5">
+                              <span>На продаже (</span>
+                              <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                              <span>{preset.priceBonus || 0})</span>
                             </span>
                           )}
                           {isMultik && (
@@ -590,6 +686,15 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           }`}>
                             {preset.badge || 'Мой сетап'}
                           </span>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditCustomPreset(preset)}
+                            title="Изменить название и заметки / описание сетапа"
+                            className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
 
                           {onDeleteCustomPreset && (
                             <button
@@ -683,7 +788,6 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                               }
                               className="w-16 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 text-center font-bold text-gray-900 dark:text-white"
                             />
-                            <span className="text-gray-500 dark:text-slate-400 font-semibold">б.</span>
                             <button
                               type="button"
                               disabled={publishingPresetId === preset.id}
@@ -830,56 +934,309 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         </div>
       )}
 
+      {/* MARKETPLACE CARD DESCRIPTION / NOTES MODAL */}
+      {selectedDetailsItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 dark:bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-150"
+          onClick={() => setSelectedDetailsItem(null)}
+        >
+          <div
+            className="bg-white dark:bg-[#0B1120] border border-gray-200 dark:border-[#1E2D4A] rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-5 text-gray-900 dark:text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* MODAL HEADER */}
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0">
+                  {getIcon(selectedDetailsItem.icon)}
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-lg font-bold text-gray-900 dark:text-white truncate">
+                    {selectedDetailsItem.name}
+                  </h3>
+                  <div className="flex items-center gap-2 text-xs text-gray-500 dark:text-slate-400 mt-0.5 flex-wrap">
+                    <span>Автор: <strong className="text-gray-700 dark:text-slate-200">{selectedDetailsItem.authorName}</strong></span>
+                    <span>•</span>
+                    <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{selectedDetailsItem.ticker}</span>
+                    {selectedDetailsItem.badge && (
+                      <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300">
+                        {selectedDetailsItem.badge}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedDetailsItem(null)}
+                className="p-1.5 rounded-xl text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* AUTHOR NOTES / SETUP DESCRIPTION */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-gray-400 dark:text-slate-400 flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-indigo-500" />
+                <span>Заметки / Описание сетапа</span>
+              </div>
+              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/80 dark:border-[#1E293B] text-sm text-gray-800 dark:text-slate-200 leading-relaxed whitespace-pre-wrap max-h-60 overflow-y-auto">
+                {selectedDetailsItem.description && selectedDetailsItem.description.trim().length > 0 ? (
+                  selectedDetailsItem.description
+                ) : (
+                  <span className="text-gray-400 dark:text-slate-500 italic text-xs">
+                    Автор не оставил дополнительных заметок к этому сетапу.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* BRIEF METRICS */}
+            <div className="grid grid-cols-3 gap-2.5 text-center text-xs">
+              <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
+                <span className="text-[10px] text-gray-400 dark:text-slate-400 uppercase block">PNL%</span>
+                <span className="font-extrabold text-sm text-emerald-600 dark:text-[#16C784]">
+                  {selectedDetailsItem.pnlPct >= 0 ? '+' : ''}{Number(selectedDetailsItem.pnlPct || 0).toFixed(2)}%
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
+                <span className="text-[10px] text-gray-400 dark:text-slate-400 uppercase block">
+                  {selectedDetailsItem.botType === 'multik' ? 'Сделок' : 'Циклов'}
+                </span>
+                <span className="font-bold text-sm text-gray-900 dark:text-white">
+                  {selectedDetailsItem.botType === 'multik' ? selectedDetailsItem.tradesCount : selectedDetailsItem.cyclesCompleted}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
+                <span className="text-[10px] text-gray-400 dark:text-slate-400 uppercase block">Копирований</span>
+                <span className="font-bold text-sm text-gray-900 dark:text-white">
+                  {selectedDetailsItem.purchasesCount}
+                </span>
+              </div>
+            </div>
+
+            {/* FOOTER ACTIONS */}
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setSelectedDetailsItem(null)}
+                className="px-4 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Закрыть
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedDetailsItem;
+                  setSelectedDetailsItem(null);
+                  handleCardCopyOrBuy(target);
+                }}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-all cursor-pointer shadow-sm flex items-center gap-1.5"
+              >
+                {selectedDetailsItem.isPurchased || selectedDetailsItem.isAuthor ? (
+                  <span>Скопировать сетап</span>
+                ) : selectedDetailsItem.priceBonus > 0 ? (
+                  <>
+                    <span>Скопировать за</span>
+                    <span className="inline-flex items-center gap-0.5 font-extrabold text-amber-300">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {selectedDetailsItem.priceBonus}
+                    </span>
+                  </>
+                ) : (
+                  <span>Скопировать (Бесплатно)</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT CUSTOM PRESET MODAL */}
+      {editingPreset && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 dark:bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-150"
+          onClick={() => !isSavingEdit && setEditingPreset(null)}
+        >
+          <div
+            className="bg-white dark:bg-[#0B1120] border border-gray-200 dark:border-[#1E2D4A] rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 text-gray-900 dark:text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-100 dark:border-indigo-900/50 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
+                  <Pencil className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900 dark:text-white">
+                    Редактировать шаблон
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    {editingPreset.ticker} • {editingPreset.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingPreset(null)}
+                className="p-1.5 rounded-xl text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedCustomPreset} className="space-y-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="font-semibold text-gray-700 dark:text-slate-300 block">
+                  Название шаблона (на карточке) *
+                </label>
+                <input
+                  type="text"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  required
+                  placeholder="Например: Быстрый Скальпер"
+                  className="w-full px-3.5 py-2.5 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-gray-700 dark:text-slate-300 block">
+                  Бейдж / Метка категории
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {['Мой сетап', 'Проверенный', 'Консервативный', 'Для волатильности', 'Скальпинг', 'Сбалансированный'].map((bp) => (
+                    <button
+                      key={bp}
+                      type="button"
+                      onClick={() => setEditBadge(bp)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                        editBadge === bp
+                          ? 'bg-indigo-600 text-white shadow-2xs'
+                          : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400 hover:bg-gray-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {bp}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {editingPreset.isMarketplace && (!editingPreset.authorId || editingPreset.authorId === currentUser?.id) && (
+                <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/50 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Цена в Маркетплейсе (бонусы):</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={2000}
+                        value={editPriceBonus}
+                        onChange={(e) => setEditPriceBonus(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                        className="w-20 px-2.5 py-1 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-center font-bold text-gray-900 dark:text-white outline-hidden"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/80">
+                    Этот шаблон опубликован на витрине — новое название и описание сразу обновятся в Маркетплейсе с сохранением всех покупок.
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-gray-700 dark:text-slate-300 block">
+                  Заметки / Описание сетапа
+                </label>
+                <textarea
+                  rows={4}
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  placeholder="Кратко опишите, в каких рыночных условиях или на каких бумагах лучше всего работает данный шаблон..."
+                  className="w-full px-3.5 py-2.5 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:ring-2 focus:ring-indigo-500 outline-hidden resize-none leading-relaxed"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isSavingEdit}
+                  onClick={() => setEditingPreset(null)}
+                  className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 font-semibold transition-colors cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{isSavingEdit ? 'Сохранение...' : 'Сохранить изменения'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* PURCHASE CONFIRMATION MODAL */}
       {confirmBuyItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-150"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 dark:bg-slate-950/75 backdrop-blur-xs animate-in fade-in duration-150"
           onClick={() => setConfirmBuyItem(null)}
         >
           <div
-            className="bg-[#0B1120] border border-[#1E2D4A] rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-5 text-white"
+            className="bg-white dark:bg-[#0B1120] border border-gray-200 dark:border-[#1E2D4A] rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-5 text-gray-900 dark:text-white"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-                <Sparkles className="w-6 h-6 text-amber-400" />
+              <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 flex items-center justify-center shrink-0">
+                <Sparkles className="w-6 h-6 text-amber-500 dark:text-amber-400" />
               </div>
               <div>
-                <h3 className="text-lg font-bold text-white">Разблокировать настройки</h3>
-                <p className="text-xs text-slate-400">
+                <h3 className="text-lg font-bold text-gray-900 dark:text-white">Разблокировать настройки</h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400">
                   Покупка сетапа «{confirmBuyItem.name}» ({confirmBuyItem.ticker}) за бонусы
                 </p>
               </div>
             </div>
 
-            <div className="p-4 rounded-2xl bg-[#0F172A] border border-[#1E293B] space-y-2.5 text-xs">
+            <div className="p-4 rounded-2xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/80 dark:border-[#1E293B] space-y-2.5 text-xs">
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Тип стратегии:</span>
-                <span className="font-bold uppercase text-purple-400">
+                <span className="text-gray-500 dark:text-slate-400">Тип стратегии:</span>
+                <span className="font-bold uppercase text-purple-600 dark:text-purple-400">
                   {confirmBuyItem.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Результативность (PNL%):</span>
-                <span className="font-bold text-[#16C784]">+{confirmBuyItem.pnlPct.toFixed(2)}%</span>
+                <span className="text-gray-500 dark:text-slate-400">Результативность (PNL%):</span>
+                <span className="font-bold text-emerald-600 dark:text-[#16C784]">+{confirmBuyItem.pnlPct.toFixed(2)}%</span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Автор сетапа:</span>
-                <span className="font-semibold text-slate-200">{confirmBuyItem.authorName}</span>
+                <span className="text-gray-500 dark:text-slate-400">Автор сетапа:</span>
+                <span className="font-semibold text-gray-900 dark:text-slate-200">{confirmBuyItem.authorName}</span>
               </div>
-              <div className="border-t border-slate-800 pt-2.5 flex items-center justify-between">
-                <span className="text-slate-300 font-semibold">Стоимость копирования:</span>
-                <span className="text-sm font-extrabold text-amber-400">
+              <div className="border-t border-gray-200 dark:border-slate-800 pt-2.5 flex items-center justify-between">
+                <span className="text-gray-700 dark:text-slate-300 font-semibold">Стоимость копирования:</span>
+                <span className="text-sm font-extrabold text-amber-600 dark:text-amber-400">
                   {confirmBuyItem.priceBonus} бонусов
                 </span>
               </div>
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-slate-400">Ваш текущий баланс:</span>
-                <span className="font-bold text-slate-200">{currentUser?.bonusBalance ?? 0} б.</span>
+                <span className="text-gray-500 dark:text-slate-400">Ваш текущий баланс:</span>
+                <span className="font-bold text-gray-900 dark:text-slate-200 inline-flex items-center gap-1">
+                  <Sparkles className="w-3 h-3 text-amber-500" />
+                  {currentUser?.bonusBalance ?? 0}
+                </span>
               </div>
             </div>
 
-            <p className="text-[11px] text-slate-400 leading-relaxed">
+            <p className="text-[11px] text-gray-500 dark:text-slate-400 leading-relaxed">
               После подтверждения все скрытые параметры ({confirmBuyItem.botType === 'multik' ? 'индикаторы MA/MACD/RSI, периоды, таймфрейм и защитный стоп' : 'шаг падения P, тейк-профит Z, коэффициент C и тип заявок'}) навсегда появятся в разделе «Мои и купленные» и сразу откроются в Мастере.
             </p>
 
@@ -887,7 +1244,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmBuyItem(null)}
-                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
+                className="px-4 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
               >
                 Отмена
               </button>
@@ -896,7 +1253,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 onClick={() => executeBuyMarketplacePreset(confirmBuyItem)}
                 className="px-5 py-2.5 rounded-xl bg-[#16C784] hover:bg-[#13b174] text-slate-950 font-extrabold text-xs transition-all cursor-pointer shadow-md"
               >
-                Купить за {confirmBuyItem.priceBonus} б. и скопировать
+                Купить за {confirmBuyItem.priceBonus} и скопировать
               </button>
             </div>
           </div>

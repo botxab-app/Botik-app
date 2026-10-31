@@ -220,10 +220,15 @@ class MarketplaceService {
     }
     this.filePath = path.join(stateDir, 'marketplace_presets.json');
     this.loadFromDisk();
+    this.syncUserMarketplacePresets();
     if (isPostgresConfigured()) {
-      this.syncFromPostgres().catch((err) => {
-        console.warn('[MarketplaceService] PG initial sync warning:', err.message);
-      });
+      this.syncFromPostgres()
+        .then(() => {
+          this.syncUserMarketplacePresets();
+        })
+        .catch((err) => {
+          console.warn('[MarketplaceService] PG initial sync warning:', err.message);
+        });
     }
   }
 
@@ -409,7 +414,7 @@ class MarketplaceService {
    */
   public syncUserMarketplacePresets(userId?: string): void {
     try {
-      const users = userId ? [userStore.findById(userId)].filter(Boolean) : userStore.getAllUsers();
+      const users = userId ? [userStore.findById(userId)].filter(Boolean) : userStore.getUsers();
       let changed = false;
 
       for (const u of users) {
@@ -483,7 +488,7 @@ class MarketplaceService {
    * Returns all marketplace presets with sensitive parameters stripped for unpurchased items
    */
   public getPublicPresets(callerUserId?: string): PublicMarketplacePreset[] {
-    this.syncUserMarketplacePresets(callerUserId);
+    this.syncUserMarketplacePresets();
 
     const list = Array.from(this.cache.values()).sort(
       (a, b) => b.purchasesCount - a.purchasesCount || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -594,7 +599,7 @@ class MarketplaceService {
     } else {
       currentCustom.unshift(enrichedPreset);
     }
-    userStore.updateUserData(userId, { customPresets: currentCustom });
+    userStore.saveUserData(userId, { customPresets: currentCustom });
 
     const pubList = this.getPublicPresets(userId);
     const createdPub = pubList.find((p) => p.id === mktId);
@@ -664,7 +669,7 @@ class MarketplaceService {
         return {
           success: false,
           balanceAfter: spendRes.balanceAfter,
-          error: spendRes.error || `Недостаточно бонусов для покупки (требуется ${price} б.)`
+          error: spendRes.error || `Недостаточно бонусов для покупки (требуется ${price})`
         };
       }
       balanceAfter = spendRes.balanceAfter;
@@ -676,7 +681,7 @@ class MarketplaceService {
           seller.id,
           price,
           'marketplace_sale',
-          `Продажа вашего шаблона «${rec.presetConfig.name}» участнику ${buyer.name} (+${price} б.)`,
+          `Продажа вашего шаблона «${rec.presetConfig.name}» участнику ${buyer.name} (+${price})`,
           {
             marketplaceId: rec.id,
             presetName: rec.presetConfig.name,
@@ -732,7 +737,7 @@ class MarketplaceService {
     const alreadyInCustom = buyerPresets.some((p: any) => p.purchasedFromId === rec.id || p.marketplaceId === rec.id);
     if (!alreadyInCustom) {
       buyerPresets.unshift(unlockedCopy);
-      userStore.updateUserData(buyerUserId, { customPresets: buyerPresets });
+      userStore.saveUserData(buyerUserId, { customPresets: buyerPresets });
     }
 
     return {
@@ -780,7 +785,7 @@ class MarketplaceService {
       const updated = author.customPresets.map((p: any) =>
         p.marketplaceId === marketplaceId ? { ...p, isMarketplace: false, marketplaceId: undefined } : p
       );
-      userStore.updateUserData(author.id, { customPresets: updated });
+      userStore.saveUserData(author.id, { customPresets: updated });
     }
 
     return { success: true };

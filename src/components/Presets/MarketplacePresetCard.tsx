@@ -9,13 +9,15 @@ import {
   Sparkles,
   Check,
   Trash2,
-  Lock
+  Lock,
+  Info
 } from 'lucide-react';
 import { PublicMarketplacePreset } from '../../types/bot';
 
 interface MarketplacePresetCardProps {
   item: PublicMarketplacePreset;
   onCopyOrBuy: (item: PublicMarketplacePreset) => void;
+  onSelectCard?: (item: PublicMarketplacePreset) => void;
   onUnpublish?: (marketplaceId: string) => void;
   isBuying?: boolean;
 }
@@ -23,6 +25,7 @@ interface MarketplacePresetCardProps {
 export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   item,
   onCopyOrBuy,
+  onSelectCard,
   onUnpublish,
   isBuying = false
 }) => {
@@ -72,15 +75,15 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const renderIcon = () => {
     switch (item.icon) {
       case 'ShieldCheck':
-        return <ShieldCheck className="w-5 h-5 text-amber-400" />;
+        return <ShieldCheck className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
       case 'Scale':
-        return <Scale className="w-5 h-5 text-amber-400" />;
+        return <Scale className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
       case 'Target':
-        return <Target className="w-5 h-5 text-amber-400" />;
+        return <Target className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
       case 'Sliders':
-        return <Sliders className="w-5 h-5 text-amber-400" />;
+        return <Sliders className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
       default:
-        return <Zap className="w-5 h-5 text-amber-400" />;
+        return <Zap className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
     }
   };
 
@@ -105,23 +108,32 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const gradientId = `pnl-grad-${item.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
-    <div className="bg-[#080D1A] border border-[#162038] hover:border-[#24355A] rounded-[24px] overflow-hidden shadow-lg transition-all duration-200 flex flex-col justify-between select-none group">
+    <div
+      onClick={() => onSelectCard?.(item)}
+      className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] hover:border-indigo-300 dark:hover:border-[#24355A] rounded-[24px] overflow-hidden shadow-xs hover:shadow-md dark:shadow-lg transition-all duration-200 flex flex-col justify-between select-none group cursor-pointer"
+    >
       {/* TOP & MIDDLE BODY */}
       <div className="p-5 pb-4 space-y-4">
-        {/* ROW 1: ICON + NAME + UNPUBLISH (IF AUTHOR) */}
+        {/* ROW 1: ICON + NAME + INFO / UNPUBLISH */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-[#131836] border border-[#232B59] flex items-center justify-center shrink-0 shadow-inner">
+            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 shadow-inner">
               {renderIcon()}
             </div>
             <div className="min-w-0">
-              <h3 className="text-[17px] font-bold text-white tracking-tight truncate">
-                {item.name}
-              </h3>
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-400 truncate">
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-[17px] font-bold text-gray-900 dark:text-white tracking-tight truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                  {item.name}
+                </h3>
+                <Info
+                  className="w-3.5 h-3.5 text-gray-400 dark:text-slate-500 group-hover:text-indigo-500 dark:group-hover:text-indigo-400 shrink-0 transition-colors"
+                  title="Нажмите на карточку, чтобы прочитать описание сетапа"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400 truncate">
                 <span>Автор: {item.authorName}</span>
                 {!isUnlocked && (
-                  <span className="inline-flex items-center gap-0.5 text-amber-400/90 font-medium">
+                  <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400/90 font-medium">
                     • <Lock className="w-2.5 h-2.5 inline" /> Параметры скрыты
                   </span>
                 )}
@@ -137,7 +149,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
                 onUnpublish(item.id);
               }}
               title="Снять шаблон с продажи в Маркетплейсе"
-              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
+              className="p-1.5 rounded-lg text-gray-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -148,24 +160,24 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex items-center gap-2">
             {isMultik ? (
-              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#201335] text-[#C084FC] border border-[#4C2882]">
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-purple-50 dark:bg-[#201335] text-purple-700 dark:text-[#C084FC] border border-purple-200 dark:border-[#4C2882]">
                 MULTIK
               </span>
             ) : (
-              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#0F1B3D] text-[#60A5FA] border border-[#1E3A8A]">
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-blue-50 dark:bg-[#0F1B3D] text-blue-700 dark:text-[#60A5FA] border border-blue-200 dark:border-[#1E3A8A]">
                 ANTIGEIL
               </span>
             )}
-            <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-[#0F1D2E] text-slate-200 border border-[#1E344E]">
+            <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-gray-100 dark:bg-[#0F1D2E] text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-[#1E344E]">
               {item.ticker}
             </span>
           </div>
 
           <div
-            className="flex items-center gap-1.5 text-slate-300 font-semibold text-sm"
+            className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm"
             title="Количество покупок и копирований участниками"
           >
-            <Users className="w-4 h-4 text-slate-400 stroke-[1.8]" />
+            <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" />
             <span>{item.purchasesCount}</span>
           </div>
         </div>
@@ -173,10 +185,10 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* ROW 3: BIG PNL% + SPARKLINE AREA CHART */}
         <div className="flex items-end justify-between gap-3 pt-1 pb-2">
           <div>
-            <div className="text-[30px] leading-none font-extrabold text-[#16C784] tracking-tight">
+            <div className="text-[30px] leading-none font-extrabold text-emerald-600 dark:text-[#16C784] tracking-tight">
               {formattedPnl}
             </div>
-            <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide mt-1.5">
+            <div className="text-xs font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wide mt-1.5">
               PNL% (TOTAL)
             </div>
           </div>
@@ -208,20 +220,20 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         </div>
 
         {/* DIVIDER */}
-        <div className="border-t border-[#152036]" />
+        <div className="border-t border-gray-100 dark:border-[#152036]" />
 
         {/* ROW 4: POLYMORPHIC METRICS (MULTIK VS ANTIGEIL) */}
         {isMultik ? (
           <div className="space-y-1.5 text-[13px]">
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Исполнено сделок:</span>
-              <span className="text-slate-100 font-semibold">
+              <span className="text-gray-500 dark:text-slate-400">Исполнено сделок:</span>
+              <span className="text-gray-900 dark:text-slate-100 font-semibold">
                 {formatDealsCount(item.tradesCount)}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Лимит:</span>
-              <span className="text-slate-100 font-semibold">
+              <span className="text-gray-500 dark:text-slate-400">Лимит:</span>
+              <span className="text-gray-900 dark:text-slate-100 font-semibold">
                 {item.maxPositionPercent || 50}% депозита
               </span>
             </div>
@@ -229,14 +241,14 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         ) : (
           <div className="space-y-1.5 text-[13px]">
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Закрыто циклов:</span>
-              <span className="text-slate-100 font-semibold">
+              <span className="text-gray-500 dark:text-slate-400">Закрыто циклов:</span>
+              <span className="text-gray-900 dark:text-slate-100 font-semibold">
                 {formatCyclesCount(item.cyclesCompleted)}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Бюджет (E):</span>
-              <span className="text-slate-100 font-semibold">
+              <span className="text-gray-500 dark:text-slate-400">Бюджет (E):</span>
+              <span className="text-gray-900 dark:text-slate-100 font-semibold">
                 {(item.recommendedWallet || 50000).toLocaleString('ru-RU')}
               </span>
             </div>
@@ -248,22 +260,25 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
       <button
         type="button"
         disabled={isBuying}
-        onClick={() => onCopyOrBuy(item)}
-        className="w-full py-3.5 px-4 bg-[#0B1324] hover:bg-[#111D36] active:bg-[#162647] border-t border-[#152036] text-slate-200 hover:text-white font-semibold text-sm tracking-wide uppercase transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+        onClick={(e) => {
+          e.stopPropagation();
+          onCopyOrBuy(item);
+        }}
+        className="w-full py-3.5 px-4 bg-gray-50 hover:bg-indigo-50/70 active:bg-indigo-100/70 dark:bg-[#0B1324] dark:hover:bg-[#111D36] dark:active:bg-[#162647] border-t border-gray-200/80 dark:border-[#152036] text-gray-800 hover:text-indigo-700 dark:text-slate-200 dark:hover:text-white font-semibold text-sm tracking-wide uppercase transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
       >
         {isBuying ? (
           <span>ОБРАБОТКА...</span>
         ) : isUnlocked ? (
           <>
-            <Check className="w-4 h-4 text-[#16C784]" />
+            <Check className="w-4 h-4 text-emerald-600 dark:text-[#16C784]" />
             <span>СКОПИРОВАТЬ {item.isAuthor ? '(МОЙ СЕТАП)' : '(КУПЛЕНО)'}</span>
           </>
         ) : item.priceBonus > 0 ? (
           <>
             <span>СКОПИРОВАТЬ</span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 normal-case">
-              <Sparkles className="w-3 h-3 text-amber-400" />
-              {item.priceBonus} б.
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 normal-case">
+              <Sparkles className="w-3 h-3 text-amber-500 dark:text-amber-400" />
+              {item.priceBonus}
             </span>
           </>
         ) : (

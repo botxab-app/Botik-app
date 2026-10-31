@@ -202,105 +202,161 @@ class AdminApiService {
     };
   }
 
-  public async getOverview(adminUserId: string): Promise<AdminOverviewData> {
-    const res = await fetch(`${this.baseUrl}/overview`, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось загрузить сводку администратора');
+  private async requestJson(url: string, options: RequestInit, fallbackError: string, retries = 2): Promise<any> {
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(url, options);
+        const text = await res.text();
+        const trimmed = text.trim();
+
+        if (!trimmed || trimmed.startsWith('<')) {
+          // Transient HTML response from reverse proxy / server reload (e.g. 502/503/504 or SPA HTML)
+          if (attempt < retries) {
+            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+            continue;
+          }
+          throw new Error(
+            res.status >= 500
+              ? `Сервер временно обновляется (код ${res.status}). Пожалуйста, подождите пару секунд.`
+              : fallbackError
+          );
+        }
+
+        let data: any;
+        try {
+          data = JSON.parse(trimmed);
+        } catch {
+          if (attempt < retries) {
+            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+            continue;
+          }
+          throw new Error(fallbackError);
+        }
+
+        if (!data || !data.success) {
+          throw new Error((data && data.error) || fallbackError);
+        }
+
+        return data;
+      } catch (err: any) {
+        lastError = err instanceof Error ? err : new Error(String(err || fallbackError));
+        const isNetworkError =
+          err?.name === 'TypeError' ||
+          String(err?.message || '').includes('Failed to fetch') ||
+          String(err?.message || '').includes('NetworkError');
+        if (isNetworkError && attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+          continue;
+        }
+        break;
+      }
     }
+
+    throw lastError || new Error(fallbackError);
+  }
+
+  public async getOverview(adminUserId: string): Promise<AdminOverviewData> {
+    const data = await this.requestJson(
+      `${this.baseUrl}/overview`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить сводку администратора'
+    );
     return data.data;
   }
 
   public async getFleet(adminUserId: string): Promise<AdminFleetItem[]> {
-    const res = await fetch(`${this.baseUrl}/fleet`, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось загрузить пул роботов');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/fleet`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить пул роботов'
+    );
     return data.data;
   }
 
   public async stopBot(adminUserId: string, botId: string): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${this.baseUrl}/fleet/${botId}/stop`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Ошибка остановки процесса');
-    }
-    return data;
+    return this.requestJson(
+      `${this.baseUrl}/fleet/${botId}/stop`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Ошибка остановки процесса',
+      0
+    );
   }
 
   public async startBot(adminUserId: string, botId: string): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${this.baseUrl}/fleet/${botId}/start`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Ошибка запуска процесса');
-    }
-    return data;
+    return this.requestJson(
+      `${this.baseUrl}/fleet/${botId}/start`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Ошибка запуска процесса',
+      0
+    );
   }
 
   public async emergencyStopAll(adminUserId: string): Promise<{ success: boolean; message: string; stoppedCount: number }> {
-    const res = await fetch(`${this.baseUrl}/fleet/emergency-stop`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Ошибка аварийной остановки процессов');
-    }
-    return data;
+    return this.requestJson(
+      `${this.baseUrl}/fleet/emergency-stop`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Ошибка аварийной остановки процессов',
+      0
+    );
   }
 
   public async cleanGhostBots(adminUserId: string): Promise<{ deletedCount: number; message: string }> {
-    const res = await fetch(`${this.baseUrl}/fleet/clean-ghosts`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Ошибка очистки неактивных ботов');
-    }
-    return data;
+    return this.requestJson(
+      `${this.baseUrl}/fleet/clean-ghosts`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Ошибка очистки неактивных ботов',
+      0
+    );
   }
 
   public async getUsers(adminUserId: string): Promise<AdminUserItem[]> {
-    const res = await fetch(`${this.baseUrl}/users`, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось загрузить список пользователей');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/users`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить список пользователей'
+    );
     return data.data;
   }
 
   public async updateUserRole(adminUserId: string, targetUserId: string, role: 'trader' | 'plus' | 'pro' | 'admin', durationDays?: number): Promise<AdminUserItem> {
-    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/role`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-      body: JSON.stringify({ role, durationDays }),
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось изменить роль пользователя');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/users/${targetUserId}/role`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+        body: JSON.stringify({ role, durationDays }),
+      },
+      'Не удалось изменить роль пользователя',
+      0
+    );
     return data.user;
   }
 
@@ -310,57 +366,59 @@ class AdminApiService {
     days: number = 30,
     role?: 'plus' | 'pro'
   ): Promise<{ success: boolean; user: AdminUserItem; message: string }> {
-    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/subscription`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-      body: JSON.stringify({ days, role }),
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось продлить подписку');
-    }
-    return data;
+    return this.requestJson(
+      `${this.baseUrl}/users/${targetUserId}/subscription`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+        body: JSON.stringify({ days, role }),
+      },
+      'Не удалось продлить подписку',
+      0
+    );
   }
 
   public async updateUserBalance(adminUserId: string, targetUserId: string, balance: number): Promise<AdminUserItem> {
-    const res = await fetch(`${this.baseUrl}/users/${targetUserId}/balance`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-      body: JSON.stringify({ balance }),
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось обновить баланс пользователя');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/users/${targetUserId}/balance`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+        body: JSON.stringify({ balance }),
+      },
+      'Не удалось обновить баланс пользователя',
+      0
+    );
     return data.user;
   }
 
   public async deleteUser(adminUserId: string, targetUserId: string): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/users/${targetUserId}`, {
-      method: 'DELETE',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось удалить пользователя');
-    }
+    await this.requestJson(
+      `${this.baseUrl}/users/${targetUserId}`,
+      {
+        method: 'DELETE',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось удалить пользователя',
+      0
+    );
   }
 
   public async getLogs(adminUserId: string, botId?: string, limit = 100): Promise<any[]> {
     const url = botId 
       ? `${this.baseUrl}/logs?botId=${encodeURIComponent(botId)}&limit=${limit}`
       : `${this.baseUrl}/logs?limit=${limit}`;
-    const res = await fetch(url, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось загрузить системные логи');
-    }
+    const data = await this.requestJson(
+      url,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить системные логи'
+    );
     return data.data;
   }
 
@@ -386,53 +444,55 @@ class AdminApiService {
   }
 
   public async getBroadcastHistory(adminUserId: string): Promise<BroadcastCampaignItem[]> {
-    const res = await fetch(`${this.baseUrl}/broadcast/history`, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось загрузить историю рассылок');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/broadcast/history`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить историю рассылок'
+    );
     return data.data || [];
   }
 
   public async sendBroadcast(adminUserId: string, params: SendBroadcastParams): Promise<SendBroadcastResponse> {
-    const res = await fetch(`${this.baseUrl}/broadcast/send`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-      body: JSON.stringify(params),
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Ошибка отправки рассылки');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/broadcast/send`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+        body: JSON.stringify(params),
+      },
+      'Ошибка отправки рассылки',
+      0
+    );
     return data.data;
   }
 
   public async getAnalytics(adminUserId: string, range: '7d' | '14d' | '30d' = '14d'): Promise<AdminAnalyticsData> {
-    const res = await fetch(`${this.baseUrl}/analytics?range=${range}`, {
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось получить данные аналитики');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/analytics?range=${range}`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось получить данные аналитики'
+    );
     return data.data;
   }
 
   public async resetAnalytics(adminUserId: string): Promise<AdminAnalyticsData> {
-    const res = await fetch(`${this.baseUrl}/analytics/reset`, {
-      method: 'POST',
-      headers: this.getHeaders(adminUserId),
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!data.success) {
-      throw new Error(data.error || 'Не удалось сбросить аналитику');
-    }
+    const data = await this.requestJson(
+      `${this.baseUrl}/analytics/reset`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось сбросить аналитику',
+      0
+    );
     return data.data;
   }
 

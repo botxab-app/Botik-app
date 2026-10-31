@@ -204,7 +204,7 @@ export const BonusWalletTab: React.FC<BonusWalletTabProps> = ({
                 ) : (
                   <Zap className="w-4 h-4 text-amber-600 fill-amber-500" />
                 )}
-                <span>Оплатить Plus (250 б.)</span>
+                <span>Оплатить Plus (250)</span>
               </button>
             ) : (
               <button
@@ -299,7 +299,7 @@ export const BonusWalletTab: React.FC<BonusWalletTabProps> = ({
                           ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300'
                           : 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300'
                       }`}>
-                        +{activity.rewardPoints} б.
+                        +{activity.rewardPoints}
                       </span>
                     </div>
                     <p className="text-xs text-gray-500 dark:text-slate-400 mt-1 leading-relaxed">
@@ -340,7 +340,7 @@ export const BonusWalletTab: React.FC<BonusWalletTabProps> = ({
                           ) : (
                             <Sparkles className="w-3.5 h-3.5" />
                           )}
-                          <span>Забрать +30 б.</span>
+                          <span>Забрать +30</span>
                         </button>
                       ) : activity.code === 'CREATE_PRESET' ? (
                         <button
@@ -445,10 +445,10 @@ export const BonusWalletTab: React.FC<BonusWalletTabProps> = ({
                           ? 'text-emerald-600 dark:text-emerald-400' 
                           : 'text-rose-600 dark:text-rose-400'
                       }`}>
-                        {isCredit ? `+${tx.amount}` : tx.amount} б.
+                        {isCredit ? `+${tx.amount}` : tx.amount}
                       </td>
                       <td className="py-3 px-3 text-right text-gray-600 dark:text-slate-400 font-semibold whitespace-nowrap">
-                        {tx.balanceAfter} б.
+                        {tx.balanceAfter}
                       </td>
                     </tr>
                   );

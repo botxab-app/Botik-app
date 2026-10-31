@@ -1300,6 +1300,13 @@ export default function App() {
                 onCustomPresetsUpdate={(updatedPresets) => {
                   setCustomPresets(updatedPresets);
                   saveCustomPresets(updatedPresets, currentUser?.id);
+                  if (currentUser?.id) {
+                    botApiService.saveUserData(currentUser.id, {
+                      bots: configs,
+                      globalRefreshToken,
+                      customPresets: updatedPresets
+                    });
+                  }
                 }}
                 onOpenBonusWallet={handleOpenBonusWallet}
                 marketplaceRefreshKey={marketplaceRefreshKey}

@@ -43,16 +43,21 @@ export const AdminAnalyticsView: React.FC<AdminAnalyticsViewProps> = ({ adminUse
 
   const fetchAnalytics = useCallback(
     async (isSilent = false) => {
-      if (!isSilent) setLoading(true);
-      else setRefreshing(true);
-      setError(null);
+      if (!isSilent) {
+        setLoading(true);
+        setError(null);
+      } else {
+        setRefreshing(true);
+      }
 
       try {
         const res = await adminApiService.getAnalytics(adminUserId, range);
         setData(res);
+        setError(null);
       } catch (err: any) {
-        console.error('[AdminAnalyticsView] Error fetching stats:', err);
-        setError(err.message || 'Ошибка загрузки аналитики');
+        if (!isSilent) {
+          setError(err.message || 'Ошибка загрузки аналитики');
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);

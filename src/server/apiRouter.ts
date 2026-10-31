@@ -1118,6 +1118,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
 
     if (Array.isArray(customPresets) && customPresets.length > 0) {
       bonusService.awardActivity(updated.id, 'CREATE_PRESET').catch(() => {});
+      marketplaceService.syncUserMarketplacePresets(updated.id);
     }
 
     // Sync to long_bot_config.json for active Python runners (with AES-256-GCM encrypted token & 0600 permissions)

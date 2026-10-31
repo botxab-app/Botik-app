@@ -180,7 +180,7 @@ class BonusService {
       balanceAfter: newBalance,
       type: 'credit',
       category: `onboarding_${activityCode.toLowerCase()}`,
-      description: `Награда за задание: «${activityDef.title}» (+${points} б.)`,
+      description: `Награда за задание: «${activityDef.title}» (+${points})`,
       metadata: metadata || {},
       createdAt: now
     };
@@ -239,7 +239,7 @@ class BonusService {
       return { 
         success: false, 
         balanceAfter: currentBalance, 
-        error: `Недостаточно баллов на балансе (доступно: ${currentBalance} б., требуется: ${cleanAmount} б.)` 
+        error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${cleanAmount})` 
       };
     }
 
@@ -497,7 +497,7 @@ class BonusService {
         success: false, 
         balanceAfter: currentBalance, 
         message: '', 
-        error: `Недостаточно бонусов (баланс: ${currentBalance} б., требуется: ${pointsToSpend} б.)` 
+        error: `Недостаточно бонусов (баланс: ${currentBalance}, требуется: ${pointsToSpend})` 
       };
     }
 
@@ -506,7 +506,7 @@ class BonusService {
       userId,
       pointsToSpend,
       'tariff_redemption',
-      `Активация тарифа «${planName}» бонусами (${pointsToSpend} б.)`,
+      `Активация тарифа «${planName}» бонусами (${pointsToSpend})`,
       { targetRole, planName }
     );
 

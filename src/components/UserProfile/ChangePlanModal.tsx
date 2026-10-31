@@ -327,7 +327,7 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
                     <div className="flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-amber-500" />
                       <span className="font-bold text-gray-900 dark:text-white">
-                        Использовать бонусы с баланса ({userBonusBalance} б.)
+                        Использовать бонусы с баланса ({userBonusBalance})
                       </span>
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
@@ -344,7 +344,7 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
                   {applyBonusDiscount && (
                     <div className="flex items-center justify-between pt-1 border-t border-amber-200/50 dark:border-amber-800/40 text-[11px]">
                       <span className="text-gray-600 dark:text-slate-300">
-                        Списание бонусов: -{maxUsableBonus} ₽ (1 б. = 1 ₽)
+                        Списание бонусов: -{maxUsableBonus} ₽
                       </span>
                       <span className="font-bold text-amber-700 dark:text-amber-300">
                         Итого к оплате: {finalPrice} ₽
@@ -384,7 +384,7 @@ export const ChangePlanModal: React.FC<ChangePlanModalProps> = ({
                         ) : (
                           <Zap className="w-3.5 h-3.5 fill-current" />
                         )}
-                        <span>Активировать за 250 б.</span>
+                        <span>Активировать за 250</span>
                       </button>
                     </div>
                   )}

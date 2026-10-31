@@ -95,8 +95,10 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       return;
     }
 
-    if (!silent) setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
 
     try {
       const [overviewData, fleetData, usersData] = await Promise.all([
@@ -108,9 +110,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       setOverview(overviewData);
       setFleet(fleetData);
       setUsers(usersData);
+      setError(null);
     } catch (err: any) {
-      console.error('[AdminControlPanel] Failed to load data:', err);
-      setError(err.message || 'Ошибка соединения с сервером');
+      if (!silent) {
+        setError(err.message || 'Ошибка соединения с сервером');
+      }
     } finally {
       if (!silent) setLoading(false);
     }
