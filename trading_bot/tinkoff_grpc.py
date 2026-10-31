@@ -21,6 +21,7 @@ T-Bank (T-Invest API v1) Native gRPC Client & Protobuf Wire Codec
 """
 
 import logging
+import os
 import queue
 import ssl
 import struct
@@ -29,6 +30,10 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+_SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+if os.path.exists(_SYSTEM_CA_BUNDLE):
+    os.environ.setdefault("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", _SYSTEM_CA_BUNDLE)
 
 try:
     import grpc
@@ -1004,7 +1009,15 @@ class TinkoffGrpcClient:
             raise RuntimeError("Пакет grpcio не установлен")
         with self._lock:
             if self._channel is None:
-                creds = grpc.ssl_channel_credentials()
+                root_certs: Optional[bytes] = None
+                ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
+                if ca_path and os.path.exists(ca_path):
+                    try:
+                        with open(ca_path, "rb") as f:
+                            root_certs = f.read()
+                    except Exception:
+                        root_certs = None
+                creds = grpc.ssl_channel_credentials(root_certificates=root_certs)
                 options = [
                     ("grpc.keepalive_time_ms", 30000),
                     ("grpc.keepalive_timeout_ms", 10000),

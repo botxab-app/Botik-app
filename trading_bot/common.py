@@ -194,13 +194,50 @@ def setup_logging(
     file_handler = _make_file_handler(log_file)
     logger.addHandler(file_handler)
 
-    if console_enabled:
+    # Если stdout/stderr уже перенаправлен супервизором напрямую в тот же файл log_file,
+    # отключаем дублирующий StreamHandler, чтобы WARNING/ERROR не записывались дважды.
+    effective_console = bool(console_enabled)
+    if effective_console:
+        try:
+            abs_log = os.path.abspath(log_file)
+            if os.path.exists(abs_log):
+                for stream in (sys.stderr, sys.stdout):
+                    if stream is not None and hasattr(stream, "fileno"):
+                        try:
+                            if os.path.samefile(abs_log, stream.fileno()):
+                                effective_console = False
+                                break
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    if effective_console:
         logger.addHandler(_make_console_handler())
+
+    # Подключаем логгеры брокерских адаптеров к единым обработчикам без дублирования
+    for adapter_logger_name in (
+        "BCSAdapter",
+        "TinkoffAdapter",
+        "FinamAdapter",
+        "AlorAdapter",
+        "PaperAdapter",
+        "ExchangeAdapterFactory",
+    ):
+        ad_log = logging.getLogger(adapter_logger_name)
+        ad_log.setLevel(logging.INFO)
+        ad_log.handlers.clear()
+        ad_log.addHandler(file_handler)
+        if effective_console:
+            for h in logger.handlers:
+                if not isinstance(h, RotatingFileHandler):
+                    ad_log.addHandler(h)
+        ad_log.propagate = False
 
     logger.info(
         "[LOGGING] configured file=%s file_level=INFO/DEBUG console=%s console_level=%s",
         os.path.abspath(log_file),
-        console_enabled,
+        effective_console,
         logging.getLevelName(CURRENT_LOG_LEVEL),
     )
 

@@ -173,9 +173,35 @@ class MABot(BCSBaseBot):
             except Exception as e:
                 logger.debug(f"[Multik] Ошибка загрузки параметров {self.ticker}: {e}")
 
+        self._load_saved_deferred_order()
         self._load_historical_candles()
         self.update_indicators()
         self.save_state()
+
+    def _load_saved_deferred_order(self) -> None:
+        """Восстанавливает отложенную заявку вдогонку из state.json после перезапуска процесса."""
+        workdir_state = os.path.join(self.workdir, "state.json")
+        if not os.path.exists(workdir_state):
+            return
+        try:
+            with open(workdir_state, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            m_state = data.get("multik_state") or {}
+            saved_def = m_state.get("deferred_order")
+            if isinstance(saved_def, dict) and saved_def.get("side"):
+                created_at = float(saved_def.get("created_at") or 0.0)
+                now = time_module.time()
+                # Восстанавливаем только если заявке не более 18 часов
+                if created_at > 0 and (now - created_at) <= 64800.0:
+                    self.deferred_order = saved_def
+                    self._last_chase_count = int(saved_def.get("chases_count") or 0)
+                    logger.info(
+                        f"📌 [Multik] Восстановлена отложенная заявка вдогонку из state.json: "
+                        f"{saved_def.get('side', '').upper()} (причина: {saved_def.get('reason')}, "
+                        f"цена сигнала: {saved_def.get('signal_price')})"
+                    )
+        except Exception as e:
+            logger.debug(f"[Multik] Ошибка чтения deferred_order из state.json: {e}")
 
     def save_state(self):
         workdir_state = os.path.join(self.workdir, "state.json")
@@ -215,7 +241,7 @@ class MABot(BCSBaseBot):
                 "take_profit_price": 0.0,
                 "next_drop_price": 0.0,
                 "total_realized_profit": round(self.realized_pl, 2),
-                "cycles_completed": len(self.execution_history),
+                "cycles_completed": max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history)),
                 "last_price": round(self.cached_price or 0.0, eff_scale),
                 "price_source": "alor_ws" if (getattr(self, "broker_id", "bcs") == "alor" and getattr(self.candle_subscriber, "is_connected", False)) else ("tbank_ws" if (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and getattr(self.candle_subscriber, "is_connected", False)) else ("bcs_ws" if getattr(self, "broker_id", "bcs") == "bcs" else "unified_adapter")),
                 "broker": getattr(self, "broker_id", "bcs"),
@@ -258,7 +284,8 @@ class MABot(BCSBaseBot):
                     "daily_realized_pl": round(self.daily_realized_pl, 2),
                     "daily_loss_limit": self.daily_loss_limit,
                     "daily_loss_exceeded": bool(self.daily_loss_exceeded),
-                    "adverse_exit_percent": round(self.adverse_exit_percent, 2)
+                    "adverse_exit_percent": round(self.adverse_exit_percent, 2),
+                    "deferred_order": getattr(self, "deferred_order", None)
                 }
             }
             state_lock = getattr(self, '_state_lock', None)
@@ -634,6 +661,114 @@ class MABot(BCSBaseBot):
         signals = self.get_all_signals()
         return self.signal_combiner.combine(signals)
 
+    def get_trend_state_signal(self) -> Optional[str]:
+        """
+        Оценивает текущую фазу (состояние) тренда по активным индикаторам (в отличие от одномоментного пересечения).
+        Используется для проверки актуальности отложенной заявки («вдогонку») на открытии новой сессии
+        или при перестановке лимитной заявки, когда сам бар пересечения уже позади.
+        """
+        state_signals: Dict[str, Optional[str]] = {}
+        for strategy in self.strategies:
+            st_sig = None
+            if strategy == 'ma_cross':
+                if self.fast_ma is not None and self.slow_ma is not None:
+                    if self.fast_ma > self.slow_ma:
+                        st_sig = 'BUY'
+                    elif self.fast_ma < self.slow_ma:
+                        st_sig = 'SELL'
+            elif strategy in ('ma_divergence_v2_price', 'ma_divergence'):
+                if self.fast_ma is not None and self.slow_ma is not None:
+                    # Для конвергенции: если быстрая выше медленной и сходится — ожидание SELL, иначе BUY
+                    st_sig = 'SELL' if self.fast_ma > self.slow_ma else 'BUY'
+            elif strategy == 'macd':
+                if self.macd_line is not None and self.signal_line is not None:
+                    if self.macd_line > self.signal_line:
+                        st_sig = 'BUY'
+                    elif self.macd_line < self.signal_line:
+                        st_sig = 'SELL'
+            elif strategy == 'macd_hist':
+                # Для гистограммы MACD тренд на SELL сохраняется, пока гистограмма отрицательна (< 0),
+                # либо линии MACD находятся в медвежьем положении (macd_line < signal_line), либо гистограмма падает
+                if self.histogram is not None:
+                    is_falling = len(self.hist_history) >= 2 and self.hist_history[-1] < self.hist_history[-2]
+                    is_rising = len(self.hist_history) >= 2 and self.hist_history[-1] > self.hist_history[-2]
+                    macd_bearish = (self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line)
+                    macd_bullish = (self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line)
+                    if self.histogram < 0 or is_falling or macd_bearish:
+                        if not (self.histogram > 0 and is_rising and macd_bullish):
+                            st_sig = 'SELL' if (self.histogram < 0 or is_falling or macd_bearish) and not (is_rising and self.histogram > 0) else None
+                    if st_sig is None and (self.histogram > 0 or is_rising or macd_bullish):
+                        st_sig = 'BUY'
+            elif strategy == 'rsi':
+                if self.rsi_value is not None:
+                    if self.rsi_value <= min(50, self.rsi_oversold + 12):
+                        st_sig = 'BUY'
+                    elif self.rsi_value >= max(50, self.rsi_overbought - 12):
+                        st_sig = 'SELL'
+            if st_sig:
+                state_signals[strategy] = st_sig
+        return self.signal_combiner.combine(state_signals)
+
+    def is_deferred_signal_still_valid(self, deferred: Dict[str, Any], curr_p: float) -> Tuple[bool, str]:
+        """
+        Проверяет, можно ли подавать отложенную заявку вдогонку:
+        1. Срок давности сигнала не превышает 18 часов (одна смена торговых суток).
+        2. Количество перестановок (chases_count) не превысило 5.
+        3. Цена не ушла слишком далеко без нас (не более 3.5% проскальзывания по тренду)
+           и не пробила порог слома против сигнала (adverse_exit_percent * 1.5).
+        4. Текущее состояние индикаторов не развернулось в противоположную сторону.
+        """
+        if not deferred or not curr_p or curr_p <= 0:
+            return False, "Некорректные данные отложенной заявки"
+
+        now = time_module.time()
+        created_at = float(deferred.get("created_at") or now)
+        if (now - created_at) > 64800.0:
+            return False, "Истек срок ожидания отложенной заявки (>18 ч)"
+
+        chases = int(deferred.get("chases_count") or 0)
+        if chases > 5:
+            return False, f"Превышен лимит попыток перестановки ({chases}/5)"
+
+        side = str(deferred.get("side") or "buy").lower()
+        target_sig = "BUY" if side in ("buy", "long", "1") else "SELL"
+        is_closing = bool(deferred.get("is_closing", False))
+
+        # Если это заявка на закрытие уже открытой позиции — закрывать нужно в любом случае
+        if is_closing:
+            if target_sig == "SELL" and self.position_open:
+                return True, "Дозакрытие открытой позиции LONG"
+            if target_sig == "BUY" and self.short_position_open:
+                return True, "Дозакрытие открытой позиции SHORT"
+            return False, "Позиция уже закрыта"
+
+        sig_price = float(deferred.get("signal_price") or 0.0)
+        if sig_price > 0:
+            max_adverse_pct = max(1.0, float(getattr(self, "adverse_exit_percent", 1.0)) * 1.5)
+            max_runaway_pct = 3.5
+            if target_sig == "BUY":
+                # Если цена улетела вверх более чем на 3.5% без нас — догонять поздно
+                runaway_pct = ((curr_p - sig_price) / sig_price) * 100.0
+                adverse_pct = ((sig_price - curr_p) / sig_price) * 100.0
+            else:
+                # Для SELL (шорт): если цена упала более чем на 3.5% без нас — догонять поздно;
+                # если цена чуть выше вчерашней (в пределах max_adverse_pct) — это даже более выгодная цена для входа в шорт
+                runaway_pct = ((sig_price - curr_p) / sig_price) * 100.0
+                adverse_pct = ((curr_p - sig_price) / sig_price) * 100.0
+
+            if runaway_pct > max_runaway_pct:
+                return False, f"Цена ушла по тренду без нас на {runaway_pct:.2f}% (лимит вдогонку {max_runaway_pct:.1f}%)"
+            if adverse_pct > max_adverse_pct:
+                return False, f"Цена пошла против сигнала на {adverse_pct:.2f}% (порог отмены {max_adverse_pct:.2f}%)"
+
+        trend_state = self.get_trend_state_signal()
+        if trend_state and trend_state != target_sig:
+            return False, f"Индикаторы развернулись в {trend_state} (ожидался {target_sig})"
+
+        scale = getattr(self, "price_scale", 4) or 4
+        reason_code = deferred.get("reason", "DEFERRED")
+        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} ₽ -> текущая={curr_p:.{scale}f} ₽, попытка={chases + 1}/5"
+
     def get_effective_spread(self) -> float:
         """
         Возвращает эффективный спред инструмента.
@@ -667,10 +802,13 @@ class MABot(BCSBaseBot):
         if self.has_pending_buy_orders():
             return False
         self.cancel_orders_by_side('sell')
-        raw_p = limit_price or self.get_current_price()
-        if not raw_p or raw_p <= 0:
+        if self.order_type == "limit":
+            p = self.get_execution_limit_price('buy', explicit_limit_price=limit_price)
+        else:
+            raw_p = limit_price or self.get_current_price()
+            p = self.adjust_price_to_step(raw_p, side='buy') if (raw_p and raw_p > 0) else None
+        if not p or p <= 0:
             return False
-        p = self.adjust_price_to_step(raw_p, side='buy')
 
         # Контроль баланса перед выставлением ордера
         min_required_cash = self.lot_size * p
@@ -717,10 +855,13 @@ class MABot(BCSBaseBot):
         if self.has_pending_sell_orders():
             return False
         self.cancel_orders_by_side('buy')
-        raw_p = limit_price or self.get_current_price()
-        if not raw_p or raw_p <= 0:
+        if self.order_type == "limit":
+            p = self.get_execution_limit_price('sell', explicit_limit_price=limit_price)
+        else:
+            raw_p = limit_price or self.get_current_price()
+            p = self.adjust_price_to_step(raw_p, side='sell') if (raw_p and raw_p > 0) else None
+        if not p or p <= 0:
             return False
-        p = self.adjust_price_to_step(raw_p, side='sell')
 
         # Контроль баланса/обеспечения перед выставлением ордера
         min_required_cash = self.lot_size * p
@@ -872,10 +1013,33 @@ class MABot(BCSBaseBot):
                             continue
 
                 signal = self.check_signal()
+                market_open = self.is_market_open()
+
+                # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта
+                if getattr(self, 'deferred_order', None):
+                    def_side = str(self.deferred_order.get('side', '')).lower()
+                    def_closing = bool(self.deferred_order.get('is_closing', False))
+                    if not def_closing:
+                        if def_side == 'buy' and self.position_open:
+                            self.clear_deferred_order("Позиция LONG уже открыта")
+                        elif def_side == 'sell' and self.short_position_open:
+                            self.clear_deferred_order("Позиция SHORT уже открыта")
+                    else:
+                        if def_side == 'sell' and not self.position_open:
+                            self.clear_deferred_order("Позиция LONG уже закрыта")
+                        elif def_side == 'buy' and not self.short_position_open:
+                            self.clear_deferred_order("Позиция SHORT уже закрыта")
+
+                # Если пришел новый противоположный сигнал — сбрасываем устаревшую отложенную заявку
+                if signal and getattr(self, 'deferred_order', None):
+                    def_side = str(self.deferred_order.get('side', '')).lower()
+                    if (signal == 'BUY' and def_side == 'sell') or (signal == 'SELL' and def_side == 'buy'):
+                        self.clear_deferred_order(f"Разворот сигнала на {signal}")
+                        self._last_chase_count = 0
 
                 # Защита: Слом тренда до раскрытия веера (обратное пересечение быстрой и медленной MA)
                 div_res = getattr(self, '_divergence_v2_result', None)
-                if div_res and div_res.get('breakdown_cross') and connection_ready:
+                if div_res and div_res.get('breakdown_cross') and connection_ready and market_open:
                     b_side = div_res.get('breakdown_side')
                     if b_side == 'SELL':
                         if self.position_open:
@@ -883,6 +1047,7 @@ class MABot(BCSBaseBot):
                                 f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
                                 f"(Fast MA пересекла Slow MA вниз). Отмена всех заявок на бирже и закрытие LONG!"
                             )
+                            self.clear_deferred_order("Слом тренда вниз (Breakdown Cross)")
                             self.cancel_all_orders()
                             self.close_long()
                             self.last_signal = 'SELL'
@@ -891,6 +1056,7 @@ class MABot(BCSBaseBot):
                             continue
                         elif self.has_pending_buy_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вниз: отмена неисполненных лимитных заявок на покупку")
+                            self.clear_deferred_order("Слом тренда вниз")
                             self.cancel_orders_by_side('buy')
                     elif b_side == 'BUY':
                         if self.short_position_open:
@@ -898,6 +1064,7 @@ class MABot(BCSBaseBot):
                                 f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
                                 f"(Fast MA пересекла Slow MA вверх). Отмена всех заявок на бирже и закрытие SHORT!"
                             )
+                            self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
                             self.cancel_all_orders()
                             self.close_short()
                             self.last_signal = 'BUY'
@@ -906,9 +1073,74 @@ class MABot(BCSBaseBot):
                             continue
                         elif self.has_pending_sell_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вверх: отмена неисполненных лимитных заявок на продажу")
+                            self.clear_deferred_order("Слом тренда вверх")
                             self.cancel_orders_by_side('sell')
 
-                if signal and curr_p:
+                # Если сигнал появился во внеторговое время (ночью / в клиринг / до старта сессии),
+                # НЕ отправляем заявки в закрытую биржу (чтобы не ловить REJECTED и не триггерить Circuit Breaker),
+                # а сохраняем отложенную заявку вдогонку до открытия сессии.
+                if signal and curr_p and not market_open:
+                    need_defer = False
+                    is_short_intent = False
+                    is_closing_intent = False
+                    if signal == 'BUY':
+                        if self.short_position_open:
+                            need_defer = True
+                            is_closing_intent = True
+                        elif not self.position_open and self.trade_mode in ('long', 'both'):
+                            need_defer = True
+                    elif signal == 'SELL':
+                        if self.position_open:
+                            need_defer = True
+                            is_closing_intent = True
+                        elif not self.short_position_open and self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False):
+                            need_defer = True
+                            is_short_intent = True
+
+                    if need_defer:
+                        existing_def = getattr(self, 'deferred_order', None)
+                        target_side_str = 'buy' if signal == 'BUY' else 'sell'
+                        if not existing_def or existing_def.get('side') != target_side_str:
+                            self._register_deferred_order(
+                                {
+                                    'side': target_side_str,
+                                    'price': curr_p,
+                                    'signal_price': curr_p,
+                                    'is_short': is_short_intent,
+                                    'is_closing': is_closing_intent,
+                                },
+                                reason="SIGNAL_OUTSIDE_SESSION"
+                            )
+                        if time_module.time() - getattr(self, '_last_closed_market_warn', 0.0) > 300.0:
+                            logger.info(
+                                f"⏸️ [Multik] Торговая сессия закрыта. Сигнал {signal} по {self.ticker} сохранен в очередь "
+                                f"и будет автоматически подан при открытии торгов."
+                            )
+                            self._last_closed_market_warn = time_module.time()
+                    signal = None
+
+                # Исполнение отложенной заявки «вдогонку» (после снятия биржей на закрытии вечерней сессии
+                # или при перестановке зависшей лимитной заявки за ценой)
+                is_deferred_execution = False
+                if (
+                    not signal
+                    and market_open
+                    and connection_ready
+                    and curr_p
+                    and getattr(self, 'deferred_order', None)
+                    and not self.has_pending_orders()
+                    and time_module.time() >= getattr(self, '_order_retry_cooldown_until', 0.0)
+                ):
+                    valid_def, def_info = self.is_deferred_signal_still_valid(self.deferred_order, curr_p)
+                    if valid_def:
+                        signal = 'BUY' if str(self.deferred_order.get('side')).lower() == 'buy' else 'SELL'
+                        is_deferred_execution = True
+                        logger.info(f"🎯 [Заявка вдогонку] Активация отложенной заявки {signal} по {self.ticker} ({def_info})")
+                    else:
+                        self.clear_deferred_order(def_info)
+                        self._last_chase_count = 0
+
+                if signal and curr_p and market_open:
                     if not connection_ready:
                         if time_module.time() - getattr(self, '_last_recovery_warn', 0) > 30:
                             logger.warning(
@@ -921,37 +1153,54 @@ class MABot(BCSBaseBot):
                                 logger.debug("⏳ Заявка на закрытие SHORT уже выставлена на бирже, ожидаем исполнения...")
                             else:
                                 logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
-                                self.close_short()
-                                self.last_signal = 'BUY'
+                                if self.close_short():
+                                    self.last_signal = 'BUY'
+                                    if is_deferred_execution:
+                                        self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
+                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
+                                    # сразу после подтверждения закрытия SHORT
+                                    if self.trade_mode in ('long', 'both') and not self.daily_loss_exceeded:
+                                        self._register_deferred_order(
+                                            {
+                                                'side': 'buy',
+                                                'price': curr_p,
+                                                'signal_price': curr_p,
+                                                'is_short': False,
+                                                'is_closing': False,
+                                            },
+                                            reason="REVERSE_TO_LONG"
+                                        )
                         else:
                             # Отменяем старые неисполненные встречные ордера на продажу перед новым входом в лонг
                             if self.has_pending_sell_orders():
                                 logger.info("🔺 Сигнал BUY: отмена неисполненных встречных заявок на продажу при развороте тренда")
                                 self.cancel_orders_by_side('sell')
 
-                        if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
-                            if self.daily_loss_exceeded:
-                                if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
-                                    logger.warning(
-                                        f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
-                                    )
-                                    self._last_loss_limit_warn = time_module.time()
-                            elif self.has_pending_buy_orders():
-                                logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
-                            elif self.can_open_new_position(is_short=False):
-                                if self.open_long(self.max_position_percent):
-                                    self.last_signal = 'BUY'
-                                    emit_trading_event(
-                                        bot_id=getattr(self, 'bot_id', self.ticker),
-                                        category="trades",
-                                        severity="info",
-                                        title=f"🔺 {getattr(self, 'name', self.ticker)}: Сигнал BUY",
-                                        message=f"Подтверждён сигнал на вход в LONG по стратегиям: {', '.join(self.strategies)}. Заявка выставлена по цене ~{curr_p:.4f} ₽.",
-                                        ticker=self.ticker,
-                                        bot_name=getattr(self, 'name', self.ticker),
-                                        broker=getattr(self, 'broker_name', 'БКС'),
-                                        details={"signal": "BUY", "strategies": self.strategies, "price": curr_p}
-                                    )
+                            if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
+                                if self.daily_loss_exceeded:
+                                    if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                        logger.warning(
+                                            f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
+                                        )
+                                        self._last_loss_limit_warn = time_module.time()
+                                elif self.has_pending_buy_orders():
+                                    logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
+                                elif self.can_open_new_position(is_short=False):
+                                    if self.open_long(self.max_position_percent):
+                                        self.last_signal = 'BUY'
+                                        if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'buy':
+                                            self.deferred_order = None
+                                        emit_trading_event(
+                                            bot_id=getattr(self, 'bot_id', self.ticker),
+                                            category="trades",
+                                            severity="info",
+                                            title=f"🔺 {getattr(self, 'name', self.ticker)}: {'Заявка вдогонку BUY' if is_deferred_execution else 'Сигнал BUY'}",
+                                            message=f"{'Повторно выставлена заявка вдогонку' if is_deferred_execution else 'Подтверждён сигнал'} на вход в LONG по стратегиям: {', '.join(self.strategies)}. Цена ~{curr_p:.4f} ₽.",
+                                            ticker=self.ticker,
+                                            bot_name=getattr(self, 'name', self.ticker),
+                                            broker=getattr(self, 'broker_name', 'БКС'),
+                                            details={"signal": "BUY", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
+                                        )
 
                     elif signal == 'SELL':
                         if self.position_open:
@@ -960,45 +1209,62 @@ class MABot(BCSBaseBot):
                                 logger.debug("⏳ Заявка на закрытие LONG уже выставлена на бирже, ожидаем исполнения...")
                             else:
                                 logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
-                                self.close_long()
-                                self.last_signal = 'SELL'
+                                if self.close_long():
+                                    self.last_signal = 'SELL'
+                                    if is_deferred_execution:
+                                        self.clear_deferred_order("Ордер на закрытие LONG выставлен")
+                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT
+                                    # сразу после подтверждения закрытия LONG
+                                    if self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False) and not self.daily_loss_exceeded:
+                                        self._register_deferred_order(
+                                            {
+                                                'side': 'sell',
+                                                'price': curr_p,
+                                                'signal_price': curr_p,
+                                                'is_short': True,
+                                                'is_closing': False,
+                                            },
+                                            reason="REVERSE_TO_SHORT"
+                                        )
                         else:
                             # Отменяем старые неисполненные встречные ордера на покупку при развороте тренда вниз
                             if self.has_pending_buy_orders():
                                 logger.info("🔻 Сигнал SELL: отмена неисполненных встречных заявок на покупку при развороте тренда")
                                 self.cancel_orders_by_side('buy')
 
-                        # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
-                        if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
-                            if getattr(self, '_short_disabled', False):
-                                if time_module.time() - getattr(self, '_last_short_disabled_warn', 0) > 60:
-                                    logger.warning(
-                                        f"⛔ [Circuit Breaker] Открытие шорта по {self.ticker} заблокировано (получено 3 REJECTED ранее). "
-                                        f"Сигнал SELL пропущен (разрешено только закрытие позиций)."
-                                    )
-                                    self._last_short_disabled_warn = time_module.time()
-                            elif self.daily_loss_exceeded:
-                                if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
-                                    logger.warning(
-                                        f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
-                                    )
-                                    self._last_loss_limit_warn = time_module.time()
-                            elif self.has_pending_sell_orders():
-                                logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
-                            elif self.can_open_new_position(is_short=True):
-                                if self.open_short(self.max_position_percent):
-                                    self.last_signal = 'SELL'
-                                    emit_trading_event(
-                                        bot_id=getattr(self, 'bot_id', self.ticker),
-                                        category="trades",
-                                        severity="info",
-                                        title=f"🔻 {getattr(self, 'name', self.ticker)}: Сигнал SELL (Шорт)",
-                                        message=f"Подтверждён сигнал на вход в SHORT по стратегиям: {', '.join(self.strategies)}. Заявка выставлена по цене ~{curr_p:.4f} ₽.",
-                                        ticker=self.ticker,
-                                        bot_name=getattr(self, 'name', self.ticker),
-                                        broker=getattr(self, 'broker_name', 'БКС'),
-                                        details={"signal": "SELL", "strategies": self.strategies, "price": curr_p}
-                                    )
+                            # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
+                            if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
+                                if getattr(self, '_short_disabled', False):
+                                    if time_module.time() - getattr(self, '_last_short_disabled_warn', 0) > 60:
+                                        logger.warning(
+                                            f"⛔ [Circuit Breaker] Открытие шорта по {self.ticker} заблокировано (получено 3 REJECTED ранее). "
+                                            f"Сигнал SELL пропущен (разрешено только закрытие позиций)."
+                                        )
+                                        self._last_short_disabled_warn = time_module.time()
+                                elif self.daily_loss_exceeded:
+                                    if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                        logger.warning(
+                                            f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
+                                        )
+                                        self._last_loss_limit_warn = time_module.time()
+                                elif self.has_pending_sell_orders():
+                                    logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
+                                elif self.can_open_new_position(is_short=True):
+                                    if self.open_short(self.max_position_percent):
+                                        self.last_signal = 'SELL'
+                                        if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'sell':
+                                            self.deferred_order = None
+                                        emit_trading_event(
+                                            bot_id=getattr(self, 'bot_id', self.ticker),
+                                            category="trades",
+                                            severity="info",
+                                            title=f"🔻 {getattr(self, 'name', self.ticker)}: {'Заявка вдогонку SELL (Шорт)' if is_deferred_execution else 'Сигнал SELL (Шорт)'}",
+                                            message=f"{'Повторно выставлена заявка вдогонку' if is_deferred_execution else 'Подтверждён сигнал'} на вход в SHORT по стратегиям: {', '.join(self.strategies)}. Цена ~{curr_p:.4f} ₽.",
+                                            ticker=self.ticker,
+                                            bot_name=getattr(self, 'name', self.ticker),
+                                            broker=getattr(self, 'broker_name', 'БКС'),
+                                            details={"signal": "SELL", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
+                                        )
 
                 self.save_state()
                 time_module.sleep(5)

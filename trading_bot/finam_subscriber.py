@@ -241,6 +241,8 @@ class FinamStreamSubscriber:
 
         grpc_tf = getattr(GrpcTimeFrame, self._finam_timeframe, GrpcTimeFrame.TIME_FRAME_M5)
 
+        quote_exit_reason: List[str] = ["закрыт сервером"]
+
         # Поток котировок (Quotes)
         def quote_listener():
             try:
@@ -267,7 +269,15 @@ class FinamStreamSubscriber:
                                 except Exception:
                                     pass
             except Exception as e:
-                logger.debug(f"[Финам Stream gRPC Quote] Завершен: {e}")
+                err_str = str(e).strip()
+                if hasattr(e, "code") and callable(getattr(e, "code", None)):
+                    try:
+                        details = e.details() if hasattr(e, "details") and callable(e.details) else err_str
+                        err_str = f"{e.code().name}: {details}"
+                    except Exception:
+                        pass
+                quote_exit_reason[0] = err_str or type(e).__name__
+                logger.debug(f"[Финам Stream gRPC Quote] Завершен: {err_str}")
 
         # Поток свечей (Bars)
         def bars_listener(sym: str):
@@ -322,7 +332,9 @@ class FinamStreamSubscriber:
         while self._is_running and self._using_grpc_stream:
             time.sleep(1.0)
             if not q_thread.is_alive():
-                logger.warning("⚠️ [Финам Stream gRPC] Поток котировок завершился, переподключение...")
+                logger.warning(
+                    f"⚠️ [Финам Stream gRPC] Поток котировок завершился ({quote_exit_reason[0]}), переключение на резервный стрим..."
+                )
                 break
 
     def _run_websocket_streaming(self):

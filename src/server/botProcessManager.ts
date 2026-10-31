@@ -1038,7 +1038,10 @@ class BotProcessManager {
       // Pass token strictly via isolated child process environment variables (not in ps aux).
       // Security standard: Principle of Least Privilege - sanitize child process environment.
       // Whitelist only necessary runtime system variables, strip sensitive platform secrets (APP_SECRET_KEY, SMTP_*).
-      const safeEnvKeys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP'];
+      const safeEnvKeys = [
+        'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP',
+        'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'
+      ];
       const currentPort = process.env.PORT || '3000';
       const internalSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
       const ownerUserId = (config as any).userId || (config as any).ownerId || 'user-admin-kravkin';
@@ -1048,6 +1051,7 @@ class BotProcessManager {
         pythonPaths.push(process.env.PYTHONPATH);
       }
 
+      const defaultCaBundle = '/etc/ssl/certs/ca-certificates.crt';
       const childEnv: Record<string, string> = {
         PYTHONUNBUFFERED: '1',
         BROKER: broker,
@@ -1056,6 +1060,7 @@ class BotProcessManager {
         BOT_ID: botId,
         USER_ID: ownerUserId,
         PYTHONPATH: pythonPaths.join(path.delimiter),
+        ...(fs.existsSync(defaultCaBundle) ? { GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: defaultCaBundle } : {}),
       };
 
       for (const key of safeEnvKeys) {

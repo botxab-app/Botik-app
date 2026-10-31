@@ -97,6 +97,16 @@ def main():
                 token = val
                 break
 
+    # Configure logging directly into workdir/bot.log before adapter initialization
+    log_file = os.path.join(args.workdir, "bot.log")
+    is_tty = False
+    try:
+        is_tty = bool(sys.stdout and sys.stdout.isatty())
+    except Exception:
+        is_tty = False
+    setup_logging(log_file=log_file, console_enabled=is_tty)
+    logger.info(f"Инициализация Multik Runner для {args.ticker} (ID: {args.bot_id})")
+
     # Инициализация единого коннектора (Adapter / Facade)
     adapter = ExchangeAdapterFactory.create(
         broker=broker,
@@ -104,11 +114,6 @@ def main():
         account_id=args.account_id,
         workdir=args.workdir
     )
-
-    # Configure logging directly into workdir/bot.log
-    log_file = os.path.join(args.workdir, "bot.log")
-    setup_logging(log_file=log_file, console_enabled=True)
-    logger.info(f"Инициализация Multik Runner для {args.ticker} (ID: {args.bot_id})")
 
     # Map timeframe string to interval minutes
     interval_map = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
