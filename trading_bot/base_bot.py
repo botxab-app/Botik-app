@@ -816,11 +816,14 @@ class BCSBaseBot:
                     token=token,
                     on_candle_update=self._on_candle_update,
                     on_price_update=self._on_price_update,
-                    on_orderbook_update=self._on_orderbook_update
+                    on_orderbook_update=self._on_orderbook_update,
+                    adapter=self.adapter
                 )
                 self.candle_subscriber.start(instruments, time_frame)
                 self.ws_connected = True
-                logger.info(f"🚀 [T-Bank] Bidirectional MarketDataStream успешно подключен для {instruments}")
+                if hasattr(self.adapter, 'stream_subscriber'):
+                    self.adapter.stream_subscriber = self.candle_subscriber
+                logger.info(f"🚀 [T-Bank] Bidirectional gRPC / WebSocket MarketDataStream успешно подключен для {instruments} (ТФ: {time_frame})")
                 return
 
         if getattr(self, "broker_id", "bcs") == "alor":

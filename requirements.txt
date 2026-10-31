@@ -1,1 +1,5 @@
 finam-sdk>=2.19.0
+grpcio>=1.60.0
+protobuf>=4.25.0
+requests>=2.31.0
+websocket-client>=1.7.0

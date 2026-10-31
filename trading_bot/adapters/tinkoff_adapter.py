@@ -1,17 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-T-Bank (Tinkoff Invest API v2) Adapter
-Реализация адаптера для Т-Банка (Т-Инвестиции) через официальный REST API v2.
-Инкапсулирует работу с FIGI/UID, перевод форматов Quotation (units/nano),
-получение баланса, позиций и исполнение ордеров.
+T-Bank (T-Invest API v1 / v2) Hybrid Adapter
+Реализация адаптера для Т-Банка (Т-Инвестиции):
+1. Основной высокопроизводительный протокол: нативный gRPC (HTTP/2 + Protobuf v3)
+   через invest-public-api.tbank.ru:443 (см. https://developer.tbank.ru/invest/intro/developer/protocols/grpc).
+2. Резервный протокол (Fallback): официальный gRPC-Gateway REST API
+   (https://invest-public-api.tbank.ru/rest и https://invest-public-api.tinkoff.ru/rest).
+3. Поддержка современных идентификаторов instrument_id (UID и FIGI), точной арифметики Quotation/MoneyValue,
+   контроля лимитов (x-ratelimit-remaining) и x-tracking-id.
 """
 
 import json
 import logging
+import math
 import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
+
 try:
     import requests
     from requests.adapters import HTTPAdapter
@@ -20,6 +26,27 @@ except ImportError:
         from ..http_client import requests, HTTPAdapter
     except ImportError:
         from trading_bot.http_client import requests, HTTPAdapter
+
+try:
+    from ..tinkoff_grpc import (
+        GRPC_AVAILABLE,
+        TinkoffGrpcClient,
+        INSTRUMENT_ID_TYPE_TICKER,
+        INSTRUMENT_ID_TYPE_FIGI,
+        INSTRUMENT_ID_TYPE_UID,
+        float_to_quotation_dict,
+        quotation_to_float,
+    )
+except ImportError:
+    from tinkoff_grpc import (
+        GRPC_AVAILABLE,
+        TinkoffGrpcClient,
+        INSTRUMENT_ID_TYPE_TICKER,
+        INSTRUMENT_ID_TYPE_FIGI,
+        INSTRUMENT_ID_TYPE_UID,
+        float_to_quotation_dict,
+        quotation_to_float,
+    )
 
 from .base import (
     BaseExchangeAdapter,
@@ -36,21 +63,70 @@ logger = logging.getLogger("TinkoffAdapter")
 
 
 def float_to_quotation(value: float) -> Dict[str, Any]:
-    units = int(value)
-    nano = int(round((value - units) * 1e9))
-    return {"units": str(units), "nano": nano}
+    """Совместимая функция перевода float -> Quotation {'units': str, 'nano': int}."""
+    return float_to_quotation_dict(value)
 
 
-def quotation_to_float(q: Optional[Dict[str, Any]]) -> float:
-    if not q:
-        return 0.0
-    units = int(q.get("units", 0))
-    nano = int(q.get("nano", 0))
-    return units + (nano / 1e9)
+def _calc_price_scale(price_step: float) -> int:
+    if not price_step or price_step <= 0:
+        return 2
+    s = f"{price_step:.8f}".rstrip("0")
+    if "." in s:
+        return len(s.split(".")[1])
+    return 0
+
+
+KNOWN_LOT_SIZES: Dict[str, int] = {
+    "SNGS": 100,
+    "SNGSP": 100,
+    "SBER": 10,
+    "SBERP": 10,
+    "GAZP": 10,
+    "VTBR": 10000,
+    "LKOH": 1,
+    "ROSN": 1,
+    "GMKN": 1,
+    "YDEX": 1,
+    "YNDX": 1,
+    "MOEX": 10,
+    "ALRS": 10,
+    "NLMK": 10,
+    "CHMF": 1,
+    "TATN": 1,
+    "TATNP": 1,
+    "NVTK": 1,
+    "MGNT": 1,
+    "PLZL": 1,
+    "FLOT": 10,
+    "MAGN": 10,
+    "MTSS": 10,
+    "AFLT": 10,
+    "IRAO": 100,
+    "FEES": 10000,
+    "HYDR": 1000,
+    "RUAL": 10,
+    "SELG": 10,
+    "PIKK": 1,
+    "OZON": 1,
+    "VKCO": 1,
+    "T": 1,
+    "TCSG": 1,
+}
 
 
 class TinkoffAdapter(BaseExchangeAdapter):
-    BASE_URL = "https://invest-public-api.tinkoff.ru/rest"
+    """
+    Унифицированный адаптер Т-Инвестиций (T-Invest API).
+    Приоритетно использует нативный бинарный протокол gRPC (invest-public-api.tbank.ru:443)
+    с прозрачным переключением на REST-шлюз при отсутствии grpcio или блокировке HTTP/2.
+    """
+
+    PRIMARY_REST_URL = "https://invest-public-api.tbank.ru/rest"
+    BACKUP_REST_URL = "https://invest-public-api.tinkoff.ru/rest"
+    SANDBOX_REST_URL = "https://sandbox-invest-public-api.tbank.ru/rest"
+    BASE_URL = PRIMARY_REST_URL
+
+    APP_NAME = "botik.martingale"
 
     STATUS_MAP = {
         "EXECUTION_REPORT_STATUS_NEW": OrderStatus.NEW,
@@ -61,19 +137,60 @@ class TinkoffAdapter(BaseExchangeAdapter):
         "EXECUTION_REPORT_STATUS_UNSPECIFIED": OrderStatus.UNKNOWN,
     }
 
-    def __init__(self, api_token: str, account_id: Optional[str] = None, workdir: str = "."):
+    def __init__(
+        self,
+        api_token: str,
+        account_id: Optional[str] = None,
+        workdir: str = ".",
+        sandbox: bool = False,
+    ):
         self._broker_id = "tinkoff"
-        self._broker_name = "Т-Банк (Т-Инвестиции API v2)"
         self.api_token = (api_token or "").strip()
-        self.account_id = account_id
+        self.account_id = (account_id or "").strip() or None
         self.workdir = workdir
+        self.sandbox = sandbox or self.api_token.startswith("t.sandbox")
+
+        self._use_grpc: bool = bool(GRPC_AVAILABLE and self.api_token)
+        self._grpc_client: Optional[TinkoffGrpcClient] = (
+            TinkoffGrpcClient(
+                api_token=self.api_token,
+                app_name=self.APP_NAME,
+                sandbox=self.sandbox,
+            )
+            if self._use_grpc
+            else None
+        )
+        self._broker_name = (
+            "Т-Банк (T-Invest gRPC API)"
+            if self._use_grpc
+            else "Т-Банк (T-Invest API v2)"
+        )
+
+        self._rest_urls = (
+            [self.SANDBOX_REST_URL, self.PRIMARY_REST_URL]
+            if self.sandbox
+            else [self.PRIMARY_REST_URL, self.BACKUP_REST_URL]
+        )
+        self._rest_url_idx = 0
 
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=3)
         self.session.mount("https://", retries)
 
+        # Кэши идентификаторов инструментов (ticker -> figi, ticker -> uid, uid/figi -> ticker)
         self._figi_cache: Dict[str, str] = {}
+        self._uid_cache: Dict[str, str] = {}
+        self._id_to_ticker: Dict[str, str] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+
+        # Кэш потоковой цены из TinkoffStreamSubscriber
+        self._cached_stream_price: Optional[float] = None
+        self._cached_stream_price_time: float = 0.0
+        self.stream_subscriber: Optional[Any] = None
+
+        self._auth_verified: bool = False
+        self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     @property
     def broker_id(self) -> str:
@@ -83,161 +200,360 @@ class TinkoffAdapter(BaseExchangeAdapter):
     def broker_name(self) -> str:
         return self._broker_name
 
+    def get_grpc_client(self) -> Optional[TinkoffGrpcClient]:
+        """Возвращает активный gRPC клиент T-Invest API, если gRPC доступен."""
+        if self._use_grpc and self._grpc_client:
+            return self._grpc_client
+        return None
+
+    def update_cached_stream_price(self, price: float):
+        """Обновляет мгновенную цену из gRPC/WS потока MarketDataStream."""
+        if price and price > 0:
+            self._cached_stream_price = float(price)
+            self._cached_stream_price_time = time_module.time()
+
     def _headers(self) -> Dict[str, str]:
         return {
             "Authorization": f"Bearer {self.api_token}",
             "Content-Type": "application/json",
-            "x-app-name": "botik.martingale"
+            "Accept": "application/json",
+            "x-app-name": self.APP_NAME,
         }
+
+    def _rest_post(
+        self,
+        service: str,
+        method: str,
+        payload: Dict[str, Any],
+        timeout: float = 10.0,
+    ) -> Tuple[int, Dict[str, Any], str]:
+        """Выполняет POST-запрос к REST-шлюзу T-Invest API с автоматическим переключением домена."""
+        last_status = 0
+        last_text = ""
+        for attempt in range(len(self._rest_urls)):
+            base_url = self._rest_urls[(self._rest_url_idx + attempt) % len(self._rest_urls)]
+            url = f"{base_url}/tinkoff.public.invest.api.contract.v1.{service}/{method}"
+            try:
+                resp = self.session.post(url, json=payload, headers=self._headers(), timeout=timeout)
+                last_status = resp.status_code
+                last_text = resp.text or ""
+                if resp.status_code == 200:
+                    if attempt > 0:
+                        self._rest_url_idx = (self._rest_url_idx + attempt) % len(self._rest_urls)
+                    return 200, resp.json(), ""
+                if resp.status_code in (400, 401, 403, 404, 429):
+                    try:
+                        err_json = resp.json()
+                        msg = err_json.get("message") or err_json.get("description") or last_text[:200]
+                    except Exception:
+                        msg = last_text[:200]
+                    return resp.status_code, {}, msg
+            except Exception as e:
+                last_text = str(e)
+                continue
+        return last_status or 500, {}, last_text[:200]
 
     def authenticate(self) -> bool:
         if not self.api_token:
             return False
-        if not self.account_id:
-            try:
-                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.UsersService/GetAccounts"
-                resp = self.session.post(url, json={}, headers=self._headers(), timeout=10)
-                if resp.status_code == 200:
-                    accounts = resp.json().get("accounts", [])
-                    if accounts:
-                        # Берем первый открытый брокерский или ИИС счет
-                        self.account_id = accounts[0].get("id")
-                        logger.info(f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})")
-                        return True
-            except Exception as e:
-                logger.error(f"[Т-Банк Adapter] Ошибка авторизации: {e}")
-                return False
-        return bool(self.account_id)
+        if self._auth_verified and self.account_id:
+            return True
 
-    def _resolve_figi(self, ticker: str) -> Optional[str]:
-        clean = ticker.strip().upper()
+        # 1. Приоритет: нативный gRPC (invest-public-api.tbank.ru:443)
+        if self._use_grpc and self._grpc_client:
+            try:
+                data = self._grpc_client.get_accounts(timeout=10.0)
+                accounts = data.get("accounts", [])
+                if accounts:
+                    if not self.account_id:
+                        self.account_id = accounts[0].get("id")
+                    self._auth_verified = True
+                    self._broker_name = "Т-Банк (T-Invest gRPC API)"
+                    logger.info(
+                        f"🔑 [Т-Банк gRPC] Авторизация по HTTP/2 успешна ({self._grpc_client.current_target}). "
+                        f"Счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                    )
+                    return True
+            except Exception as grpc_err:
+                logger.warning(f"⚠️ [Т-Банк gRPC] Переключение на REST-шлюз после ошибки gRPC: {grpc_err}")
+                self._use_grpc = False
+                self._broker_name = "Т-Банк (T-Invest API v2)"
+
+        # 2. Резерв: официальный REST-шлюз (invest-public-api.tbank.ru/rest)
+        try:
+            service = "SandboxService" if self.sandbox else "UsersService"
+            status_code, data, err_msg = self._rest_post(service, "GetAccounts", {}, timeout=10.0)
+            if status_code == 200:
+                accounts = data.get("accounts", [])
+                if accounts:
+                    if not self.account_id:
+                        self.account_id = accounts[0].get("id")
+                    self._auth_verified = True
+                    logger.info(
+                        f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                    )
+                    return True
+                elif self.account_id:
+                    self._auth_verified = True
+                    return True
+            else:
+                logger.error(f"[Т-Банк Adapter] Ошибка авторизации (HTTP {status_code}): {err_msg}")
+        except Exception as e:
+            logger.error(f"[Т-Банк Adapter] Ошибка авторизации: {e}")
+
+        return bool(self.account_id and self._auth_verified)
+
+    def _cache_instrument_details(self, clean_ticker: str, inst: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+        """Сохраняет figi, uid и спецификацию инструмента (lot, minPriceIncrement, shortEnabledFlag) в кэш."""
+        figi = str(inst.get("figi") or "").strip()
+        uid = str(inst.get("uid") or inst.get("instrumentUid") or "").strip()
+        class_code = str(inst.get("classCode") or "TQBR").strip() or "TQBR"
+        lot = int(inst.get("lot") or KNOWN_LOT_SIZES.get(clean_ticker, 1) or 1)
+        min_inc = quotation_to_float(inst.get("minPriceIncrement")) or 0.01
+        scale = _calc_price_scale(min_inc)
+        can_short = bool(inst.get("shortEnabledFlag", True))
+        name = str(inst.get("name") or clean_ticker)
+
+        if figi:
+            self._figi_cache[clean_ticker] = figi
+            self._id_to_ticker[figi] = clean_ticker
+        if uid:
+            self._uid_cache[clean_ticker] = uid
+            self._id_to_ticker[uid] = clean_ticker
+
+        self._ticker_info_cache[clean_ticker] = TickerInfo(
+            ticker=clean_ticker,
+            lot_size=lot,
+            price_step=min_inc,
+            price_scale=scale,
+            can_short=can_short,
+            class_code=class_code,
+            name=name,
+        )
+        return (uid or figi or None), (figi or uid or None)
+
+    def resolve_instrument_id(self, ticker: str) -> Optional[str]:
+        """
+        Возвращает актуальный instrument_id (предпочтительно UID, иначе FIGI) для методов T-Invest API v1.
+        Приоритет 1: GetInstrumentBy (возвращает точную спецификацию с minPriceIncrement и shortEnabledFlag).
+        Приоритет 2: FindInstrument (поиск по строке тикера среди TQBR / TQTF / SPBFUT).
+        """
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return None
+        if clean in self._uid_cache:
+            return self._uid_cache[clean]
         if clean in self._figi_cache:
             return self._figi_cache[clean]
 
+        # 1. Пробуем точный запрос InstrumentsService/GetInstrumentBy по тикеру в режиме TQBR
+        for board in ("TQBR", "TQTF", "SPBFUT"):
+            try:
+                if self._use_grpc and self._grpc_client:
+                    data = self._grpc_client.get_instrument_by(
+                        id_type=INSTRUMENT_ID_TYPE_TICKER,
+                        class_code=board,
+                        instrument_id=clean,
+                        timeout=6.0,
+                    )
+                    inst = data.get("instrument")
+                    if inst and (inst.get("uid") or inst.get("figi")):
+                        iid, _ = self._cache_instrument_details(clean, inst)
+                        if iid:
+                            return iid
+                else:
+                    payload = {
+                        "idType": "INSTRUMENT_ID_TYPE_TICKER",
+                        "classCode": board,
+                        "id": clean,
+                    }
+                    sc, data, _ = self._rest_post("InstrumentsService", "GetInstrumentBy", payload, timeout=6.0)
+                    if sc == 200 and data.get("instrument"):
+                        iid, _ = self._cache_instrument_details(clean, data["instrument"])
+                        if iid:
+                            return iid
+            except Exception:
+                continue
+
+        # 2. Резервный поиск через InstrumentsService/FindInstrument
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.InstrumentsService/FindInstrument"
-            resp = self.session.post(url, json={"query": clean}, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                instruments = resp.json().get("instruments", [])
-                for inst in instruments:
-                    if inst.get("ticker") == clean and inst.get("classCode") in ("TQBR", "TQTF", "SPBFUT", ""):
-                        figi = inst.get("figi")
-                        if figi:
-                            self._figi_cache[clean] = figi
-                            lot = int(inst.get("lot", 1))
-                            min_price_increment = quotation_to_float(inst.get("minPriceIncrement"))
-                            self._ticker_info_cache[clean] = TickerInfo(
-                                ticker=clean,
-                                lot_size=lot,
-                                price_step=min_price_increment or 0.01,
-                                price_scale=2,
-                                can_short=bool(inst.get("shortEnabledFlag", True)),
-                                class_code=inst.get("classCode", "TQBR"),
-                                name=inst.get("name", clean)
-                            )
-                            return figi
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.find_instrument(clean, timeout=8.0)
+                instruments = data.get("instruments", [])
+            else:
+                sc, data, _ = self._rest_post(
+                    "InstrumentsService",
+                    "FindInstrument",
+                    {"query": clean},
+                    timeout=8.0,
+                )
+                instruments = data.get("instruments", []) if sc == 200 else []
+
+            for inst in instruments:
+                if inst.get("ticker") == clean and inst.get("classCode") in ("TQBR", "TQTF", "SPBFUT", ""):
+                    iid, _ = self._cache_instrument_details(clean, inst)
+                    if iid:
+                        return iid
         except Exception as e:
-            logger.error(f"[Т-Банк Adapter] Ошибка разрешения FIGI для {clean}: {e}")
+            logger.error(f"[Т-Банк Adapter] Ошибка разрешения instrument_id/FIGI для {clean}: {e}")
+
         return None
 
+    def _resolve_figi(self, ticker: str) -> Optional[str]:
+        """Совместимый метод разрешения идентификатора инструмента (возвращает FIGI или UID)."""
+        clean = (ticker or "").strip().upper()
+        if clean in self._figi_cache:
+            return self._figi_cache[clean]
+        iid = self.resolve_instrument_id(clean)
+        return self._figi_cache.get(clean) or iid
+
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id:
             return None
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPositions"
-            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                money = data.get("money", [])
-                rub_val = 0.0
-                blocked_val = 0.0
-                for m in money:
-                    if m.get("currency") in ("rub", "RUB"):
-                        rub_val += quotation_to_float(m)
-                
-                blocked = data.get("blocked", [])
-                for b in blocked:
-                    if b.get("currency") in ("rub", "RUB"):
-                        blocked_val += quotation_to_float(b)
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_positions(self.account_id, timeout=10.0)
+            else:
+                service = "SandboxService" if self.sandbox else "OperationsService"
+                method = "GetSandboxPositions" if self.sandbox else "GetPositions"
+                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                if sc != 200:
+                    return None
 
-                return AccountBalance(
-                    currency="RUB",
-                    available=max(0.0, rub_val - blocked_val),
-                    blocked=blocked_val,
-                    total=rub_val,
-                    settle_terms={"T1": rub_val},
-                    broker=self._broker_id
-                )
+            money = data.get("money", [])
+            rub_val = 0.0
+            blocked_val = 0.0
+            for m in money:
+                if str(m.get("currency", "")).upper() == "RUB":
+                    rub_val += quotation_to_float(m)
+
+            blocked = data.get("blocked", [])
+            for b in blocked:
+                if str(b.get("currency", "")).upper() == "RUB":
+                    blocked_val += quotation_to_float(b)
+
+            return AccountBalance(
+                currency="RUB",
+                available=max(0.0, rub_val - blocked_val),
+                blocked=blocked_val,
+                total=rub_val,
+                settle_terms={"T1": rub_val, "T365": max(0.0, rub_val - blocked_val)},
+                broker=self._broker_id,
+            )
         except Exception as e:
-            logger.error(f"[Т-Банк Adapter] Ошибка баланса: {e}")
+            logger.error(f"[Т-Банк Adapter] Ошибка получения баланса: {e}")
         return None
 
     def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        clean = (ticker or "").strip().upper()
+        # Предварительно резолвим тикер, чтобы сопоставить figi/uid в портфеле с тикером
+        self.resolve_instrument_id(clean)
         positions = self.get_positions(force_refresh=force_refresh)
-        clean = ticker.strip().upper()
         for p in positions:
-            if p.ticker == clean:
+            if p.ticker.upper() == clean:
                 return p.quantity, p.average_price
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id:
             return []
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPortfolio"
-            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                positions = []
-                for pos in data.get("positions", []):
-                    qty = quotation_to_float(pos.get("quantity"))
-                    avg_p = quotation_to_float(pos.get("averagePositionPrice"))
-                    cur_p = quotation_to_float(pos.get("currentPrice"))
-                    exp_yield = quotation_to_float(pos.get("expectedYield"))
-                    ticker_name = pos.get("figi", "")
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_portfolio(self.account_id, timeout=10.0)
+            else:
+                service = "SandboxService" if self.sandbox else "OperationsService"
+                method = "GetSandboxPortfolio" if self.sandbox else "GetPortfolio"
+                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                if sc != 200:
+                    return []
 
-                    # Пытаемся найти тикер по кэшу
-                    for t, f in self._figi_cache.items():
-                        if f == ticker_name:
-                            ticker_name = t
-                            break
+            positions: List[Position] = []
+            for pos in data.get("positions", []):
+                qty = quotation_to_float(pos.get("quantity"))
+                avg_p = quotation_to_float(pos.get("averagePositionPrice"))
+                cur_p = quotation_to_float(pos.get("currentPrice"))
+                exp_yield = quotation_to_float(pos.get("expectedYield"))
 
-                    positions.append(Position(
+                # В современном API поле ticker приходит напрямую в PortfolioPosition (поле 32),
+                # иначе определяем по кэшу instrumentUid / figi
+                ticker_name = str(pos.get("ticker") or "").strip().upper()
+                figi = str(pos.get("figi") or "").strip()
+                uid = str(pos.get("instrumentUid") or "").strip()
+
+                if not ticker_name:
+                    ticker_name = (
+                        self._id_to_ticker.get(uid)
+                        or self._id_to_ticker.get(figi)
+                        or figi
+                        or uid
+                    )
+
+                positions.append(
+                    Position(
                         ticker=ticker_name,
                         quantity=qty,
                         average_price=avg_p,
                         current_price=cur_p,
                         unrealized_pnl=exp_yield,
                         currency="RUB",
-                        broker=self._broker_id
-                    ))
-                return positions
+                        broker=self._broker_id,
+                    )
+                )
+            return positions
         except Exception as e:
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
         return []
 
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
-        clean = ticker.strip().upper()
+        clean = (ticker or "").strip().upper()
         if clean in self._ticker_info_cache:
             return self._ticker_info_cache[clean]
-        self._resolve_figi(clean)
-        return self._ticker_info_cache.get(clean) or TickerInfo(ticker=clean, lot_size=1, price_step=0.01)
+        self.resolve_instrument_id(clean)
+        if clean in self._ticker_info_cache:
+            return self._ticker_info_cache[clean]
+        return TickerInfo(
+            ticker=clean,
+            lot_size=KNOWN_LOT_SIZES.get(clean, 1),
+            price_step=0.01,
+            price_scale=2,
+        )
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
-        clean = ticker.strip().upper()
-        figi = self._resolve_figi(clean)
-        if figi and self.authenticate():
+        clean = (ticker or "").strip().upper()
+
+        # 1. Мгновенная цена из активного gRPC / WebSocket потока MarketDataStream (если свежее 15с)
+        now = time_module.time()
+        if self._cached_stream_price and self._cached_stream_price > 0 and (now - self._cached_stream_price_time) <= 15.0:
+            return self._cached_stream_price
+
+        instrument_id = self.resolve_instrument_id(clean)
+        figi = self._figi_cache.get(clean) or instrument_id
+
+        # 2. Запрос через MarketDataService/GetLastPrices (gRPC или REST)
+        if instrument_id and self.authenticate():
             try:
-                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices"
-                resp = self.session.post(url, json={"figi": [figi]}, headers=self._headers(), timeout=5)
-                if resp.status_code == 200:
-                    prices = resp.json().get("lastPrices", [])
+                if self._use_grpc and self._grpc_client:
+                    data = self._grpc_client.get_last_prices([instrument_id], timeout=5.0)
+                    prices = data.get("lastPrices", [])
                     if prices:
-                        return quotation_to_float(prices[0].get("price"))
+                        p = quotation_to_float(prices[0].get("price"))
+                        if p > 0:
+                            return p
+                else:
+                    payload: Dict[str, Any] = {"instrumentId": [instrument_id]}
+                    if figi:
+                        payload["figi"] = [figi]
+                    sc, data, _ = self._rest_post("MarketDataService", "GetLastPrices", payload, timeout=5.0)
+                    if sc == 200:
+                        prices = data.get("lastPrices", [])
+                        if prices:
+                            p = quotation_to_float(prices[0].get("price"))
+                            if p > 0:
+                                return p
             except Exception:
                 pass
 
-        # Fallback to MOEX ISS
+        # 3. Fallback to MOEX ISS TQBR
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -255,53 +571,76 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return None
 
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
-        clean = ticker.strip().upper()
-        figi = self._resolve_figi(clean)
-        if figi and self.authenticate():
-            try:
-                # CANDLE_INTERVAL_1_MIN = 1, CANDLE_INTERVAL_5_MIN = 2, CANDLE_INTERVAL_15_MIN = 3, CANDLE_INTERVAL_HOUR = 4, CANDLE_INTERVAL_DAY = 5
-                interval_map = {1: "CANDLE_INTERVAL_1_MIN", 5: "CANDLE_INTERVAL_5_MIN", 15: "CANDLE_INTERVAL_15_MIN", 60: "CANDLE_INTERVAL_HOUR", 1440: "CANDLE_INTERVAL_DAY"}
-                tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
+        clean = (ticker or "").strip().upper()
+        instrument_id = self.resolve_instrument_id(clean)
+        figi = self._figi_cache.get(clean) or instrument_id
 
-                # Лимиты T-Bank Invest API для GetCandles:
-                # 1m, 5m, 15m - максимум 1 день на запрос.
-                # 1h - максимум 7 дней на запрос.
-                # 1d - максимум 365 дней на запрос.
+        if instrument_id and self.authenticate():
+            try:
+                interval_map = {
+                    1: "CANDLE_INTERVAL_1_MIN",
+                    2: "CANDLE_INTERVAL_2_MIN",
+                    3: "CANDLE_INTERVAL_3_MIN",
+                    5: "CANDLE_INTERVAL_5_MIN",
+                    10: "CANDLE_INTERVAL_10_MIN",
+                    15: "CANDLE_INTERVAL_15_MIN",
+                    30: "CANDLE_INTERVAL_30_MIN",
+                    60: "CANDLE_INTERVAL_HOUR",
+                    240: "CANDLE_INTERVAL_4_HOUR",
+                    1440: "CANDLE_INTERVAL_DAY",
+                }
+                tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
                 chunk_days = 1 if interval_minutes <= 15 else (7 if interval_minutes <= 60 else 30)
 
-                url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles"
                 all_candles: List[Dict[str, Any]] = []
                 seen_times = set()
 
                 current_to = datetime.now(timezone.utc)
-                max_iterations = 35  # До 35 дней назад для набора необходимого числа свечей
+                max_iterations = 35
 
                 for _ in range(max_iterations):
                     if len(all_candles) >= count:
                         break
                     current_from = current_to - timedelta(days=chunk_days)
-                    payload = {
-                        "figi": figi,
-                        "from": current_from.isoformat(),
-                        "to": current_to.isoformat(),
-                        "interval": tf
-                    }
+                    from_iso = current_from.isoformat().replace("+00:00", "Z")
+                    to_iso = current_to.isoformat().replace("+00:00", "Z")
+
                     try:
-                        resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
-                        if resp.status_code == 200:
-                            chunk = resp.json().get("candles", [])
-                            for c in chunk:
-                                t = c.get("time")
-                                if t and t not in seen_times:
-                                    seen_times.add(t)
-                                    all_candles.append({
+                        if self._use_grpc and self._grpc_client:
+                            data = self._grpc_client.get_candles(
+                                instrument_id=instrument_id,
+                                from_dt=current_from,
+                                to_dt=current_to,
+                                interval=tf,
+                                timeout=10.0,
+                            )
+                            chunk = data.get("candles", [])
+                        else:
+                            payload: Dict[str, Any] = {
+                                "instrumentId": instrument_id,
+                                "from": from_iso,
+                                "to": to_iso,
+                                "interval": tf,
+                            }
+                            if figi:
+                                payload["figi"] = figi
+                            sc, data, _ = self._rest_post("MarketDataService", "GetCandles", payload, timeout=10.0)
+                            chunk = data.get("candles", []) if sc == 200 else []
+
+                        for c in chunk:
+                            t = c.get("time")
+                            if t and t not in seen_times:
+                                seen_times.add(t)
+                                all_candles.append(
+                                    {
                                         "time": t,
                                         "open": quotation_to_float(c.get("open")),
                                         "high": quotation_to_float(c.get("high")),
                                         "low": quotation_to_float(c.get("low")),
                                         "close": quotation_to_float(c.get("close")),
-                                        "volume": int(c.get("volume", 0))
-                                    })
+                                        "volume": int(c.get("volume", 0)),
+                                    }
+                                )
                     except Exception as chunk_err:
                         logger.debug(f"[Т-Банк Adapter] Ошибка чанка свечей: {chunk_err}")
                     current_to = current_from
@@ -312,10 +651,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
             except Exception as e:
                 logger.error(f"[Т-Банк Adapter] Ошибка запроса свечей: {e}")
 
-        # Fallback to MOEX ISS with iss.reverse=true to always get the most recent candles
+        # Fallback to MOEX ISS with iss.reverse=true
         try:
             if interval_minutes == 5:
-                # На MOEX нет 5-минутных свечей, берем 1-минутные и корректно агрегируем в M5
                 url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
                 params = {"interval": 1, "iss.reverse": "true"}
                 resp = requests.get(url, params=params, timeout=10)
@@ -324,14 +662,17 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     cd = data.get("candles", {}).get("data", [])
                     cols = data.get("candles", {}).get("columns", [])
                     if cd and cols:
-                        raw_1m = [{
-                            "time": dict(zip(cols, row)).get("begin"),
-                            "open": float(dict(zip(cols, row)).get("open", 0)),
-                            "high": float(dict(zip(cols, row)).get("high", 0)),
-                            "low": float(dict(zip(cols, row)).get("low", 0)),
-                            "close": float(dict(zip(cols, row)).get("close", 0)),
-                            "volume": int(dict(zip(cols, row)).get("volume", 0))
-                        } for row in cd]
+                        raw_1m = [
+                            {
+                                "time": dict(zip(cols, row)).get("begin"),
+                                "open": float(dict(zip(cols, row)).get("open", 0)),
+                                "high": float(dict(zip(cols, row)).get("high", 0)),
+                                "low": float(dict(zip(cols, row)).get("low", 0)),
+                                "close": float(dict(zip(cols, row)).get("close", 0)),
+                                "volume": int(dict(zip(cols, row)).get("volume", 0)),
+                            }
+                            for row in cd
+                        ]
                         raw_1m.sort(key=lambda b: str(b.get("time") or ""))
                         m5_bars = []
                         current_bucket = None
@@ -346,10 +687,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
                                 bucket_str = t_str
                             if bucket_str != current_bucket:
                                 if current_bucket is not None:
-                                    m5_bars.append({
-                                        "time": current_bucket,
-                                        "open": b_open, "high": b_high, "low": b_low, "close": b_close, "volume": b_vol
-                                    })
+                                    m5_bars.append(
+                                        {
+                                            "time": current_bucket,
+                                            "open": b_open,
+                                            "high": b_high,
+                                            "low": b_low,
+                                            "close": b_close,
+                                            "volume": b_vol,
+                                        }
+                                    )
                                 current_bucket = bucket_str
                                 b_open = bar["open"]
                                 b_high = bar["high"]
@@ -362,14 +709,24 @@ class TinkoffAdapter(BaseExchangeAdapter):
                                 b_close = bar["close"]
                                 b_vol += bar["volume"]
                         if current_bucket is not None:
-                            m5_bars.append({
-                                "time": current_bucket,
-                                "open": b_open, "high": b_high, "low": b_low, "close": b_close, "volume": b_vol
-                            })
+                            m5_bars.append(
+                                {
+                                    "time": current_bucket,
+                                    "open": b_open,
+                                    "high": b_high,
+                                    "low": b_low,
+                                    "close": b_close,
+                                    "volume": b_vol,
+                                }
+                            )
                         if m5_bars:
                             return m5_bars[-count:] if len(m5_bars) > count else m5_bars
             else:
-                interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+                interval_code = (
+                    1
+                    if interval_minutes <= 1
+                    else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
+                )
                 url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
                 params = {"interval": interval_code, "iss.reverse": "true"}
                 resp = requests.get(url, params=params, timeout=10)
@@ -378,14 +735,17 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     cd = data.get("candles", {}).get("data", [])
                     cols = data.get("candles", {}).get("columns", [])
                     if cd and cols:
-                        moex_bars = [{
-                            "time": dict(zip(cols, row)).get("begin"),
-                            "open": float(dict(zip(cols, row)).get("open", 0)),
-                            "high": float(dict(zip(cols, row)).get("high", 0)),
-                            "low": float(dict(zip(cols, row)).get("low", 0)),
-                            "close": float(dict(zip(cols, row)).get("close", 0)),
-                            "volume": int(dict(zip(cols, row)).get("volume", 0))
-                        } for row in cd]
+                        moex_bars = [
+                            {
+                                "time": dict(zip(cols, row)).get("begin"),
+                                "open": float(dict(zip(cols, row)).get("open", 0)),
+                                "high": float(dict(zip(cols, row)).get("high", 0)),
+                                "low": float(dict(zip(cols, row)).get("low", 0)),
+                                "close": float(dict(zip(cols, row)).get("close", 0)),
+                                "volume": int(dict(zip(cols, row)).get("volume", 0)),
+                            }
+                            for row in cd
+                        ]
                         if moex_bars:
                             moex_bars.sort(key=lambda b: str(b.get("time") or ""))
                             return moex_bars[-count:] if len(moex_bars) > count else moex_bars
@@ -398,7 +758,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         ticker: str,
         side: OrderSide,
         quantity: int,
-        client_order_id: Optional[str] = None
+        client_order_id: Optional[str] = None,
     ) -> OrderResult:
         return self._post_order(ticker, side, OrderType.MARKET, quantity, price=None, client_order_id=client_order_id)
 
@@ -408,7 +768,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         side: OrderSide,
         quantity: int,
         price: float,
-        client_order_id: Optional[str] = None
+        client_order_id: Optional[str] = None,
     ) -> OrderResult:
         return self._post_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
 
@@ -419,80 +779,135 @@ class TinkoffAdapter(BaseExchangeAdapter):
         order_type: OrderType,
         quantity: int,
         price: Optional[float] = None,
-        client_order_id: Optional[str] = None
+        client_order_id: Optional[str] = None,
     ) -> OrderResult:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id:
             return OrderResult(
                 success=False,
                 order_id="",
                 client_order_id=client_order_id or "",
                 status=OrderStatus.REJECTED,
                 error_message="Не удалось авторизоваться в Т-Банк Invest API",
-                broker=self._broker_id
+                broker=self._broker_id,
             )
 
-        clean = ticker.strip().upper()
-        figi = self._resolve_figi(clean)
-        if not figi:
+        clean = (ticker or "").strip().upper()
+        instrument_id = self.resolve_instrument_id(clean)
+        figi = self._figi_cache.get(clean) or instrument_id
+        if not instrument_id:
             return OrderResult(
                 success=False,
                 order_id="",
                 client_order_id=client_order_id or "",
                 status=OrderStatus.REJECTED,
-                error_message=f"Не найден FIGI для инструмента {clean}",
-                broker=self._broker_id
+                error_message=f"Не найден instrument_id/FIGI для инструмента {clean}",
+                broker=self._broker_id,
             )
 
-        cid = client_order_id or str(uuid.uuid4())
+        cid = (client_order_id or str(uuid.uuid4()))[:36]
         direction = "ORDER_DIRECTION_BUY" if side.is_buy() else "ORDER_DIRECTION_SELL"
         t_order_type = "ORDER_TYPE_MARKET" if order_type == OrderType.MARKET else "ORDER_TYPE_LIMIT"
 
         info = self.get_ticker_info(clean)
-        lot_size = info.lot_size if info else 1
-        lots = max(1, quantity // lot_size)
+        lot_size = info.lot_size if (info and info.lot_size > 0) else 1
+        lots = max(1, int(quantity) // lot_size)
 
-        payload: Dict[str, Any] = {
-            "figi": figi,
-            "quantity": str(lots),
-            "direction": direction,
-            "accountId": self.account_id,
-            "orderType": t_order_type,
-            "orderId": cid
-        }
-        if price is not None and order_type == OrderType.LIMIT:
-            payload["price"] = float_to_quotation(price)
-
-        try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/PostOrder"
-            resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                res = resp.json()
-                oid = res.get("orderId") or cid
-                raw_st = res.get("executionReportStatus", "")
+        # 1. Нативный gRPC вызов OrdersService/PostOrder
+        if self._use_grpc and self._grpc_client:
+            try:
+                res = self._grpc_client.post_order(
+                    instrument_id=instrument_id,
+                    quantity=lots,
+                    direction=direction,
+                    account_id=self.account_id,
+                    order_type=t_order_type,
+                    order_id=cid,
+                    price=price if order_type == OrderType.LIMIT else None,
+                    timeout=10.0,
+                )
+                oid = str(res.get("orderId") or cid)
+                raw_st = str(res.get("executionReportStatus") or "")
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
-                exec_qty = int(res.get("lotsExecuted", 0)) * lot_size
-                avg_p = quotation_to_float(res.get("executedOrderPrice"))
-                logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
+                lots_exec = int(res.get("lotsExecuted", 0) or 0)
+                exec_qty = lots_exec * lot_size
+                # initialSecurityPrice — цена за 1 бумагу, executedOrderPrice — сумма по всему ордеру
+                sec_p = quotation_to_float(res.get("initialSecurityPrice"))
+                exec_total_p = quotation_to_float(res.get("executedOrderPrice"))
+                avg_p = (exec_total_p / exec_qty) if (exec_qty > 0 and exec_total_p > 0) else (sec_p or price or 0.0)
+                tracking_sfx = f" [tracking_id: {self._grpc_client.last_tracking_id}]" if self._grpc_client.last_tracking_id else ""
+                logger.info(
+                    f"⚡ [Т-Банк gRPC] Ордер {side.value} {lots} лот ({quantity} шт.) {clean} размещен! [ID: {oid}]{tracking_sfx}"
+                )
                 return OrderResult(
-                    success=True,
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
                     order_id=oid,
                     client_order_id=cid,
                     status=st,
                     executed_qty=float(exec_qty),
-                    avg_price=avg_p or (price or 0.0),
+                    avg_price=avg_p,
+                    error_message=res.get("message") if st == OrderStatus.REJECTED else None,
                     broker=self._broker_id,
-                    raw_data=res
+                    raw_data=res,
                 )
-            else:
-                err_text = resp.text[:200]
-                logger.error(f"❌ [Т-Банк Adapter] Ошибка ордера (HTTP {resp.status_code}): {err_text}")
+            except Exception as grpc_err:
+                logger.error(f"❌ [Т-Банк gRPC] Ошибка выставления ордера: {grpc_err}")
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка Т-Банк API: {err_text}",
-                    broker=self._broker_id
+                    error_message=str(grpc_err),
+                    broker=self._broker_id,
+                )
+
+        # 2. Резервный вызов через REST-шлюз OrdersService/PostOrder
+        payload: Dict[str, Any] = {
+            "instrumentId": instrument_id,
+            "quantity": str(lots),
+            "direction": direction,
+            "accountId": self.account_id,
+            "orderType": t_order_type,
+            "orderId": cid,
+        }
+        if figi:
+            payload["figi"] = figi
+        if price is not None and order_type == OrderType.LIMIT:
+            payload["price"] = float_to_quotation(price)
+
+        try:
+            service = "SandboxService" if self.sandbox else "OrdersService"
+            method = "PostSandboxOrder" if self.sandbox else "PostOrder"
+            sc, res, err_msg = self._rest_post(service, method, payload, timeout=10.0)
+            if sc == 200:
+                oid = str(res.get("orderId") or cid)
+                raw_st = str(res.get("executionReportStatus") or "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                lots_exec = int(res.get("lotsExecuted", 0) or 0)
+                exec_qty = lots_exec * lot_size
+                sec_p = quotation_to_float(res.get("initialSecurityPrice"))
+                exec_total_p = quotation_to_float(res.get("executedOrderPrice"))
+                avg_p = (exec_total_p / exec_qty) if (exec_qty > 0 and exec_total_p > 0) else (sec_p or price or 0.0)
+                logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=st,
+                    executed_qty=float(exec_qty),
+                    avg_price=avg_p,
+                    error_message=res.get("message") if st == OrderStatus.REJECTED else None,
+                    broker=self._broker_id,
+                    raw_data=res,
+                )
+            else:
+                logger.error(f"❌ [Т-Банк Adapter] Ошибка ордера (HTTP {sc}): {err_msg}")
+                return OrderResult(
+                    success=False,
+                    order_id="",
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=f"Ошибка Т-Банк API: {err_msg}",
+                    broker=self._broker_id,
                 )
         except Exception as e:
             logger.error(f"❌ [Т-Банк Adapter] Сетевая ошибка ордера: {e}")
@@ -502,137 +917,236 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 client_order_id=cid,
                 status=OrderStatus.REJECTED,
                 error_message=str(e),
-                broker=self._broker_id
+                broker=self._broker_id,
             )
 
     def cancel_order(self, order_id: str) -> bool:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id or not order_id:
             return False
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/CancelOrder"
-            resp = self.session.post(url, json={"accountId": self.account_id, "orderId": order_id}, headers=self._headers(), timeout=10)
-            return resp.status_code == 200
+            if self._use_grpc and self._grpc_client:
+                self._grpc_client.cancel_order(self.account_id, order_id, timeout=10.0)
+                return True
+            service = "SandboxService" if self.sandbox else "OrdersService"
+            method = "CancelSandboxOrder" if self.sandbox else "CancelOrder"
+            sc, _, _ = self._rest_post(
+                service,
+                method,
+                {"accountId": self.account_id, "orderId": order_id},
+                timeout=10.0,
+            )
+            return sc == 200
         except Exception:
             return False
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id or not order_id:
             return None
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrderState"
-            resp = self.session.post(url, json={"accountId": self.account_id, "orderId": order_id}, headers=self._headers(), timeout=5)
-            if resp.status_code == 200:
-                res = resp.json()
-                raw_st = res.get("executionReportStatus", "")
-                st = self.STATUS_MAP.get(raw_st, OrderStatus.UNKNOWN)
-                return OrderResult(
-                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
-                    order_id=order_id,
-                    client_order_id=client_order_id or order_id,
-                    status=st,
-                    executed_qty=float(res.get("lotsExecuted", 0)),
-                    avg_price=quotation_to_float(res.get("averagePositionPrice")),
-                    broker=self._broker_id,
-                    raw_data=res
+            if self._use_grpc and self._grpc_client:
+                res = self._grpc_client.get_order_state(self.account_id, order_id, timeout=5.0)
+            else:
+                service = "SandboxService" if self.sandbox else "OrdersService"
+                method = "GetSandboxOrderState" if self.sandbox else "GetOrderState"
+                sc, res, _ = self._rest_post(
+                    service,
+                    method,
+                    {"accountId": self.account_id, "orderId": order_id},
+                    timeout=5.0,
                 )
+                if sc != 200:
+                    return None
+
+            raw_st = str(res.get("executionReportStatus") or "")
+            st = self.STATUS_MAP.get(raw_st, OrderStatus.UNKNOWN)
+
+            # Определяем лотность инструмента для перевода lotsExecuted -> штук акций
+            ticker_name = str(res.get("ticker") or "").strip().upper()
+            if not ticker_name:
+                uid = str(res.get("instrumentUid") or "")
+                figi = str(res.get("figi") or "")
+                ticker_name = self._id_to_ticker.get(uid) or self._id_to_ticker.get(figi) or ""
+            lot_size = 1
+            if ticker_name:
+                t_info = self.get_ticker_info(ticker_name)
+                if t_info and t_info.lot_size > 0:
+                    lot_size = t_info.lot_size
+
+            lots_exec = int(res.get("lotsExecuted", 0) or 0)
+            exec_qty = float(lots_exec * lot_size)
+            avg_p = quotation_to_float(res.get("averagePositionPrice")) or quotation_to_float(res.get("initialSecurityPrice"))
+
+            return OrderResult(
+                success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                order_id=str(res.get("orderId") or order_id),
+                client_order_id=client_order_id or str(res.get("orderRequestId") or order_id),
+                status=st,
+                executed_qty=exec_qty,
+                avg_price=avg_p,
+                broker=self._broker_id,
+                raw_data=res,
+            )
         except Exception:
             pass
         return None
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
-        if not self.authenticate():
+        if not self.authenticate() or not self.account_id:
             return []
         clean = (ticker or "").strip().upper()
-        target_figi = self._resolve_figi(clean) if clean else None
+        target_iid = self.resolve_instrument_id(clean) if clean else None
+        target_figi = self._figi_cache.get(clean) if clean else None
+
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrders"
-            resp = self.session.post(url, json={"accountId": self.account_id}, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                orders = data.get("orders", [])
-                results = []
-                for o in orders:
-                    figi = str(o.get("figi") or "")
-                    if target_figi and figi and figi != target_figi:
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_orders(self.account_id, timeout=10.0)
+            else:
+                service = "SandboxService" if self.sandbox else "OrdersService"
+                method = "GetSandboxOrders" if self.sandbox else "GetOrders"
+                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                if sc != 200:
+                    return []
+
+            orders = data.get("orders", [])
+            results: List[OrderResult] = []
+            for o in orders:
+                o_figi = str(o.get("figi") or "")
+                o_uid = str(o.get("instrumentUid") or "")
+                o_ticker = str(o.get("ticker") or "").strip().upper()
+                if clean:
+                    matched = (
+                        (o_ticker and o_ticker == clean)
+                        or (target_iid and o_uid == target_iid)
+                        or (target_figi and o_figi == target_figi)
+                        or (target_iid and o_figi == target_iid)
+                    )
+                    if not matched:
                         continue
-                    raw_st = o.get("executionReportStatus", "")
-                    st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
-                    if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
-                        continue
-                    oid = str(o.get("orderId") or "")
-                    results.append(OrderResult(
+
+                raw_st = str(o.get("executionReportStatus") or "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                    continue
+                oid = str(o.get("orderId") or "")
+                results.append(
+                    OrderResult(
                         success=True,
                         order_id=oid,
-                        client_order_id=oid,
+                        client_order_id=str(o.get("orderRequestId") or oid),
                         status=st,
-                        executed_qty=float(o.get("lotsExecuted", 0)),
-                        avg_price=quotation_to_float(o.get("averagePositionPrice")),
+                        executed_qty=float(o.get("lotsExecuted", 0) or 0),
+                        avg_price=quotation_to_float(o.get("averagePositionPrice")) or quotation_to_float(o.get("initialSecurityPrice")),
                         broker=self._broker_id,
-                        raw_data=o
-                    ))
-                return results
+                        raw_data=o,
+                    )
+                )
+            return results
         except Exception as e:
             logger.debug(f"[Т-Банк Adapter] Ошибка запроса активных заявок: {e}")
         return []
 
     def get_trading_status(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
-        Запрашивает актуальный торговый статус инструмента в Т-Банке (GetTradingStatus).
-        Возвращает tradingStatus, apiTradeAvailableFlag, limitOrderAvailableFlag и др.
+        Запрашивает актуальный торговый статус инструмента в Т-Банке (MarketDataService/GetTradingStatus).
+        Возвращает tradingStatus, apiTradeAvailableFlag, limitOrderAvailableFlag, marketOrderAvailableFlag.
         Кэшируется на 30 секунд.
         """
         if not self.authenticate():
             return None
-        clean = ticker.strip().upper()
+        clean = (ticker or "").strip().upper()
         now_ts = time_module.time()
-        if not hasattr(self, "_status_cache"):
-            self._status_cache = {}
 
         cached = self._status_cache.get(clean)
         if cached and (now_ts - cached[0] < 30.0):
             return cached[1]
 
-        figi = self._resolve_figi(clean)
-        if not figi:
+        instrument_id = self.resolve_instrument_id(clean)
+        figi = self._figi_cache.get(clean) or instrument_id
+        if not instrument_id:
             return cached[1] if cached else None
 
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.MarketDataService/GetTradingStatus"
-            resp = self.session.post(url, json={"figi": figi}, headers=self._headers(), timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
-                self._status_cache[clean] = (now_ts, data)
-                return data
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_trading_status(instrument_id, timeout=5.0)
+                if data:
+                    self._status_cache[clean] = (now_ts, data)
+                    return data
+            else:
+                payload: Dict[str, Any] = {"instrumentId": instrument_id}
+                if figi:
+                    payload["figi"] = figi
+                sc, data, _ = self._rest_post("MarketDataService", "GetTradingStatus", payload, timeout=5.0)
+                if sc == 200 and data:
+                    self._status_cache[clean] = (now_ts, data)
+                    return data
         except Exception as e:
             logger.debug(f"[Т-Банк Adapter] Ошибка GetTradingStatus {clean}: {e}")
         return cached[1] if cached else None
 
     def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
-        """Запрашивает календарь торговых сессий Т-Банка (GetTradingSchedules, кэш 300 сек)."""
+        """
+        Запрашивает календарь торговых сессий Т-Банка (InstrumentsService/TradingSchedules, кэш 300 сек)
+        и приводит его к унифицированному формату dailySchedule для роботов.
+        """
         if not self.authenticate():
             return None
         now_ts = time_module.time()
-        if not hasattr(self, "_schedule_cache"):
-            self._schedule_cache = {}
 
         cached = self._schedule_cache.get("MOEX")
         if cached and (now_ts - cached[0] < 300.0):
             return cached[1]
 
         try:
-            url = f"{self.BASE_URL}/tinkoff.public.invest.api.contract.v1.InstrumentsService/GetTradingSchedules"
-            resp = self.session.post(url, json={"exchange": "MOEX"}, headers=self._headers(), timeout=6)
-            if resp.status_code == 200:
-                data = resp.json()
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_trading_schedules(exchange="MOEX", timeout=6.0)
+            else:
+                sc, data, _ = self._rest_post("InstrumentsService", "TradingSchedules", {"exchange": "MOEX"}, timeout=6.0)
+                if sc != 200:
+                    data = {}
+
+            if data and isinstance(data, dict):
+                # Преобразуем ответ T-Invest TradingSchedules в формат dailySchedule + isWorkDay
+                exchanges = data.get("exchanges", [])
+                daily_schedule = []
+                is_work_day = True
+                for ex in exchanges:
+                    days = ex.get("days", [])
+                    if days:
+                        today = days[0]
+                        is_work_day = bool(today.get("isTradingDay", True))
+                        if today.get("openingAuctionStartTime") and today.get("startTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": "Аукцион открытия",
+                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                "startDate": today["openingAuctionStartTime"],
+                                "endDate": today["startTime"],
+                            })
+                        if today.get("startTime") and today.get("endTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": "Основная торговая сессия",
+                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                "startDate": today["startTime"],
+                                "endDate": today["endTime"],
+                            })
+                        if today.get("eveningStartTime") and today.get("eveningEndTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": "Вечерняя торговая сессия",
+                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                "startDate": today["eveningStartTime"],
+                                "endDate": today["eveningEndTime"],
+                            })
+                        break
+                data["dailySchedule"] = daily_schedule
+                data["isWorkDay"] = is_work_day
                 self._schedule_cache["MOEX"] = (now_ts, data)
                 return data
         except Exception as e:
-            logger.debug(f"[Т-Банк Adapter] Ошибка GetTradingSchedules: {e}")
+            logger.debug(f"[Т-Банк Adapter] Ошибка TradingSchedules: {e}")
         return cached[1] if cached else None
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Проверяет доступность торговой сессии через T-Bank GetTradingStatus.
+        Проверяет доступность торговой сессии через T-Bank MarketDataService/GetTradingStatus.
         Определяет статус выходных торгов и сессий в реальном времени.
         """
         clean = (ticker or "SBER").strip().upper()
@@ -644,22 +1158,30 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_SESSION_OPEN"
-            ):
+                "SECURITY_TRADING_STATUS_SESSION_OPEN",
+            ) and api_avail:
                 return True, f"Т-Банк API: {st} (торги активны)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",
+                "SECURITY_TRADING_STATUS_OPENING_AUCTION_PERIOD",
                 "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
-                "SECURITY_TRADING_STATUS_DISCRETE_AUCTION"
-            ):
+                "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
+                "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
+            ) and api_avail:
                 return True, f"Т-Банк API: {st} (период аукциона)"
 
-            if st in (
-                "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
-                "SECURITY_TRADING_STATUS_SESSION_CLOSE",
-                "SECURITY_TRADING_STATUS_BREAK_IN_TRADING"
-            ) or not api_avail:
+            if (
+                st
+                in (
+                    "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
+                    "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
+                    "SECURITY_TRADING_STATUS_SESSION_CLOSE",
+                    "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
+                    "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
+                )
+                or not api_avail
+            ):
                 return False, f"Т-Банк API: {st} (торги закрыты)"
 
         # Резервный источник: проверка через MOEX ISS

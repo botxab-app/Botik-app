@@ -1922,6 +1922,33 @@ class LongBot:
             except Exception as e:
                 logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать WebSocket Финам: {e}")
 
+        # Если брокер Т-Банк (Т-Инвестиции) и есть авторизованный адаптер, запускаем двунаправленный gRPC / WebSocket поток
+        if self.broker in ("tinkoff", "tbank") and not self.paper_mode and self.adapter:
+            try:
+                try:
+                    from trading_bot.tinkoff_subscriber import TinkoffStreamSubscriber
+                except ImportError:
+                    from tinkoff_subscriber import TinkoffStreamSubscriber
+                if TinkoffStreamSubscriber:
+                    token = getattr(self.adapter, "api_token", "") or self.refresh_token
+                    def _on_tbank_price(p: float):
+                        if p and p > 0:
+                            self.cached_price = p
+                            self.price_source = "tbank_ws"
+                            if hasattr(self.adapter, "update_cached_stream_price"):
+                                self.adapter.update_cached_stream_price(p)
+
+                    self.tinkoff_ws_client = TinkoffStreamSubscriber(
+                        token=token,
+                        on_price_update=_on_tbank_price,
+                        adapter=self.adapter
+                    )
+                    self.tinkoff_ws_client.start([{"ticker": self.ticker}], time_frame="M1")
+                    self.adapter.stream_subscriber = self.tinkoff_ws_client
+                    logger.info(f"⚡ [{self.name}] Запущен двунаправленный gRPC / WebSocket стрим Т-Инвестиций для {self.ticker}")
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать стрим Т-Инвестиций: {e}")
+
         # 3. Загрузка характеристик акции
         self._load_instrument_info()
 
