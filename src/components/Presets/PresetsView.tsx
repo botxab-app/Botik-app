@@ -86,6 +86,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         (cp) =>
           cp.isMarketplace &&
           !cp.purchasedFromId &&
+          !cp.id?.startsWith('purchased-') &&
+          (!cp.authorId || cp.authorId === currentUser.id) &&
           !items.some(
             (m) =>
               m.id === cp.marketplaceId ||

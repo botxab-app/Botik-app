@@ -410,17 +410,57 @@ class MarketplaceService {
 
   /**
    * Reconciles any user customPresets that were marked isMarketplace: true
-   * (for example, saved while server routes were reloading) so they appear on the showcase immediately
+   * (for example, saved while server routes were reloading) so they appear on the showcase immediately,
+   * and cleans up any accidental showcase duplicates created from purchased copies.
    */
   public syncUserMarketplacePresets(userId?: string): void {
     try {
+      let cacheChanged = false;
+
+      // 1. Clean up any accidental showcase entries created from purchased copies
+      for (const [id, rec] of Array.from(this.cache.entries())) {
+        const cfg = rec.presetConfig;
+        const isAccidentalPurchasedClone =
+          Boolean(cfg?.purchasedFromId) ||
+          Boolean(cfg?.id && cfg.id.startsWith('purchased-'));
+
+        if (isAccidentalPurchasedClone) {
+          this.cache.delete(id);
+          cacheChanged = true;
+          if (isPostgresConfigured()) {
+            query(`DELETE FROM marketplace_presets WHERE id = $1`, [id]).catch(() => {});
+          }
+        }
+      }
+
       const users = userId ? [userStore.findById(userId)].filter(Boolean) : userStore.getUsers();
-      let changed = false;
 
       for (const u of users) {
         if (!u || !Array.isArray(u.customPresets)) continue;
-        for (const preset of u.customPresets) {
-          if (!preset || !preset.isMarketplace) continue;
+        let userPresetsChanged = false;
+
+        const updatedCustomPresets = u.customPresets.map((preset) => {
+          if (!preset) return preset;
+
+          const isPurchasedCopy =
+            Boolean(preset.purchasedFromId) ||
+            Boolean(preset.id && preset.id.startsWith('purchased-')) ||
+            Boolean(preset.authorId && preset.authorId !== u.id);
+
+          // Fix any purchased preset that mistakenly inherited isMarketplace: true
+          if (isPurchasedCopy) {
+            if (preset.isMarketplace || preset.marketplaceId) {
+              userPresetsChanged = true;
+              const { marketplaceId, ...rest } = preset;
+              return {
+                ...rest,
+                isMarketplace: false,
+              };
+            }
+            return preset;
+          }
+
+          if (!preset.isMarketplace) return preset;
 
           const alreadyExists = Array.from(this.cache.values()).some(
             (r) =>
@@ -471,12 +511,18 @@ class MarketplaceService {
 
             this.cache.set(mktId, rec);
             this.upsertPostgres(rec).catch(() => {});
-            changed = true;
+            cacheChanged = true;
           }
+
+          return preset;
+        });
+
+        if (userPresetsChanged) {
+          userStore.saveUserData(u.id, { customPresets: updatedCustomPresets });
         }
       }
 
-      if (changed) {
+      if (cacheChanged) {
         this.saveToDisk();
       }
     } catch (e) {
@@ -540,6 +586,17 @@ class MarketplaceService {
     const user = userStore.findById(userId);
     if (!user) {
       return { success: false, error: 'Пользователь не найден' };
+    }
+
+    if (
+      preset.purchasedFromId ||
+      (preset.id && preset.id.startsWith('purchased-')) ||
+      (preset.authorId && preset.authorId !== userId)
+    ) {
+      return {
+        success: false,
+        error: 'Купленный в Маркетплейсе шаблон нельзя повторно выставить на продажу'
+      };
     }
 
     const cleanPrice = Math.max(0, Math.min(5000, Math.round(Number(priceBonus) || 0)));
@@ -718,11 +775,13 @@ class MarketplaceService {
     this.saveToDisk();
     await this.upsertPostgres(rec);
 
-    // 4. Add unlocked preset to buyer's customPresets
+    // 4. Add unlocked preset to buyer's customPresets (explicitly resetting marketplace publication flags)
+    const { marketplaceId: _ignoredMktId, ...cleanPresetConfig } = rec.presetConfig;
     const unlockedCopy: PresetConfig = {
-      ...rec.presetConfig,
+      ...cleanPresetConfig,
       id: `purchased-${rec.id}-${Date.now()}`,
       isCustom: true,
+      isMarketplace: false,
       purchasedFromId: rec.id,
       authorId: rec.authorId,
       authorName: rec.authorName,
