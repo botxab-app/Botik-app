@@ -195,18 +195,10 @@ export default function App() {
       }
       if (Array.isArray(data.bots)) {
         const localBots = loadSavedConfigs(currentUser.id);
-        const isKravkin = currentUser.email?.toLowerCase() === 'kravkin3@gmail.com';
-
-        // If kravkin's browser cache still holds stale 165 ghost bots, clear localStorage cache
-        if (isKravkin && localBots.length > 2) {
-          try {
-            localStorage.removeItem(`botik_configs_${currentUser.id}`);
-          } catch (_) {}
-        }
 
         // Reconciliation: Если сервер вернул пустой список (например, после аварии БД),
         // но у пользователя в localStorage есть небольшое число сохраненных ботов (не аномальный балласт > 10)
-        if (data.bots.length === 0 && localBots.length > 0 && localBots.length <= 10 && !isKravkin) {
+        if (data.bots.length === 0 && localBots.length > 0 && localBots.length <= 10) {
           const normalizedLocal = normalizeBotConfigs(localBots);
           setConfigs(normalizedLocal);
           botApiService.saveUserData(currentUser.id, { bots: normalizedLocal });

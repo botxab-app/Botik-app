@@ -14,7 +14,8 @@ import {
   Palette,
   ShieldCheck,
   ChevronDown,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Percent
 } from 'lucide-react';
 import { toPng, toBlob } from 'html-to-image';
 import { BotConfig, BotState } from '../../types/bot';
@@ -41,6 +42,7 @@ interface SharePnlModalProps {
 
 type CardTheme = 'cyber' | 'sapphire' | 'obsidian' | 'light';
 type AspectRatio = '16:9' | '1:1';
+type PnlUnit = 'rub' | 'percent';
 
 export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   isOpen,
@@ -55,6 +57,8 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 }) => {
   const [selectedTheme, setSelectedTheme] = useState<CardTheme>('cyber');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('1:1');
+  const [pnlUnit, setPnlUnit] = useState<PnlUnit>('rub');
+  const [showInPositions, setShowInPositions] = useState<boolean>(true);
   const [traderName, setTraderName] = useState('');
   const [showTickers, setShowTickers] = useState(true);
   const [copiedImage, setCopiedImage] = useState(false);
@@ -125,11 +129,26 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         new Set(effectiveConfigs.map((c) => c?.ticker || (c?.name ? c.name.split(' ')[0] : 'MOEX')).filter(Boolean))
       ).slice(0, 5);
 
+  const baseDeposit = isSingleBot
+    ? (targetConfig?.E && targetConfig.E > 0 ? targetConfig.E : (effectiveInvested > 0 ? effectiveInvested : 0))
+    : (
+        effectiveConfigs.reduce((acc, c) => acc + (c?.E || 0), 0) > 0
+          ? effectiveConfigs.reduce((acc, c) => acc + (c?.E || 0), 0)
+          : (effectiveInvested > 0 ? effectiveInvested : 0)
+      );
+
+  const effectivePnlPercent = baseDeposit > 0 ? (effectivePnlRub / baseDeposit) * 100 : 0;
+
   const isProfit = effectivePnlRub >= 0;
-  const formattedPnl = `${isProfit ? '+' : ''}${effectivePnlRub.toLocaleString('ru-RU', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })} ₽`;
+  const formattedPnl = pnlUnit === 'percent'
+    ? `${isProfit ? '+' : ''}${effectivePnlPercent.toLocaleString('ru-RU', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}%`
+    : `${isProfit ? '+' : ''}${effectivePnlRub.toLocaleString('ru-RU', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} ₽`;
 
   const currentDateStr = new Date().toLocaleDateString('ru-RU', {
     day: 'numeric',
@@ -454,26 +473,28 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       ctx.stroke();
       ctx.restore();
 
-      // 3 Stat Cards (Prominent & Balanced)
+      // Stat Cards (Prominent & Balanced)
       const statsY = 570;
       const statCardH = 140;
-      const statCardW = (width - padX * 2 - 32) / 3;
 
-      const statsData = isSingleBot
+      const rawStatsData = isSingleBot
         ? [
             {
+              id: 'cycles',
               label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles}`,
               unit: 'сделок',
               sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
             },
             {
+              id: 'strategy',
               label: 'СТРАТЕГИЯ',
               val: isMultik ? 'MULTIK' : 'ANTIGEIL',
               unit: isMultik ? (targetConfig?.timeframe || 'M5') : `-${targetConfig?.P || 0}%`,
               sub: isMultik ? (targetConfig?.strategies?.slice(0, 2).join('+') || 'Мульти-индикатор') : 'Сетка мартингейла',
             },
             {
+              id: 'in_positions',
               label: 'В ПОЗИЦИИ',
               val: `${effectiveInvested.toLocaleString('ru-RU')}`,
               unit: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : '₽',
@@ -482,18 +503,21 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
           ]
         : [
             {
+              id: 'cycles',
               label: 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles}`,
               unit: 'сделок',
               sub: 'завершенных циклов',
             },
             {
+              id: 'strategy',
               label: 'АКТИВНЫХ РОБОТОВ',
               val: `${effectiveActiveBots}`,
               unit: `из ${effectiveConfigs.length}`,
               sub: 'на Мосбирже',
             },
             {
+              id: 'in_positions',
               label: 'В ПОЗИЦИЯХ СЕЙЧАС',
               val: `${effectiveInvested.toLocaleString('ru-RU')}`,
               unit: '₽',
@@ -501,8 +525,16 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             },
           ];
 
+      const statsData = showInPositions
+        ? rawStatsData
+        : rawStatsData.filter((s) => s.id !== 'in_positions');
+
+      const cardCount = statsData.length;
+      const statCardGap = 16;
+      const statCardW = (width - padX * 2 - (cardCount - 1) * statCardGap) / cardCount;
+
       statsData.forEach((stat, i) => {
-        const cardX = padX + i * (statCardW + 16);
+        const cardX = padX + i * (statCardW + statCardGap);
 
         // Card background with rich surface contrast
         ctx.fillStyle = isLight ? '#FFFFFF' : 'rgba(255, 255, 255, 0.05)';
@@ -654,24 +686,26 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       ctx.fill();
       ctx.restore();
 
-      // 3 Stat Cards
+      // Stat Cards
       const statsY = 325;
       const statCardH = 110;
-      const statCardW = (width - padX * 2 - 32) / 3;
 
-      const statsData = isSingleBot
+      const rawStatsDataWide = isSingleBot
         ? [
             {
+              id: 'cycles',
               label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles} сделок`,
               sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
             },
             {
+              id: 'strategy',
               label: 'СТРАТЕГИЯ',
               val: isMultik ? `MULTIK (${targetConfig?.timeframe || 'M5'})` : `ANTIGEIL (-${targetConfig?.P || 0}%)`,
               sub: isMultik ? 'мульти-индикаторный' : 'сетка мартингейла',
             },
             {
+              id: 'in_positions',
               label: 'В ПОЗИЦИИ',
               val: `${effectiveInvested.toLocaleString('ru-RU')} ₽`,
               sub: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : 'рабочий капитал',
@@ -679,24 +713,35 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
           ]
         : [
             {
+              id: 'cycles',
               label: 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles} тейков`,
               sub: 'завершенных циклов',
             },
             {
+              id: 'strategy',
               label: 'АКТИВНЫХ РОБОТОВ',
               val: `${effectiveActiveBots} из ${effectiveConfigs.length}`,
               sub: 'работают на бирже',
             },
             {
+              id: 'in_positions',
               label: 'В ПОЗИЦИЯХ СЕЙЧАС',
               val: `${effectiveInvested.toLocaleString('ru-RU')} ₽`,
               sub: 'рабочий капитал',
             },
           ];
 
+      const statsData = showInPositions
+        ? rawStatsDataWide
+        : rawStatsDataWide.filter((s) => s.id !== 'in_positions');
+
+      const cardCountWide = statsData.length;
+      const statCardGapWide = 16;
+      const statCardW = (width - padX * 2 - (cardCountWide - 1) * statCardGapWide) / cardCountWide;
+
       statsData.forEach((stat, i) => {
-        const cardX = padX + i * (statCardW + 16);
+        const cardX = padX + i * (statCardW + statCardGapWide);
         ctx.fillStyle = isLight ? '#FFFFFF' : 'rgba(255, 255, 255, 0.05)';
         ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.1)';
         ctx.lineWidth = 1.5;
@@ -958,15 +1003,23 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
             </button>
 
             {!isSettingsOpen && (
-              <div className="flex items-center gap-2 text-[11px] text-gray-500 dark:text-slate-400">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-500 dark:text-slate-400">
                 <span>Тема: <strong className="text-gray-700 dark:text-slate-300">{selectedTheme === 'cyber' ? 'Неон' : selectedTheme === 'sapphire' ? 'Сапфир' : selectedTheme === 'obsidian' ? 'Карбон' : 'Светлый'}</strong></span>
                 <span>·</span>
                 <span>Формат: <strong className="text-gray-700 dark:text-slate-300">{aspectRatio === '1:1' ? '1:1 Квадрат' : '16:9 Широкий'}</strong></span>
+                <span>·</span>
+                <span>P&L: <strong className="text-emerald-600 dark:text-emerald-400 font-bold">{pnlUnit === 'percent' ? '%' : '₽'}</strong></span>
+                {!showInPositions && (
+                  <>
+                    <span>·</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-medium">«В позициях» скрыто</span>
+                  </>
+                )}
               </div>
             )}
           </div>
 
-          {/* COLLAPSIBLE CONTROLS BAR: THEME & FORMAT */}
+          {/* COLLAPSIBLE CONTROLS BAR: THEME, FORMAT, P&L UNIT & DISPLAY OPTIONS */}
           {isSettingsOpen && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-gray-50 dark:bg-slate-950/60 p-3.5 rounded-2xl border border-gray-100 dark:border-slate-800 animate-fadeIn">
             {/* Theme Picker */}
@@ -1036,7 +1089,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
                     aspectRatio === '1:1'
                       ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
-                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400'
+                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   1:1 Квадрат
@@ -1047,10 +1100,42 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
                     aspectRatio === '16:9'
                       ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
-                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400'
+                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
                   }`}
                 >
                   16:9 Широкий
+                </button>
+              </div>
+            </div>
+
+            {/* P&L Unit Selector */}
+            <div>
+              <label className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 block mb-1.5 flex items-center gap-1.5">
+                <Percent className="w-3.5 h-3.5" />
+                <span>Отображение P&L</span>
+              </label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPnlUnit('rub')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
+                    pnlUnit === 'rub'
+                      ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
+                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                  }`}
+                >
+                  ₽ В деньгах
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPnlUnit('percent')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all text-center ${
+                    pnlUnit === 'percent'
+                      ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
+                      : 'bg-white dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-400 hover:border-gray-300'
+                  }`}
+                >
+                  % В процентах
                 </button>
               </div>
             </div>
@@ -1071,19 +1156,28 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
               />
             </div>
 
-            {/* Toggle Tickers */}
-            <div>
+            {/* Display Toggles */}
+            <div className="col-span-1 sm:col-span-2 pt-1 border-t border-gray-200/60 dark:border-slate-800/80">
               <label className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 block mb-1.5 flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5" />
-                <span>Опции показа</span>
+                <span>Опции показа элементов</span>
               </label>
-              <div className="flex items-center gap-2 pt-1">
-                <label className="flex items-center gap-2 cursor-pointer text-xs text-gray-700 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-4 pt-0.5">
+                <label className="flex items-center gap-2 cursor-pointer text-xs text-gray-700 dark:text-slate-300 select-none">
+                  <input
+                    type="checkbox"
+                    checked={showInPositions}
+                    onChange={(e) => setShowInPositions(e.target.checked)}
+                    className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-gray-300 cursor-pointer"
+                  />
+                  <span>Окно «В позициях»</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-xs text-gray-700 dark:text-slate-300 select-none">
                   <input
                     type="checkbox"
                     checked={showTickers}
                     onChange={(e) => setShowTickers(e.target.checked)}
-                    className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-gray-300"
+                    className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-gray-300 cursor-pointer"
                   />
                   <span>Тикеры MOEX</span>
                 </label>
@@ -1221,7 +1315,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                 </div>
 
                 {/* Grid metrics */}
-                <div className="grid grid-cols-3 gap-2 sm:gap-3">
+                <div className={`grid ${showInPositions ? 'grid-cols-3' : 'grid-cols-2'} gap-2 sm:gap-3`}>
                   <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
@@ -1242,14 +1336,16 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                       {isSingleBot ? (isMultik ? 'MULTIK' : 'ANTIGEIL') : `${effectiveActiveBots} из ${effectiveConfigs.length}`}
                     </span>
                   </div>
-                  <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
-                    selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
-                  }`}>
-                    <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">В позициях</span>
-                    <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono`}>
-                      {effectiveInvested.toLocaleString('ru-RU')} ₽
-                    </span>
-                  </div>
+                  {showInPositions && (
+                    <div className={`${aspectRatio === '16:9' ? 'p-1.5 sm:p-2 rounded-xl' : 'p-2.5 sm:p-3 rounded-2xl'} border backdrop-blur-xs ${
+                      selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
+                    }`}>
+                      <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">В позициях</span>
+                      <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono`}>
+                        {effectiveInvested.toLocaleString('ru-RU')} ₽
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Tickers */}

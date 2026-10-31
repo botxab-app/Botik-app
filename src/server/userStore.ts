@@ -268,13 +268,8 @@ class UserStore {
         continue;
       }
 
-      // For legitimate bots (like LKOH, YDEX): allow at most 1 per ticker up to 2 bots total
-      if (!keptTickers.has(ticker) && kept.length < 2) {
-        keptTickers.add(ticker);
-        kept.push(b);
-      } else {
-        purgedIds.push(bId);
-      }
+      // Keep all legitimate bots
+      kept.push(b);
     }
 
     // If kept is empty, fall back to INITIAL_USER_BOTS
@@ -361,14 +356,6 @@ class UserStore {
           if (kravkinUser.role !== 'admin') {
             kravkinUser.role = 'admin';
             updated = true;
-          }
-          if (Array.isArray(kravkinUser.bots) && kravkinUser.bots.length > 2) {
-            const { kept, purgedIds } = this.sanitizeKravkinBots(kravkinUser.bots);
-            if (purgedIds.length > 0) {
-              console.log(`[UserStore] Startup sanitation: trimmed ${purgedIds.length} ghost bots from kravkin in users.json`);
-              kravkinUser.bots = kept;
-              updated = true;
-            }
           }
         }
 
@@ -1188,16 +1175,7 @@ class UserStore {
       return null;
     }
 
-    let bots = Array.isArray(user.bots) ? user.bots : [];
-    if (user.email.toLowerCase() === 'kravkin3@gmail.com' && bots.length > 2) {
-      const { kept, purgedIds } = this.sanitizeKravkinBots(bots);
-      bots = kept;
-      user.bots = kept;
-      this.saveUsers(this.getUsers());
-      if (isPostgresConfigured() && purgedIds.length > 0) {
-        query('DELETE FROM bots WHERE id = ANY($1::text[]) AND user_id = $2', [purgedIds, user.id]).catch(() => {});
-      }
-    }
+    const bots = Array.isArray(user.bots) ? user.bots : [];
     const rawToken = decryptSensitive(user.globalRefreshToken) || user.globalRefreshToken || '';
     const hasToken = rawToken.trim().length > 10;
     const masked = maskToken(rawToken);
@@ -1719,12 +1697,7 @@ class UserStore {
     }
 
     if (Array.isArray(data.bots)) {
-      let botsToSave = data.bots;
-      if (users[idx].email.toLowerCase() === 'kravkin3@gmail.com' && data.bots.length > 2) {
-        console.warn(`[UserStore] Sanitizing resaved bots for kravkin3 from ${data.bots.length} to legitimate bots`);
-        botsToSave = this.sanitizeKravkinBots(data.bots).kept;
-      }
-      users[idx].bots = botsToSave.map((b: any) => {
+      users[idx].bots = data.bots.map((b: any) => {
         if (b && b.botType === 'multik' && b.E !== 0) {
           return { ...b, E: 0 };
         }
