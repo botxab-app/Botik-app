@@ -1046,6 +1046,20 @@ export default function App() {
       if (pubRes.success && Array.isArray(pubRes.customPresets)) {
         setCustomPresets(pubRes.customPresets);
         saveCustomPresets(pubRes.customPresets, currentUser.id);
+      } else if (!pubRes.success) {
+        // Revert isMarketplace flag locally if server validation rejected publication
+        setCustomPresets((prev) => {
+          const reverted = prev.map((p) =>
+            p.id === newPreset.id ? { ...p, isMarketplace: false, marketplaceId: undefined, priceBonus: 0 } : p
+          );
+          saveCustomPresets(reverted, currentUser.id);
+          botApiService.saveUserData(currentUser.id, {
+            bots: configs,
+            globalRefreshToken,
+            customPresets: reverted
+          });
+          return reverted;
+        });
       }
       setMarketplaceRefreshKey((k) => k + 1);
     }

@@ -79,12 +79,20 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     }
     let items = await botApiService.getMarketplacePresets(currentUser?.id);
 
-    // Reconcile any local customPresets that have isMarketplace: true (e.g. "Робот DCA (Русагро)")
-    // but aren't yet on the server showcase
+    // Reconcile any local customPresets that have isMarketplace: true
+    // only if they have verified positive performance
     if (currentUser?.id && customPresets.length > 0) {
-      const missingOnServer = customPresets.filter(
-        (cp) =>
+      const missingOnServer = customPresets.filter((cp) => {
+        const hasPositivePnl = typeof cp.pnlPct === 'number' && cp.pnlPct > 0;
+        const hasActivity =
+          cp.botType === 'multik'
+            ? (cp.tradesCount || 0) >= 1
+            : (cp.cyclesCompleted || 0) >= 1 || (cp.tradesCount || 0) >= 1;
+
+        return (
           cp.isMarketplace &&
+          hasPositivePnl &&
+          hasActivity &&
           !cp.purchasedFromId &&
           !cp.id?.startsWith('purchased-') &&
           (!cp.authorId || cp.authorId === currentUser.id) &&
@@ -93,9 +101,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               m.id === cp.marketplaceId ||
               (m.authorId === currentUser.id && m.name === cp.name && m.ticker === cp.ticker)
           )
-      );
+        );
+      });
 
       if (missingOnServer.length > 0) {
+        let updatedLocalPresets: PresetConfig[] | null = null;
         for (const missing of missingOnServer) {
           const pubRes = await botApiService.publishPresetToMarketplace(
             missing,
@@ -109,7 +119,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           );
           if (pubRes.success && Array.isArray(pubRes.marketplacePresets)) {
             items = pubRes.marketplacePresets;
+          } else if (!pubRes.success) {
+            updatedLocalPresets = (updatedLocalPresets || customPresets).map((p) =>
+              p.id === missing.id ? { ...p, isMarketplace: false, marketplaceId: undefined } : p
+            );
           }
+        }
+        if (updatedLocalPresets && onCustomPresetsUpdate) {
+          onCustomPresetsUpdate(updatedLocalPresets);
         }
       }
     }
@@ -770,37 +787,54 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                       )}
 
                       {/* QUICK PUBLISH TO MARKETPLACE BAR FOR UNPUBLISHED USER PRESETS */}
-                      {!isPurchasedCopy && !preset.isMarketplace && (
-                        <div className="p-2.5 rounded-2xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-1.5 text-amber-900 dark:text-amber-300 font-medium">
-                            <Store className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            <span>Выставить этот шаблон в Маркетплейс за:</span>
+                      {!isPurchasedCopy && !preset.isMarketplace && (() => {
+                        const presetPnl = Number(preset.pnlPct || 0);
+                        const presetActivity = isMultik
+                          ? (preset.tradesCount || 0)
+                          : Math.max(preset.cyclesCompleted || 0, preset.tradesCount || 0);
+                        const isPresetEligible = presetPnl > 0 && presetActivity >= 1;
+
+                        return isPresetEligible ? (
+                          <div className="p-2.5 rounded-2xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-1.5 text-amber-900 dark:text-amber-300 font-medium">
+                              <Store className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              <span>Выставить этот шаблон в Маркетплейс за:</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={0}
+                                max={2000}
+                                value={publishPriceMap[preset.id] ?? 25}
+                                onChange={(e) =>
+                                  setPublishPriceMap((prev) => ({
+                                    ...prev,
+                                    [preset.id]: Math.max(0, parseInt(e.target.value, 10) || 0)
+                                  }))
+                                }
+                                className="w-16 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 text-center font-bold text-gray-900 dark:text-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={publishingPresetId === preset.id}
+                                onClick={() => handlePublishExistingCustomPreset(preset)}
+                                className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold transition-colors cursor-pointer"
+                              >
+                                {publishingPresetId === preset.id ? '...' : 'Продать'}
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              min={0}
-                              max={2000}
-                              value={publishPriceMap[preset.id] ?? 25}
-                              onChange={(e) =>
-                                setPublishPriceMap((prev) => ({
-                                  ...prev,
-                                  [preset.id]: Math.max(0, parseInt(e.target.value, 10) || 0)
-                                }))
-                              }
-                              className="w-16 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 text-center font-bold text-gray-900 dark:text-white"
-                            />
-                            <button
-                              type="button"
-                              disabled={publishingPresetId === preset.id}
-                              onClick={() => handlePublishExistingCustomPreset(preset)}
-                              className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold transition-colors cursor-pointer"
-                            >
-                              {publishingPresetId === preset.id ? '...' : 'Продать'}
-                            </button>
+                        ) : (
+                          <div className="p-2.5 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2 text-[11px] text-gray-500 dark:text-slate-400">
+                            <div className="flex items-center gap-1.5">
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              <span>
+                                Для продажи в Маркетплейсе робот должен иметь реальный PnL &gt; 0% и минимум 1 {isMultik ? 'сделку' : 'цикл/сделку'} (сейчас: {presetPnl >= 0 ? '+' : ''}{presetPnl.toFixed(2)}%, {isMultik ? `${preset.tradesCount || 0} сделок` : `${preset.cyclesCompleted || 0} циклов`}).
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* TAGS */}
                       <div className="flex flex-wrap gap-1.5 pt-1">

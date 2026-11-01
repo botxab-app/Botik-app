@@ -113,6 +113,7 @@ class TickerInfo:
     price_scale: int = 2
     can_short: bool = True
     class_code: str = "TQBR"
+    settle_code: str = "T1"
     name: str = ""
     currency: str = "RUB"
 

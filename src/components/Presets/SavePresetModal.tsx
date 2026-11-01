@@ -92,6 +92,38 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   const currentBotState = effectiveBot ? botStates[effectiveBot.id] : undefined;
   const currentProcState = effectiveBot ? processStatuses[effectiveBot.id]?.state : undefined;
 
+  const realizedProfitRub = currentProcState?.total_realized_profit ?? currentBotState?.totalPnlRub ?? 0;
+  const computedPnlFromRub =
+    effectiveBot && effectiveBot.E > 0 && realizedProfitRub !== 0
+      ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
+      : undefined;
+
+  const livePnlPct =
+    computedPnlFromRub ??
+    (typeof currentBotState?.totalPnlPct === 'number'
+      ? Number(currentBotState.totalPnlPct.toFixed(2))
+      : 0);
+
+  const liveTradesCount =
+    typeof currentProcState?.multik_state?.trades_count === 'number'
+      ? Math.max(0, Math.floor(currentProcState.multik_state.trades_count))
+      : typeof (currentProcState as any)?.trades_count === 'number'
+        ? Math.max(0, Math.floor((currentProcState as any).trades_count))
+        : typeof currentBotState?.tradesCount === 'number'
+          ? Math.max(0, Math.floor(currentBotState.tradesCount))
+          : 0;
+
+  const liveCyclesCompleted =
+    typeof currentProcState?.cycles_completed === 'number'
+      ? Math.max(0, Math.floor(currentProcState.cycles_completed))
+      : typeof currentBotState?.cyclesCompleted === 'number'
+        ? Math.max(0, Math.floor(currentBotState.cyclesCompleted))
+        : 0;
+
+  const canPublishToMarketplace =
+    livePnlPct > 0 &&
+    (isMultik ? liveTradesCount >= 1 : liveCyclesCompleted >= 1 || liveTradesCount >= 1);
+
   useEffect(() => {
     if (botConfig) {
       setSelectedBotId(botConfig.id);
@@ -99,6 +131,12 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       setSelectedBotId(availableBots[0].id);
     }
   }, [botConfig, availableBots]);
+
+  useEffect(() => {
+    if (!canPublishToMarketplace && publishToMarketplace) {
+      setPublishToMarketplace(false);
+    }
+  }, [canPublishToMarketplace, publishToMarketplace]);
 
   useEffect(() => {
     if (isOpen && effectiveBot) {
@@ -153,30 +191,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
       : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
 
-    const realizedProfitRub = currentProcState?.total_realized_profit ?? currentBotState?.totalPnlRub ?? 0;
-    const computedPnlFromRub = effectiveBot.E > 0 && realizedProfitRub > 0
-      ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
-      : undefined;
-
-    const livePnlPct = computedPnlFromRub ?? (
-      currentBotState?.totalPnlPct && currentBotState.totalPnlPct > 0
-        ? Number(currentBotState.totalPnlPct.toFixed(2))
-        : undefined
-    );
-    const liveTradesCount =
-      (currentProcState?.multik_state?.trades_count && currentProcState.multik_state.trades_count > 0
-        ? currentProcState.multik_state.trades_count
-        : undefined) ??
-      (currentBotState?.tradesCount && currentBotState.tradesCount > 0
-        ? currentBotState.tradesCount
-        : undefined);
-    const liveCyclesCompleted =
-      (currentProcState?.cycles_completed && currentProcState.cycles_completed > 0
-        ? currentProcState.cycles_completed
-        : undefined) ??
-      (currentBotState?.cyclesCompleted && currentBotState.cyclesCompleted > 0
-        ? currentBotState.cyclesCompleted
-        : undefined);
+    const effectivePublish = canPublishToMarketplace && publishToMarketplace;
 
     const newPreset: PresetConfig = {
       id: `custom-${Date.now()}`,
@@ -197,8 +212,8 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       sourceBotId: effectiveBot.id,
       botType: effectiveBot.botType || 'antigeil',
       createdAt: new Date().toISOString(),
-      isMarketplace: publishToMarketplace,
-      priceBonus: publishToMarketplace ? priceBonus : 0,
+      isMarketplace: effectivePublish,
+      priceBonus: effectivePublish ? priceBonus : 0,
       pnlPct: livePnlPct,
       tradesCount: liveTradesCount,
       cyclesCompleted: liveCyclesCompleted,
@@ -231,7 +246,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       } : {})
     };
 
-    onSavePreset(newPreset, publishToMarketplace, priceBonus, {
+    onSavePreset(newPreset, effectivePublish, priceBonus, {
       pnlPct: livePnlPct,
       tradesCount: liveTradesCount,
       cyclesCompleted: liveCyclesCompleted
@@ -385,21 +400,21 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
             {/* MARKETPLACE PUBLISH TOGGLE */}
             <div className={`p-3.5 rounded-2xl border transition-all ${
-              publishToMarketplace
+              publishToMarketplace && canPublishToMarketplace
                 ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800/70'
                 : 'bg-gray-50 dark:bg-slate-800/60 border-gray-200 dark:border-slate-700/80'
             }`}>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                   <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                    publishToMarketplace
+                    publishToMarketplace && canPublishToMarketplace
                       ? 'bg-amber-500 text-white shadow-xs'
                       : 'bg-gray-200 dark:bg-slate-700 text-gray-500 dark:text-slate-400'
                   }`}>
                     <Store className="w-4 h-4" />
                   </div>
                   <div>
-                    <div className="font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
+                    <div className="font-bold text-gray-900 dark:text-white flex items-center gap-1.5 flex-wrap">
                       <span>Выставить на продажу в Маркетплейсе</span>
                       <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-amber-500/20 text-amber-700 dark:text-amber-300">
                         За бонусы
@@ -413,18 +428,41 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setPublishToMarketplace(!publishToMarketplace)}
-                  className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                    publishToMarketplace ? 'bg-amber-500' : 'bg-gray-300 dark:bg-slate-700'
+                  disabled={!canPublishToMarketplace}
+                  onClick={() => canPublishToMarketplace && setPublishToMarketplace(!publishToMarketplace)}
+                  title={
+                    canPublishToMarketplace
+                      ? 'Опубликовать на витрине Маркетплейса'
+                      : 'Для публикации в Маркетплейсе робот должен иметь реальный PnL > 0% и минимум 1 сделку/цикл'
+                  }
+                  className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 ${
+                    !canPublishToMarketplace
+                      ? 'bg-gray-200 dark:bg-slate-800 opacity-50 cursor-not-allowed'
+                      : publishToMarketplace
+                        ? 'bg-amber-500 cursor-pointer'
+                        : 'bg-gray-300 dark:bg-slate-700 cursor-pointer'
                   }`}
                 >
                   <div className={`w-5 h-5 rounded-full bg-white shadow-xs transform transition-transform ${
-                    publishToMarketplace ? 'translate-x-5' : 'translate-x-0'
+                    publishToMarketplace && canPublishToMarketplace ? 'translate-x-5' : 'translate-x-0'
                   }`} />
                 </button>
               </div>
 
-              {publishToMarketplace && (
+              {!canPublishToMarketplace && (
+                <div className="mt-2.5 pt-2.5 border-t border-gray-200/80 dark:border-slate-700/80 flex items-start gap-2 text-[11px] text-amber-700 dark:text-amber-400/90">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                  <div>
+                    <span className="font-semibold">Публикация в Маркетплейсе пока недоступна: </span>
+                    <span>
+                      у робота сейчас <strong>PnL {livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%</strong> и{' '}
+                      <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}</strong>. Выставить сетап на витрину можно после того, как робот совершит хотя бы 1 прибыльную {isMultik ? 'сделку' : 'сделку/цикл'} (PnL &gt; 0%). Для себя шаблон можно сохранить прямо сейчас.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {publishToMarketplace && canPublishToMarketplace && (
                 <div className="mt-3 pt-3 border-t border-amber-200/70 dark:border-amber-900/50 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <label className="font-semibold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
@@ -466,7 +504,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <div className="flex items-center gap-1.5 text-[11px] text-amber-800 dark:text-amber-300/90 bg-amber-100/60 dark:bg-amber-950/50 px-2.5 py-1.5 rounded-lg">
                     <Lock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                     <span>
-                      На витрине участники увидят только карточку с PnL%, тикером {effectiveBot.ticker}, числом {isMultik ? 'сделок и лимитом депозита' : 'циклов и бюджетом E'}.
+                      На витрине участники увидят реальный результат ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%, {isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}), тикер {effectiveBot.ticker}, без раскрытия параметров стратегии.
                     </span>
                   </div>
                 </div>

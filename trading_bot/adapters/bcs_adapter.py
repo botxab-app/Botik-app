@@ -297,13 +297,79 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.error(f"[BCS Adapter] Ошибка запроса баланса: {e}")
         return None
 
+    @staticmethod
+    def _normalize_settle_code(value: Any) -> str:
+        if value is None:
+            return "T1"
+        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "")
+        if raw.startswith("TPLUS"):
+            raw = "T" + raw[5:]
+        if raw in ("Y", "T365"):
+            return "T365"
+        if raw.startswith("T") and raw[1:].isdigit():
+            return raw
+        return raw or "T1"
+
+    @staticmethod
+    def _normalize_position_qty(item: Dict[str, Any]) -> float:
+        try:
+            qty = float(item.get("quantity") or 0.0)
+            direction = str(item.get("direction") or "").strip().upper()
+            side = str(item.get("side") or "").strip().upper()
+            if qty < 0 or direction == "SHORT" or side in ("SELL", "SHORT", "2"):
+                return -abs(qty)
+            return qty
+        except Exception:
+            return 0.0
+
     def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
         positions = self.get_positions(force_refresh=force_refresh)
         clean = ticker.strip().upper()
+        matched: List[Position] = []
         for p in positions:
             if p.ticker == clean or p.ticker.startswith(clean + "@") or p.ticker.startswith(clean + ":"):
+                matched.append(p)
+        if not matched:
+            return 0.0, 0.0
+        if len(matched) == 1:
+            return matched[0].quantity, matched[0].average_price
+
+        # Определяем целевой settleCode из паспорта инструмента TQBR (если уже загружен в кэш)
+        cached_info = self._ticker_info_cache.get(clean)
+        target_settle = self._normalize_settle_code(getattr(cached_info, "settle_code", "T1")) if cached_info else "T1"
+
+        by_term: Dict[str, Position] = {}
+        for p in matched:
+            norm_t = self._normalize_settle_code(p.term)
+            # Если по одному term несколько записей, отдаем предпочтение ненулевой позиции
+            if norm_t not in by_term or (by_term[norm_t].quantity == 0.0 and p.quantity != 0.0):
+                by_term[norm_t] = p
+
+        # 1. Приоритет: точный settleCode из паспорта инструмента (если ненулевой) или T365 -> T1 -> T2
+        priority_terms = []
+        if target_settle and target_settle != "T0":
+            priority_terms.append(target_settle)
+        for t_cand in ("T365", "T1", "T2"):
+            if t_cand not in priority_terms:
+                priority_terms.append(t_cand)
+
+        # Сначала ищем ненулевую позицию среди приоритетных расчетных горизонтов (исключая T0)
+        for t_cand in priority_terms:
+            pos_cand = by_term.get(t_cand)
+            if pos_cand is not None and abs(pos_cand.quantity) > 0:
+                return pos_cand.quantity, pos_cand.average_price
+
+        # Если на приоритетных горизонтах (T365/T1/settleCode) везде 0, возвращаем срез целевого горизонта
+        for t_cand in priority_terms:
+            pos_cand = by_term.get(t_cand)
+            if pos_cand is not None:
+                return pos_cand.quantity, pos_cand.average_price
+
+        # Fallback: любая ненулевая запись или последний элемент
+        for p in matched:
+            if abs(p.quantity) > 0:
                 return p.quantity, p.average_price
-        return 0.0, 0.0
+        return matched[-1].quantity, matched[-1].average_price
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
         if not self.authenticate():
@@ -323,11 +389,11 @@ class BcsAdapter(BaseExchangeAdapter):
                         inst = str(item.get("ticker") or item.get("symbol") or item.get("instrument") or "").strip().upper()
                         if not inst:
                             continue
-                        qty = float(item.get("quantity") or 0.0)
+                        qty = self._normalize_position_qty(item)
                         avg_p = float(item.get("balancePrice") or item.get("averagePrice") or 0.0)
                         cur_p = float(item.get("currentPrice") or 0.0)
                         pnl = float(item.get("unrealizedPL") or 0.0)
-                        term = str(item.get("term") or "T0")
+                        term = self._normalize_settle_code(item.get("term") or "T0")
                         positions.append(Position(
                             ticker=inst,
                             quantity=qty,
@@ -382,13 +448,31 @@ class BcsAdapter(BaseExchangeAdapter):
                     if s:
                         res.append(s)
                 elif isinstance(entry, dict):
-                    val = entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
+                    val = entry.get("classCode") or entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
                     if val:
                         res.append(str(val).strip().upper())
         elif isinstance(sb, str) and sb.strip():
             parts = [p.strip().upper() for p in sb.replace(",", " ").split() if p.strip()]
             res.extend(parts)
         return res
+
+    @staticmethod
+    def _has_tqbr_board(item: Dict[str, Any]) -> bool:
+        """
+        Проверяет наличие торговой площадки TQBR (MOEX) в массиве 'boards' инструмента
+        (структура БКС: boards: [{'classCode': 'TQBR', 'exchange': 'MOEX'}, ...]).
+        """
+        boards = item.get("boards")
+        if isinstance(boards, list):
+            for b in boards:
+                if isinstance(b, dict):
+                    cc = str(b.get("classCode") or "").strip().upper()
+                    ex = str(b.get("exchange") or "").strip().upper()
+                    if cc == "TQBR" and (not ex or "MOEX" in ex):
+                        return True
+                elif isinstance(b, str) and b.strip().upper() == "TQBR":
+                    return True
+        return False
 
     @staticmethod
     def _is_small_or_spb(val: str) -> bool:
@@ -404,16 +488,28 @@ class BcsAdapter(BaseExchangeAdapter):
 
     def _select_moex_instrument(self, items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """
-        Выбирает спецификацию инструмента для основной секции Мосбиржи MOEX (TQBR).
-        Если secondaryBoards отсутствует — считаем, что площадка по умолчанию одна.
-        Если параметров secondaryBoards несколько — выбираем строго MOEX (исключая small moex и SPB).
+        Выбирает спецификацию инструмента из ответа БКС /instruments/by-tickers:
+        - Если инструмент один (len(items) == 1) — берем его по умолчанию.
+        - Если инструментов несколько — ищем инструмент с торговой площадкой TQBR (MOEX) в массиве 'boards'
+          и берем из него все параметры (settleCode, scale, lotSize, minimumStep и др.).
         """
         if not items:
             return None
         if len(items) == 1:
             return items[0]
 
-        # 1. Поиск по secondaryBoards: строго MOEX (без small moex и SPB)
+        # 1. Главный приоритет: массив boards содержит {'classCode': 'TQBR', 'exchange': 'MOEX'}
+        for idx, it in enumerate(items, 1):
+            if not isinstance(it, dict):
+                continue
+            if self._has_tqbr_board(it):
+                logger.info(
+                    f"[BCS Adapter] Из {len(items)} инструментов выбран Инструмент #{idx} с площадкой TQBR (MOEX): "
+                    f"lotSize={it.get('lotSize')}, scale={it.get('scale')}, minimumStep={it.get('minimumStep')}, settleCode={it.get('settleCode')}"
+                )
+                return it
+
+        # 2. Поиск по secondaryBoards: строго MOEX / TQBR (без small moex и SPB)
         for it in items:
             if not isinstance(it, dict):
                 continue
@@ -425,7 +521,7 @@ class BcsAdapter(BaseExchangeAdapter):
                     logger.info(f"[BCS Adapter] Найден инструмент по secondaryBoards: {boards} (MOEX)")
                     return it
 
-        # 2. Поиск по classCode / board == TQBR или MOEX (без small/spb)
+        # 3. Поиск по верхнеуровневому classCode / board == TQBR или MOEX
         for it in items:
             if not isinstance(it, dict):
                 continue
@@ -435,15 +531,22 @@ class BcsAdapter(BaseExchangeAdapter):
                 logger.info(f"[BCS Adapter] Найден инструмент по classCode/board: {c_code or board} (TQBR/MOEX)")
                 return it
 
-        # 3. Отфильтровываем любые элементы со SMALL/SMAL или SPB
+        # 4. Отфильтровываем любые элементы со SMALL/SMAL или SPB (включая внутри массива boards)
         valid_items = []
         for it in items:
             if not isinstance(it, dict):
                 continue
             c_code = str(it.get("classCode") or "").upper().strip()
             board = str(it.get("board") or "").upper().strip()
-            boards = self._extract_secondary_boards(it)
-            if self._is_small_or_spb(c_code) or self._is_small_or_spb(board) or any(self._is_small_or_spb(b) for b in boards):
+            s_boards = self._extract_secondary_boards(it)
+            b_list = it.get("boards") if isinstance(it.get("boards"), list) else []
+            b_codes = [str(b.get("classCode") or b.get("exchange") or "") for b in b_list if isinstance(b, dict)]
+            if (
+                self._is_small_or_spb(c_code)
+                or self._is_small_or_spb(board)
+                or any(self._is_small_or_spb(b) for b in s_boards)
+                or (b_codes and all(self._is_small_or_spb(bc) for bc in b_codes))
+            ):
                 continue
             valid_items.append(it)
 
@@ -451,7 +554,6 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.info("[BCS Adapter] Выбран стандартный инструмент MOEX (отфильтрованы small moex / SPB)")
             return valid_items[0]
 
-        # 4. Если secondaryBoards отсутствует у всех и явных меток нет — площадка по умолчанию одна (items[0])
         return items[0]
 
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
@@ -464,7 +566,8 @@ class BcsAdapter(BaseExchangeAdapter):
             try:
                 headers = {
                     "Authorization": f"Bearer {self.access_token}",
-                    "Content-Type": "application/json"
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
                 }
                 # BCS information-service endpoint: POST /instruments/by-tickers с телом {"tickers": [...]}
                 resp = self.session.post(self.INSTRUMENTS_URL, headers=headers, json={"tickers": [clean]}, timeout=10)
@@ -473,12 +576,17 @@ class BcsAdapter(BaseExchangeAdapter):
                     items = data if isinstance(data, list) else data.get("instruments", [])
                     if items:
                         item = self._select_moex_instrument(items) or items[0]
-                        step = float(item.get("minimumStep") or item.get("priceStep") or 0.0)
-                        scale = int(item.get("scale") or 0)
+                        raw_step = item.get("minimumStep") if item.get("minimumStep") is not None else item.get("priceStep")
+                        step = float(raw_step or 0.0)
+                        raw_scale = item.get("scale")
+                        scale = int(raw_scale) if raw_scale is not None else -1
                         lot = int(item.get("lotSize") or 1)
+                        settle_code = self._normalize_settle_code(item.get("settleCode") or "T1")
+                        display_name = str(item.get("displayName") or item.get("shortName") or item.get("name") or clean)
+                        # Сохраняем информационный флаг isCanShort, но НЕ используем его как блокировку шортов
+                        is_can_short_raw = item.get("isCanShort") if item.get("isCanShort") is not None else item.get("canShort")
+                        can_short_flag = bool(is_can_short_raw) if is_can_short_raw is not None else True
 
-                        # Если лот вернулся равным 1, но бумага на Мосбирже (TQBR) торгуется пакетами (например SNGS = 100),
-                        # сверяем с эталонным справочником KNOWN_LOT_SIZES
                         if clean in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[clean]:
                             logger.warning(
                                 f"⚠️ [BCS Adapter] Лот для {clean} из ответа БКС равен {lot}, но на MOEX TQBR должен быть {KNOWN_LOT_SIZES[clean]}. "
@@ -488,22 +596,32 @@ class BcsAdapter(BaseExchangeAdapter):
 
                         if step <= 0:
                             step = 0.01
-                        if scale <= 0:
-                            scale = 2 if step >= 0.01 else (4 if step >= 0.0001 else 6)
+                        if scale < 0:
+                            if step < 0.0001:
+                                scale = 6
+                            elif step < 0.001:
+                                scale = 5
+                            elif step < 0.01:
+                                scale = 4
+                            elif step < 0.1:
+                                scale = 3
+                            else:
+                                scale = 2
                         info = TickerInfo(
                             ticker=clean,
                             lot_size=max(1, lot),
                             price_step=step,
                             price_scale=scale,
-                            can_short=bool(item.get("canShort", True)),
+                            can_short=can_short_flag,
                             class_code="TQBR",
-                            name=str(item.get("name") or clean)
+                            settle_code=settle_code,
+                            name=display_name
                         )
             except Exception as e:
                 logger.debug(f"[BCS Adapter] Ошибка запроса инструментов БКС: {e}")
 
-        # Fallback к MOEX ISS для гарантированной точности шага цены и размера лота на TQBR
-        if not info or info.price_step <= 0 or info.price_step == 0.01 or (clean in KNOWN_LOT_SIZES and info.lot_size < KNOWN_LOT_SIZES[clean]):
+        # Fallback к MOEX ISS только если БКС API недоступен или не вернул инструмент
+        if not info:
             moex_meta = self._fetch_moex_instrument_info(clean)
             if moex_meta:
                 moex_step = float(moex_meta.get("min_step") or 0.0)
@@ -516,14 +634,15 @@ class BcsAdapter(BaseExchangeAdapter):
                         lot_size=max(1, moex_lot),
                         price_step=moex_step,
                         price_scale=moex_meta.get("scale", 2),
-                        can_short=info.can_short if info else True,
+                        can_short=True,
                         class_code="TQBR",
+                        settle_code="T1",
                         name=moex_meta.get("name", clean)
                     )
 
         if not info:
             default_lot = KNOWN_LOT_SIZES.get(clean, 1)
-            info = TickerInfo(ticker=clean, lot_size=default_lot, price_step=0.01, price_scale=2, class_code="TQBR")
+            info = TickerInfo(ticker=clean, lot_size=default_lot, price_step=0.01, price_scale=2, class_code="TQBR", settle_code="T1")
 
         self._ticker_info_cache[clean] = info
         return info

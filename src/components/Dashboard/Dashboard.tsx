@@ -86,7 +86,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
   const [strategyFilter, setStrategyFilter] = useState<'all' | 'antigeil' | 'multik'>('all');
-  const [sortBy, setSortBy] = useState<'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker'>('status');
+  const [sortBy, setSortBy] = useState<'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker'>(() => {
+    try {
+      const saved = localStorage.getItem('botik_sort_by');
+      if (saved === 'status' || saved === 'pnl_desc' || saved === 'pnl_asc' || saved === 'name' || saved === 'ticker') {
+        return saved;
+      }
+      return 'ticker';
+    } catch {
+      return 'ticker';
+    }
+  });
   const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
   const [cardTemplate, setCardTemplate] = useState<'modern' | 'classic'>(() => {
     try {
@@ -503,15 +513,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <ArrowUpDown className="w-3.5 h-3.5 text-gray-400 dark:text-slate-400 shrink-0" />
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as any)}
+              onChange={(e) => {
+                const val = e.target.value as 'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker';
+                setSortBy(val);
+                try {
+                  localStorage.setItem('botik_sort_by', val);
+                } catch {}
+              }}
               aria-label="Сортировка роботов"
               className="bg-transparent border-none text-xs font-medium text-gray-700 dark:text-slate-300 focus:outline-none cursor-pointer pr-1"
             >
+              <option value="ticker" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">По тикеру</option>
               <option value="status" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Сначала активные</option>
               <option value="pnl_desc" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Доходность (макс)</option>
               <option value="pnl_asc" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">Доходность (мин)</option>
               <option value="name" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">По имени (А-Я)</option>
-              <option value="ticker" className="bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200">По тикеру</option>
             </select>
           </div>
 

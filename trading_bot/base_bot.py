@@ -1404,6 +1404,8 @@ class BCSBaseBot:
                 self.current_invested = self.current_quantity * self.average_price
                 self.short_quantity = 0.0
                 self.short_position_open = False
+                self.short_average_price = 0.0
+                self.short_invested = 0.0
             elif qty < 0:
                 self.short_quantity = abs(qty)
                 self.short_position_open = True
@@ -1411,6 +1413,8 @@ class BCSBaseBot:
                 self.short_invested = self.short_quantity * self.short_average_price
                 self.current_quantity = 0.0
                 self.position_open = False
+                self.average_price = 0.0
+                self.current_invested = 0.0
             else:
                 # На брокере 0 акций: проверяем, действительно ли еще висят активные ордера
                 if self.has_pending_orders():
@@ -1418,8 +1422,12 @@ class BCSBaseBot:
                 if not self.has_pending_orders():
                     self.current_quantity = 0.0
                     self.position_open = False
+                    self.average_price = 0.0
+                    self.current_invested = 0.0
                     self.short_quantity = 0.0
                     self.short_position_open = False
+                    self.short_average_price = 0.0
+                    self.short_invested = 0.0
                     # Очищаем кэшированные записи брокера, чтобы нулевая позиция не всплывала повторно
                     if self.ticker in self.ws_positions:
                         self.ws_positions.pop(self.ticker, None)
@@ -1427,14 +1435,35 @@ class BCSBaseBot:
                         self._ws_positions_by_term.pop(f'{self.ticker}_{settle_code}', None)
                         self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
 
-    def get_available_cash(self) -> float:
-        return self.available_cash or self.free_cash or 0.0
+    def get_available_cash(self, force_refresh: bool = False) -> float:
+        now = time_module.time()
+        last_check = getattr(self, 'last_balance_check', 0.0) or 0.0
+        # Для унифицированных коннекторов (Финам, Т-Банк, Алор) или если баланс еще не загружен / равен 0,
+        # актуализируем свободные средства через адаптер (с кэшем 10 секунд)
+        need_fetch = (
+            force_refresh
+            or (self.available_cash is None and self.free_cash is None)
+            or (getattr(self, 'broker_id', 'bcs') != 'bcs' and (now - last_check >= 10.0))
+            or ((self.available_cash or self.free_cash or 0.0) <= 0.0 and (now - last_check >= 5.0))
+        )
+        if need_fetch and hasattr(self, 'adapter') and self.adapter:
+            try:
+                bal = self.adapter.get_balance(force_refresh=force_refresh)
+                self.last_balance_check = now
+                if bal is not None:
+                    self.free_cash = float(bal.available or 0.0)
+                    self.available_cash = float(bal.available or 0.0)
+                    return self.available_cash
+            except Exception as e:
+                logger.debug(f"Ошибка запроса баланса в get_available_cash: {e}")
+        return float(self.available_cash or self.free_cash or 0.0)
 
     def update_balance(self) -> None:
         new_balance = self.get_account_balance()
         if new_balance is not None:
             self.free_cash = new_balance
             self.available_cash = new_balance
+            self.last_balance_check = time_module.time()
 
     def sync_positions(self) -> None:
         self.sync_position_reliable()
@@ -1443,9 +1472,10 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             bal = self.adapter.get_balance()
             if bal is not None:
-                self.free_cash = bal.available
-                self.available_cash = bal.available
-                return bal.available
+                self.free_cash = float(bal.available or 0.0)
+                self.available_cash = float(bal.available or 0.0)
+                self.last_balance_check = time_module.time()
+                return self.available_cash
         if self.free_cash is not None:
             return self.free_cash
         return None
@@ -1690,6 +1720,22 @@ class BCSBaseBot:
                             "tradeType": "sell"
                         }
                     )
+            elif commission > 0:
+                # Учет брокерской комиссии при открытии/наборе позиции, чтобы P&L робота совпадал с реальным счетом
+                with self.ws_orders_lock:
+                    if client_order_id:
+                        self._processed_order_pl_ids.add(client_order_id)
+                    if order_id:
+                        self._processed_order_pl_ids.add(order_id)
+                self.realized_pl -= commission
+                self.daily_realized_pl -= commission
+                self._save_realized_pl_state()
+                self._save_daily_loss_state()
+                if hasattr(self, 'save_state'):
+                    try:
+                        self.save_state()
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug(f"Ошибка расчёта P&L: {e}")
 
@@ -1770,9 +1816,11 @@ class BCSBaseBot:
         raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "")
         if raw.startswith("TPLUS"):
             raw = "T" + raw[5:]
+        if raw in ("Y", "T365"):
+            return "T365"
         if raw.startswith("T") and raw[1:].isdigit():
             return raw
-        return 'T1'
+        return raw or 'T1'
 
     def _get_position_settle_code(self) -> Optional[str]:
         return self._normalize_settle_code(getattr(self, "settle_code", "T1")) or 'T1'
@@ -1790,13 +1838,27 @@ class BCSBaseBot:
                     if s:
                         res.append(s)
                 elif isinstance(entry, dict):
-                    val = entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
+                    val = entry.get("classCode") or entry.get("board") or entry.get("name") or entry.get("code") or entry.get("id") or ""
                     if val:
                         res.append(str(val).strip().upper())
         elif isinstance(sb, str) and sb.strip():
             parts = [p.strip().upper() for p in sb.replace(",", " ").split() if p.strip()]
             res.extend(parts)
         return res
+
+    @staticmethod
+    def _has_tqbr_board(item: Dict[str, Any]) -> bool:
+        boards = item.get("boards")
+        if isinstance(boards, list):
+            for b in boards:
+                if isinstance(b, dict):
+                    cc = str(b.get("classCode") or "").strip().upper()
+                    ex = str(b.get("exchange") or "").strip().upper()
+                    if cc == "TQBR" and (not ex or "MOEX" in ex):
+                        return True
+                elif isinstance(b, str) and b.strip().upper() == "TQBR":
+                    return True
+        return False
 
     @staticmethod
     def _is_small_or_spb(val: str) -> bool:
@@ -1816,7 +1878,14 @@ class BCSBaseBot:
         if len(items) == 1:
             return items[0]
 
-        # 1. Поиск по secondaryBoards: строго MOEX (без small moex и SPB)
+        # 1. Главный приоритет: массив boards содержит {'classCode': 'TQBR', 'exchange': 'MOEX'}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if self._has_tqbr_board(it):
+                return it
+
+        # 2. Поиск по secondaryBoards: строго MOEX (без small moex и SPB)
         for it in items:
             if not isinstance(it, dict):
                 continue
@@ -1827,7 +1896,7 @@ class BCSBaseBot:
                 if has_moex and not has_small:
                     return it
 
-        # 2. Поиск по classCode / board == TQBR или MOEX (без small/spb)
+        # 3. Поиск по classCode / board == TQBR или MOEX (без small/spb)
         for it in items:
             if not isinstance(it, dict):
                 continue
@@ -1836,15 +1905,22 @@ class BCSBaseBot:
             if (c_code == "TQBR" or self._is_pure_moex(board)) and not self._is_small_or_spb(c_code) and not self._is_small_or_spb(board):
                 return it
 
-        # 3. Отфильтровываем любые элементы со SMALL/SMAL или SPB
+        # 4. Отфильтровываем любые элементы со SMALL/SMAL или SPB
         valid_items = []
         for it in items:
             if not isinstance(it, dict):
                 continue
             c_code = str(it.get("classCode") or "").upper().strip()
             board = str(it.get("board") or "").upper().strip()
-            boards = self._extract_secondary_boards(it)
-            if self._is_small_or_spb(c_code) or self._is_small_or_spb(board) or any(self._is_small_or_spb(b) for b in boards):
+            s_boards = self._extract_secondary_boards(it)
+            b_list = it.get("boards") if isinstance(it.get("boards"), list) else []
+            b_codes = [str(b.get("classCode") or b.get("exchange") or "") for b in b_list if isinstance(b, dict)]
+            if (
+                self._is_small_or_spb(c_code)
+                or self._is_small_or_spb(board)
+                or any(self._is_small_or_spb(b) for b in s_boards)
+                or (b_codes and all(self._is_small_or_spb(bc) for bc in b_codes))
+            ):
                 continue
             valid_items.append(it)
 
@@ -1867,8 +1943,9 @@ class BCSBaseBot:
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
-                scale = int(info.price_scale or 0)
-                if scale <= 0 or scale == 2:
+                self.settle_code = self._normalize_settle_code(getattr(info, 'settle_code', None)) or "T1"
+                scale = int(info.price_scale if info.price_scale is not None else -1)
+                if scale < 0:
                     if self.price_step < 0.0001:
                         scale = 6
                     elif self.price_step < 0.001:
@@ -1877,10 +1954,18 @@ class BCSBaseBot:
                         scale = 4
                     elif self.price_step < 0.1:
                         scale = 3
-                    elif scale <= 0:
+                    else:
                         scale = 2
                 self.price_scale = scale
-                return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step, "canShort": self.is_can_short}
+                return {
+                    "ticker": ticker,
+                    "lotSize": self.lot_size,
+                    "priceStep": self.price_step,
+                    "minimumStep": self.minimum_step,
+                    "scale": self.price_scale,
+                    "settleCode": self.settle_code,
+                    "canShort": self.is_can_short,
+                }
         if not self.ensure_valid_token():
             return None
         url = f"{self.base_url}/trade-api-information-service/api/v1/instruments/by-tickers"
@@ -1896,10 +1981,13 @@ class BCSBaseBot:
                         lot = KNOWN_LOT_SIZES[ticker]
                     self.lot_size = lot
                     step = item.get("minimumStep") or item.get("priceStep")
+                    raw_scale = item.get("scale")
                     if step:
                         self.minimum_step = float(step)
                         self.price_step = float(step)
-                        if self.price_step < 0.0001:
+                        if raw_scale is not None:
+                            self.price_scale = int(raw_scale)
+                        elif self.price_step < 0.0001:
                             self.price_scale = 6
                         elif self.price_step < 0.001:
                             self.price_scale = 5
@@ -1910,7 +1998,14 @@ class BCSBaseBot:
                         else:
                             self.price_scale = 2
                     self.settle_code = self._normalize_settle_code(item.get("settleCode")) or "T1"
-                    return {"ticker": ticker, "lotSize": self.lot_size, "priceStep": self.price_step, "minimumStep": self.minimum_step}
+                    return {
+                        "ticker": ticker,
+                        "lotSize": self.lot_size,
+                        "priceStep": self.price_step,
+                        "minimumStep": self.minimum_step,
+                        "scale": self.price_scale,
+                        "settleCode": self.settle_code,
+                    }
         except Exception:
             pass
         return None
@@ -2714,10 +2809,22 @@ class BCSBaseBot:
                     logger.debug(f"⏳ Ордер на закрытие LONG уже активен: {oid}. Ожидание исполнения...")
                     return True
 
+        prev_qty = int(self.current_quantity or 0)
+        prev_avg = float(self.average_price or 0.0)
+
         # 2. Если есть другие (например неисполненные buy) заявки — отменяем их
         self.cancel_all_orders()
         time_module.sleep(0.3)
         self.sync_positions()
+
+        # Защита от ложного зануления (например, если REST /portfolio временно вернул 0 или срез T0):
+        # если до вызова sync_positions() у нас была открытая позиция LONG, сохраняем её для выставления ордера
+        if self.current_quantity <= 0 and prev_qty > 0:
+            self.current_quantity = float(prev_qty)
+            self.position_open = True
+            if self.average_price <= 0 and prev_avg > 0:
+                self.average_price = prev_avg
+                self.current_invested = self.current_quantity * self.average_price
 
         if self.current_quantity > 0:
             qty = int(self.current_quantity)
@@ -2727,9 +2834,10 @@ class BCSBaseBot:
                 if self.order_type != "limit":
                     self.current_quantity = 0.0
                     self.position_open = False
+                    self.current_invested = 0.0
                 return True
             return False
-        return True
+        return False
 
     def close_short(self) -> bool:
         # 1. Защита от дублей: если уже выставлен активный ордер на покупку/закрытие шорта, не отправляем повторный
@@ -2740,9 +2848,21 @@ class BCSBaseBot:
                     logger.debug(f"⏳ Ордер на закрытие SHORT уже активен: {oid}. Ожидание исполнения...")
                     return True
 
+        prev_short_qty = int(self.short_quantity or 0)
+        prev_short_avg = float(self.short_average_price or 0.0)
+
         self.cancel_all_orders()
         time_module.sleep(0.3)
         self.sync_positions()
+
+        # Защита от ложного зануления (если REST /portfolio временно вернул 0 или срез T0):
+        # восстанавливаем известную позицию SHORT перед отправкой закрывающего ордера
+        if self.short_quantity <= 0 and prev_short_qty > 0:
+            self.short_quantity = float(prev_short_qty)
+            self.short_position_open = True
+            if self.short_average_price <= 0 and prev_short_avg > 0:
+                self.short_average_price = prev_short_avg
+                self.short_invested = self.short_quantity * self.short_average_price
 
         if self.short_quantity > 0:
             qty = int(self.short_quantity)
@@ -2751,9 +2871,10 @@ class BCSBaseBot:
                 if self.order_type != "limit":
                     self.short_quantity = 0.0
                     self.short_position_open = False
+                    self.short_invested = 0.0
                 return True
             return False
-        return True
+        return False
 
     def stop(self):
         self.is_active = False

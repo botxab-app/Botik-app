@@ -167,11 +167,24 @@ class MABot(BCSBaseBot):
                 info = self.get_instrument_info(self.ticker)
                 if info:
                     logger.info(
-                        f"📋 [Multik] Параметры инструмента {self.ticker}: "
-                        f"размер лота = {self.lot_size}, шаг цены = {self.price_step}, шкала = {self.price_scale}"
+                        f"📋 [Multik] Параметры инструмента {self.ticker} (TQBR): "
+                        f"размер лота = {self.lot_size}, шаг цены = {self.price_step}, шкала = {self.price_scale}, "
+                        f"код расчетов = {getattr(self, 'settle_code', 'T1')}"
                     )
             except Exception as e:
                 logger.debug(f"[Multik] Ошибка загрузки параметров {self.ticker}: {e}")
+
+        # Первичная синхронизация баланса и открытых позиций счета брокера при старте
+        try:
+            self.update_balance()
+            self.sync_positions()
+            if self.available_cash is not None:
+                logger.info(
+                    f"💰 [Multik] Баланс счета ({getattr(self, 'account_id', '') or 'основной'}): "
+                    f"доступно {self.available_cash:,.2f} ₽"
+                )
+        except Exception as e:
+            logger.debug(f"[Multik] Ошибка первичной синхронизации портфеля: {e}")
 
         self._load_saved_deferred_order()
         self._load_historical_candles()
@@ -206,9 +219,18 @@ class MABot(BCSBaseBot):
     def save_state(self):
         workdir_state = os.path.join(self.workdir, "state.json")
         try:
-            pos_qty = self.current_quantity if self.position_open else self.short_quantity
-            avg_p = self.average_price if self.position_open else self.short_average_price
-            invested = self.current_invested if self.position_open else self.short_invested
+            if self.position_open and self.current_quantity > 0:
+                pos_qty = self.current_quantity
+                avg_p = self.average_price
+                invested = self.current_invested
+            elif self.short_position_open and self.short_quantity > 0:
+                pos_qty = self.short_quantity
+                avg_p = self.short_average_price
+                invested = self.short_invested
+            else:
+                pos_qty = 0.0
+                avg_p = 0.0
+                invested = 0.0
             
             eff_scale = self.price_scale
             p_ref = self.cached_price or avg_p or (float(self.candles[-1].get('close', 0.0)) if self.candles else 0.0) or 0.0

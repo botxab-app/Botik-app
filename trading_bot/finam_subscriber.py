@@ -251,21 +251,41 @@ class FinamStreamSubscriber:
                     if not self._is_running or not self._using_grpc_stream:
                         break
                     if tick and hasattr(tick, "quote") and tick.quote:
-                        q = tick.quote
-                        last_p = _parse_finam_decimal(q.last)
-                        bid_p = _parse_finam_decimal(q.bid)
-                        ask_p = _parse_finam_decimal(q.ask)
-                        close_p = _parse_finam_decimal(q.close)
-                        price = last_p or close_p
-                        if price <= 0 and bid_p > 0 and ask_p > 0:
-                            price = (bid_p + ask_p) / 2.0
-                        elif price <= 0:
-                            price = bid_p or ask_p
-                        if price > 0:
-                            self._last_price = price
-                            if self.on_price_update:
+                        raw_quote = tick.quote
+                        # В protobuf схеме Finam SubscribeQuoteResponse поле quote является repeated Quote (RepeatedCompositeContainer)
+                        quotes_iter = raw_quote if hasattr(raw_quote, "__iter__") and not hasattr(raw_quote, "last") else [raw_quote]
+                        for q in quotes_iter:
+                            if not q:
+                                continue
+                            last_p = _parse_finam_decimal(getattr(q, "last", None))
+                            bid_p = _parse_finam_decimal(getattr(q, "bid", None))
+                            ask_p = _parse_finam_decimal(getattr(q, "ask", None))
+                            close_p = _parse_finam_decimal(getattr(q, "close", None))
+                            price = last_p or close_p
+                            if price <= 0 and bid_p > 0 and ask_p > 0:
+                                price = (bid_p + ask_p) / 2.0
+                            elif price <= 0:
+                                price = bid_p or ask_p
+                            if price > 0:
+                                self._last_price = price
+                                if self.on_price_update:
+                                    try:
+                                        self.on_price_update(price)
+                                    except Exception:
+                                        pass
+                            if (bid_p > 0 or ask_p > 0) and self.on_orderbook_update:
                                 try:
-                                    self.on_price_update(price)
+                                    q_sym = str(getattr(q, "symbol", "") or symbols[0]).split("@")[0]
+                                    self.on_orderbook_update({
+                                        "ticker": q_sym,
+                                        "classCode": "TQBR",
+                                        "depth": 1,
+                                        "dateTime": datetime.now(timezone.utc).isoformat(),
+                                        "bids": [{"price": bid_p, "quantity": int(_parse_finam_decimal(getattr(q, "bid_size", 1), 1))}] if bid_p > 0 else [],
+                                        "asks": [{"price": ask_p, "quantity": int(_parse_finam_decimal(getattr(q, "ask_size", 1), 1))}] if ask_p > 0 else [],
+                                        "bidVolume": 1 if bid_p > 0 else 0,
+                                        "askVolume": 1 if ask_p > 0 else 0,
+                                    })
                                 except Exception:
                                     pass
             except Exception as e:

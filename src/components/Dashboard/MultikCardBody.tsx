@@ -44,6 +44,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   // Extract multik specific state provided by Python ma_bot.py
   const multikState = processInfo?.state?.multik_state || state?.multikState || {};
   const positionSide: 'long' | 'short' | 'flat' = multikState.position_side || (currentQuantity > 0 ? 'long' : 'flat');
+  const activeInvested = positionSide !== 'flat' && currentQuantity > 0 ? currentInvested : 0;
 
   const dailyRealizedPl = multikState.daily_realized_pl !== undefined && multikState.daily_realized_pl !== null 
     ? Number(multikState.daily_realized_pl) 
@@ -291,7 +292,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         {/* 3. RISK MANAGEMENT */}
         <div className="space-y-1.5 text-xs">
           <div className="flex justify-between items-center text-gray-500 dark:text-slate-400">
-            <span>Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{currentInvested.toFixed(0)} ₽</strong></span>
+            <span>Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{activeInvested.toFixed(0)} ₽</strong></span>
             <span className="text-[11px]">Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong></span>
           </div>
           <div className="flex items-center justify-between text-[11px] text-gray-400 dark:text-slate-400 pt-0.5">
@@ -527,12 +528,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
       </div>
 
       {/* 2. ACTIVE POSITION & DAILY STATUS (IF ACTIVE) */}
-      {(currentInvested > 0 || dailyRealizedPl !== 0) && (
+      {(activeInvested > 0 || dailyRealizedPl !== 0) && (
         <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
-            {currentInvested > 0 && (
+            {activeInvested > 0 && (
               <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
-                В сделке: {currentInvested.toFixed(0)} ₽
+                В сделке: {activeInvested.toFixed(0)} ₽
               </span>
             )}
           </div>
