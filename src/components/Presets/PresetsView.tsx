@@ -54,6 +54,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 }) => {
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'antigeil'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'purchased' | 'on_sale'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
   const [marketplacePresets, setMarketplacePresets] = useState<PublicMarketplacePreset[]>([]);
   const [isLoadingMarketplace, setIsLoadingMarketplace] = useState<boolean>(true);
@@ -162,8 +163,23 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
   const filteredMarketplace = useMemo(() => {
     const list = marketplacePresets.filter((item) => {
-      if (botTypeFilter === 'all') return true;
-      return item.botType === botTypeFilter;
+      if (botTypeFilter !== 'all' && item.botType !== botTypeFilter) {
+        return false;
+      }
+      if (statusFilter === 'purchased') {
+        return Boolean(item.isPurchased);
+      }
+      if (statusFilter === 'on_sale') {
+        const isUserPublished =
+          Boolean(item.isAuthor) ||
+          customPresets.some(
+            (cp) =>
+              cp.isMarketplace &&
+              (cp.marketplaceId === item.id || (cp.name === item.name && cp.ticker === item.ticker))
+          );
+        return isUserPublished;
+      }
+      return true;
     });
 
     return list.sort((a, b) => {
@@ -172,23 +188,60 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       }
       return (b.purchasesCount || 0) - (a.purchasesCount || 0);
     });
-  }, [marketplacePresets, botTypeFilter, sortBy]);
+  }, [marketplacePresets, customPresets, botTypeFilter, statusFilter, sortBy]);
+
+  const filteredCustomPresets = useMemo(() => {
+    const list = customPresets.filter((preset) => {
+      const pType = preset.botType === 'multik' ? 'multik' : 'antigeil';
+      if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
+        return false;
+      }
+      const isPurchasedCopy = Boolean(
+        (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
+          preset.id?.startsWith('purchased-')
+      );
+      const isOnSale = Boolean(preset.isMarketplace && !isPurchasedCopy);
+
+      if (statusFilter === 'purchased') {
+        return isPurchasedCopy;
+      }
+      if (statusFilter === 'on_sale') {
+        return isOnSale;
+      }
+      return true;
+    });
+
+    if (sortBy === 'pnl') {
+      return [...list].sort((a, b) => (b.pnlPct ?? -Infinity) - (a.pnlPct ?? -Infinity));
+    }
+    return list;
+  }, [customPresets, botTypeFilter, statusFilter, sortBy, currentUser?.id]);
+
+  const filteredSystemPresets = useMemo(() => {
+    return DEFAULT_PRESETS.filter((preset) => {
+      const pType = preset.botType === 'multik' ? 'multik' : 'antigeil';
+      if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [botTypeFilter]);
 
   const getIcon = (iconName: string, isCustom?: boolean) => {
     switch (iconName) {
       case 'ShieldCheck':
-        return <ShieldCheck className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />;
+        return <ShieldCheck className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />;
       case 'Scale':
-        return <Scale className="w-6 h-6 text-blue-600 dark:text-blue-400" />;
+        return <Scale className="w-5 h-5 text-blue-600 dark:text-blue-400" />;
       case 'Zap':
-        return <Zap className="w-6 h-6 text-amber-600 dark:text-amber-400" />;
+        return <Zap className="w-5 h-5 text-amber-600 dark:text-amber-400" />;
       case 'Target':
-        return <Target className="w-6 h-6 text-purple-600 dark:text-purple-400" />;
+        return <Target className="w-5 h-5 text-purple-600 dark:text-purple-400" />;
       default:
         return isCustom ? (
-          <Bookmark className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+          <Bookmark className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
         ) : (
-          <Sliders className="w-6 h-6 text-gray-600 dark:text-slate-400" />
+          <Sliders className="w-5 h-5 text-gray-600 dark:text-slate-400" />
         );
     }
   };
@@ -488,45 +541,77 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           </button>
         </div>
 
-        {/* SUB-FILTERS FOR MARKETPLACE: Borderless and without contrast container backgrounds */}
-        {(activeFilter === 'marketplace' || activeFilter === 'all') && (
-          <div className="flex items-center justify-between sm:justify-start lg:justify-end gap-2">
+        {/* SUB-FILTERS & SORTING (VISIBLE ON ALL TABS) */}
+        <div className="flex flex-wrap items-center justify-between sm:justify-start lg:justify-end gap-1.5 sm:gap-2">
+          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => {
+                setBotTypeFilter('all');
+                setStatusFilter('all');
+              }}
+              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                botTypeFilter === 'all' && statusFilter === 'all'
+                  ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
+                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+              }`}
+            >
+              Все
+            </button>
+            <button
+              type="button"
+              onClick={() => setBotTypeFilter(botTypeFilter === 'multik' ? 'all' : 'multik')}
+              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                botTypeFilter === 'multik'
+                  ? 'bg-purple-600 text-white'
+                  : 'text-purple-600 dark:text-purple-400 hover:text-purple-700'
+              }`}
+            >
+              MULTIK
+            </button>
+            <button
+              type="button"
+              onClick={() => setBotTypeFilter(botTypeFilter === 'antigeil' ? 'all' : 'antigeil')}
+              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                botTypeFilter === 'antigeil'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-blue-600 dark:text-blue-400 hover:text-blue-700'
+              }`}
+            >
+              ANTIGEIL
+            </button>
+          </div>
+
+          {activeFilter !== 'system' && (
             <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
               <button
                 type="button"
-                onClick={() => setBotTypeFilter('all')}
-                className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                  botTypeFilter === 'all'
-                    ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
+                onClick={() => setStatusFilter(statusFilter === 'purchased' ? 'all' : 'purchased')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'purchased'
+                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
                     : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
-                Все
+                <CheckCircle2 className="w-3 h-3 shrink-0 text-amber-500" />
+                <span>Куплено</span>
               </button>
               <button
                 type="button"
-                onClick={() => setBotTypeFilter('multik')}
-                className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                  botTypeFilter === 'multik'
-                    ? 'bg-purple-600 text-white'
-                    : 'text-purple-600 dark:text-purple-400 hover:text-purple-700'
+                onClick={() => setStatusFilter(statusFilter === 'on_sale' ? 'all' : 'on_sale')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'on_sale'
+                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
                 }`}
               >
-                MULTIK
-              </button>
-              <button
-                type="button"
-                onClick={() => setBotTypeFilter('antigeil')}
-                className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                  botTypeFilter === 'antigeil'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-blue-600 dark:text-blue-400 hover:text-blue-700'
-                }`}
-              >
-                ANTIGEIL
+                <Sparkles className="w-3 h-3 shrink-0 text-amber-500" />
+                <span>На продаже</span>
               </button>
             </div>
+          )}
 
+          {activeFilter !== 'system' && (
             <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
               <button
                 type="button"
@@ -553,8 +638,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 <span>По PNL%</span>
               </button>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* 0. SECTION: MARKETPLACE SHOWCASE */}
@@ -587,7 +672,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
               <p className="text-sm font-bold text-gray-900 dark:text-white">В этой категории пока нет шаблонов</p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Станьте первым, кто выставит свой сетап на продажу за бонусы!
+                Попробуйте изменить фильтр или станьте первым, кто выставит свой сетап на продажу за бонусы!
               </p>
             </div>
           ) : (
@@ -615,7 +700,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               <Bookmark className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <span>Мои и купленные шаблоны (Параметры открыты)</span>
               <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-semibold">
-                {customPresets.length}
+                {filteredCustomPresets.length}
               </span>
             </h2>
           </div>
@@ -644,15 +729,25 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 </button>
               )}
             </div>
+          ) : filteredCustomPresets.length === 0 ? (
+            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
+              <p className="text-sm font-bold text-gray-900 dark:text-white">По выбранному фильтру шаблонов не найдено</p>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Попробуйте переключить фильтр типа стратегии или статуса («Куплено» / «На продаже»).
+              </p>
+            </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {customPresets.map((preset) => {
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {filteredCustomPresets.map((preset) => {
                 const isMultik = preset.botType === 'multik';
-                const isPurchasedCopy = Boolean(preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id);
+                const isPurchasedCopy = Boolean(
+                  (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
+                    preset.id?.startsWith('purchased-')
+                );
                 return (
                   <div
                     key={preset.id}
-                    className={`p-6 bg-white dark:bg-slate-900 border rounded-3xl space-y-4 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group ${
+                    className={`p-5 bg-white dark:bg-slate-900 border rounded-3xl space-y-3.5 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group ${
                       isMultik
                         ? 'border-purple-200/90 dark:border-purple-900/40'
                         : 'border-emerald-200/90 dark:border-emerald-900/40'
@@ -660,10 +755,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   >
                     <div className="space-y-3">
                       
-                      {/* TOP ROW: ICON + TITLE + BADGES + DELETE */}
-                      <div className="flex items-start justify-between gap-3">
+                      {/* TOP ROW: ICON + TITLE + EDIT/DELETE */}
+                      <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
+                          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border ${
                             isMultik
                               ? 'bg-purple-50 dark:bg-purple-950/70 border-purple-100 dark:border-transparent text-purple-600 dark:text-purple-400'
                               : 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-100 dark:border-transparent'
@@ -671,7 +766,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             {getIcon(preset.icon, true)}
                           </div>
                           <div className="min-w-0">
-                            <h3 className="font-bold text-lg text-gray-900 dark:text-white truncate">
+                            <h3 className="font-bold text-base text-gray-900 dark:text-white truncate" title={preset.name}>
                               {preset.name}
                             </h3>
                             <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-1">
@@ -680,32 +775,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-                          {isPurchasedCopy && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
-                              Куплено в Маркетплейсе
-                            </span>
-                          )}
-                          {preset.isMarketplace && !isPurchasedCopy && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 inline-flex items-center gap-0.5">
-                              <span>На продаже (</span>
-                              <Sparkles className="w-2.5 h-2.5 text-amber-500" />
-                              <span>{preset.priceBonus || 0})</span>
-                            </span>
-                          )}
-                          {isMultik && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30">
-                              MULTIK PRO
-                            </span>
-                          )}
-                          <span className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${
-                            isMultik
-                              ? 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-transparent'
-                              : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent'
-                          }`}>
-                            {preset.badge || 'Мой сетап'}
-                          </span>
-
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => handleOpenEditCustomPreset(preset)}
@@ -728,8 +798,40 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                         </div>
                       </div>
 
+                      {/* BADGES ROW */}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {isPurchasedCopy && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                            Куплено в Маркетплейсе
+                          </span>
+                        )}
+                        {preset.isMarketplace && !isPurchasedCopy && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 inline-flex items-center gap-0.5">
+                            <span>На продаже (</span>
+                            <Sparkles className="w-2.5 h-2.5 text-amber-500" />
+                            <span>{preset.priceBonus || 0})</span>
+                          </span>
+                        )}
+                        {isMultik ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30">
+                            MULTIK PRO
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30">
+                            ANTIGEIL
+                          </span>
+                        )}
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                          isMultik
+                            ? 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-transparent'
+                            : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent'
+                        }`}>
+                          {preset.badge || 'Мой сетап'}
+                        </span>
+                      </div>
+
                       {/* EXPLANATION */}
-                      <p className={`text-xs p-3.5 rounded-2xl border leading-relaxed ${
+                      <p className={`text-xs p-3 rounded-2xl border leading-relaxed ${
                         isMultik
                           ? 'text-purple-950 dark:text-purple-200 bg-purple-50/40 dark:bg-slate-800/60 border-purple-100/60 dark:border-transparent'
                           : 'text-gray-600 dark:text-slate-300 bg-emerald-50/40 dark:bg-slate-800/60 border-emerald-100/60 dark:border-transparent'
@@ -737,9 +839,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                         {preset.explanation}
                       </p>
 
-                      {/* PARAMETER CHIPS: POLYMORPHIC (VISIBLE ONLY IN MY/PURCHASED PRESETS) */}
+                      {/* PARAMETER CHIPS: 2x2 COMPACT GRID FOR 3-COLUMN CARDS */}
                       {isMultik ? (
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                        <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
                             <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Режим:</span>
                             <span className="text-purple-600 dark:text-purple-400 font-bold text-sm uppercase">{preset.tradeMode || 'BOTH'}</span>
@@ -763,7 +865,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           </div>
                         </div>
                       ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                        <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
                             <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг падения (P):</span>
                             <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">-{preset.P}%</span>
@@ -797,7 +899,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <div className="p-2.5 rounded-2xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div className="flex items-center gap-1.5 text-amber-900 dark:text-amber-300 font-medium">
                               <Store className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                              <span>Выставить этот шаблон в Маркетплейс за:</span>
+                              <span>В Маркетплейс за:</span>
                             </div>
                             <div className="flex items-center gap-1.5">
                               <input
@@ -828,7 +930,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             <div className="flex items-center gap-1.5">
                               <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                               <span>
-                                Для продажи в Маркетплейсе робот должен совершить минимум 1 {isMultik ? 'сделку' : 'цикл/сделку'} (сейчас: {isMultik ? `${preset.tradesCount || 0} сделок` : `${preset.cyclesCompleted || 0} циклов`}).
+                                Для продажи нужна минимум 1 {isMultik ? 'сделка' : 'сделка/цикл'} (сейчас: {isMultik ? `${preset.tradesCount || 0}` : `${preset.cyclesCompleted || 0}`}).
                               </span>
                             </div>
                           </div>
@@ -836,11 +938,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                       })()}
 
                       {/* TAGS */}
-                      <div className="flex flex-wrap gap-1.5 pt-1">
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
                         {(preset.tags || []).map((t) => (
                           <span
                             key={t}
-                            className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium border ${
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
                               isMultik
                                 ? 'bg-purple-50 dark:bg-slate-800 text-purple-800 dark:text-purple-300 border-purple-100 dark:border-transparent'
                                 : 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-100 dark:border-transparent'
@@ -882,90 +984,105 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <span>Базовые проверенные шаблоны</span>
             <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-300 font-semibold">
-              {DEFAULT_PRESETS.length}
+              {filteredSystemPresets.length}
             </span>
           </h2>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {DEFAULT_PRESETS.map((preset) => (
-              <div
-                key={preset.id}
-                className="p-6 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-4 shadow-xs hover:shadow-md hover:border-gray-300 dark:hover:border-transparent transition-all flex flex-col justify-between"
-              >
-                <div className="space-y-3">
-                  
-                  {/* TOP ROW: ICON + TITLE + BADGE */}
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-100 dark:border-transparent flex items-center justify-center">
-                        {getIcon(preset.icon)}
+          {filteredSystemPresets.length === 0 ? (
+            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
+              <p className="text-sm font-bold text-gray-900 dark:text-white">В базовых шаблонах нет стратегий выбранного типа</p>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Переключите фильтр типа стратегии на «Все» или «ANTIGEIL», либо загляните на «Витрину».
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {filteredSystemPresets.map((preset) => (
+                <div
+                  key={preset.id}
+                  className="p-5 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-3.5 shadow-xs hover:shadow-md hover:border-gray-300 dark:hover:border-transparent transition-all flex flex-col justify-between"
+                >
+                  <div className="space-y-3">
+                    
+                    {/* TOP ROW: ICON + TITLE */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-100 dark:border-transparent flex items-center justify-center shrink-0">
+                          {getIcon(preset.icon)}
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="font-bold text-base text-gray-900 dark:text-white truncate">{preset.name}</h3>
+                          <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-2">{preset.description}</span>
+                        </div>
                       </div>
-                      <div>
-                        <h3 className="font-bold text-lg text-gray-900 dark:text-white">{preset.name}</h3>
-                        <span className="text-xs text-gray-500 dark:text-slate-400">{preset.description}</span>
-                      </div>
                     </div>
 
-                    <span className="px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-transparent shrink-0">
-                      {preset.badge}
-                    </span>
-                  </div>
-
-                  {/* EXPLANATION */}
-                  <p className="text-xs text-gray-600 dark:text-slate-300 bg-gray-50 dark:bg-slate-800/60 p-3.5 rounded-2xl border border-gray-200/80 dark:border-transparent leading-relaxed">
-                    {preset.explanation}
-                  </p>
-
-                  {/* PARAMETER CHIPS */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                    <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                      <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг падения (P):</span>
-                      <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">-{preset.P}%</span>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                      <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит (Z):</span>
-                      <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">+{preset.Z}%</span>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                      <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Множитель (C):</span>
-                      <span className="text-amber-600 dark:text-amber-400 font-bold text-sm">{preset.C}x</span>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                      <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тип заявок:</span>
-                      <span className="text-gray-900 dark:text-white font-bold text-sm uppercase">{preset.orderType}</span>
-                    </div>
-                  </div>
-
-                  {/* TAGS */}
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {preset.tags.map((t) => (
-                      <span
-                        key={t}
-                        className="px-2.5 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 text-[11px] font-medium"
-                      >
-                        #{t}
+                    {/* BADGES ROW */}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30">
+                        ANTIGEIL
                       </span>
-                    ))}
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-transparent">
+                        {preset.badge}
+                      </span>
+                    </div>
+
+                    {/* EXPLANATION */}
+                    <p className="text-xs text-gray-600 dark:text-slate-300 bg-gray-50 dark:bg-slate-800/60 p-3 rounded-2xl border border-gray-200/80 dark:border-transparent leading-relaxed">
+                      {preset.explanation}
+                    </p>
+
+                    {/* PARAMETER CHIPS: 2x2 GRID */}
+                    <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг падения (P):</span>
+                        <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">-{preset.P}%</span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит (Z):</span>
+                        <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">+{preset.Z}%</span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Множитель (C):</span>
+                        <span className="text-amber-600 dark:text-amber-400 font-bold text-sm">{preset.C}x</span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
+                        <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тип заявок:</span>
+                        <span className="text-gray-900 dark:text-white font-bold text-sm uppercase">{preset.orderType}</span>
+                      </div>
+                    </div>
+
+                    {/* TAGS */}
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {preset.tags.map((t) => (
+                        <span
+                          key={t}
+                          className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-300 text-[11px] font-medium"
+                        >
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* ACTION BUTTON */}
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => onApplyPreset(preset)}
+                      className="w-full py-2.5 px-4 rounded-xl bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 font-semibold text-xs flex items-center justify-center gap-2 border border-gray-200 dark:border-transparent shadow-2xs hover:border-indigo-300 dark:hover:border-transparent transition-all cursor-pointer"
+                    >
+                      <span>Применить этот шаблон в мастере</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-
-                {/* ACTION BUTTON */}
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => onApplyPreset(preset)}
-                    className="w-full py-2.5 px-4 rounded-xl bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 font-semibold text-xs flex items-center justify-center gap-2 border border-gray-200 dark:border-transparent shadow-2xs hover:border-indigo-300 dark:hover:border-transparent transition-all cursor-pointer"
-                  >
-                    <span>Применить этот шаблон в мастере</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
