@@ -242,21 +242,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
     <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6">
       
       {/* TOP AGGREGATE STATS CARDS */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
         
         {/* TOTAL BUDGET E */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
-          <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
-            <Wallet className="w-5 h-5" />
+        <div className="p-3 sm:p-4 xl:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0 overflow-hidden transition-colors">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
+            <Wallet className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div>
-            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Выделенный бюджет (E):</span>
-            <div className="flex items-baseline gap-2 flex-wrap">
-              <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
+          <div className="min-w-0 flex-1">
+            <span className="text-[11px] sm:text-xs text-gray-500 dark:text-slate-400 font-medium block leading-tight">Выделенный бюджет (E):</span>
+            <div className="flex items-baseline gap-1.5 sm:gap-2 flex-wrap mt-0.5">
+              <span className="text-base sm:text-lg xl:text-xl font-bold text-gray-900 dark:text-white font-mono whitespace-nowrap">
                 {totalAllocatedE.toLocaleString('ru-RU')} ₽
               </span>
               {multikConfigs.length > 0 && (
-                <span className="text-[11px] text-gray-400 dark:text-slate-500 font-normal" title={`${multikConfigs.length} ${multikConfigs.length === 1 ? 'робот торгует' : 'робота торгуют'} с лимитом от депозита`}>
+                <span className="text-[10px] sm:text-[11px] text-gray-400 dark:text-slate-500 font-normal whitespace-nowrap" title={`${multikConfigs.length} ${multikConfigs.length === 1 ? 'робот торгует' : 'робота торгуют'} с лимитом от депозита`}>
                   +{multikConfigs.length} Multik (% депо)
                 </span>
               )}
@@ -265,54 +265,54 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
 
         {/* CURRENT INVESTED */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
-          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/80 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
-            <Layers className="w-5 h-5" />
+        <div className="p-3 sm:p-4 xl:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0 overflow-hidden transition-colors">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-blue-50 dark:bg-blue-950/80 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
+            <Layers className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div>
-            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">В позициях сейчас:</span>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
+          <div className="min-w-0 flex-1">
+            <span className="text-[11px] sm:text-xs text-gray-500 dark:text-slate-400 font-medium block leading-tight">В позициях сейчас:</span>
+            <span className="text-base sm:text-lg xl:text-xl font-bold text-gray-900 dark:text-white font-mono whitespace-nowrap block mt-0.5">
               {totalInvested.toLocaleString('ru-RU')} ₽
             </span>
           </div>
         </div>
 
         {/* TOTAL P&L */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
-          <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
-            <TrendingUp className="w-5 h-5" />
+        <div className="p-3 sm:p-4 xl:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0 overflow-hidden transition-colors">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/80 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
+            <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div className="min-w-0">
-            <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">
+          <div className="min-w-0 flex-1">
+            <span className="text-[11px] sm:text-xs text-gray-500 dark:text-slate-400 font-medium block leading-tight">
               Общий профит (P&L):
             </span>
-            <div className="flex items-center gap-2">
-              <span className={`text-lg sm:text-xl font-bold font-mono whitespace-nowrap ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+            <div className="flex items-center gap-1 sm:gap-1.5 mt-0.5">
+              <span className={`text-base sm:text-lg xl:text-xl font-bold font-mono whitespace-nowrap ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                 {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽
               </span>
               <button
                 type="button"
                 onClick={() => setIsSharePnlOpen(true)}
                 title="Поделиться результатом P&L (скачать баннер)"
-                className="p-1 sm:p-1.5 rounded-lg text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
+                className="p-1 rounded-lg text-gray-400 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 transition-all cursor-pointer active:scale-90 inline-flex items-center justify-center shrink-0"
                 aria-label="Поделиться результатом P&L"
               >
-                <Share2 className="w-4 h-4" />
+                <Share2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               </button>
             </div>
           </div>
         </div>
 
         {/* ACTIVE INSTANCES & CYCLES */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-3.5 transition-colors">
-          <div className="w-11 h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
-            <Activity className="w-5 h-5" />
+        <div className="p-3 sm:p-4 xl:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0 overflow-hidden transition-colors">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-purple-50 dark:bg-purple-950/80 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
+            <Activity className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs text-gray-500 dark:text-slate-400 font-medium block">Работает роботов:</span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] sm:text-xs text-gray-500 dark:text-slate-400 font-medium block leading-tight">Работает роботов:</span>
               {maxBotsLimit !== Infinity && (
-                <span className={`text-[10px] font-bold font-mono px-1.5 py-0.5 rounded-md ${
+                <span className={`text-[10px] font-bold font-mono px-1.5 py-0.5 rounded-md whitespace-nowrap ${
                   isLimitReached 
                     ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400' 
                     : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-slate-400'
@@ -321,9 +321,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </span>
               )}
             </div>
-            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white font-mono">
-              {activeBots} из {configs.length} <span className="text-xs font-normal text-gray-400 dark:text-slate-400">({totalCycles} тейков)</span>
-            </span>
+            <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
+              <span className="text-base sm:text-lg xl:text-xl font-bold text-gray-900 dark:text-white font-mono whitespace-nowrap">
+                {activeBots} из {configs.length}
+              </span>
+              <span className="text-[11px] sm:text-xs font-normal text-gray-400 dark:text-slate-400 whitespace-nowrap">
+                ({totalCycles} тейков)
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -391,7 +396,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </button>
 
       {/* FRAMELESS SEAMLESS TOOLBAR */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2.5 pt-0.5">
+      <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 pt-0.5">
         
         {/* LEFT: STATUS TABS WITH LIVE COUNTS, COLLAPSIBLE SEARCH & STRATEGY FILTER */}
         <div className="flex items-center justify-start gap-1.5 sm:gap-2 flex-1 min-w-0 min-h-[34px]">
@@ -456,52 +461,56 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
           </div>
 
-          {/* Collapsible Search Trigger / Inline Input */}
-          {(isSearchExpanded || searchQuery.length > 0) ? (
-            <div className="relative flex-1 sm:flex-initial sm:w-64 transition-all duration-150">
-              <Search className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                placeholder="Поиск по тикеру, имени, брокеру..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onBlur={() => {
-                  if (!searchQuery.trim()) {
-                    setIsSearchExpanded(false);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setSearchQuery('');
-                    setIsSearchExpanded(false);
-                    searchInputRef.current?.blur();
-                  }
-                }}
-                className="w-full pl-8 pr-8 py-1.5 bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-500/50 rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-2xs transition-all"
-              />
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
+          {/* Collapsible Search Trigger (Mobile & Tablet < lg) / Always-Visible Input (Desktop lg+) */}
+          <div className={`${(isSearchExpanded || searchQuery.length > 0) ? 'block flex-1 sm:flex-initial sm:w-52' : 'hidden lg:block'} relative lg:w-64 group transition-all duration-150`}>
+            <Search className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors ${
+              searchQuery.length > 0
+                ? 'text-indigo-500 dark:text-indigo-400'
+                : 'text-gray-400 dark:text-slate-400 group-focus-within:text-indigo-500 dark:group-focus-within:text-indigo-400'
+            }`} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              placeholder="Поиск по тикеру, имени, брокеру..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onBlur={() => {
+                if (!searchQuery.trim()) {
+                  setIsSearchExpanded(false);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
                   setSearchQuery('');
                   setIsSearchExpanded(false);
-                }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 cursor-pointer transition-colors"
-                title="Закрыть поиск"
-                aria-label="Закрыть поиск"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : (
+                  searchInputRef.current?.blur();
+                }
+              }}
+              className="w-full pl-8 pr-8 py-1.5 bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 focus:border-indigo-300 dark:focus:border-indigo-500/50 rounded-xl text-xs text-gray-800 dark:text-slate-200 placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-2xs transition-all"
+            />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setSearchQuery('');
+                setIsSearchExpanded(false);
+              }}
+              className={`${searchQuery.length > 0 ? 'block' : 'lg:hidden'} absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-slate-200 p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 cursor-pointer transition-colors`}
+              title="Очистить поиск"
+              aria-label="Очистить поиск"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {!(isSearchExpanded || searchQuery.length > 0) && (
             <button
               type="button"
               onClick={() => {
                 setIsSearchExpanded(true);
                 setTimeout(() => searchInputRef.current?.focus(), 10);
               }}
-              className="p-1.5 rounded-xl text-gray-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-100/70 dark:hover:bg-slate-800/60 transition-all cursor-pointer shrink-0"
+              className="lg:hidden p-1.5 rounded-xl text-gray-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-100/70 dark:hover:bg-slate-800/60 transition-all cursor-pointer shrink-0"
               title="Поиск по тикеру, имени, брокеру"
               aria-label="Открыть поиск"
             >
