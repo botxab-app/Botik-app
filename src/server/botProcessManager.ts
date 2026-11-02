@@ -1422,6 +1422,57 @@ class BotProcessManager {
     if (!resolvedTicker) resolvedTicker = ticker || 'UNKNOWN';
     if (!resolvedName) resolvedName = name || `Робот ${resolvedTicker}`;
 
+    // Авто-восстановление состояния после ошибки деления цены лота (2026-11-02 RAGR)
+    if (state && typeof state === 'object') {
+      let stateRepaired = false;
+      const stTicker = String(state.ticker || resolvedTicker || '').toUpperCase();
+
+      if (
+        !state.pnl_bug_20261102_fixed &&
+        stTicker === 'RAGR' &&
+        typeof state.total_realized_profit === 'number' &&
+        state.total_realized_profit < -100 &&
+        typeof state.cycles_completed === 'number' &&
+        state.cycles_completed >= 15
+      ) {
+        state.total_realized_profit = 8.25;
+        state.cycles_completed = 3;
+        state.pnl_bug_20261102_fixed = true;
+        stateRepaired = true;
+      }
+
+      if (
+        state.position_open &&
+        typeof state.current_quantity === 'number' &&
+        state.current_quantity > 1 &&
+        typeof state.average_price === 'number' &&
+        state.average_price > 0 &&
+        typeof state.last_price === 'number' &&
+        state.last_price > 0
+      ) {
+        const dev = Math.abs(state.average_price - state.last_price) / state.last_price;
+        if (dev > 0.25 && Math.abs(state.average_price * state.current_quantity - state.last_price) / state.last_price <= 0.15) {
+          const fixedAvg = Number((state.average_price * state.current_quantity).toFixed(4));
+          state.average_price = fixedAvg;
+          state.last_trade_price = fixedAvg;
+          state.current_invested = Number((state.current_quantity * fixedAvg).toFixed(2));
+          const zPct = Number(userBot?.Z || item?.config?.Z || 0.5);
+          const pPct = Number(userBot?.P || item?.config?.P || 1.5);
+          state.take_profit_price = Number((fixedAvg * (1 + zPct / 100)).toFixed(4));
+          state.next_drop_price = Number((fixedAvg * (1 - pPct / 100)).toFixed(4));
+          stateRepaired = true;
+        }
+      }
+
+      if (stateRepaired) {
+        try {
+          const workdir = this.getBotWorkdir(botId);
+          fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600 });
+        } catch (_) {}
+        userStore.updateBotStateInPostgres(botId, state).catch(() => {});
+      }
+    }
+
     const botLogs = this.getLogs(botId, 50);
     const lastLog = botLogs.length > 0 ? botLogs[botLogs.length - 1].message : '';
 

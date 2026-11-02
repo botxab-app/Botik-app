@@ -25,7 +25,8 @@ import {
   SlidersHorizontal,
   ArrowUpDown,
   Share2,
-  Check
+  Check,
+  Store
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
@@ -44,6 +45,7 @@ interface DashboardProps {
   currentUser?: User | null;
   hasValidToken?: boolean;
   onNavigateToToken?: () => void;
+  onNavigateToPresets?: () => void;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
   onPause: (id: string) => void;
@@ -68,6 +70,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   currentUser,
   hasValidToken,
   onNavigateToToken,
+  onNavigateToPresets,
   onStart,
   onStop,
   onPause,
@@ -691,27 +694,63 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* BOTS CONTAINER: EMPTY STATE / GRID VIEW / COMPACT LIST VIEW */}
       {filteredConfigs.length === 0 ? (
-        <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs space-y-4 transition-colors">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
-            <Bot className="w-7 h-7" />
-          </div>
-          <div>
-            <h3 className="text-base font-bold text-gray-900 dark:text-white">Роботы не найдены</h3>
-            <p className="text-sm text-gray-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
-              {searchQuery ? 'Попробуйте изменить запрос поиска или сбросить фильтры.' : 'Вы еще не создали ни одного экземпляра робота. Нажмите кнопку ниже, чтобы настроить первого робота за 2 минуты!'}
-            </p>
-          </div>
-          {!searchQuery && (
+        configs.length > 0 ? (
+          <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs space-y-4 transition-colors">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
+              <Search className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-gray-900 dark:text-white">Роботы не найдены</h3>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
+                По вашему запросу или выбранным фильтрам ничего не найдено. Попробуйте сбросить параметры фильтрации.
+              </p>
+            </div>
             <button
               type="button"
-              onClick={onOpenCreate}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm shadow-sm transition-all cursor-pointer"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+                setStrategyFilter('all');
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 font-medium text-xs transition-all cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
-              <span>Создать первого робота</span>
+              <X className="w-3.5 h-3.5" />
+              <span>Сбросить фильтры</span>
             </button>
-          )}
-        </div>
+          </div>
+        ) : (
+          <div className="p-12 text-center bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent rounded-2xl shadow-xs space-y-5 transition-colors">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
+              <Bot className="w-7 h-7" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-gray-900 dark:text-white">
+                У вас пока нет активных роботов
+              </h3>
+              <p className="text-sm text-gray-500 dark:text-slate-400 mt-1.5 max-w-lg mx-auto leading-relaxed">
+                Соберите собственную стратегию с нуля за 2 минуты или выберите проверенного робота с готовыми настройками из каталога.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onOpenCreate}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-sm shadow-sm transition-all cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Создать с нуля</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => (onNavigateToPresets ? onNavigateToPresets() : onOpenCreate())}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200/80 dark:bg-slate-800/90 dark:hover:bg-slate-800 text-gray-800 dark:text-slate-200 border border-gray-200/80 dark:border-slate-700/80 hover:border-indigo-500/40 dark:hover:border-indigo-500/50 font-medium text-sm transition-all cursor-pointer"
+              >
+                <Store className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Выбрать готового из шаблонов</span>
+              </button>
+            </div>
+          </div>
+        )
       ) : viewMode === 'compact' ? (
         /* COMPACT TABLE VIEW */
         <div className="bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden transition-colors">

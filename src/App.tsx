@@ -1227,6 +1227,7 @@ export default function App() {
             currentUser={currentUser}
             hasValidToken={hasValidGlobalToken}
             onNavigateToToken={() => setActiveTab('token')}
+            onNavigateToPresets={() => setActiveTab('presets')}
             onStart={handleStartBot}
             onStop={handleStopBot}
             onPause={handlePauseBot}

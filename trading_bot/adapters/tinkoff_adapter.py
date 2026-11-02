@@ -772,6 +772,60 @@ class TinkoffAdapter(BaseExchangeAdapter):
     ) -> OrderResult:
         return self._post_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
 
+    @staticmethod
+    def _extract_order_avg_price(
+        res: Dict[str, Any],
+        exec_qty: float,
+        lot_size: int,
+        fallback_price: Optional[float] = None,
+    ) -> float:
+        """
+        Извлекает фактическую цену исполнения ЗА 1 АКЦИЮ из ответа PostOrder / GetOrderState.
+        В T-Invest API:
+        - initialSecurityPrice — цена за 1 бумагу (акцию).
+        - executedOrderPrice — исполненная цена (для 1 бумаги/лота, либо сумма при специфических режимах).
+        - totalOrderAmount — общая сумма всей заявки за все лоты.
+        Исключает ошибочное деление цены 1 бумаги на количество купленных акций (exec_qty).
+        """
+        sec_p = quotation_to_float(res.get("initialSecurityPrice"))
+        exec_ord_p = quotation_to_float(res.get("executedOrderPrice"))
+        total_amt = quotation_to_float(res.get("totalOrderAmount"))
+        avg_pos_p = quotation_to_float(res.get("averagePositionPrice"))
+
+        ref = sec_p or (fallback_price if (fallback_price and fallback_price > 0) else 0.0)
+
+        # 1. Если есть averagePositionPrice и она близка к референсной цене 1 бумаги
+        if avg_pos_p > 0:
+            if ref <= 0 or abs(avg_pos_p - ref) / ref <= 0.15:
+                return avg_pos_p
+
+        # 2. Проверяем executedOrderPrice относительно референсной цены 1 акции (initialSecurityPrice)
+        if exec_ord_p > 0 and ref > 0:
+            # Уже является ценой за 1 акцию
+            if abs(exec_ord_p - ref) / ref <= 0.15:
+                return exec_ord_p
+            # Если лот > 1 и executedOrderPrice равен стоимости 1 лота
+            if lot_size > 1 and abs((exec_ord_p / lot_size) - ref) / ref <= 0.15:
+                return exec_ord_p / lot_size
+            # Если executedOrderPrice равен сумме всей заявки за exec_qty штук
+            if exec_qty > 1 and abs((exec_ord_p / exec_qty) - ref) / ref <= 0.15:
+                return exec_ord_p / exec_qty
+
+        # 3. Если есть точная цена 1 бумаги initialSecurityPrice
+        if sec_p > 0:
+            return sec_p
+
+        # 4. Если есть общая сумма заявки totalOrderAmount и количество акций exec_qty
+        if total_amt > 0 and exec_qty > 0:
+            per_share = total_amt / exec_qty
+            if ref <= 0 or abs(per_share - ref) / ref <= 0.15:
+                return per_share
+
+        if exec_ord_p > 0:
+            return exec_ord_p
+
+        return float(fallback_price or 0.0)
+
     def _post_order(
         self,
         ticker: str,
@@ -830,10 +884,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                # initialSecurityPrice — цена за 1 бумагу, executedOrderPrice — сумма по всему ордеру
-                sec_p = quotation_to_float(res.get("initialSecurityPrice"))
-                exec_total_p = quotation_to_float(res.get("executedOrderPrice"))
-                avg_p = (exec_total_p / exec_qty) if (exec_qty > 0 and exec_total_p > 0) else (sec_p or price or 0.0)
+                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
                 tracking_sfx = f" [tracking_id: {self._grpc_client.last_tracking_id}]" if self._grpc_client.last_tracking_id else ""
                 logger.info(
                     f"⚡ [Т-Банк gRPC] Ордер {side.value} {lots} лот ({quantity} шт.) {clean} размещен! [ID: {oid}]{tracking_sfx}"
@@ -884,9 +935,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                sec_p = quotation_to_float(res.get("initialSecurityPrice"))
-                exec_total_p = quotation_to_float(res.get("executedOrderPrice"))
-                avg_p = (exec_total_p / exec_qty) if (exec_qty > 0 and exec_total_p > 0) else (sec_p or price or 0.0)
+                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
                 logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
                 return OrderResult(
                     success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
@@ -974,7 +1023,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
             lots_exec = int(res.get("lotsExecuted", 0) or 0)
             exec_qty = float(lots_exec * lot_size)
-            avg_p = quotation_to_float(res.get("averagePositionPrice")) or quotation_to_float(res.get("initialSecurityPrice"))
+            avg_p = self._extract_order_avg_price(res, exec_qty, lot_size)
 
             return OrderResult(
                 success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
@@ -1086,63 +1135,141 @@ class TinkoffAdapter(BaseExchangeAdapter):
     def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
         """
         Запрашивает календарь торговых сессий Т-Банка (InstrumentsService/TradingSchedules, кэш 300 сек)
-        и приводит его к унифицированному формату dailySchedule для роботов.
+        и сверяет его с реальным торговым статусом конкретного тикера (MarketDataService/GetTradingStatus),
+        приводя к унифицированному формату dailySchedule для роботов.
         """
         if not self.authenticate():
             return None
+        clean = (ticker or "SBER").strip().upper()
         now_ts = time_module.time()
 
+        # 1. Получаем базовое расписание биржи MOEX (InstrumentsService/TradingSchedules, кэш 300 сек)
         cached = self._schedule_cache.get("MOEX")
+        base_data: Dict[str, Any] = {}
         if cached and (now_ts - cached[0] < 300.0):
-            return cached[1]
+            base_data = dict(cached[1])
+        else:
+            try:
+                if self._use_grpc and self._grpc_client:
+                    data = self._grpc_client.get_trading_schedules(exchange="MOEX", timeout=6.0)
+                else:
+                    sc, data, _ = self._rest_post("InstrumentsService", "TradingSchedules", {"exchange": "MOEX"}, timeout=6.0)
+                    if sc != 200:
+                        data = {}
 
-        try:
-            if self._use_grpc and self._grpc_client:
-                data = self._grpc_client.get_trading_schedules(exchange="MOEX", timeout=6.0)
-            else:
-                sc, data, _ = self._rest_post("InstrumentsService", "TradingSchedules", {"exchange": "MOEX"}, timeout=6.0)
-                if sc != 200:
-                    data = {}
+                if data and isinstance(data, dict):
+                    exchanges = data.get("exchanges", [])
+                    daily_schedule = []
+                    is_work_day = True
+                    for ex in exchanges:
+                        days = ex.get("days", [])
+                        if days:
+                            today = days[0]
+                            is_work_day = bool(today.get("isTradingDay", True))
+                            if today.get("openingAuctionStartTime") and today.get("startTime"):
+                                daily_schedule.append({
+                                    "tradingSessionType": "Аукцион открытия",
+                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                    "startDate": today["openingAuctionStartTime"],
+                                    "endDate": today["startTime"],
+                                })
+                            if today.get("startTime") and today.get("endTime"):
+                                daily_schedule.append({
+                                    "tradingSessionType": "Основная торговая сессия",
+                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                    "startDate": today["startTime"],
+                                    "endDate": today["endTime"],
+                                })
+                            if today.get("eveningStartTime") and today.get("eveningEndTime"):
+                                daily_schedule.append({
+                                    "tradingSessionType": "Вечерняя торговая сессия",
+                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
+                                    "startDate": today["eveningStartTime"],
+                                    "endDate": today["eveningEndTime"],
+                                })
+                            break
+                    data["dailySchedule"] = daily_schedule
+                    data["isWorkDay"] = is_work_day
+                    self._schedule_cache["MOEX"] = (now_ts, data)
+                    base_data = dict(data)
+            except Exception as e:
+                logger.debug(f"[Т-Банк Adapter] Ошибка TradingSchedules: {e}")
+                if cached:
+                    base_data = dict(cached[1])
 
-            if data and isinstance(data, dict):
-                # Преобразуем ответ T-Invest TradingSchedules в формат dailySchedule + isWorkDay
-                exchanges = data.get("exchanges", [])
-                daily_schedule = []
-                is_work_day = True
-                for ex in exchanges:
-                    days = ex.get("days", [])
-                    if days:
-                        today = days[0]
-                        is_work_day = bool(today.get("isTradingDay", True))
-                        if today.get("openingAuctionStartTime") and today.get("startTime"):
-                            daily_schedule.append({
-                                "tradingSessionType": "Аукцион открытия",
-                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                "startDate": today["openingAuctionStartTime"],
-                                "endDate": today["startTime"],
-                            })
-                        if today.get("startTime") and today.get("endTime"):
-                            daily_schedule.append({
-                                "tradingSessionType": "Основная торговая сессия",
-                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                "startDate": today["startTime"],
-                                "endDate": today["endTime"],
-                            })
-                        if today.get("eveningStartTime") and today.get("eveningEndTime"):
-                            daily_schedule.append({
-                                "tradingSessionType": "Вечерняя торговая сессия",
-                                "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                "startDate": today["eveningStartTime"],
-                                "endDate": today["eveningEndTime"],
-                            })
-                        break
-                data["dailySchedule"] = daily_schedule
-                data["isWorkDay"] = is_work_day
-                self._schedule_cache["MOEX"] = (now_ts, data)
-                return data
-        except Exception as e:
-            logger.debug(f"[Т-Банк Adapter] Ошибка TradingSchedules: {e}")
-        return cached[1] if cached else None
+        # Если сегодня выходной по расписанию биржи — сразу возвращаем выходной день
+        if base_data and base_data.get("isWorkDay") is False:
+            return base_data
+
+        # 2. В рабочий день уточняем реальный статус конкретного инструмента (GetTradingStatus)
+        # Это защищает от фальстарта на утренней сессии/аукционе для бумаг, где рыночные заявки еще не доступны.
+        status_data = self.get_trading_status(clean)
+        if status_data and isinstance(status_data, dict):
+            st = str(status_data.get("tradingStatus") or "").upper()
+            api_avail = bool(status_data.get("apiTradeAvailableFlag", True))
+            market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
+
+            if st in (
+                "SECURITY_TRADING_STATUS_OPENING_PERIOD",
+                "SECURITY_TRADING_STATUS_OPENING_AUCTION_PERIOD",
+                "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
+                "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
+                "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
+                "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION",
+            ):
+                return {
+                    "isWorkDay": True,
+                    "dailySchedule": [
+                        {
+                            "tradingSessionType": f"Аукцион MOEX ({st})",
+                            "tradingSessionStatus": "OPEN" if api_avail else "CLOSED",
+                            "startDate": "00:00:00",
+                            "endDate": "23:59:59",
+                        }
+                    ],
+                }
+
+            if (
+                st
+                in (
+                    "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
+                    "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
+                    "SECURITY_TRADING_STATUS_SESSION_CLOSE",
+                    "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
+                    "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
+                )
+                or not api_avail
+            ):
+                return {
+                    "isWorkDay": True,
+                    "dailySchedule": [
+                        {
+                            "tradingSessionType": f"Торги по {clean} сейчас не проводятся ({st})",
+                            "tradingSessionStatus": "CLOSED",
+                            "startDate": "00:00:00",
+                            "endDate": "23:59:59",
+                        }
+                    ],
+                }
+
+            if st in (
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_SESSION_OPEN",
+            ) and api_avail and not market_avail:
+                return {
+                    "isWorkDay": True,
+                    "dailySchedule": [
+                        {
+                            "tradingSessionType": f"Аукцион открытия {clean} (рыночные заявки ещё не доступны)",
+                            "tradingSessionStatus": "OPEN",
+                            "startDate": "00:00:00",
+                            "endDate": "23:59:59",
+                        }
+                    ],
+                }
+
+        return base_data if base_data else None
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """

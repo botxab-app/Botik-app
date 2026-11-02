@@ -217,10 +217,16 @@ export const BonusWalletTab: React.FC<BonusWalletTabProps> = ({
               </button>
             )}
 
-            <div className="px-4 py-3 rounded-2xl bg-black/20 backdrop-blur-md border border-white/20 text-white font-medium text-xs flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigateToPresets?.()}
+              title="Перейти в маркетплейс стратегий и настроек"
+              className="px-4 py-3 rounded-2xl bg-black/20 hover:bg-black/30 backdrop-blur-md border border-white/25 hover:border-white/40 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs"
+            >
               <ShoppingBag className="w-4 h-4 text-yellow-200" />
-              <span>Маркетплейс: Скоро</span>
-            </div>
+              <span>В маркетплейс</span>
+              <ArrowRight className="w-3.5 h-3.5 text-yellow-200/90" />
+            </button>
           </div>
         </div>
 
