@@ -220,8 +220,9 @@ class BCSBaseBot:
         else:
             self.adapter.authenticate()
             self.broker_name = self.adapter.broker_name
-            if not self.account_id:
-                self.account_id = getattr(self.adapter, 'account_id', None) or getattr(self.adapter, 'client_id', None)
+            adapter_account = getattr(self.adapter, 'account_id', None) or getattr(self.adapter, 'client_id', None)
+            if adapter_account and (not self.account_id or self.account_id != adapter_account):
+                self.account_id = adapter_account
 
         self.ws_orders_lock = threading.Lock()
         self.ws = None

@@ -218,6 +218,7 @@ class FinamAdapter(BaseExchangeAdapter):
         self._broker_name = "Финам (Trade API gRPC)"
         self.api_token = (api_token or "").strip()
         self.client_id = (client_id or "").strip()
+        self.available_account_ids: List[str] = []
         self.jwt_token: Optional[str] = None
         self.jwt_expiry: float = 0.0
         self._auth_verified: bool = False
@@ -237,6 +238,96 @@ class FinamAdapter(BaseExchangeAdapter):
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
+
+    def _match_or_select_account_id(self, available_ids: List[str]) -> None:
+        """
+        Сверяет и валидирует client_id со списком счетов из TokenDetails.
+        - Всегда логирует полученный список доступных счетов.
+        - Сохраняет доступные счета в self.available_account_ids.
+        - Если указанный пользователем client_id не совпадает точь-в-точь (например, 1066979RMF7E),
+          производит сопоставление (по подстроке или цифрам) или переключается на доступный счет.
+        """
+        clean_accs = [str(a).strip() for a in (available_ids or []) if str(a).strip()]
+        self.available_account_ids = clean_accs
+
+        if not clean_accs:
+            logger.warning("⚠️ [Финам] В TokenDetails не найдено привязанных счетов для данного токена!")
+            return
+
+        logger.info(f"📋 [Финам] Доступные счета по токену ({len(clean_accs)} шт.): {clean_accs}")
+
+        if not self.client_id:
+            self.client_id = clean_accs[0]
+            logger.info(f"📋 [Финам] Автоматически определен торговый счет клиента: {self.client_id}")
+            return
+
+        current_id = self.client_id.strip()
+
+        # 1. Точное совпадение
+        if current_id in clean_accs:
+            logger.info(f"✅ [Финам] Торговый счет {current_id} подтвержден в токене")
+            return
+
+        # 2. Неточное совпадение (по подстроке / префиксу / суффиксу)
+        matched = None
+        for acc in clean_accs:
+            if current_id.upper() in acc.upper() or acc.upper() in current_id.upper():
+                matched = acc
+                break
+
+        # 3. Совпадение по цифрам (номер договора/счета без суффиксов КЛФ/букв)
+        if not matched:
+            import re
+            cur_digits = "".join(re.findall(r"\d+", current_id))
+            if cur_digits:
+                for acc in clean_accs:
+                    acc_digits = "".join(re.findall(r"\d+", acc))
+                    if acc_digits and (cur_digits == acc_digits or cur_digits in acc_digits or acc_digits in cur_digits):
+                        matched = acc
+                        break
+
+        if matched:
+            logger.warning(
+                f"⚠️ [Финам] Указанный счет «{current_id}» скорректирован на точный системный идентификатор из токена: «{matched}»"
+            )
+            self.client_id = matched
+        else:
+            fallback = clean_accs[0]
+            logger.warning(
+                f"⚠️ [Финам] Указанный счет «{current_id}» отсутствует в списке счетов токена {clean_accs}. "
+                f"Автоматическое переключение на доступный счет: «{fallback}»"
+            )
+            self.client_id = fallback
+
+    def _handle_account_not_found(self, failed_account_id: str) -> bool:
+        """
+        Обрабатывает ошибку StatusCode.NOT_FOUND или HTTP 404 по счету.
+        Пытается переключить self.client_id на другой доступный счет из токена.
+        Возвращает True, если счет был изменен.
+        """
+        if not self.available_account_ids:
+            try:
+                if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+                    tok = self._grpc_client.get_token() or self.jwt_token
+                    if tok:
+                        det = self._grpc_client.auth.TokenDetails(TokenDetailsRequest(token=tok))
+                        raw_accs = getattr(det, "account_ids", []) or []
+                        self.available_account_ids = [str(a).strip() for a in raw_accs if str(a).strip()]
+                elif self.jwt_token:
+                    self._fetch_account_details_if_needed()
+            except Exception as e:
+                logger.debug(f"[Финам] Ошибка запроса счетов при NOT_FOUND: {e}")
+
+        candidates = [a for a in self.available_account_ids if a != failed_account_id]
+        if candidates:
+            new_acc = candidates[0]
+            logger.warning(
+                f"🔄 [Финам] Счет «{failed_account_id}» не найден на сервере. "
+                f"Автоматическое переключение на валидный счет «{new_acc}» (из списка {self.available_account_ids})"
+            )
+            self.client_id = new_acc
+            return True
+        return False
 
     def get_grpc_client(self) -> Optional[Any]:
         """Возвращает инициализированный gRPC клиент FinamClient при его наличии."""
@@ -339,12 +430,12 @@ class FinamAdapter(BaseExchangeAdapter):
                     self._auth_verified = True
                     logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
 
-                    # Автоопределение счёта клиента через TokenDetails
+                    # Автоопределение и валидация счёта клиента через TokenDetails
                     try:
                         det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
-                        if det and det.account_ids and not self.client_id:
-                            self.client_id = str(det.account_ids[0]).strip()
-                            logger.info(f"📋 [Финам gRPC] Автоматически определен счет клиента: {self.client_id}")
+                        raw_accs = getattr(det, "account_ids", []) or []
+                        acc_list = [str(a).strip() for a in raw_accs if str(a).strip()]
+                        self._match_or_select_account_id(acc_list)
                     except Exception as det_err:
                         logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
 
@@ -407,8 +498,8 @@ class FinamAdapter(BaseExchangeAdapter):
         return False
 
     def _fetch_account_details_if_needed(self) -> None:
-        """Запрашивает детали сессии для автоопределения торгового счета через REST."""
-        if self.client_id or not self.jwt_token:
+        """Запрашивает детали сессии для проверки и автоопределения торгового счета через REST."""
+        if not self.jwt_token:
             return
         try:
             det_url = f"{self.BASE_URL}/sessions/details"
@@ -421,9 +512,8 @@ class FinamAdapter(BaseExchangeAdapter):
             if det_resp.status_code == 200:
                 det_data = det_resp.json()
                 accounts = det_data.get("account_ids") or det_data.get("accountIds") or det_data.get("accounts") or []
-                if accounts and not self.client_id:
-                    self.client_id = str(accounts[0]).strip()
-                    logger.info(f"📋 [Финам REST] Автоматически определен счет клиента: {self.client_id}")
+                acc_list = [str(a).strip() for a in accounts if str(a).strip()]
+                self._match_or_select_account_id(acc_list)
         except Exception as det_err:
             logger.debug(f"[Финам REST] Запрос деталей сессии: {det_err}")
 
@@ -542,73 +632,84 @@ class FinamAdapter(BaseExchangeAdapter):
 
         # 1. Попытка через gRPC AccountsService.GetAccount
         if self._use_grpc and self._grpc_client:
-            try:
-                acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
-                equity = _proto_decimal_to_float(acc_resp.equity)
-                rub_val = 0.0
+            for retry in range(2):
+                try:
+                    acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
+                    equity = _proto_decimal_to_float(acc_resp.equity)
+                    rub_val = 0.0
 
-                if acc_resp.cash:
-                    for c in acc_resp.cash:
-                        cur = str(getattr(c, "currency_code", "") or "").upper()
-                        if cur == "RUB" or not cur:
-                            rub_val = _proto_decimal_to_float(c)
-                            break
-
-                if rub_val == 0.0 and acc_resp.portfolio_mc:
-                    rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
-
-                if rub_val == 0.0 and equity > 0:
-                    rub_val = equity
-                if equity == 0.0 and rub_val > 0:
-                    equity = rub_val
-
-                return AccountBalance(
-                    currency="RUB",
-                    available=rub_val,
-                    blocked=max(0.0, equity - rub_val),
-                    total=equity,
-                    settle_terms={"T1": rub_val},
-                    broker=self._broker_id
-                )
-            except Exception as e:
-                logger.warning(f"[Финам gRPC] Ошибка get_balance: {e}. Переход на REST...")
-
-        # 2. Резерв через REST /v1/accounts/{account_id}
-        try:
-            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if resp and resp.status_code == 200 and resp.text.strip():
-                data = resp.json()
-                rub_val = 0.0
-                cash_items = data.get("cash", [])
-                if isinstance(cash_items, list):
-                    for c in cash_items:
-                        if isinstance(c, dict):
-                            cur = str(c.get("currency_code") or c.get("currency") or "").upper()
-                            if cur == "RUB":
-                                rub_val = _to_decimal(c)
+                    if acc_resp.cash:
+                        for c in acc_resp.cash:
+                            cur = str(getattr(c, "currency_code", "") or "").upper()
+                            if cur == "RUB" or not cur:
+                                rub_val = _proto_decimal_to_float(c)
                                 break
 
-                if rub_val == 0.0:
-                    mc = data.get("portfolio_mc", {})
-                    if isinstance(mc, dict) and "available_cash" in mc:
-                        rub_val = _to_decimal(mc.get("available_cash"))
+                    if rub_val == 0.0 and acc_resp.portfolio_mc:
+                        rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
 
-                equity = _to_decimal(data.get("equity"))
-                if rub_val == 0.0 and equity > 0:
-                    rub_val = equity
-                if equity == 0.0 and rub_val > 0:
-                    equity = rub_val
+                    if rub_val == 0.0 and equity > 0:
+                        rub_val = equity
+                    if equity == 0.0 and rub_val > 0:
+                        equity = rub_val
 
-                return AccountBalance(
-                    currency="RUB",
-                    available=rub_val,
-                    blocked=max(0.0, equity - rub_val),
-                    total=equity,
-                    settle_terms={"T1": rub_val},
-                    broker=self._broker_id
-                )
-        except Exception as e:
-            logger.error(f"[Финам REST] Ошибка получения баланса: {e}")
+                    return AccountBalance(
+                        currency="RUB",
+                        available=rub_val,
+                        blocked=max(0.0, equity - rub_val),
+                        total=equity,
+                        settle_terms={"T1": rub_val},
+                        broker=self._broker_id
+                    )
+                except Exception as e:
+                    err_str = str(e)
+                    if ("NOT_FOUND" in err_str or "not found" in err_str.lower()) and retry == 0:
+                        if self._handle_account_not_found(self.client_id):
+                            continue
+                    logger.warning(f"[Финам gRPC] Ошибка get_balance: {e}. Переход на REST...")
+                    break
+
+        # 2. Резерв через REST /v1/accounts/{account_id}
+        for retry in range(2):
+            try:
+                resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
+                if resp and resp.status_code == 200 and resp.text.strip():
+                    data = resp.json()
+                    rub_val = 0.0
+                    cash_items = data.get("cash", [])
+                    if isinstance(cash_items, list):
+                        for c in cash_items:
+                            if isinstance(c, dict):
+                                cur = str(c.get("currency_code") or c.get("currency") or "").upper()
+                                if cur == "RUB":
+                                    rub_val = _to_decimal(c)
+                                    break
+
+                    if rub_val == 0.0:
+                        mc = data.get("portfolio_mc", {})
+                        if isinstance(mc, dict) and "available_cash" in mc:
+                            rub_val = _to_decimal(mc.get("available_cash"))
+
+                    equity = _to_decimal(data.get("equity"))
+                    if rub_val == 0.0 and equity > 0:
+                        rub_val = equity
+                    if equity == 0.0 and rub_val > 0:
+                        equity = rub_val
+
+                    return AccountBalance(
+                        currency="RUB",
+                        available=rub_val,
+                        blocked=max(0.0, equity - rub_val),
+                        total=equity,
+                        settle_terms={"T1": rub_val},
+                        broker=self._broker_id
+                    )
+                elif resp and resp.status_code == 404 and retry == 0:
+                    if self._handle_account_not_found(self.client_id):
+                        continue
+            except Exception as e:
+                logger.error(f"[Финам REST] Ошибка получения баланса: {e}")
+            break
 
         return None
 
@@ -630,61 +731,72 @@ class FinamAdapter(BaseExchangeAdapter):
 
         # 1. Попытка через gRPC AccountsService.GetAccount
         if self._use_grpc and self._grpc_client:
-            try:
-                acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
-                positions = []
-                for pos in acc_resp.positions:
-                    sym = str(pos.symbol or "").strip().upper()
-                    ticker = sym.split("@")[0]
-                    if not ticker:
-                        continue
-                    qty = _proto_decimal_to_float(pos.quantity)
-                    avg_p = _proto_decimal_to_float(pos.average_price)
-                    cur_p = _proto_decimal_to_float(pos.current_price) or avg_p
-                    pnl = _proto_decimal_to_float(pos.unrealized_pnl)
-                    positions.append(Position(
-                        ticker=ticker,
-                        quantity=qty,
-                        average_price=avg_p,
-                        current_price=cur_p,
-                        unrealized_pnl=pnl,
-                        currency="RUB",
-                        broker=self._broker_id
-                    ))
-                return positions
-            except Exception as e:
-                logger.warning(f"[Финам gRPC] Ошибка get_positions: {e}. Переход на REST...")
+            for retry in range(2):
+                try:
+                    acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
+                    positions = []
+                    for pos in acc_resp.positions:
+                        sym = str(pos.symbol or "").strip().upper()
+                        ticker = sym.split("@")[0]
+                        if not ticker:
+                            continue
+                        qty = _proto_decimal_to_float(pos.quantity)
+                        avg_p = _proto_decimal_to_float(pos.average_price)
+                        cur_p = _proto_decimal_to_float(pos.current_price) or avg_p
+                        pnl = _proto_decimal_to_float(pos.unrealized_pnl)
+                        positions.append(Position(
+                            ticker=ticker,
+                            quantity=qty,
+                            average_price=avg_p,
+                            current_price=cur_p,
+                            unrealized_pnl=pnl,
+                            currency="RUB",
+                            broker=self._broker_id
+                        ))
+                    return positions
+                except Exception as e:
+                    err_str = str(e)
+                    if ("NOT_FOUND" in err_str or "not found" in err_str.lower()) and retry == 0:
+                        if self._handle_account_not_found(self.client_id):
+                            continue
+                    logger.warning(f"[Финам gRPC] Ошибка get_positions: {e}. Переход на REST...")
+                    break
 
         # 2. Резерв через REST
-        try:
-            resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
-            if resp and resp.status_code == 200 and resp.text.strip():
-                data = resp.json()
-                positions_raw = data.get("positions", []) if isinstance(data, dict) else []
-                positions = []
-                for pos in (positions_raw if isinstance(positions_raw, list) else []):
-                    if not isinstance(pos, dict):
+        for retry in range(2):
+            try:
+                resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
+                if resp and resp.status_code == 200 and resp.text.strip():
+                    data = resp.json()
+                    positions_raw = data.get("positions", []) if isinstance(data, dict) else []
+                    positions = []
+                    for pos in (positions_raw if isinstance(positions_raw, list) else []):
+                        if not isinstance(pos, dict):
+                            continue
+                        raw_sym = str(pos.get("symbol") or pos.get("securityCode") or "").strip().upper()
+                        ticker = raw_sym.split("@")[0]
+                        if not ticker:
+                            continue
+                        qty = _to_decimal(pos.get("quantity"))
+                        avg_p = _to_decimal(pos.get("average_price"))
+                        cur_p = _to_decimal(pos.get("current_price")) or avg_p
+                        pnl = _to_decimal(pos.get("unrealized_pnl"))
+                        positions.append(Position(
+                            ticker=ticker,
+                            quantity=qty,
+                            average_price=avg_p,
+                            current_price=cur_p,
+                            unrealized_pnl=pnl,
+                            currency="RUB",
+                            broker=self._broker_id
+                        ))
+                    return positions
+                elif resp and resp.status_code == 404 and retry == 0:
+                    if self._handle_account_not_found(self.client_id):
                         continue
-                    raw_sym = str(pos.get("symbol") or pos.get("securityCode") or "").strip().upper()
-                    ticker = raw_sym.split("@")[0]
-                    if not ticker:
-                        continue
-                    qty = _to_decimal(pos.get("quantity"))
-                    avg_p = _to_decimal(pos.get("average_price"))
-                    cur_p = _to_decimal(pos.get("current_price")) or avg_p
-                    pnl = _to_decimal(pos.get("unrealized_pnl"))
-                    positions.append(Position(
-                        ticker=ticker,
-                        quantity=qty,
-                        average_price=avg_p,
-                        current_price=cur_p,
-                        unrealized_pnl=pnl,
-                        currency="RUB",
-                        broker=self._broker_id
-                    ))
-                return positions
-        except Exception as e:
-            logger.error(f"[Финам REST] Ошибка получения позиций: {e}")
+            except Exception as e:
+                logger.error(f"[Финам REST] Ошибка получения позиций: {e}")
+            break
 
         return None
 
@@ -1053,6 +1165,28 @@ class FinamAdapter(BaseExchangeAdapter):
             except Exception as e:
                 err_msg = str(e)
                 logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {err_msg}")
+                if ("NOT_FOUND" in err_msg or "not found" in err_msg.lower()) and self._handle_account_not_found(self.client_id):
+                    logger.warning(f"🔄 [Финам gRPC] Повтор отправки заявки со скорректированным счетом {self.client_id}...")
+                    order_kwargs["account_id"] = self.client_id
+                    try:
+                        req = GrpcOrder(**order_kwargs)
+                        state = self._grpc_client.orders.PlaceOrder(req)
+                        oid = str(state.order_id or cid)
+                        logger.info(f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
+                        return OrderResult(
+                            success=True,
+                            order_id=oid,
+                            client_order_id=cid,
+                            status=OrderStatus.NEW,
+                            executed_qty=0.0,
+                            avg_price=price or 0.0,
+                            broker=self._broker_id,
+                            raw_data={"order_id": oid, "client_order_id": cid, "status": state.status}
+                        )
+                    except Exception as retry_err:
+                        err_msg = str(retry_err)
+                        logger.error(f"❌ [Финам gRPC] Повторная ошибка PlaceOrder: {err_msg}")
+
                 # Если ошибка сетевая/gRPC недоступен — пробуем REST fallback
                 if "UNAVAILABLE" in err_msg or "DeadlineExceeded" in err_msg:
                     logger.warning("[Финам Adapter] Повтор отправки через резервный REST...")
@@ -1085,64 +1219,68 @@ class FinamAdapter(BaseExchangeAdapter):
             if price is not None and price > 0:
                 payload["limit_price"] = {"value": f"{price:.{scale}f}"}
 
-        try:
-            resp = self._request_api(
-                "POST",
-                f"accounts/{self.client_id}/orders",
-                json_data=payload,
-                timeout=10,
-                extra_headers={"Connection": "close"}
-            )
-            if resp is None:
-                network_err = f"Ошибка сети Финам REST: {self._last_error or 'разрыв соединения'}"
-                return OrderResult(
-                    success=False,
-                    order_id="",
-                    client_order_id=cid,
-                    status=OrderStatus.REJECTED,
-                    error_message=network_err,
-                    broker=self._broker_id
+        for rest_attempt in range(2):
+            try:
+                resp = self._request_api(
+                    "POST",
+                    f"accounts/{self.client_id}/orders",
+                    json_data=payload,
+                    timeout=10,
+                    extra_headers={"Connection": "close"}
                 )
+                if resp is None:
+                    network_err = f"Ошибка сети Финам REST: {self._last_error or 'разрыв соединения'}"
+                    return OrderResult(
+                        success=False,
+                        order_id="",
+                        client_order_id=cid,
+                        status=OrderStatus.REJECTED,
+                        error_message=network_err,
+                        broker=self._broker_id
+                    )
 
-            if resp.status_code == 200:
-                res = resp.json() if resp.text.strip() else {}
-                oid = str(res.get("order_id") or res.get("orderId") or cid)
-                logger.info(f"⚡ [Финам REST] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
-                return OrderResult(
-                    success=True,
-                    order_id=oid,
-                    client_order_id=cid,
-                    status=OrderStatus.NEW,
-                    executed_qty=0.0,
-                    avg_price=price or 0.0,
-                    broker=self._broker_id,
-                    raw_data=res
-                )
-            else:
-                err_msg = ""
-                try:
-                    err_json = resp.json()
-                    msg = err_json.get("message") or err_json.get("error") or err_json.get("description")
-                    err_msg = str(msg) if msg else resp.text[:200]
-                except Exception:
-                    err_msg = resp.text[:200]
+                if resp.status_code == 200:
+                    res = resp.json() if resp.text.strip() else {}
+                    oid = str(res.get("order_id") or res.get("orderId") or cid)
+                    logger.info(f"⚡ [Финам REST] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
+                    return OrderResult(
+                        success=True,
+                        order_id=oid,
+                        client_order_id=cid,
+                        status=OrderStatus.NEW,
+                        executed_qty=0.0,
+                        avg_price=price or 0.0,
+                        broker=self._broker_id,
+                        raw_data=res
+                    )
+                elif resp.status_code == 404 and rest_attempt == 0 and self._handle_account_not_found(self.client_id):
+                    logger.warning(f"🔄 [Финам REST] Повтор отправки со скорректированным счетом {self.client_id}...")
+                    continue
+                else:
+                    err_msg = ""
+                    try:
+                        err_json = resp.json()
+                        msg = err_json.get("message") or err_json.get("error") or err_json.get("description")
+                        err_msg = str(msg) if msg else resp.text[:200]
+                    except Exception:
+                        err_msg = resp.text[:200]
+                    return OrderResult(
+                        success=False,
+                        order_id="",
+                        client_order_id=cid,
+                        status=OrderStatus.REJECTED,
+                        error_message=f"Ошибка Финам REST ({resp.status_code}): {err_msg}",
+                        broker=self._broker_id
+                    )
+            except Exception as e:
                 return OrderResult(
                     success=False,
                     order_id="",
                     client_order_id=cid,
                     status=OrderStatus.REJECTED,
-                    error_message=f"Ошибка Финам REST ({resp.status_code}): {err_msg}",
+                    error_message=str(e),
                     broker=self._broker_id
                 )
-        except Exception as e:
-            return OrderResult(
-                success=False,
-                order_id="",
-                client_order_id=cid,
-                status=OrderStatus.REJECTED,
-                error_message=str(e),
-                broker=self._broker_id
-            )
 
     def cancel_order(self, order_id: str) -> bool:
         """Отмена активной заявки через gRPC OrdersService.CancelOrder или REST."""
