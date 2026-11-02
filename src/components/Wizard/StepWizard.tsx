@@ -812,17 +812,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         
         {/* STEP 0: CHOOSE ROBOT TYPE */}
         {currentStep === 0 && (
-          <div className="space-y-6 py-2">
-            <div className="text-center max-w-xl mx-auto mb-8">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-semibold mb-3">
-                Выбор алгоритма
-              </div>
-              <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Выберите тип торгового робота</h2>
-              <p className="text-sm text-gray-500 dark:text-slate-400 mt-2">
-                Каждый робот использует уникальную торговую стратегию под разные рыночные условия.
-              </p>
-            </div>
-
+          <div className="py-1">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto">
               {/* Option 1: Antigeil */}
               <div 

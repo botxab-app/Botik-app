@@ -407,7 +407,10 @@ export const Navbar: React.FC<NavbarProps> = ({
               Роботы ({totalBotsCount})
             </button>
             <button
-              onClick={() => setActiveTab('wizard')}
+              onClick={() => {
+                setActiveTab('wizard');
+                onOpenCreateModal();
+              }}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
                 activeTab === 'wizard' 
                   ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
