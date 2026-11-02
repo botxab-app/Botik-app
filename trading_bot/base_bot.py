@@ -1152,17 +1152,22 @@ class BCSBaseBot:
         try:
             data = json.loads(message)
             if isinstance(data, list):
-                settle_code = self._get_position_settle_code()
-                if not settle_code:
-                    return
+                settle_code = self._get_position_settle_code() or "T1"
+                accepted_terms = {"T365", settle_code, "T1", "T2", "T0"}
                 for item in data:
+                    if not isinstance(item, dict):
+                        continue
                     item_type = item.get('type')
-                    term = self._normalize_settle_code(item.get('term'))
-                    if item_type == 'moneyLimit' and term == settle_code and item.get('currency') == 'RUB':
-                        self._money_limits[term] = float(item.get('quantity', 0) or 0)
-                        self.free_cash = self._money_limits[term]
-                        self.available_cash = self.free_cash
-                    elif term == settle_code:
+                    term = self._normalize_settle_code(item.get('term') or 'T365')
+                    if item_type == 'moneyLimit' and item.get('currency') in ('RUB', 'SUR', 'RUR'):
+                        qty = float(item.get('quantity', 0) or 0)
+                        locked = float(item.get('locked', 0) or 0)
+                        avail = max(0.0, qty - locked)
+                        self._money_limits[term] = avail
+                        if term == 'T365' or (term == settle_code and 'T365' not in self._money_limits):
+                            self.free_cash = avail
+                            self.available_cash = avail
+                    elif term in accepted_terms:
                         self._process_portfolio_item(item)
                 self._portfolio_ws_snapshot_valid = True
                 self._portfolio_ws_snapshot_time = time_module.time()
@@ -1314,8 +1319,13 @@ class BCSBaseBot:
             with self._active_order_lock:
                 meta_for_exec = self._active_order_meta.get(client_order_id) or self._active_order_meta.get(order_id)
             self._update_realized_pl_from_execution(order_data, _already_deduped=True, meta=meta_for_exec)
+            exec_q = float(order_data.get('lastQuantity') or order_data.get('executedQuantity') or order_data.get('filledQuantity') or 0.0)
+            exec_p = float(order_data.get('price') or order_data.get('averagePrice') or self.cached_price or 0.0)
+            raw_s = str(order_data.get('side') or (meta_for_exec or {}).get('side') or '').strip().lower()
+            if exec_q > 0 and raw_s:
+                self._apply_local_execution(raw_s, exec_q, exec_p)
             self.update_balance()
-            self.sync_positions()
+            self.sync_positions(force_rest=True)
         except Exception:
             pass
 
@@ -1327,48 +1337,128 @@ class BCSBaseBot:
 
     def _process_portfolio_item(self, item: Dict):
         try:
-            item_type = item.get('type')
-            settle_code = self._get_position_settle_code()
-            if not settle_code:
+            item_type = str(item.get('type') or '')
+            upper_type = str(item.get('upperType') or '')
+            if item_type == 'moneyLimit':
                 return
-            if item_type not in ('security', 'depoLimit'):
+            raw_ticker = str(
+                item.get('ticker')
+                or item.get('symbol')
+                or item.get('instrument')
+                or item.get('security')
+                or item.get('id')
+                or ''
+            ).strip().upper()
+            if not raw_ticker and item_type not in ('security', 'depoLimit') and upper_type != 'security':
                 return
-            ticker = item.get('ticker')
-            if not ticker or self._normalize_settle_code(item.get('term')) != settle_code:
+            if not raw_ticker:
+                return
+            ticker = raw_ticker.split('@')[0].split(':')[0].strip()
+            term = self._normalize_settle_code(item.get('term') or 'T365') or 'T365'
+            settle_code = self._get_position_settle_code() or 'T1'
+            if term not in ('T365', settle_code, 'T1', 'T2', 'T0'):
                 return
             qty = self._normalize_position_qty(item)
             avg_price = float(item.get('averagePrice', 0) or item.get('balancePrice', 0) or 0)
-            key = f'{ticker}_{settle_code}'
+            key = f'{ticker}_{term}'
             pos_data = {
-                'ticker': ticker, 'term': settle_code, 'quantity': qty, 'average_price': avg_price,
+                'ticker': ticker, 'term': term, 'quantity': qty, 'average_price': avg_price,
                 'current_price': float(item.get('currentPrice', 0) or 0)
             }
             self._depo_limits[key] = pos_data
             self._ws_positions_by_term[key] = pos_data
-            self.ws_positions[ticker] = pos_data.copy()
-            if ticker == self.ticker:
-                self._sync_position_from_ws(qty, avg_price, term=settle_code)
+            # В БКС T365 имеет наивысший приоритет, не перезаписываем его нулевым T0/T1
+            existing = self.ws_positions.get(ticker)
+            if not existing or term == 'T365' or (existing.get('term') != 'T365' and qty != 0):
+                self.ws_positions[ticker] = pos_data.copy()
+            if self.ticker and ticker == self.ticker.strip().upper():
+                if term == 'T365' or f'{ticker}_T365' not in self._ws_positions_by_term:
+                    self._sync_position_from_ws(qty, avg_price, term=term)
         except Exception:
             pass
 
     def _get_reliable_position(self, force_rest: bool = False) -> Tuple[Optional[float], Optional[float]]:
         if self.ticker is None:
             return None, None
-        settle_code = self._get_position_settle_code()
-        if not settle_code:
-            return None, None
-        pos = getattr(self, '_ws_positions_by_term', {}).get(f'{self.ticker}_{settle_code}')
-        if isinstance(pos, dict):
-            return float(pos.get('quantity', 0.0)), float(pos.get('average_price', 0.0))
+        clean_t = self.ticker.strip().upper()
+        settle_code = self._get_position_settle_code() or 'T1'
+        by_term = getattr(self, '_ws_positions_by_term', {})
+        for t_cand in ('T365', settle_code, 'T1', 'T2', 'T0'):
+            pos = by_term.get(f'{clean_t}_{t_cand}')
+            if isinstance(pos, dict) and abs(float(pos.get('quantity', 0.0) or 0.0)) > 0:
+                return float(pos.get('quantity', 0.0)), float(pos.get('average_price', 0.0))
+        pos_t365 = by_term.get(f'{clean_t}_T365') or by_term.get(f'{clean_t}_{settle_code}')
+        if isinstance(pos_t365, dict):
+            return float(pos_t365.get('quantity', 0.0)), float(pos_t365.get('average_price', 0.0))
         if self.position_open:
             return self.current_quantity, self.average_price
         if self.short_position_open:
             return -self.short_quantity, self.short_average_price
         return 0.0, 0.0
 
+    def _apply_local_execution(self, side: str, exec_qty: float, exec_price: float) -> None:
+        """
+        Мгновенно отражает подтвержденное исполнение ордера (FILLED) в локальном состоянии позиции.
+        Служит защитой от задержки обновления /portfolio (T365) на стороне брокера после сделки.
+        """
+        if exec_qty <= 0:
+            return
+        self._last_local_fill_ts = time_module.time()
+        s_norm = str(side or '').strip().lower()
+        is_buy = s_norm in ('1', 'buy', 'long')
+        p = exec_price if exec_price > 0 else (self.cached_price or 0.0)
+
+        with self._position_lock:
+            signed_curr = float(self.current_quantity) if self.position_open else (-float(self.short_quantity) if self.short_position_open else 0.0)
+            signed_delta = float(exec_qty) if is_buy else -float(exec_qty)
+            new_signed = signed_curr + signed_delta
+
+            if abs(new_signed) < 1e-6:
+                self.current_quantity = 0.0
+                self.position_open = False
+                self.average_price = 0.0
+                self.current_invested = 0.0
+                self.short_quantity = 0.0
+                self.short_position_open = False
+                self.short_average_price = 0.0
+                self.short_invested = 0.0
+            elif new_signed > 0:
+                if signed_curr > 0 and self.average_price > 0 and p > 0:
+                    total_cost = (signed_curr * self.average_price) + (exec_qty * p)
+                    self.average_price = total_cost / new_signed
+                elif p > 0:
+                    self.average_price = p
+                self.current_quantity = new_signed
+                self.position_open = True
+                self.current_invested = self.current_quantity * self.average_price
+                self.short_quantity = 0.0
+                self.short_position_open = False
+                self.short_average_price = 0.0
+                self.short_invested = 0.0
+            else:
+                abs_short = abs(new_signed)
+                if signed_curr < 0 and self.short_average_price > 0 and p > 0:
+                    total_cost = (abs(signed_curr) * self.short_average_price) + (exec_qty * p)
+                    self.short_average_price = total_cost / abs_short
+                elif p > 0:
+                    self.short_average_price = p
+                self.short_quantity = abs_short
+                self.short_position_open = True
+                self.short_invested = self.short_quantity * self.short_average_price
+                self.current_quantity = 0.0
+                self.position_open = False
+                self.average_price = 0.0
+                self.current_invested = 0.0
+
     def sync_position_reliable(self, force_rest: bool = False) -> bool:
         if hasattr(self, 'adapter') and self.adapter:
             qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
+            # Если только что (менее 15 сек назад) была подтверждена сделка FILLED на открытие,
+            # а REST /portfolio еще не успел провести клиринг T365 и отдает 0.0 — не сбрасываем локальную позицию в 0!
+            recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
+            if abs(qty or 0.0) == 0.0 and (self.position_open or self.short_position_open) and recent_fill_age < 15.0:
+                self._connection_state['position_frozen'] = False
+                return True
             self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
             self._connection_state['position_frozen'] = False
             return True
@@ -1465,8 +1555,8 @@ class BCSBaseBot:
             self.available_cash = new_balance
             self.last_balance_check = time_module.time()
 
-    def sync_positions(self) -> None:
-        self.sync_position_reliable()
+    def sync_positions(self, force_rest: bool = False) -> None:
+        self.sync_position_reliable(force_rest=force_rest)
 
     def get_account_balance(self) -> Optional[float]:
         if hasattr(self, 'adapter') and self.adapter:
@@ -1813,7 +1903,7 @@ class BCSBaseBot:
     def _normalize_settle_code(value: Any) -> Optional[str]:
         if value is None:
             return None
-        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "")
+        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "").replace("+", "")
         if raw.startswith("TPLUS"):
             raw = "T" + raw[5:]
         if raw in ("Y", "T365"):
@@ -2410,12 +2500,13 @@ class BCSBaseBot:
                         # Начисляем реализованный P&L и фиксируем сделку ДО того, как sync_positions() обновит позицию
                         exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
+                        side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                         self._update_realized_pl_from_execution(
                             {
                                 'orderId': res.order_id or meta.get('order_id') or oid,
                                 'clientOrderId': res.client_order_id or meta.get('client_order_id') or oid,
                                 'ticker': self.ticker,
-                                'side': '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2',
+                                'side': side_code,
                                 'executedQuantity': exec_qty,
                                 'price': exec_price,
                                 'commission': float(getattr(res, 'commission', 0.0) or 0.0),
@@ -2423,8 +2514,9 @@ class BCSBaseBot:
                             _already_deduped=True,
                             meta=meta,
                         )
+                        self._apply_local_execution(side_code, exec_qty, exec_price)
                         self._remove_active_order(oid)
-                        self.sync_positions()
+                        self.sync_positions(force_rest=True)
                         self.update_balance()
                     elif res.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
                         err_text = f" ({res.error_message})" if res.error_message else ""

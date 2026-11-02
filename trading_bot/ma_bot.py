@@ -177,11 +177,22 @@ class MABot(BCSBaseBot):
         # Первичная синхронизация баланса и открытых позиций счета брокера при старте
         try:
             self.update_balance()
-            self.sync_positions()
+            self.sync_positions(force_rest=True)
             if self.available_cash is not None:
                 logger.info(
                     f"💰 [Multik] Баланс счета ({getattr(self, 'account_id', '') or 'основной'}): "
                     f"доступно {self.available_cash:,.2f} ₽"
+                )
+            scale = getattr(self, 'price_scale', 4) or 4
+            if self.position_open and self.current_quantity > 0:
+                logger.info(
+                    f"📦 [Multik] Синхронизирована открытая позиция LONG по {self.ticker}: "
+                    f"{self.current_quantity:.0f} шт. (средняя: {self.average_price:.{scale}f} ₽)"
+                )
+            elif self.short_position_open and self.short_quantity > 0:
+                logger.info(
+                    f"📦 [Multik] Синхронизирована открытая позиция SHORT по {self.ticker}: "
+                    f"-{self.short_quantity:.0f} шт. (средняя: {self.short_average_price:.{scale}f} ₽)"
                 )
         except Exception as e:
             logger.debug(f"[Multik] Ошибка первичной синхронизации портфеля: {e}")
@@ -976,6 +987,17 @@ class MABot(BCSBaseBot):
 
                 # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
                 self.reconcile_active_orders()
+
+                # Периодическая сверка открытой позиции и баланса с портфелем брокера (раз в 30 сек),
+                # чтобы робот всегда видел фактическую позицию (T365) даже при тихом режиме WS или ручных сделках
+                now_loop = time_module.time()
+                if connection_ready and not self.has_pending_orders() and (now_loop - getattr(self, '_last_periodic_portfolio_sync', 0.0) >= 30.0):
+                    self._last_periodic_portfolio_sync = now_loop
+                    try:
+                        self.sync_positions(force_rest=True)
+                        self.update_balance()
+                    except Exception as sync_err:
+                        logger.debug(f"[Multik] Ошибка периодической сверки портфеля: {sync_err}")
 
                 # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
                 adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))

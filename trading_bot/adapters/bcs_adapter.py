@@ -85,7 +85,8 @@ class BcsAdapter(BaseExchangeAdapter):
     CANCEL_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}/cancel"
     ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}"
     INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
-    PORTFOLIO_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/portfolio"
+    PORTFOLIO_URL = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
+    PORTFOLIO_FALLBACK_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/portfolio"
     CANDLES_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/candles-chart"
     ORDERBOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/orderbook"
     SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
@@ -201,6 +202,9 @@ class BcsAdapter(BaseExchangeAdapter):
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0
         self._lock = threading.Lock()
+        self._portfolio_lock = threading.Lock()
+        self._portfolio_cache: Optional[List[Dict[str, Any]]] = None
+        self._portfolio_cache_time: float = 0.0
 
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=3)
@@ -251,57 +255,112 @@ class BcsAdapter(BaseExchangeAdapter):
                 logger.error(f"❌ [BCS Adapter] Сетевая ошибка авторизации: {e}")
                 return False
 
-    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+    def _fetch_portfolio_items(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        if not force_refresh:
+            with self._portfolio_lock:
+                now = time_module.time()
+                if self._portfolio_cache is not None and (now - self._portfolio_cache_time) < 2.0:
+                    return self._portfolio_cache
+
         if not self.authenticate():
+            with self._portfolio_lock:
+                return self._portfolio_cache or []
+
+        headers = {"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}
+        for url in (self.PORTFOLIO_URL, self.PORTFOLIO_FALLBACK_URL):
+            try:
+                resp = self.session.get(url, headers=headers, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    items: List[Dict[str, Any]] = []
+                    if isinstance(data, list):
+                        items = data
+                    elif isinstance(data, dict):
+                        if isinstance(data.get("data"), list):
+                            items = data["data"]
+                        else:
+                            for key in ("depoLimit", "moneyLimit", "portfolio", "positions", "limits"):
+                                sub = data.get(key)
+                                if isinstance(sub, list):
+                                    items.extend(sub)
+                    if items is not None:
+                        with self._portfolio_lock:
+                            self._portfolio_cache = items
+                            self._portfolio_cache_time = time_module.time()
+                        return items
+            except Exception as e:
+                logger.debug(f"[BCS Adapter] Ошибка опроса {url}: {e}")
+
+        with self._portfolio_lock:
+            return self._portfolio_cache or []
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        items = self._fetch_portfolio_items(force_refresh=force_refresh)
+        if not items and not self.access_token:
             return None
         try:
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-            resp = self.session.get(self.PORTFOLIO_URL, headers=headers, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                items = data if isinstance(data, list) else data.get("data", [])
-                
-                rub_available = 0.0
-                rub_locked = 0.0
-                terms = {}
+            terms_qty: Dict[str, float] = {}
+            terms_locked: Dict[str, float] = {}
 
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    itype = str(item.get("type") or "")
-                    if itype == "moneyLimit":
-                        curr = str(item.get("currency") or "RUB").upper()
-                        if curr in ("RUB", "SUR"):
-                            qty = float(item.get("quantity") or 0.0)
-                            locked = float(item.get("locked") or 0.0)
-                            term = str(item.get("term") or "T0").upper()
-                            avail = max(0.0, qty - locked)
-                            terms[term] = avail
-                            # T365 отражает реальные доступные рубли с учетом Т+1
-                            if term == "T365":
-                                rub_available = avail
-                                rub_locked = locked
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                itype = str(item.get("type") or "")
+                if itype == "moneyLimit":
+                    curr = str(item.get("currency") or item.get("currencyCode") or "RUB").upper()
+                    if curr in ("RUB", "SUR", "RUR"):
+                        qty = self._to_float(item.get("quantity"))
+                        locked = self._to_float(item.get("locked"))
+                        term = self._normalize_settle_code(item.get("term") or "T0")
+                        terms_qty[term] = terms_qty.get(term, 0.0) + qty
+                        terms_locked[term] = terms_locked.get(term, 0.0) + locked
 
-                if rub_available == 0.0 and "T0" in terms:
-                    rub_available = terms.get("T0", 0.0)
+            terms_avail = {t: max(0.0, terms_qty[t] - terms_locked.get(t, 0.0)) for t in terms_qty}
 
-                return AccountBalance(
-                    currency="RUB",
-                    available=rub_available,
-                    blocked=rub_locked,
-                    total=rub_available + rub_locked,
-                    settle_terms=terms,
-                    broker=self._broker_id
-                )
+            rub_available = 0.0
+            rub_locked = 0.0
+            if "T365" in terms_avail:
+                rub_available = terms_avail["T365"]
+                rub_locked = terms_locked.get("T365", 0.0)
+            elif "T1" in terms_avail:
+                rub_available = terms_avail["T1"]
+                rub_locked = terms_locked.get("T1", 0.0)
+            elif "T0" in terms_avail:
+                rub_available = terms_avail["T0"]
+                rub_locked = terms_locked.get("T0", 0.0)
+            elif terms_avail:
+                first_t = next(iter(terms_avail))
+                rub_available = terms_avail[first_t]
+                rub_locked = terms_locked.get(first_t, 0.0)
+
+            return AccountBalance(
+                currency="RUB",
+                available=rub_available,
+                blocked=rub_locked,
+                total=rub_available + rub_locked,
+                settle_terms=terms_avail,
+                broker=self._broker_id
+            )
         except Exception as e:
-            logger.error(f"[BCS Adapter] Ошибка запроса баланса: {e}")
+            logger.error(f"[BCS Adapter] Ошибка расчета баланса: {e}")
         return None
+
+    @staticmethod
+    def _to_float(value: Any) -> float:
+        if value is None or value == "":
+            return 0.0
+        if isinstance(value, dict):
+            return BcsAdapter._to_float(value.get("value"))
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
 
     @staticmethod
     def _normalize_settle_code(value: Any) -> str:
         if value is None:
             return "T1"
-        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "")
+        raw = str(value).strip().upper().replace(" ", "").replace("_", "").replace("-", "").replace("+", "")
         if raw.startswith("TPLUS"):
             raw = "T" + raw[5:]
         if raw in ("Y", "T365"):
@@ -310,10 +369,10 @@ class BcsAdapter(BaseExchangeAdapter):
             return raw
         return raw or "T1"
 
-    @staticmethod
-    def _normalize_position_qty(item: Dict[str, Any]) -> float:
+    @classmethod
+    def _normalize_position_qty(cls, item: Dict[str, Any]) -> float:
         try:
-            qty = float(item.get("quantity") or 0.0)
+            qty = cls._to_float(item.get("quantity"))
             direction = str(item.get("direction") or "").strip().upper()
             side = str(item.get("side") or "").strip().upper()
             if qty < 0 or direction == "SHORT" or side in ("SELL", "SHORT", "2"):
@@ -327,84 +386,114 @@ class BcsAdapter(BaseExchangeAdapter):
         clean = ticker.strip().upper()
         matched: List[Position] = []
         for p in positions:
-            if p.ticker == clean or p.ticker.startswith(clean + "@") or p.ticker.startswith(clean + ":"):
+            p_clean = p.ticker.strip().upper()
+            if (
+                p_clean == clean
+                or p_clean.startswith(clean + "@")
+                or p_clean.startswith(clean + ":")
+                or p_clean.split("@")[0] == clean
+                or p_clean.split(":")[0] == clean
+            ):
                 matched.append(p)
         if not matched:
             return 0.0, 0.0
         if len(matched) == 1:
             return matched[0].quantity, matched[0].average_price
 
-        # Определяем целевой settleCode из паспорта инструмента TQBR (если уже загружен в кэш)
         cached_info = self._ticker_info_cache.get(clean)
         target_settle = self._normalize_settle_code(getattr(cached_info, "settle_code", "T1")) if cached_info else "T1"
 
-        by_term: Dict[str, Position] = {}
+        # Группируем по расчетному горизонту (term), суммируя субсчета при необходимости
+        by_term: Dict[str, List[Position]] = {}
         for p in matched:
             norm_t = self._normalize_settle_code(p.term)
-            # Если по одному term несколько записей, отдаем предпочтение ненулевой позиции
-            if norm_t not in by_term or (by_term[norm_t].quantity == 0.0 and p.quantity != 0.0):
-                by_term[norm_t] = p
+            by_term.setdefault(norm_t, []).append(p)
 
-        # 1. Приоритет: точный settleCode из паспорта инструмента (если ненулевой) или T365 -> T1 -> T2
-        priority_terms = []
-        if target_settle and target_settle != "T0":
+        def _agg_term(pos_list: List[Position]) -> Tuple[float, float]:
+            total_q = sum(x.quantity for x in pos_list)
+            cost = sum(abs(x.quantity) * x.average_price for x in pos_list if x.average_price > 0 and x.quantity != 0)
+            q_with_p = sum(abs(x.quantity) for x in pos_list if x.average_price > 0 and x.quantity != 0)
+            avg_p = (cost / q_with_p) if q_with_p > 0 else 0.0
+            if avg_p <= 0:
+                for x in pos_list:
+                    if x.average_price > 0:
+                        avg_p = x.average_price
+                        break
+                    if x.current_price > 0:
+                        avg_p = x.current_price
+                        break
+            return total_q, avg_p
+
+        # В БКС плановый торговый портфель с учетом всех сделок дня всегда отражается в T365.
+        # Приоритет: T365 -> target_settle (T1) -> T2 -> T0
+        priority_terms = ["T365"]
+        if target_settle and target_settle not in priority_terms:
             priority_terms.append(target_settle)
-        for t_cand in ("T365", "T1", "T2"):
+        for t_cand in ("T1", "T2", "T0"):
             if t_cand not in priority_terms:
                 priority_terms.append(t_cand)
 
-        # Сначала ищем ненулевую позицию среди приоритетных расчетных горизонтов (исключая T0)
+        # 1. Ищем ненулевую позицию по приоритету горизонтов (T365 всегда главный в БКС)
         for t_cand in priority_terms:
-            pos_cand = by_term.get(t_cand)
-            if pos_cand is not None and abs(pos_cand.quantity) > 0:
-                return pos_cand.quantity, pos_cand.average_price
+            if t_cand in by_term:
+                q_val, avg_val = _agg_term(by_term[t_cand])
+                if abs(q_val) > 0:
+                    return q_val, avg_val
 
-        # Если на приоритетных горизонтах (T365/T1/settleCode) везде 0, возвращаем срез целевого горизонта
-        for t_cand in priority_terms:
-            pos_cand = by_term.get(t_cand)
-            if pos_cand is not None:
-                return pos_cand.quantity, pos_cand.average_price
+        # 2. Fallback: любая ненулевая запись среди всех горизонтов
+        for t_cand, p_list in by_term.items():
+            q_val, avg_val = _agg_term(p_list)
+            if abs(q_val) > 0:
+                return q_val, avg_val
 
-        # Fallback: любая ненулевая запись или последний элемент
-        for p in matched:
-            if abs(p.quantity) > 0:
-                return p.quantity, p.average_price
-        return matched[-1].quantity, matched[-1].average_price
+        return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
-        if not self.authenticate():
+        items = self._fetch_portfolio_items(force_refresh=force_refresh)
+        if not items:
             return []
         try:
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-            resp = self.session.get(self.PORTFOLIO_URL, headers=headers, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                items = data if isinstance(data, list) else data.get("data", [])
-                positions = []
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    itype = str(item.get("type") or "")
-                    if itype in ("security", "depoLimit"):
-                        inst = str(item.get("ticker") or item.get("symbol") or item.get("instrument") or "").strip().upper()
-                        if not inst:
-                            continue
-                        qty = self._normalize_position_qty(item)
-                        avg_p = float(item.get("balancePrice") or item.get("averagePrice") or 0.0)
-                        cur_p = float(item.get("currentPrice") or 0.0)
-                        pnl = float(item.get("unrealizedPL") or 0.0)
-                        term = self._normalize_settle_code(item.get("term") or "T0")
-                        positions.append(Position(
-                            ticker=inst,
-                            quantity=qty,
-                            average_price=avg_p,
-                            current_price=cur_p,
-                            unrealized_pnl=pnl,
-                            currency="RUB",
-                            broker=self._broker_id,
-                            term=term
-                        ))
-                return positions
+            positions: List[Position] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                itype = str(item.get("type") or "")
+                utype = str(item.get("upperType") or "")
+                if itype == "moneyLimit":
+                    continue
+                inst = str(
+                    item.get("ticker")
+                    or item.get("symbol")
+                    or item.get("instrument")
+                    or item.get("security")
+                    or item.get("id")
+                    or ""
+                ).strip().upper()
+                if not inst and itype not in ("security", "depoLimit") and utype != "security":
+                    continue
+                if not inst:
+                    continue
+                qty = self._normalize_position_qty(item)
+                avg_p = self._to_float(item.get("balancePrice") or item.get("averagePrice"))
+                cur_p = self._to_float(item.get("currentPrice"))
+                pnl = self._to_float(item.get("unrealizedPL"))
+                raw_term = item.get("term")
+                if not raw_term and isinstance(item.get("quantity"), dict):
+                    raw_term = item["quantity"].get("type")
+                if not raw_term and itype in ("T0", "T1", "T2", "T365"):
+                    raw_term = itype
+                term = self._normalize_settle_code(raw_term or "T365")
+                positions.append(Position(
+                    ticker=inst,
+                    quantity=qty,
+                    average_price=avg_p,
+                    current_price=cur_p,
+                    unrealized_pnl=pnl,
+                    currency="RUB",
+                    broker=self._broker_id,
+                    term=term
+                ))
+            return positions
         except Exception as e:
             logger.error(f"[BCS Adapter] Ошибка получения позиций: {e}")
         return []
