@@ -34,7 +34,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   const targetTp = processInfo?.state?.take_profit_price || state?.targetTakeProfitPrice || (avg * (1 + config.Z / 100));
   const dropThresh = processInfo?.state?.next_drop_price || state?.dropThreshold || (state?.lastTradePrice ? state.lastTradePrice * (1 - config.P / 100) : price * (1 - config.P / 100));
 
-  const distanceToTpPct = avg > 0 ? ((targetTp - price) / price) * 100 : config.Z;
+  const distanceToTpPct = price > 0 && avg > 0 ? ((targetTp - price) / price) * 100 : config.Z;
   const distanceToDropPct = price > 0 ? ((price - dropThresh) / price) * 100 : config.P;
 
   const currentInvested = processInfo?.state?.current_invested ?? state?.currentInvested ?? 0;
@@ -202,7 +202,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
             />
           </div>
           <div className="flex items-center justify-between text-[10px] text-gray-400 dark:text-slate-400 font-medium font-mono">
-            <span>Запас: -{distanceToDropPct.toFixed(2)}%</span>
+            <span>{distanceToDropPct > 0 ? `Запас: -${distanceToDropPct.toFixed(2)}%` : '⚡ Порог докупки!'}</span>
             <span>{distanceToTpPct > 0 ? `До тейка: +${distanceToTpPct.toFixed(2)}%` : '🎯 Достигнут!'}</span>
           </div>
         </div>

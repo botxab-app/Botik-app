@@ -2057,7 +2057,8 @@ class LongBot:
                 self.average_price = float(saved.get('average_price', self.average_price))
                 self.current_invested = float(saved.get('current_invested', self.current_invested))
                 self.last_trade_price = float(saved.get('last_trade_price', self.last_trade_price))
-                self.last_trade_quantity = int(saved.get('current_quantity', self.current_quantity))
+                saved_last_qty = int(saved.get('last_trade_quantity', 0) or 0)
+                self.last_trade_quantity = saved_last_qty if (0 < saved_last_qty <= self.current_quantity) else int(saved.get('current_quantity', self.current_quantity))
                 self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
                 self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
                 self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
@@ -2377,21 +2378,34 @@ class LongBot:
                 # 3. Синхронизируем локальное состояние строго с брокером
                 if real_qty > 0:
                     target_qty = int(real_qty)
-                    if (
+                    had_matching_state = (
                         self.position_open
                         and self.current_quantity == target_qty
                         and self.average_price > 0
                         and (not real_avg or real_avg <= 0 or abs(self.average_price - real_avg) / real_avg <= 0.15)
-                    ):
+                    )
+                    if had_matching_state:
                         target_avg = self.average_price
                     else:
                         target_avg = real_avg if real_avg and real_avg > 0 else (self.average_price if self.average_price > 0 else 0.0)
+
+                    preserved_last_price = (
+                        self.last_trade_price
+                        if (had_matching_state and self.last_trade_price > 0 and abs(self.last_trade_price - target_avg) / target_avg <= 0.50)
+                        else target_avg
+                    )
+                    preserved_last_qty = (
+                        self.last_trade_quantity
+                        if (had_matching_state and 0 < self.last_trade_quantity <= target_qty)
+                        else target_qty
+                    )
+
                     self.position_open = True
                     self.current_quantity = target_qty
                     self.average_price = target_avg
                     self.current_invested = self.current_quantity * self.average_price
-                    self.last_trade_price = self.average_price
-                    self.last_trade_quantity = self.current_quantity
+                    self.last_trade_price = preserved_last_price
+                    self.last_trade_quantity = preserved_last_qty
                     logger.info(
                         f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер {broker_name} подтвердил позицию: {self.current_quantity} шт. "
                         f"по средней {self.average_price:.2f} ₽. Сетка мартингейла активна."
@@ -3462,6 +3476,7 @@ class LongBot:
                 "average_price": round(self.average_price, round_digits),
                 "current_invested": round(self.current_invested, 2),
                 "last_trade_price": round(self.last_trade_price, round_digits),
+                "last_trade_quantity": int(getattr(self, 'last_trade_quantity', 0) or 0),
                 "take_profit_price": round(self.average_price * (1 + self.Z / 100.0), round_digits) if self.position_open else 0.0,
                 "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), round_digits) if self.position_open else 0.0,
                 "total_realized_profit": round(self.total_realized_profit, 2),
