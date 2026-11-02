@@ -23,11 +23,14 @@ export interface BotProcessInfo {
     current_quantity: number;
     average_price: number;
     current_invested: number;
+    effective_capital?: number;
     last_trade_price: number;
     take_profit_price: number;
     next_drop_price: number;
     total_realized_profit: number;
+    total_pnl_pct?: number;
     cycles_completed: number;
+    trades_count?: number;
     last_price: number;
     last_order_id?: string;
     is_live_broker?: boolean;
@@ -36,6 +39,7 @@ export interface BotProcessInfo {
     broker_name?: string;
     bcs_ws_connected?: boolean;
     updated_at: string;
+    multik_state?: any;
   };
 }
 
@@ -1371,6 +1375,42 @@ class BotProcessManager {
       try {
         const workdir = this.getBotWorkdir(botId);
         fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
+      } catch (_) {}
+    }
+
+    // Дообогащаем state реальным процентом доходности и рабочим капиталом из realized_pl_state.json,
+    // если в state.json еще нет поля total_pnl_pct или effective_capital (для ранее запущенных ботов)
+    if (state && typeof state === 'object' && (state.total_pnl_pct === undefined || state.effective_capital === undefined)) {
+      try {
+        const plPath = path.join(this.getBotWorkdir(botId), 'realized_pl_state.json');
+        if (fs.existsSync(plPath)) {
+          const plData = JSON.parse(fs.readFileSync(plPath, 'utf-8'));
+          const hist = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
+          if (hist.length > 0) {
+            let totalPct = 0;
+            let validTrades = 0;
+            const tradeCaps: number[] = [];
+            for (const item of hist) {
+              const q = Number(item?.quantity || 0);
+              const ep = Number(item?.entry_price || item?.price || 0);
+              const plVal = Number(item?.pl || 0);
+              const cap = q * ep;
+              if (cap > 0) {
+                totalPct += (plVal / cap) * 100;
+                tradeCaps.push(cap);
+                validTrades++;
+              }
+            }
+            if (validTrades > 0) {
+              if (state.total_pnl_pct === undefined) {
+                state.total_pnl_pct = Number(totalPct.toFixed(2));
+              }
+              if (!state.effective_capital && tradeCaps.length > 0) {
+                state.effective_capital = Number((tradeCaps.reduce((a, b) => a + b, 0) / tradeCaps.length).toFixed(2));
+              }
+            }
+          }
+        }
       } catch (_) {}
     }
 

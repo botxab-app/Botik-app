@@ -402,7 +402,7 @@ class MarketplaceService {
    */
   private resolveBotMetrics(
     sourceBotId?: string,
-    walletE = 50000,
+    walletE = 0,
     fallbackPnl?: number,
     fallbackTrades?: number,
     fallbackCycles?: number
@@ -425,15 +425,72 @@ class MarketplaceService {
     if (sourceBotId) {
       try {
         const statePath = botProcessManager.getBotStatePath(sourceBotId);
+        const workdir = path.dirname(statePath);
         if (fs.existsSync(statePath)) {
           const raw = fs.readFileSync(statePath, 'utf-8');
           const st = JSON.parse(raw);
           if (st) {
+            const isMultikBot = st.bot_type === 'multik' || Boolean(st.multik_state);
             const realizedRub = parseFloat(st.total_realized_profit ?? st.totalPnlRub ?? 0) || 0;
             const investedRub = parseFloat(st.current_invested ?? st.currentInvested ?? 0) || 0;
-            const baseE = walletE > 0 ? walletE : investedRub > 0 ? investedRub : 50000;
-            if (realizedRub !== 0) {
-              pnlPct = Number(((realizedRub / baseE) * 100).toFixed(2));
+            const effectiveCapRub = parseFloat(st.effective_capital ?? st.effectiveCapital ?? 0) || 0;
+
+            // Check if execution_history in realized_pl_state.json provides exact trade-by-trade PnL %
+            let histPnlPct: number | undefined = undefined;
+            let histAvgCap = 0;
+            const plPath = path.join(workdir, 'realized_pl_state.json');
+            if (fs.existsSync(plPath)) {
+              try {
+                const plData = JSON.parse(fs.readFileSync(plPath, 'utf-8'));
+                const hist = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
+                if (hist.length > 0) {
+                  let sumPct = 0;
+                  let validCnt = 0;
+                  const caps: number[] = [];
+                  for (const item of hist) {
+                    const q = Number(item?.quantity || 0);
+                    const ep = Number(item?.entry_price || item?.price || 0);
+                    const plVal = Number(item?.pl || 0);
+                    const cap = q * ep;
+                    if (cap > 0) {
+                      sumPct += (plVal / cap) * 100;
+                      caps.push(cap);
+                      validCnt++;
+                    }
+                  }
+                  if (validCnt > 0) {
+                    histPnlPct = Number(sumPct.toFixed(2));
+                    histAvgCap = caps.reduce((a, b) => a + b, 0) / caps.length;
+                  }
+                }
+              } catch (_) {}
+            }
+
+            if (!isMultikBot && walletE > 0 && realizedRub !== 0) {
+              // Classic Antigeil with fixed budget E
+              pnlPct = Number(((realizedRub / walletE) * 100).toFixed(2));
+            } else if (typeof st.total_pnl_pct === 'number' && st.total_pnl_pct !== 0) {
+              // Exact PnL % computed by Python bot from trade history
+              pnlPct = Number(st.total_pnl_pct.toFixed(2));
+            } else if (histPnlPct !== undefined && histPnlPct !== 0) {
+              // Retroactively computed exact PnL % from realized_pl_state.json execution_history
+              pnlPct = histPnlPct;
+            } else if (realizedRub !== 0) {
+              const baseCap =
+                walletE > 0
+                  ? walletE
+                  : effectiveCapRub > 0
+                    ? effectiveCapRub
+                    : histAvgCap > 0
+                      ? histAvgCap
+                      : investedRub > 0
+                        ? investedRub
+                        : 0;
+              if (baseCap > 0) {
+                pnlPct = Number(((realizedRub / baseCap) * 100).toFixed(2));
+              } else if (typeof st.totalPnlPct === 'number') {
+                pnlPct = Number(st.totalPnlPct.toFixed(2));
+              }
             } else if (typeof st.totalPnlPct === 'number') {
               pnlPct = Number(st.totalPnlPct.toFixed(2));
             } else {

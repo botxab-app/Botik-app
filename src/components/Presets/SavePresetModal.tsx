@@ -94,23 +94,34 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
   const realizedProfitRub = currentProcState?.total_realized_profit ?? currentBotState?.totalPnlRub ?? 0;
   const currentInvestedRub = currentProcState?.current_invested ?? currentBotState?.currentInvested ?? 0;
+  const effectiveCapitalRub = currentProcState?.effective_capital ?? currentBotState?.lastTradeCapital ?? 0;
+  const procTotalPnlPct = currentProcState?.total_pnl_pct;
+
   const effectiveBaseCapital =
     effectiveBot && effectiveBot.E > 0
       ? effectiveBot.E
-      : currentInvestedRub > 0
-        ? currentInvestedRub
-        : 50000;
+      : effectiveCapitalRub > 0
+        ? effectiveCapitalRub
+        : currentInvestedRub > 0
+          ? currentInvestedRub
+          : 0;
 
   const computedPnlFromRub =
-    effectiveBot && realizedProfitRub !== 0
-      ? Number(((realizedProfitRub / effectiveBaseCapital) * 100).toFixed(2))
-      : undefined;
+    !isMultik && effectiveBot && effectiveBot.E > 0 && realizedProfitRub !== 0
+      ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
+      : typeof procTotalPnlPct === 'number' && procTotalPnlPct !== 0
+        ? Number(procTotalPnlPct.toFixed(2))
+        : effectiveBaseCapital > 0 && realizedProfitRub !== 0
+          ? Number(((realizedProfitRub / effectiveBaseCapital) * 100).toFixed(2))
+          : undefined;
 
   const livePnlPct =
     computedPnlFromRub ??
-    (typeof currentBotState?.totalPnlPct === 'number'
-      ? Number(currentBotState.totalPnlPct.toFixed(2))
-      : 0);
+    (typeof procTotalPnlPct === 'number'
+      ? Number(procTotalPnlPct.toFixed(2))
+      : typeof currentBotState?.totalPnlPct === 'number'
+        ? Number(currentBotState.totalPnlPct.toFixed(2))
+        : 0);
 
   const liveTradesCount =
     typeof currentProcState?.multik_state?.trades_count === 'number'

@@ -1651,6 +1651,70 @@ class BCSBaseBot:
         except Exception:
             pass
 
+    def get_effective_capital(self) -> float:
+        """
+        Возвращает реальный задействованный рабочий капитал робота (в рублях):
+        1. Если есть совершенные сделки в execution_history — берет средний фактический объем входа по сделкам (quantity * entry_price).
+        2. Если робот сейчас находится в позиции — берет текущий объем открытой позиции (current_invested / short_invested).
+        3. Иначе рассчитывает плановый рабочий объем от доступного баланса счета: available_cash * (max_position_percent / 100).
+        """
+        try:
+            if isinstance(self.execution_history, list) and self.execution_history:
+                trade_capitals = []
+                for item in self.execution_history:
+                    if not isinstance(item, dict):
+                        continue
+                    q = float(item.get('quantity') or 0.0)
+                    ep = float(item.get('entry_price') or item.get('price') or 0.0)
+                    if q > 0 and ep > 0:
+                        trade_capitals.append(q * ep)
+                if trade_capitals:
+                    return round(sum(trade_capitals) / len(trade_capitals), 2)
+
+            if self.position_open and self.current_invested > 0:
+                return round(float(self.current_invested), 2)
+            if self.short_position_open and self.short_invested > 0:
+                return round(float(self.short_invested), 2)
+
+            cash = float(self.available_cash or self.free_cash or 0.0)
+            if cash > 0:
+                max_pct = float(getattr(self, 'max_position_percent', 50.0) or 50.0)
+                return round(cash * (min(100.0, max(1.0, max_pct)) / 100.0), 2)
+        except Exception:
+            pass
+        return 0.0
+
+    def get_realized_pnl_pct(self) -> float:
+        """
+        Рассчитывает реальную накопленную процентную доходность стратегии (total_pnl_pct):
+        1. По точным данным каждой закрытой сделки из execution_history: сумма (pl_i / (quantity_i * entry_price_i) * 100).
+        2. Если история сделок пуста, но есть ненулевой realized_pl — делит realized_pl на get_effective_capital().
+        """
+        try:
+            if isinstance(self.execution_history, list) and self.execution_history:
+                total_pct = 0.0
+                valid_trades = 0
+                for item in self.execution_history:
+                    if not isinstance(item, dict):
+                        continue
+                    q = float(item.get('quantity') or 0.0)
+                    ep = float(item.get('entry_price') or item.get('price') or 0.0)
+                    pl_val = float(item.get('pl') or 0.0)
+                    cap = q * ep
+                    if cap > 0:
+                        total_pct += (pl_val / cap) * 100.0
+                        valid_trades += 1
+                if valid_trades > 0:
+                    return round(total_pct, 2)
+
+            if self.realized_pl != 0:
+                eff_cap = self.get_effective_capital()
+                if eff_cap > 0:
+                    return round((float(self.realized_pl) / eff_cap) * 100.0, 2)
+        except Exception:
+            pass
+        return 0.0
+
     def _load_total_pnl_state(self):
         try:
             if os.path.exists(self.total_pnl_state_file):

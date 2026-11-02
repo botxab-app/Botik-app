@@ -26,11 +26,14 @@ export interface BotProcessStatus {
     current_quantity: number;
     average_price: number;
     current_invested: number;
+    effective_capital?: number;
     last_trade_price: number;
     take_profit_price: number;
     next_drop_price: number;
     total_realized_profit: number;
+    total_pnl_pct?: number;
     cycles_completed: number;
+    trades_count?: number;
     last_price: number;
     scale?: number;
     updated_at: string;

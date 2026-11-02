@@ -129,15 +129,27 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         new Set(effectiveConfigs.map((c) => c?.ticker || (c?.name ? c.name.split(' ')[0] : 'MOEX')).filter(Boolean))
       ).slice(0, 5);
 
+  const botEffectiveCap = targetProc?.state?.effective_capital ?? targetState?.lastTradeCapital ?? 0;
+  const botDirectPnlPct = targetProc?.state?.total_pnl_pct ?? targetState?.totalPnlPct;
+
   const baseDeposit = isSingleBot
-    ? (targetConfig?.E && targetConfig.E > 0 ? targetConfig.E : (effectiveInvested > 0 ? effectiveInvested : 0))
+    ? (
+        targetConfig?.E && targetConfig.E > 0
+          ? targetConfig.E
+          : (botEffectiveCap > 0 ? botEffectiveCap : (effectiveInvested > 0 ? effectiveInvested : 0))
+      )
     : (
         effectiveConfigs.reduce((acc, c) => acc + (c?.E || 0), 0) > 0
           ? effectiveConfigs.reduce((acc, c) => acc + (c?.E || 0), 0)
           : (effectiveInvested > 0 ? effectiveInvested : 0)
       );
 
-  const effectivePnlPercent = baseDeposit > 0 ? (effectivePnlRub / baseDeposit) * 100 : 0;
+  const effectivePnlPercent =
+    isSingleBot && isMultik && typeof botDirectPnlPct === 'number' && botDirectPnlPct !== 0
+      ? botDirectPnlPct
+      : baseDeposit > 0
+        ? (effectivePnlRub / baseDeposit) * 100
+        : (isSingleBot && typeof botDirectPnlPct === 'number' ? botDirectPnlPct : 0);
 
   const isProfit = effectivePnlRub >= 0;
   const formattedPnl = pnlUnit === 'percent'

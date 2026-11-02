@@ -261,6 +261,8 @@ class MABot(BCSBaseBot):
                     eff_scale = 4
 
             trades_cnt = max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history))
+            realized_pnl_pct = self.get_realized_pnl_pct() if hasattr(self, "get_realized_pnl_pct") else 0.0
+            eff_capital = self.get_effective_capital() if hasattr(self, "get_effective_capital") else round(invested, 2)
             state_data = {
                 "bot_id": self.bot_id,
                 "bot_type": "multik",
@@ -271,10 +273,12 @@ class MABot(BCSBaseBot):
                 "current_quantity": pos_qty,
                 "average_price": round(avg_p, eff_scale),
                 "current_invested": round(invested, 2),
+                "effective_capital": eff_capital,
                 "last_trade_price": round(avg_p, eff_scale),
                 "take_profit_price": 0.0,
                 "next_drop_price": 0.0,
                 "total_realized_profit": round(self.realized_pl, 2),
+                "total_pnl_pct": realized_pnl_pct,
                 "cycles_completed": trades_cnt,
                 "trades_count": trades_cnt,
                 "last_price": round(self.cached_price or 0.0, eff_scale),
