@@ -430,7 +430,8 @@ class MarketplaceService {
           const st = JSON.parse(raw);
           if (st) {
             const realizedRub = parseFloat(st.total_realized_profit ?? st.totalPnlRub ?? 0) || 0;
-            const baseE = walletE > 0 ? walletE : 50000;
+            const investedRub = parseFloat(st.current_invested ?? st.currentInvested ?? 0) || 0;
+            const baseE = walletE > 0 ? walletE : investedRub > 0 ? investedRub : 50000;
             if (realizedRub !== 0) {
               pnlPct = Number(((realizedRub / baseE) * 100).toFixed(2));
             } else if (typeof st.totalPnlPct === 'number') {
@@ -449,6 +450,8 @@ class MarketplaceService {
               tradesCount = Math.max(0, Math.floor(st.trades_count));
             } else if (st.multik_state && typeof st.multik_state.trades_count === 'number') {
               tradesCount = Math.max(0, Math.floor(st.multik_state.trades_count));
+            } else if (typeof st.cycles_completed === 'number') {
+              tradesCount = Math.max(0, Math.floor(st.cycles_completed));
             } else {
               tradesCount = 0;
             }

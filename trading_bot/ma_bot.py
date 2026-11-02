@@ -260,6 +260,7 @@ class MABot(BCSBaseBot):
                 else:
                     eff_scale = 4
 
+            trades_cnt = max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history))
             state_data = {
                 "bot_id": self.bot_id,
                 "bot_type": "multik",
@@ -274,7 +275,8 @@ class MABot(BCSBaseBot):
                 "take_profit_price": 0.0,
                 "next_drop_price": 0.0,
                 "total_realized_profit": round(self.realized_pl, 2),
-                "cycles_completed": max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history)),
+                "cycles_completed": trades_cnt,
+                "trades_count": trades_cnt,
                 "last_price": round(self.cached_price or 0.0, eff_scale),
                 "price_source": "alor_ws" if (getattr(self, "broker_id", "bcs") == "alor" and getattr(self.candle_subscriber, "is_connected", False)) else ("tbank_ws" if (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and getattr(self.candle_subscriber, "is_connected", False)) else ("bcs_ws" if getattr(self, "broker_id", "bcs") == "bcs" else "unified_adapter")),
                 "broker": getattr(self, "broker_id", "bcs"),
@@ -294,6 +296,7 @@ class MABot(BCSBaseBot):
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "multik_state": {
                     "trade_mode": self.trade_mode,
+                    "trades_count": trades_cnt,
                     "use_ma": getattr(self, "use_ma", True),
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
                     "strategies": self.strategies,
@@ -1006,10 +1009,18 @@ class MABot(BCSBaseBot):
                         loss_delta = self.average_price - curr_p
                         loss_pct = (loss_delta / self.average_price) * 100.0
                         if loss_pct >= adverse_threshold_pct:
+                            if self.has_pending_sell_orders():
+                                logger.debug(
+                                    f"⏳ [ADVERSE-EXIT] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
+                                    f"ожидаем исполнения без повторной отмены..."
+                                )
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                             logger.warning(
                                 f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
                                 f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена всех заявок на бирже и защитное закрытие LONG позиции!"
+                                f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции!"
                             )
                             emit_trading_event(
                                 bot_id=getattr(self, 'bot_id', self.ticker),
@@ -1022,7 +1033,7 @@ class MABot(BCSBaseBot):
                                 broker=getattr(self, 'broker_name', 'БКС'),
                                 details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                             )
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('buy')
                             self.close_long()
                             self.last_signal = 'SELL'
                             self.save_state()
@@ -1033,10 +1044,18 @@ class MABot(BCSBaseBot):
                         loss_delta = curr_p - self.short_average_price
                         loss_pct = (loss_delta / self.short_average_price) * 100.0
                         if loss_pct >= adverse_threshold_pct:
+                            if self.has_pending_buy_orders():
+                                logger.debug(
+                                    f"⏳ [ADVERSE-EXIT] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
+                                    f"ожидаем исполнения без повторной отмены..."
+                                )
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                             logger.warning(
                                 f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
                                 f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена всех заявок на бирже и защитное закрытие SHORT позиции!"
+                                f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции!"
                             )
                             emit_trading_event(
                                 bot_id=getattr(self, 'bot_id', self.ticker),
@@ -1049,7 +1068,7 @@ class MABot(BCSBaseBot):
                                 broker=getattr(self, 'broker_name', 'БКС'),
                                 details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                             )
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('sell')
                             self.close_short()
                             self.last_signal = 'BUY'
                             self.save_state()
@@ -1087,12 +1106,17 @@ class MABot(BCSBaseBot):
                     b_side = div_res.get('breakdown_side')
                     if b_side == 'SELL':
                         if self.position_open:
+                            if self.has_pending_sell_orders():
+                                logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие LONG уже активна на бирже, ожидаем исполнения...")
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                             logger.warning(
                                 f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
-                                f"(Fast MA пересекла Slow MA вниз). Отмена всех заявок на бирже и закрытие LONG!"
+                                f"(Fast MA пересекла Slow MA вниз). Отмена встречных BUY-заявок и закрытие LONG!"
                             )
                             self.clear_deferred_order("Слом тренда вниз (Breakdown Cross)")
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('buy')
                             self.close_long()
                             self.last_signal = 'SELL'
                             self.save_state()
@@ -1104,12 +1128,17 @@ class MABot(BCSBaseBot):
                             self.cancel_orders_by_side('buy')
                     elif b_side == 'BUY':
                         if self.short_position_open:
+                            if self.has_pending_buy_orders():
+                                logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие SHORT уже активна на бирже, ожидаем исполнения...")
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                             logger.warning(
                                 f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
-                                f"(Fast MA пересекла Slow MA вверх). Отмена всех заявок на бирже и закрытие SHORT!"
+                                f"(Fast MA пересекла Slow MA вверх). Отмена встречных SELL-заявок и закрытие SHORT!"
                             )
                             self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
-                            self.cancel_all_orders()
+                            self.cancel_orders_by_side('sell')
                             self.close_short()
                             self.last_signal = 'BUY'
                             self.save_state()

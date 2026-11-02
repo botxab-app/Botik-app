@@ -378,6 +378,12 @@ export default function App() {
               const cur = next[proc.botId];
               if (cur && proc.state) {
                 updated = true;
+                const procCycles = proc.state.cycles_completed ?? cur.cyclesCompleted;
+                const procTrades =
+                  proc.state.multik_state?.trades_count ??
+                  (proc.state as any).trades_count ??
+                  proc.state.cycles_completed ??
+                  cur.tradesCount;
                 next[proc.botId] = {
                   ...cur,
                   status: proc.status === 'running' ? 'running' : cur.status === 'running' ? 'stopped' : cur.status,
@@ -388,7 +394,8 @@ export default function App() {
                   targetTakeProfitPrice: proc.state.take_profit_price,
                   dropThreshold: proc.state.next_drop_price,
                   totalPnlRub: proc.state.total_realized_profit,
-                  cyclesCompleted: proc.state.cycles_completed,
+                  cyclesCompleted: procCycles,
+                  tradesCount: procTrades,
                   currentPrice: proc.state.last_price || cur.currentPrice,
                   currentAction: proc.lastLog || cur.currentAction,
                   lastUpdate: proc.state.updated_at || new Date().toISOString()

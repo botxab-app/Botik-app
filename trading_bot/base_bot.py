@@ -1323,6 +1323,9 @@ class BCSBaseBot:
             exec_p = float(order_data.get('price') or order_data.get('averagePrice') or self.cached_price or 0.0)
             raw_s = str(order_data.get('side') or (meta_for_exec or {}).get('side') or '').strip().lower()
             if exec_q > 0 and raw_s:
+                with self._active_order_lock:
+                    if meta_for_exec is not None:
+                        meta_for_exec['applied_qty'] = float(meta_for_exec.get('applied_qty', 0.0) or 0.0) + exec_q
                 self._apply_local_execution(raw_s, exec_q, exec_p)
             self.update_balance()
             self.sync_positions(force_rest=True)
@@ -1451,12 +1454,24 @@ class BCSBaseBot:
                 self.current_invested = 0.0
 
     def sync_position_reliable(self, force_rest: bool = False) -> bool:
+        recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
+        local_signed = (
+            float(self.current_quantity)
+            if self.position_open
+            else (-float(self.short_quantity) if self.short_position_open else 0.0)
+        )
         if hasattr(self, 'adapter') and self.adapter:
             qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
-            # Если только что (менее 15 сек назад) была подтверждена сделка FILLED на открытие,
-            # а REST /portfolio еще не успел провести клиринг T365 и отдает 0.0 — не сбрасываем локальную позицию в 0!
-            recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
-            if abs(qty or 0.0) == 0.0 and (self.position_open or self.short_position_open) and recent_fill_age < 15.0:
+            remote_signed = float(qty or 0.0)
+            # Защита от задержки клиринга T365 в REST /portfolio (1–4 сек после сделки):
+            # в течение 15 секунд после любого подтвержденного исполнения (_last_local_fill_ts)
+            # не перезаписываем локальную позицию устаревшим ответом REST /portfolio
+            if recent_fill_age < 15.0 and abs(remote_signed - local_signed) > 1e-6:
+                logger.debug(
+                    f"🛡️ [Position Guard] Игнорируем устаревший срез REST /portfolio по {self.ticker} "
+                    f"({remote_signed} шт.) в течение {recent_fill_age:.1f}с после сделки: "
+                    f"сохраняем актуальную локальную позицию ({local_signed} шт.)."
+                )
                 self._connection_state['position_frozen'] = False
                 return True
             self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
@@ -1465,6 +1480,9 @@ class BCSBaseBot:
         real_qty, real_avg = self._get_reliable_position(force_rest)
         if real_qty is None:
             return False
+        if recent_fill_age < 15.0 and abs(float(real_qty or 0.0) - local_signed) > 1e-6:
+            self._connection_state['position_frozen'] = False
+            return True
         self._sync_position_from_ws(real_qty, real_avg, term=self._get_position_settle_code())
         self._connection_state['position_frozen'] = False
         return True
@@ -2422,6 +2440,7 @@ class BCSBaseBot:
             m['client_order_id'] = str(client_order_id)
             m['registered_at'] = now_ts
             m['status'] = OrderStatus.NEW
+            m['applied_qty'] = float(m.get('applied_qty', 0.0) or 0.0)
             if 'prev_pos_side' not in m:
                 if self.position_open and self.current_quantity > 0:
                     m['prev_pos_side'] = 'long'
@@ -2500,6 +2519,8 @@ class BCSBaseBot:
                         # Начисляем реализованный P&L и фиксируем сделку ДО того, как sync_positions() обновит позицию
                         exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
+                        already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                        delta_qty = max(0.0, exec_qty - already_applied)
                         side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                         self._update_realized_pl_from_execution(
                             {
@@ -2514,7 +2535,9 @@ class BCSBaseBot:
                             _already_deduped=True,
                             meta=meta,
                         )
-                        self._apply_local_execution(side_code, exec_qty, exec_price)
+                        if delta_qty > 0:
+                            self._apply_local_execution(side_code, delta_qty, exec_price)
+                            meta['applied_qty'] = exec_qty
                         self._remove_active_order(oid)
                         self.sync_positions(force_rest=True)
                         self.update_balance()
@@ -2523,6 +2546,20 @@ class BCSBaseBot:
                         logger.info(f"🚫 [Reconciliation] Ордер {oid} завершен со статусом {res.status.value}{err_text} через REST")
                         meta['status'] = res.status
                         is_session_err = self._is_session_or_clearing_error(res.error_message)
+
+                        # Если до отмены часть ордера успела исполниться — списываем/зачисляем дельту в локальную позицию
+                        exec_qty_before_cancel = float(res.executed_qty or 0.0)
+                        if exec_qty_before_cancel > 0:
+                            already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                            delta_qty = max(0.0, exec_qty_before_cancel - already_applied)
+                            exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
+                            side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                            if delta_qty > 0:
+                                self._apply_local_execution(side_code, delta_qty, exec_price)
+                                meta['applied_qty'] = exec_qty_before_cancel
+                            orig_qty = float(meta.get('quantity', 0.0) or 0.0)
+                            if orig_qty > exec_qty_before_cancel:
+                                meta['quantity'] = max(0, int(orig_qty - exec_qty_before_cancel))
 
                         if res.status == OrderStatus.REJECTED:
                             self._order_retry_cooldown_until = max(
@@ -2558,6 +2595,21 @@ class BCSBaseBot:
                         self._remove_active_order(oid)
                         self.sync_positions()
                     elif res.status == OrderStatus.PARTIALLY_FILLED:
+                        # Немедленно списываем/зачисляем исполненную часть ордера в локальную позицию
+                        total_exec = float(res.executed_qty or 0.0)
+                        already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                        delta_qty = max(0.0, total_exec - already_applied)
+                        if delta_qty > 0:
+                            exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
+                            side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                            self._apply_local_execution(side_code, delta_qty, exec_price)
+                            meta['applied_qty'] = total_exec
+                            logger.info(
+                                f"📊 [Partial Fill] Зафиксировано частичное исполнение по ордеру {oid}: "
+                                f"+{delta_qty:.0f} шт. (всего исполнено {total_exec:.0f} шт., "
+                                f"остаток позиции LONG={self.current_quantity:.0f}, SHORT={self.short_quantity:.0f})."
+                            )
+
                         partial_start = meta.get('partial_fill_at')
                         if not partial_start:
                             meta['partial_fill_at'] = now
@@ -2792,6 +2844,33 @@ class BCSBaseBot:
             meta = self._active_order_meta.get(client_order_id)
             if meta is not None:
                 meta['cancelled_by_bot'] = True
+
+        # Перед отменой проверяем, не успел ли ордер частично исполниться на бирже
+        if hasattr(self, 'adapter') and self.adapter and meta is not None:
+            try:
+                alt_oid = meta.get('order_id')
+                st = self.adapter.get_order_status(client_order_id, client_order_id=alt_oid)
+                if st and float(st.executed_qty or 0.0) > 0:
+                    total_exec = float(st.executed_qty or 0.0)
+                    already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                    delta_qty = max(0.0, total_exec - already_applied)
+                    if delta_qty > 0:
+                        exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
+                        side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                        self._apply_local_execution(side_code, delta_qty, exec_price)
+                        with self._active_order_lock:
+                            meta['applied_qty'] = total_exec
+                        orig_qty = float(meta.get('quantity', 0.0) or 0.0)
+                        if orig_qty > total_exec:
+                            with self._active_order_lock:
+                                meta['quantity'] = max(0, int(orig_qty - total_exec))
+                        logger.info(
+                            f"📊 [Cancel Sync] Учтено частичное исполнение ордера {client_order_id} перед отменой: "
+                            f"{delta_qty:.0f} шт. (всего исполнено {total_exec:.0f} шт.)."
+                        )
+            except Exception as e:
+                logger.debug(f"Ошибка проверки статуса ордера {client_order_id} перед отменой: {e}")
+
         if hasattr(self, 'adapter') and self.adapter:
             ok = self.adapter.cancel_order(client_order_id)
             if ok:
@@ -2856,6 +2935,69 @@ class BCSBaseBot:
 
     def execute_trade(self, side: str, quantity: int, is_short: bool = False, is_closing: Optional[bool] = None, limit_price: Optional[float] = None) -> bool:
         closing = bool(is_closing)
+        side_norm = str(side or '').strip().lower()
+        is_sell = side_norm in ('sell', 'short', '2')
+        is_buy = side_norm in ('buy', 'long', '1')
+        trade_mode = str(getattr(self, 'trade_mode', '') or '').strip().lower()
+
+        # 5. Жесткая блокировка продажи сверх остатка LONG при закрытии позиции или в режиме --trade-mode long
+        if is_sell and (closing or trade_mode == 'long' or not is_short):
+            if not self.position_open or self.current_quantity <= 0:
+                logger.warning(
+                    f"⛔ [Order Guard] Блокировка отправки SELL ({quantity} шт.) по {self.ticker}: "
+                    f"нет открытой позиции LONG (position_open={self.position_open}, qty={self.current_quantity})."
+                )
+                return False
+            pending_sell_qty = 0.0
+            with self._active_order_lock:
+                for oid in self.active_orders:
+                    m = self._active_order_meta.get(oid, {})
+                    if str(m.get('side', '')).lower() in ('sell', 'short', '2'):
+                        rem_q = max(0.0, float(m.get('quantity', 0) or 0) - float(m.get('applied_qty', 0) or 0))
+                        pending_sell_qty += rem_q
+            available_to_sell = max(0, int(float(self.current_quantity) - pending_sell_qty))
+            if available_to_sell <= 0:
+                logger.warning(
+                    f"⛔ [Order Guard] Блокировка отправки SELL ({quantity} шт.) по {self.ticker}: "
+                    f"весь объем LONG ({self.current_quantity} шт.) уже перекрыт активными заявками ({pending_sell_qty} шт.)."
+                )
+                return False
+            if quantity > available_to_sell:
+                logger.info(
+                    f"✂️ [Order Guard] Объем заявки SELL скорректирован с {quantity} до {available_to_sell} шт. "
+                    f"(по фактическому остатку LONG {self.current_quantity} шт.)."
+                )
+                quantity = available_to_sell
+
+        # Симметричная защита при закрытии SHORT позиции
+        if is_buy and closing:
+            if not self.short_position_open or self.short_quantity <= 0:
+                logger.warning(
+                    f"⛔ [Order Guard] Блокировка отправки закрывающего BUY ({quantity} шт.) по {self.ticker}: "
+                    f"нет открытой позиции SHORT (short_position_open={self.short_position_open}, qty={self.short_quantity})."
+                )
+                return False
+            pending_buy_qty = 0.0
+            with self._active_order_lock:
+                for oid in self.active_orders:
+                    m = self._active_order_meta.get(oid, {})
+                    if str(m.get('side', '')).lower() in ('buy', 'long', '1'):
+                        rem_q = max(0.0, float(m.get('quantity', 0) or 0) - float(m.get('applied_qty', 0) or 0))
+                        pending_buy_qty += rem_q
+            available_to_cover = max(0, int(float(self.short_quantity) - pending_buy_qty))
+            if available_to_cover <= 0:
+                logger.warning(
+                    f"⛔ [Order Guard] Блокировка отправки закрывающего BUY ({quantity} шт.) по {self.ticker}: "
+                    f"весь объем SHORT ({self.short_quantity} шт.) уже перекрыт активными заявками ({pending_buy_qty} шт.)."
+                )
+                return False
+            if quantity > available_to_cover:
+                logger.info(
+                    f"✂️ [Order Guard] Объем закрывающей заявки BUY скорректирован с {quantity} до {available_to_cover} шт. "
+                    f"(по фактическому остатку SHORT {self.short_quantity} шт.)."
+                )
+                quantity = available_to_cover
+
         if self.order_type == "limit":
             p = self.get_execution_limit_price(side, explicit_limit_price=limit_price)
             if not p or p <= 0:
@@ -2901,24 +3043,12 @@ class BCSBaseBot:
                     logger.debug(f"⏳ Ордер на закрытие LONG уже активен: {oid}. Ожидание исполнения...")
                     return True
 
-        prev_qty = int(self.current_quantity or 0)
-        prev_avg = float(self.average_price or 0.0)
-
-        # 2. Если есть другие (например неисполненные buy) заявки — отменяем их
-        self.cancel_all_orders()
+        # 2. Отменяем только встречные заявки на покупку (buy), не трогая активные sell-заявки
+        self.cancel_orders_by_side('buy')
         time_module.sleep(0.3)
         self.sync_positions()
 
-        # Защита от ложного зануления (например, если REST /portfolio временно вернул 0 или срез T0):
-        # если до вызова sync_positions() у нас была открытая позиция LONG, сохраняем её для выставления ордера
-        if self.current_quantity <= 0 and prev_qty > 0:
-            self.current_quantity = float(prev_qty)
-            self.position_open = True
-            if self.average_price <= 0 and prev_avg > 0:
-                self.average_price = prev_avg
-                self.current_invested = self.current_quantity * self.average_price
-
-        if self.current_quantity > 0:
+        if self.position_open and not self.short_position_open and self.current_quantity > 0:
             qty = int(self.current_quantity)
             success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
             if success:
@@ -2940,23 +3070,12 @@ class BCSBaseBot:
                     logger.debug(f"⏳ Ордер на закрытие SHORT уже активен: {oid}. Ожидание исполнения...")
                     return True
 
-        prev_short_qty = int(self.short_quantity or 0)
-        prev_short_avg = float(self.short_average_price or 0.0)
-
-        self.cancel_all_orders()
+        # 2. Отменяем только встречные заявки на продажу (sell), не трогая активные buy-заявки
+        self.cancel_orders_by_side('sell')
         time_module.sleep(0.3)
         self.sync_positions()
 
-        # Защита от ложного зануления (если REST /portfolio временно вернул 0 или срез T0):
-        # восстанавливаем известную позицию SHORT перед отправкой закрывающего ордера
-        if self.short_quantity <= 0 and prev_short_qty > 0:
-            self.short_quantity = float(prev_short_qty)
-            self.short_position_open = True
-            if self.short_average_price <= 0 and prev_short_avg > 0:
-                self.short_average_price = prev_short_avg
-                self.short_invested = self.short_quantity * self.short_average_price
-
-        if self.short_quantity > 0:
+        if self.short_position_open and not self.position_open and self.short_quantity > 0:
             qty = int(self.short_quantity)
             success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
             if success:

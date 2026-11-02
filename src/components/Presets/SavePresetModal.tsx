@@ -93,9 +93,17 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   const currentProcState = effectiveBot ? processStatuses[effectiveBot.id]?.state : undefined;
 
   const realizedProfitRub = currentProcState?.total_realized_profit ?? currentBotState?.totalPnlRub ?? 0;
+  const currentInvestedRub = currentProcState?.current_invested ?? currentBotState?.currentInvested ?? 0;
+  const effectiveBaseCapital =
+    effectiveBot && effectiveBot.E > 0
+      ? effectiveBot.E
+      : currentInvestedRub > 0
+        ? currentInvestedRub
+        : 50000;
+
   const computedPnlFromRub =
-    effectiveBot && effectiveBot.E > 0 && realizedProfitRub !== 0
-      ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
+    effectiveBot && realizedProfitRub !== 0
+      ? Number(((realizedProfitRub / effectiveBaseCapital) * 100).toFixed(2))
       : undefined;
 
   const livePnlPct =
@@ -109,9 +117,13 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       ? Math.max(0, Math.floor(currentProcState.multik_state.trades_count))
       : typeof (currentProcState as any)?.trades_count === 'number'
         ? Math.max(0, Math.floor((currentProcState as any).trades_count))
-        : typeof currentBotState?.tradesCount === 'number'
-          ? Math.max(0, Math.floor(currentBotState.tradesCount))
-          : 0;
+        : typeof currentProcState?.cycles_completed === 'number'
+          ? Math.max(0, Math.floor(currentProcState.cycles_completed))
+          : typeof currentBotState?.tradesCount === 'number' && currentBotState.tradesCount > 0
+            ? Math.max(0, Math.floor(currentBotState.tradesCount))
+            : typeof currentBotState?.cyclesCompleted === 'number'
+              ? Math.max(0, Math.floor(currentBotState.cyclesCompleted))
+              : 0;
 
   const liveCyclesCompleted =
     typeof currentProcState?.cycles_completed === 'number'
@@ -120,9 +132,13 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         ? Math.max(0, Math.floor(currentBotState.cyclesCompleted))
         : 0;
 
-  const canPublishToMarketplace =
-    livePnlPct > 0 &&
-    (isMultik ? liveTradesCount >= 1 : liveCyclesCompleted >= 1 || liveTradesCount >= 1);
+  const hasCompletedActivity = isMultik
+    ? liveTradesCount >= 1
+    : liveCyclesCompleted >= 1 || liveTradesCount >= 1;
+
+  const isPositiveProfit = realizedProfitRub > 0 || (realizedProfitRub === 0 && livePnlPct > 0);
+
+  const canPublishToMarketplace = isPositiveProfit && hasCompletedActivity;
 
   useEffect(() => {
     if (botConfig) {
@@ -454,10 +470,26 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
                   <div>
                     <span className="font-semibold">Публикация в Маркетплейсе пока недоступна: </span>
-                    <span>
-                      у робота сейчас <strong>PnL {livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%</strong> и{' '}
-                      <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}</strong>. Выставить сетап на витрину можно после того, как робот совершит хотя бы 1 прибыльную {isMultik ? 'сделку' : 'сделку/цикл'} (PnL &gt; 0%). Для себя шаблон можно сохранить прямо сейчас.
-                    </span>
+                    {hasCompletedActivity && !isPositiveProfit ? (
+                      <span>
+                        у робота уже есть{' '}
+                        <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted || liveTradesCount} циклов`}</strong>, но текущий результат отрицательный или нулевой:{' '}
+                        <strong>
+                          {realizedProfitRub > 0 ? '+' : ''}
+                          {realizedProfitRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽ ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%)
+                        </strong>
+                        . Выставить сетап на витрину можно после выхода робота в плюс (P&amp;L &gt; 0 ₽). Для себя шаблон можно сохранить прямо сейчас.
+                      </span>
+                    ) : (
+                      <span>
+                        у робота сейчас{' '}
+                        <strong>
+                          P&amp;L {realizedProfitRub > 0 ? '+' : ''}
+                          {realizedProfitRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽ ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%)
+                        </strong>{' '}
+                        и <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}</strong>. Выставить сетап на витрину можно после того, как робот совершит хотя бы 1 прибыльную {isMultik ? 'сделку' : 'сделку/цикл'} (P&amp;L &gt; 0 ₽). Для себя шаблон можно сохранить прямо сейчас.
+                      </span>
+                    )}
                   </div>
                 </div>
               )}
