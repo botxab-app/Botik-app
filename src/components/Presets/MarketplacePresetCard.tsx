@@ -31,13 +31,20 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
 }) => {
   const isMultik = item.botType === 'multik';
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
-  const formattedPnl = `${item.pnlPct >= 0 ? '+' : ''}${Number(item.pnlPct || 0).toFixed(2)}%`;
+  const numericPnl = Number(item.pnlPct || 0);
+  const isNegative = numericPnl < 0;
+  const formattedPnl = `${numericPnl >= 0 ? '+' : ''}${numericPnl.toFixed(2)}%`;
+  const strokeColor = isNegative ? '#F43F5E' : '#16C784';
 
-  // Generate SVG path for the green PnL area chart matching the user's screenshots
+  // Generate SVG path for the PnL area chart (supports both positive and negative real PnL curves)
   const { linePath, areaPath } = useMemo(() => {
+    const fallbackPts = isNegative
+      ? [0, -0.2, -0.45, -0.6, -0.8, -1, numericPnl]
+      : [0, 4, 12, 22, 31, 45, 58, 74, 92, numericPnl || 50];
+
     const pts = Array.isArray(item.sparkline) && item.sparkline.length >= 2
       ? item.sparkline
-      : [4, 12, 22, 31, 45, 58, 74, 92, Number(item.pnlPct || 50)];
+      : fallbackPts;
 
     const width = 156;
     const height = 56;
@@ -45,7 +52,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
     const padBottom = 4;
 
     const minVal = Math.min(0, ...pts);
-    const maxVal = Math.max(...pts, minVal + 1);
+    const maxVal = Math.max(0, ...pts);
     const range = maxVal - minVal || 1;
 
     const coords = pts.map((val, idx) => {
@@ -70,7 +77,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
 
     const area = `${d} L ${width},${height} L 0,${height} Z`;
     return { linePath: d, areaPath: area };
-  }, [item.sparkline, item.pnlPct]);
+  }, [item.sparkline, numericPnl, isNegative]);
 
   const renderIcon = () => {
     switch (item.icon) {
@@ -185,7 +192,13 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* ROW 3: BIG PNL% + SPARKLINE AREA CHART */}
         <div className="flex items-end justify-between gap-3 pt-1 pb-2">
           <div>
-            <div className="text-[30px] leading-none font-extrabold text-emerald-600 dark:text-[#16C784] tracking-tight">
+            <div
+              className={`text-[30px] leading-none font-extrabold tracking-tight ${
+                isNegative
+                  ? 'text-rose-600 dark:text-[#F43F5E]'
+                  : 'text-emerald-600 dark:text-[#16C784]'
+              }`}
+            >
               {formattedPnl}
             </div>
             <div className="text-xs font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wide mt-1.5">
@@ -202,15 +215,15 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
             >
               <defs>
                 <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#16C784" stopOpacity="0.45" />
-                  <stop offset="100%" stopColor="#16C784" stopOpacity="0.0" />
+                  <stop offset="0%" stopColor={strokeColor} stopOpacity="0.45" />
+                  <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
                 </linearGradient>
               </defs>
               <path d={areaPath} fill={`url(#${gradientId})`} />
               <path
                 d={linePath}
                 fill="none"
-                stroke="#16C784"
+                stroke={strokeColor}
                 strokeWidth="2.4"
                 strokeLinecap="round"
                 strokeLinejoin="round"

@@ -193,21 +193,41 @@ const SEED_MARKETPLACE_PRESETS: MarketplacePresetRecord[] = [
   }
 ];
 
-function buildSmoothSparkline(targetPnl: number): number[] {
+function buildSmoothSparkline(targetPnl: number, realSeries?: number[]): number[] {
   const numericTarget = Number(targetPnl) || 0;
-  if (numericTarget <= 0) {
+
+  if (Array.isArray(realSeries) && realSeries.length >= 2) {
+    const withOrigin = realSeries[0] === 0 ? [...realSeries] : [0, ...realSeries];
+    withOrigin[withOrigin.length - 1] = Number(numericTarget.toFixed(2));
+    if (withOrigin.length <= 15) {
+      return withOrigin.map((v) => Number(Number(v).toFixed(2)));
+    }
+    // Downsample to 12 points preserving start and end
+    const sampled: number[] = [0];
+    const targetLen = 12;
+    for (let i = 1; i < targetLen - 1; i++) {
+      const idx = Math.round((i / (targetLen - 1)) * (withOrigin.length - 1));
+      sampled.push(Number(Number(withOrigin[idx]).toFixed(2)));
+    }
+    sampled.push(Number(numericTarget.toFixed(2)));
+    return sampled;
+  }
+
+  if (Math.abs(numericTarget) < 0.001) {
     return Array(11).fill(0);
   }
-  const safeTarget = Math.max(0.05, numericTarget);
+
+  const sign = numericTarget < 0 ? -1 : 1;
+  const absTarget = Math.max(0.05, Math.abs(numericTarget));
   const pointsCount = 11;
   const pts: number[] = [];
   for (let i = 1; i <= pointsCount; i++) {
     const ratio = i / pointsCount;
-    const wave = Math.sin(i * 1.3) * (safeTarget * 0.04);
-    const val = Math.max(0.01, Number((safeTarget * Math.pow(ratio, 1.15) + (i < pointsCount ? wave : 0)).toFixed(2)));
-    pts.push(val);
+    const wave = Math.sin(i * 1.3) * (absTarget * 0.04);
+    const mag = Math.max(0.01, absTarget * Math.pow(ratio, 1.15) + (i < pointsCount ? wave : 0));
+    pts.push(Number((sign * mag).toFixed(2)));
   }
-  pts[pointsCount - 1] = Number(safeTarget.toFixed(2));
+  pts[pointsCount - 1] = Number(numericTarget.toFixed(2));
   return pts;
 }
 
@@ -381,14 +401,14 @@ class MarketplaceService {
   }
 
   /**
-   * Variant A rule: Only bots with real positive PnL (> 0%) and at least 1 completed trade/cycle
-   * can be published to the Marketplace showcase.
+   * Real trading verification: Bots with at least 1 completed trade/cycle
+   * can be published to the Marketplace showcase (both positive and negative real PnL).
    */
   public hasVerifiedPerformance(
     botType: string | undefined,
     metrics: { pnlPct: number; tradesCount: number; cyclesCompleted: number }
   ): boolean {
-    if (typeof metrics.pnlPct !== 'number' || metrics.pnlPct <= 0) {
+    if (typeof metrics.pnlPct !== 'number' || Number.isNaN(metrics.pnlPct)) {
       return false;
     }
     if (botType === 'multik') {
@@ -410,6 +430,7 @@ class MarketplaceService {
     pnlPct: number;
     tradesCount: number;
     cyclesCompleted: number;
+    sparklineSeries?: number[];
   } {
     const isSyntheticFallback = this.isLegacySyntheticMetrics(
       sourceBotId,
@@ -421,6 +442,7 @@ class MarketplaceService {
     let pnlPct = !isSyntheticFallback && typeof fallbackPnl === 'number' ? Number(fallbackPnl.toFixed(2)) : 0;
     let tradesCount = !isSyntheticFallback && typeof fallbackTrades === 'number' && fallbackTrades >= 0 ? Math.floor(fallbackTrades) : 0;
     let cyclesCompleted = !isSyntheticFallback && typeof fallbackCycles === 'number' && fallbackCycles >= 0 ? Math.floor(fallbackCycles) : 0;
+    let sparklineSeries: number[] | undefined = undefined;
 
     if (sourceBotId) {
       try {
@@ -445,22 +467,34 @@ class MarketplaceService {
                 const hist = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
                 if (hist.length > 0) {
                   let sumPct = 0;
+                  let sumRub = 0;
                   let validCnt = 0;
                   const caps: number[] = [];
+                  const cumulativeSeries: number[] = [];
                   for (const item of hist) {
                     const q = Number(item?.quantity || 0);
                     const ep = Number(item?.entry_price || item?.price || 0);
                     const plVal = Number(item?.pl || 0);
                     const cap = q * ep;
-                    if (cap > 0) {
+                    sumRub += plVal;
+                    if (!isMultikBot && walletE > 0) {
+                      cumulativeSeries.push(Number(((sumRub / walletE) * 100).toFixed(2)));
+                      validCnt++;
+                    } else if (cap > 0) {
                       sumPct += (plVal / cap) * 100;
                       caps.push(cap);
+                      cumulativeSeries.push(Number(sumPct.toFixed(2)));
                       validCnt++;
                     }
                   }
                   if (validCnt > 0) {
-                    histPnlPct = Number(sumPct.toFixed(2));
-                    histAvgCap = caps.reduce((a, b) => a + b, 0) / caps.length;
+                    if (caps.length > 0) {
+                      histPnlPct = Number(sumPct.toFixed(2));
+                      histAvgCap = caps.reduce((a, b) => a + b, 0) / caps.length;
+                    }
+                    if (cumulativeSeries.length >= 1) {
+                      sparklineSeries = [0, ...cumulativeSeries];
+                    }
                   }
                 }
               } catch (_) {}
@@ -517,14 +551,14 @@ class MarketplaceService {
       } catch (_) {}
     }
 
-    return { pnlPct, tradesCount, cyclesCompleted };
+    return { pnlPct, tradesCount, cyclesCompleted, sparklineSeries };
   }
 
   /**
    * Reconciles user customPresets and existing showcase records:
    * - Cleans up accidental purchased clones
-   * - Removes any user showcase presets that had synthetic/zero metrics and fail Variant A validation
-   * - Syncs real bot metrics for verified presets
+   * - Removes any user showcase presets that had synthetic/zero-activity metrics
+   * - Syncs real bot metrics (both positive and negative PnL) for active presets
    */
   public syncUserMarketplacePresets(userId?: string): void {
     try {
@@ -557,16 +591,21 @@ class MarketplaceService {
           continue;
         }
 
-        // Update showcase record if real bot metrics changed
+        const nextSparkline = buildSmoothSparkline(realMetrics.pnlPct, realMetrics.sparklineSeries);
+        const sparklineOutdated =
+          JSON.stringify(rec.sparkline) !== JSON.stringify(nextSparkline);
+
+        // Update showcase record if real bot metrics or sparkline changed
         if (
           rec.pnlPct !== realMetrics.pnlPct ||
           rec.tradesCount !== realMetrics.tradesCount ||
-          rec.cyclesCompleted !== realMetrics.cyclesCompleted
+          rec.cyclesCompleted !== realMetrics.cyclesCompleted ||
+          sparklineOutdated
         ) {
           rec.pnlPct = realMetrics.pnlPct;
           rec.tradesCount = realMetrics.tradesCount;
           rec.cyclesCompleted = realMetrics.cyclesCompleted;
-          rec.sparkline = buildSmoothSparkline(realMetrics.pnlPct);
+          rec.sparkline = nextSparkline;
           rec.presetConfig = {
             ...rec.presetConfig,
             pnlPct: realMetrics.pnlPct,
@@ -616,7 +655,7 @@ class MarketplaceService {
           );
           const isVerified = this.hasVerifiedPerformance(preset.botType, metrics);
 
-          // If preset had legacy synthetic metrics or unverified marketplace flag, clean it up
+          // If preset had legacy synthetic metrics or 0 completed trades, clean it up
           if (preset.isMarketplace && !isVerified) {
             userPresetsChanged = true;
             const { marketplaceId, ...rest } = preset;
@@ -678,7 +717,7 @@ class MarketplaceService {
               tradesCount: metrics.tradesCount,
               cyclesCompleted: metrics.cyclesCompleted,
               purchasesCount: preset.purchasesCount || 1,
-              sparkline: buildSmoothSparkline(metrics.pnlPct),
+              sparkline: buildSmoothSparkline(metrics.pnlPct, metrics.sparklineSeries),
               presetConfig: enrichedPreset,
               purchasedBy: [u.id],
               createdAt: now,
@@ -788,7 +827,7 @@ class MarketplaceService {
       const reqAction = preset.botType === 'multik' ? 'минимум 1 исполненную сделку' : 'минимум 1 завершенный цикл или сделку';
       return {
         success: false,
-        error: `Для публикации в Маркетплейсе робот должен подтвердить эффективность на реальных сделках: иметь ${reqAction} и положительный результат (PnL > 0%). Сейчас у робота: PnL ${metrics.pnlPct.toFixed(2)}%, сделок: ${metrics.tradesCount}.`
+        error: `Для публикации в Маркетплейсе робот должен иметь реальную торговую историю (${reqAction}). Сейчас у робота: сделок ${metrics.tradesCount}, циклов ${metrics.cyclesCompleted}.`
       };
     }
 
@@ -821,7 +860,7 @@ class MarketplaceService {
       tradesCount: metrics.tradesCount,
       cyclesCompleted: metrics.cyclesCompleted,
       purchasesCount: existingRecord ? existingRecord.purchasesCount : 1,
-      sparkline: buildSmoothSparkline(metrics.pnlPct),
+      sparkline: buildSmoothSparkline(metrics.pnlPct, metrics.sparklineSeries),
       presetConfig: enrichedPreset,
       purchasedBy: existingRecord ? existingRecord.purchasedBy : [userId],
       createdAt: existingRecord ? existingRecord.createdAt : now,

@@ -147,9 +147,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     ? liveTradesCount >= 1
     : liveCyclesCompleted >= 1 || liveTradesCount >= 1;
 
-  const isPositiveProfit = realizedProfitRub > 0 || (realizedProfitRub === 0 && livePnlPct > 0);
-
-  const canPublishToMarketplace = isPositiveProfit && hasCompletedActivity;
+  const canPublishToMarketplace = hasCompletedActivity;
 
   useEffect(() => {
     if (botConfig) {
@@ -460,7 +458,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   title={
                     canPublishToMarketplace
                       ? 'Опубликовать на витрине Маркетплейса'
-                      : 'Для публикации в Маркетплейсе робот должен иметь реальный PnL > 0% и минимум 1 сделку/цикл'
+                      : 'Для публикации в Маркетплейсе робот должен совершить минимум 1 сделку/цикл'
                   }
                   className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 ${
                     !canPublishToMarketplace
@@ -481,26 +479,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
                   <div>
                     <span className="font-semibold">Публикация в Маркетплейсе пока недоступна: </span>
-                    {hasCompletedActivity && !isPositiveProfit ? (
-                      <span>
-                        у робота уже есть{' '}
-                        <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted || liveTradesCount} циклов`}</strong>, но текущий результат отрицательный или нулевой:{' '}
-                        <strong>
-                          {realizedProfitRub > 0 ? '+' : ''}
-                          {realizedProfitRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽ ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%)
-                        </strong>
-                        . Выставить сетап на витрину можно после выхода робота в плюс (P&amp;L &gt; 0 ₽). Для себя шаблон можно сохранить прямо сейчас.
-                      </span>
-                    ) : (
-                      <span>
-                        у робота сейчас{' '}
-                        <strong>
-                          P&amp;L {realizedProfitRub > 0 ? '+' : ''}
-                          {realizedProfitRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽ ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%)
-                        </strong>{' '}
-                        и <strong>{isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}</strong>. Выставить сетап на витрину можно после того, как робот совершит хотя бы 1 прибыльную {isMultik ? 'сделку' : 'сделку/цикл'} (P&amp;L &gt; 0 ₽). Для себя шаблон можно сохранить прямо сейчас.
-                      </span>
-                    )}
+                    <span>
+                      у робота сейчас <strong>0 завершенных {isMultik ? 'сделок' : 'циклов/сделок'}</strong>. Выставить сетап на витрину можно сразу после того, как робот совершит хотя бы 1 реальную {isMultik ? 'сделку' : 'сделку/цикл'} (как с положительным, так и с отрицательным P&amp;L). Для себя шаблон можно сохранить прямо сейчас.
+                    </span>
                   </div>
                 </div>
               )}

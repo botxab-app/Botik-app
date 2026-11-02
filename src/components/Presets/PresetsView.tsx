@@ -80,10 +80,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     let items = await botApiService.getMarketplacePresets(currentUser?.id);
 
     // Reconcile any local customPresets that have isMarketplace: true
-    // only if they have verified positive performance
+    // if they have at least 1 completed trade/cycle (positive or negative PnL)
     if (currentUser?.id && customPresets.length > 0) {
       const missingOnServer = customPresets.filter((cp) => {
-        const hasPositivePnl = typeof cp.pnlPct === 'number' && cp.pnlPct > 0;
+        const hasValidPnl = typeof cp.pnlPct === 'number' && !Number.isNaN(cp.pnlPct);
         const hasActivity =
           cp.botType === 'multik'
             ? (cp.tradesCount || 0) >= 1
@@ -91,7 +91,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
         return (
           cp.isMarketplace &&
-          hasPositivePnl &&
+          hasValidPnl &&
           hasActivity &&
           !cp.purchasedFromId &&
           !cp.id?.startsWith('purchased-') &&
@@ -788,11 +788,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
                       {/* QUICK PUBLISH TO MARKETPLACE BAR FOR UNPUBLISHED USER PRESETS */}
                       {!isPurchasedCopy && !preset.isMarketplace && (() => {
-                        const presetPnl = Number(preset.pnlPct || 0);
                         const presetActivity = isMultik
                           ? (preset.tradesCount || 0)
                           : Math.max(preset.cyclesCompleted || 0, preset.tradesCount || 0);
-                        const isPresetEligible = presetPnl > 0 && presetActivity >= 1;
+                        const isPresetEligible = presetActivity >= 1;
 
                         return isPresetEligible ? (
                           <div className="p-2.5 rounded-2xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -829,7 +828,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             <div className="flex items-center gap-1.5">
                               <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                               <span>
-                                Для продажи в Маркетплейсе робот должен иметь реальный PnL &gt; 0% и минимум 1 {isMultik ? 'сделку' : 'цикл/сделку'} (сейчас: {presetPnl >= 0 ? '+' : ''}{presetPnl.toFixed(2)}%, {isMultik ? `${preset.tradesCount || 0} сделок` : `${preset.cyclesCompleted || 0} циклов`}).
+                                Для продажи в Маркетплейсе робот должен совершить минимум 1 {isMultik ? 'сделку' : 'цикл/сделку'} (сейчас: {isMultik ? `${preset.tradesCount || 0} сделок` : `${preset.cyclesCompleted || 0} циклов`}).
                               </span>
                             </div>
                           </div>
@@ -1033,7 +1032,13 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <div className="grid grid-cols-3 gap-2.5 text-center text-xs">
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
                 <span className="text-[10px] text-gray-400 dark:text-slate-400 uppercase block">PNL%</span>
-                <span className="font-extrabold text-sm text-emerald-600 dark:text-[#16C784]">
+                <span
+                  className={`font-extrabold text-sm ${
+                    Number(selectedDetailsItem.pnlPct || 0) < 0
+                      ? 'text-rose-600 dark:text-[#F43F5E]'
+                      : 'text-emerald-600 dark:text-[#16C784]'
+                  }`}
+                >
                   {selectedDetailsItem.pnlPct >= 0 ? '+' : ''}{Number(selectedDetailsItem.pnlPct || 0).toFixed(2)}%
                 </span>
               </div>
@@ -1251,7 +1256,15 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-gray-500 dark:text-slate-400">Результативность (PNL%):</span>
-                <span className="font-bold text-emerald-600 dark:text-[#16C784]">+{confirmBuyItem.pnlPct.toFixed(2)}%</span>
+                <span
+                  className={`font-bold ${
+                    Number(confirmBuyItem.pnlPct || 0) < 0
+                      ? 'text-rose-600 dark:text-[#F43F5E]'
+                      : 'text-emerald-600 dark:text-[#16C784]'
+                  }`}
+                >
+                  {confirmBuyItem.pnlPct >= 0 ? '+' : ''}{confirmBuyItem.pnlPct.toFixed(2)}%
+                </span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-gray-500 dark:text-slate-400">Автор сетапа:</span>
