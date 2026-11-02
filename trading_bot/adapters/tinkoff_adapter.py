@@ -79,8 +79,8 @@ def _calc_price_scale(price_step: float) -> int:
 KNOWN_LOT_SIZES: Dict[str, int] = {
     "SNGS": 100,
     "SNGSP": 100,
-    "SBER": 10,
-    "SBERP": 10,
+    "SBER": 1,
+    "SBERP": 1,
     "GAZP": 10,
     "VTBR": 10000,
     "LKOH": 1,

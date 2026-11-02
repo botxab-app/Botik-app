@@ -111,8 +111,8 @@ KNOWN_LOT_SIZES: Dict[str, int] = {
     "HYDR": 1000,
     "RUAL": 10,
     "SELG": 10,
-    "SBER": 10,
-    "SBERP": 10,
+    "SBER": 1,
+    "SBERP": 1,
     "ROSN": 1,
     "LKOH": 1,
     "GMKN": 1,
@@ -2109,10 +2109,10 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             info = self.adapter.get_ticker_info(ticker)
             if info:
-                lot = max(1, int(info.lot_size or 1))
-                if ticker in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[ticker]:
+                lot = int(info.lot_size or 0)
+                if lot <= 0 and ticker in KNOWN_LOT_SIZES:
                     lot = KNOWN_LOT_SIZES[ticker]
-                self.lot_size = lot
+                self.lot_size = max(1, lot)
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
@@ -2149,10 +2149,10 @@ class BCSBaseBot:
                 items = data if isinstance(data, list) else data.get("instruments", [])
                 if items:
                     item = self._select_moex_instrument(items) or items[0]
-                    lot = max(1, int(item.get("lotSize") or 1))
-                    if ticker in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[ticker]:
+                    lot = int(item.get("lotSize") or 0)
+                    if lot <= 0 and ticker in KNOWN_LOT_SIZES:
                         lot = KNOWN_LOT_SIZES[ticker]
-                    self.lot_size = lot
+                    self.lot_size = max(1, lot)
                     step = item.get("minimumStep") or item.get("priceStep")
                     raw_scale = item.get("scale")
                     if step:
