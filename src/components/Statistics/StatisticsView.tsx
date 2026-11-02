@@ -644,13 +644,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             </span>
             <span
               className={`text-xs font-mono tabular-nums font-semibold ${
-                overview.totalRealizedPnlPct >= 0
+                (overview.totalRealizedPnlPct ?? 0) >= 0
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
               }`}
             >
-              ({overview.totalRealizedPnlPct >= 0 ? '+' : ''}
-              {overview.totalRealizedPnlPct.toFixed(2)}%)
+              ({(overview.totalRealizedPnlPct ?? 0) >= 0 ? '+' : ''}
+              {(overview.totalRealizedPnlPct ?? 0).toFixed(2)}%)
             </span>
           </div>
           <div className="mt-3 pt-3 border-t border-gray-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-gray-500 dark:text-slate-400">
@@ -693,18 +693,18 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             <span>Плавающий P&L сейчас</span>
             <span
               className={`font-mono tabular-nums font-semibold ${
-                overview.unrealizedPnlRub >= 0
+                (overview.unrealizedPnlRub ?? 0) >= 0
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
               }`}
             >
-              {overview.unrealizedPnlRub >= 0 ? '+' : ''}
-              {overview.unrealizedPnlRub.toLocaleString('ru-RU', {
+              {(overview.unrealizedPnlRub ?? 0) >= 0 ? '+' : ''}
+              {(overview.unrealizedPnlRub ?? 0).toLocaleString('ru-RU', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}{' '}
-              ₽ ({overview.unrealizedPnlPct >= 0 ? '+' : ''}
-              {overview.unrealizedPnlPct.toFixed(2)}%)
+              ₽ ({(overview.unrealizedPnlPct ?? 0) >= 0 ? '+' : ''}
+              {(overview.unrealizedPnlPct ?? 0).toFixed(2)}%)
             </span>
           </div>
         </div>
@@ -730,7 +730,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           <div className="mt-3 pt-3 border-t border-gray-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-gray-500 dark:text-slate-400">
             <span>Успешных закрытий (Win Rate)</span>
             <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
-              {overview.winRatePct.toFixed(1)}%
+              {(overview.winRatePct ?? 0).toFixed(1)}%
             </span>
           </div>
         </div>
@@ -755,8 +755,18 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             {overview.bestBot ? (
               <span className="font-medium text-gray-800 dark:text-slate-200 truncate max-w-[160px]">
                 {overview.bestBot.ticker} (
-                <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                  +{overview.bestBot.pnlRub.toFixed(0)} ₽
+                <span
+                  className={`font-mono tabular-nums ${
+                    (overview.bestBot.realizedPnlRub ?? 0) >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {(overview.bestBot.realizedPnlRub ?? 0) >= 0 ? '+' : ''}
+                  {(overview.bestBot.realizedPnlRub ?? 0).toLocaleString('ru-RU', {
+                    maximumFractionDigits: 0,
+                  })}{' '}
+                  ₽
                 </span>
                 )
               </span>
@@ -1130,13 +1140,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               </div>
                               <div
                                 className={`text-[11px] ${
-                                  bot.unrealizedPnlPct >= 0
+                                  (bot.unrealizedPnlPct ?? 0) >= 0
                                     ? 'text-emerald-600/80 dark:text-emerald-400/80'
                                     : 'text-rose-600/80 dark:text-rose-400/80'
                                 }`}
                               >
-                                {bot.unrealizedPnlPct >= 0 ? '+' : ''}
-                                {bot.unrealizedPnlPct.toFixed(2)}%
+                                {(bot.unrealizedPnlPct ?? 0) >= 0 ? '+' : ''}
+                                {(bot.unrealizedPnlPct ?? 0).toFixed(2)}%
                               </div>
                             </>
                           ) : (
@@ -1150,7 +1160,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                             {bot.cyclesCompleted} цикл. / {bot.tradesCount} сдел.
                           </div>
                           <div className="text-[11px] text-gray-500 dark:text-slate-400">
-                            Win Rate: {bot.winRatePct.toFixed(0)}%
+                            Win Rate: {(bot.winRatePct ?? 0).toFixed(0)}%
                             {bot.maxStepReached > 0 && ` · Макс шаг: #${bot.maxStepReached}`}
                           </div>
                         </td>
@@ -1173,13 +1183,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                           </div>
                           <div
                             className={`text-[11px] font-medium ${
-                              bot.realizedPnlPct >= 0
+                              (bot.realizedPnlPct ?? 0) >= 0
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : 'text-rose-600 dark:text-rose-400'
                             }`}
                           >
-                            {bot.realizedPnlPct >= 0 ? '+' : ''}
-                            {bot.realizedPnlPct.toFixed(2)}% к капиталу
+                            {(bot.realizedPnlPct ?? 0) >= 0 ? '+' : ''}
+                            {(bot.realizedPnlPct ?? 0).toFixed(2)}% к капиталу
                           </div>
                         </td>
 
@@ -1492,13 +1502,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                                 {trade.realizedPnlPct !== 0 && (
                                   <div
                                     className={`text-[11px] ${
-                                      trade.realizedPnlPct >= 0
+                                      (trade.realizedPnlPct ?? 0) >= 0
                                         ? 'text-emerald-600/80 dark:text-emerald-400/80'
                                         : 'text-rose-600/80 dark:text-rose-400/80'
                                     }`}
                                   >
-                                    {trade.realizedPnlPct >= 0 ? '+' : ''}
-                                    {trade.realizedPnlPct.toFixed(2)}%
+                                    {(trade.realizedPnlPct ?? 0) >= 0 ? '+' : ''}
+                                    {(trade.realizedPnlPct ?? 0).toFixed(2)}%
                                   </div>
                                 )}
                               </>
