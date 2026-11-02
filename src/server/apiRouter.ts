@@ -12,6 +12,7 @@ import { telegramService } from './notifications/telegramService';
 import { bonusService } from './bonusService';
 import { dailyDigestService } from './notifications/dailyDigestService';
 import { marketplaceService } from './marketplaceService';
+import { statisticsService } from './statisticsService';
 
 export const apiRouter = express.Router();
 
@@ -3332,11 +3333,44 @@ apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Invalid event payload' });
     }
 
+    // Record trade event in unified trade ledger before notification burst throttling
+    statisticsService.recordFromSystemEvent(event);
+
     await notificationDispatcher.emitEvent(event);
     res.json({ success: true });
   } catch (err: any) {
     console.warn('[InternalBotEvent] Error:', err?.message || err);
     res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+
+// --- Trading & Robot Statistics API Endpoints ---
+
+apiRouter.get('/statistics', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для просмотра статистики' });
+    }
+
+    const requestedUserId = req.query.userId as string | undefined;
+    if (caller.user.role !== 'admin' && requestedUserId && requestedUserId !== caller.user.id) {
+      return res.status(403).json({ success: false, error: 'Доступ к статистике другого пользователя запрещен' });
+    }
+
+    const targetUserId = (caller.user.role === 'admin' && requestedUserId) ? requestedUserId : caller.user.id;
+    const bundle = statisticsService.getStatisticsBundle(targetUserId, {
+      period: (req.query.period as any) || 'all',
+      broker: (req.query.broker as string) || 'all',
+      botType: (req.query.botType as string) || 'all',
+      botId: (req.query.botId as string) || 'all',
+      ticker: (req.query.ticker as string) || 'all',
+      tradeType: (req.query.tradeType as string) || 'all',
+    });
+
+    res.json({ success: true, data: bundle });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки статистики роботов и сделок' });
   }
 });
 

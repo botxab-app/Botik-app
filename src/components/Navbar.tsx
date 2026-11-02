@@ -12,7 +12,8 @@ import {
   LogOut,
   User as UserIcon,
   Sparkles,
-  ShieldCheck
+  ShieldCheck,
+  BarChart3
 } from 'lucide-react';
 import { User } from '../types/auth';
 import { BrandLogo } from './BrandLogo';
@@ -20,8 +21,8 @@ import { ThemeToggle } from './ThemeToggle';
 import { NotificationBell } from './Notifications/NotificationBell';
 
 interface NavbarProps {
-  activeTab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
-  setActiveTab: (tab: 'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp') => void;
+  activeTab: 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
+  setActiveTab: (tab: 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp') => void;
   activeBotsCount: number;
   totalBotsCount: number;
   hasValidToken: boolean;
@@ -218,6 +219,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Sliders className="w-4 h-4" />
                 <span>Шаблоны</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('statistics')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'statistics'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <BarChart3 className="w-4 h-4" />
+                <span>Статистика</span>
               </button>
 
               <button
@@ -438,6 +451,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             >
               Шаблоны
+            </button>
+            <button
+              onClick={() => setActiveTab('statistics')}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
+                activeTab === 'statistics' 
+                  ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
+                  : 'text-gray-500 dark:text-slate-400'
+              }`}
+            >
+              Статистика
             </button>
             <button
               onClick={() => setActiveTab('calculator')}

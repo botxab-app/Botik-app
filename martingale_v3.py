@@ -3126,6 +3126,17 @@ class LongBot:
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        self._record_trade_history(
+            side="BUY",
+            trade_type="entry",
+            step=0,
+            quantity=qty,
+            price=price,
+            entry_price=None,
+            profit_rub=0.0,
+            profit_pct=0.0,
+            order_id=self.last_order_id
+        )
         emit_trading_event(
             bot_id=self.bot_id,
             category="trades",
@@ -3141,6 +3152,7 @@ class LongBot:
                 "step": 0,
                 "tradeType": "buy",
                 "totalInvested": cost,
+                "orderId": self.last_order_id,
             }
         )
         self.save_state()
@@ -3311,6 +3323,17 @@ class LongBot:
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        self._record_trade_history(
+            side="BUY",
+            trade_type="averaging",
+            step=self.current_step,
+            quantity=buy_qty,
+            price=price,
+            entry_price=self.average_price,
+            profit_rub=0.0,
+            profit_pct=0.0,
+            order_id=self.last_order_id
+        )
         emit_trading_event(
             bot_id=self.bot_id,
             category="trades",
@@ -3326,6 +3349,7 @@ class LongBot:
                 "step": self.current_step,
                 "tradeType": "buy",
                 "totalInvested": self.current_invested,
+                "orderId": self.last_order_id,
             }
         )
         self.save_state()
@@ -3429,6 +3453,17 @@ class LongBot:
         scale_val = getattr(self, 'scale', 2) or 2
         logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.{scale_val}f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
+        self._record_trade_history(
+            side="SELL",
+            trade_type="take_profit",
+            step=self.current_step,
+            quantity=qty_to_sell,
+            price=price,
+            entry_price=self.average_price,
+            profit_rub=profit,
+            profit_pct=profit_pct,
+            order_id=self.last_order_id
+        )
         emit_trading_event(
             bot_id=self.bot_id,
             category="take_profit",
@@ -3441,10 +3476,12 @@ class LongBot:
             details={
                 "price": price,
                 "quantity": qty_to_sell,
+                "entryPrice": self.average_price,
                 "profitRub": profit,
                 "profitPercent": profit_pct,
                 "step": self.current_step,
                 "tradeType": "take_profit",
+                "orderId": self.last_order_id,
             }
         )
 
@@ -3458,6 +3495,60 @@ class LongBot:
         # Пауза 10 сек для синхронизации клиринга БКС и высвобождения средств перед новым циклом
         self.next_order_retry_time = time_module.time() + 10.0
         self.save_state()
+
+    def _record_trade_history(
+        self,
+        side: str,
+        trade_type: str,
+        step: Optional[int],
+        quantity: int,
+        price: float,
+        entry_price: Optional[float] = None,
+        profit_rub: float = 0.0,
+        profit_pct: float = 0.0,
+        order_id: Optional[str] = None
+    ):
+        """Сохраняет детальную запись о совершенной сделке в локальный файл workdir/trades_history.json"""
+        try:
+            hist_path = os.path.join(self.workdir, "trades_history.json")
+            history = []
+            if os.path.exists(hist_path):
+                try:
+                    with open(hist_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, list):
+                            history = loaded
+                except Exception:
+                    history = []
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            rec = {
+                "id": f"trd_{self.bot_id}_{int(time_module.time() * 1000)}_{side}_{quantity}",
+                "botId": self.bot_id,
+                "botName": self.name,
+                "botType": "antigeil",
+                "broker": getattr(self, "broker", "bcs"),
+                "ticker": self.ticker,
+                "side": side,
+                "tradeType": trade_type,
+                "step": step,
+                "quantity": quantity,
+                "price": round(float(price), 6),
+                "volumeRub": round(float(quantity) * float(price), 2),
+                "entryPrice": round(float(entry_price), 6) if entry_price else None,
+                "realizedPnlRub": round(float(profit_rub), 2),
+                "realizedPnlPct": round(float(profit_pct), 2),
+                "commission": 0.0,
+                "orderId": str(order_id) if order_id else None,
+                "createdAt": now_iso,
+            }
+            history.append(rec)
+            if len(history) > 1000:
+                history = history[-1000:]
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump(history, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.debug(f"[{self.name}] Ошибка записи в trades_history.json: {e}")
 
     def save_state(self):
         workdir_state = os.path.join(self.workdir, "state.json")

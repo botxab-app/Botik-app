@@ -221,6 +221,28 @@ export async function initPostgresSchema(): Promise<boolean> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS bot_trades (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL,
+        bot_id VARCHAR(128) NOT NULL,
+        bot_name VARCHAR(255) NOT NULL,
+        bot_type VARCHAR(32) NOT NULL DEFAULT 'antigeil',
+        broker VARCHAR(32) NOT NULL DEFAULT 'bcs',
+        ticker VARCHAR(32) NOT NULL,
+        side VARCHAR(16) NOT NULL,
+        trade_type VARCHAR(32) NOT NULL,
+        step INT,
+        quantity NUMERIC(15, 4) NOT NULL DEFAULT 0,
+        price NUMERIC(15, 6) NOT NULL DEFAULT 0,
+        volume_rub NUMERIC(15, 2) NOT NULL DEFAULT 0,
+        entry_price NUMERIC(15, 6),
+        realized_pnl_rub NUMERIC(15, 4) DEFAULT 0,
+        realized_pnl_pct NUMERIC(10, 4) DEFAULT 0,
+        commission NUMERIC(15, 4) DEFAULT 0,
+        order_id VARCHAR(128),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // 2. Create indexes
@@ -234,6 +256,9 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bonus_tx_created_at ON bonus_transactions(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
       CREATE INDEX IF NOT EXISTS idx_marketplace_presets_created ON marketplace_presets(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_trades_user_id ON bot_trades(user_id);
+      CREATE INDEX IF NOT EXISTS idx_bot_trades_bot_id ON bot_trades(bot_id);
+      CREATE INDEX IF NOT EXISTS idx_bot_trades_created_at ON bot_trades(created_at DESC);
     `);
 
     isConnected = true;

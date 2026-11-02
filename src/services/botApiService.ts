@@ -623,5 +623,166 @@ export const botApiService = {
     } catch (e: any) {
       return { success: false, error: e.message || 'Ошибка снятия с публикации' };
     }
+  },
+
+  // 20. Get detailed robot & trade statistics bundle
+  async getStatistics(params?: {
+    period?: 'today' | '7d' | '30d' | 'all';
+    broker?: string;
+    botType?: string;
+    botId?: string;
+    ticker?: string;
+    tradeType?: string;
+    userId?: string;
+  }): Promise<StatisticsBundleClient | null> {
+    try {
+      const qs = new URLSearchParams();
+      if (params?.period) qs.set('period', params.period);
+      if (params?.broker) qs.set('broker', params.broker);
+      if (params?.botType) qs.set('botType', params.botType);
+      if (params?.botId) qs.set('botId', params.botId);
+      if (params?.ticker) qs.set('ticker', params.ticker);
+      if (params?.tradeType) qs.set('tradeType', params.tradeType);
+      if (params?.userId) qs.set('userId', params.userId);
+
+      const url = `/api/statistics${qs.toString() ? `?${qs.toString()}` : ''}`;
+      const res = await fetch(url, {
+        headers: getClientAuthHeaders(params?.userId),
+        credentials: 'include'
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json.data || null;
+    } catch (e) {
+      console.warn('API /api/statistics error:', e);
+      return null;
+    }
   }
 };
+
+export interface ClientBotTradeRecord {
+  id: string;
+  userId: string;
+  botId: string;
+  botName: string;
+  botType: 'antigeil' | 'multik';
+  broker: string;
+  ticker: string;
+  side: 'BUY' | 'SELL';
+  tradeType: 'entry' | 'averaging' | 'take_profit' | 'close';
+  step: number | null;
+  quantity: number;
+  price: number;
+  volumeRub: number;
+  entryPrice: number | null;
+  realizedPnlRub: number;
+  realizedPnlPct: number;
+  commission: number;
+  orderId?: string;
+  createdAt: string;
+}
+
+export interface ClientBotDetailedStat {
+  botId: string;
+  name: string;
+  ticker: string;
+  botType: 'antigeil' | 'multik';
+  broker: string;
+  brokerName: string;
+  status: 'running' | 'stopped' | 'error';
+  uptimeSeconds: number;
+  startedAt: string | null;
+  allocatedBudgetRub: number;
+  currentInvestedRub: number;
+  capitalUtilizationPct: number;
+  positionOpen: boolean;
+  currentQuantity: number;
+  averagePrice: number;
+  lastPrice: number;
+  unrealizedPnlRub: number;
+  unrealizedPnlPct: number;
+  takeProfitPrice: number;
+  nextDropPrice: number;
+  currentStep: number;
+  maxStepReached: number;
+  realizedPnlRub: number;
+  realizedPnlPct: number;
+  cyclesCompleted: number;
+  tradesCount: number;
+  buyTradesCount: number;
+  averagingTradesCount: number;
+  sellTradesCount: number;
+  winRatePct: number;
+  totalVolumeRub: number;
+  avgCycleProfitRub: number;
+  lastTradeAt: string | null;
+  sparkline: number[];
+  strategySummary: string;
+  scale: number;
+}
+
+export interface StatisticsBundleClient {
+  overview: {
+    totalRealizedPnlRub: number;
+    totalRealizedPnlPct: number;
+    unrealizedPnlRub: number;
+    unrealizedPnlPct: number;
+    openPositionsCount: number;
+    totalInvestedRub: number;
+    totalAllocatedBudgetRub: number;
+    totalTradesCount: number;
+    closingTradesCount: number;
+    winningTradesCount: number;
+    losingTradesCount: number;
+    winRatePct: number;
+    profitFactor: number;
+    avgProfitPerCycleRub: number;
+    totalVolumeRub: number;
+    totalCyclesCompleted: number;
+    activeBotsCount: number;
+    totalBotsCount: number;
+    bestBot: {
+      botId: string;
+      name: string;
+      ticker: string;
+      pnlRub: number;
+      pnlPct: number;
+    } | null;
+    bestTicker: {
+      ticker: string;
+      pnlRub: number;
+      tradesCount: number;
+      volumeRub: number;
+    } | null;
+    dailyTimeline: Array<{
+      date: string;
+      label: string;
+      pnlRub: number;
+      cumulativePnlRub: number;
+      tradesCount: number;
+      volumeRub: number;
+    }>;
+    tickerBreakdown: Array<{
+      ticker: string;
+      pnlRub: number;
+      volumeRub: number;
+      tradesCount: number;
+      cyclesCompleted: number;
+      winRatePct: number;
+    }>;
+  };
+  botsStats: ClientBotDetailedStat[];
+  trades: ClientBotTradeRecord[];
+  tradesSummary: {
+    totalFilteredTrades: number;
+    totalFilteredVolumeRub: number;
+    totalFilteredPnlRub: number;
+    entryCount: number;
+    averagingCount: number;
+    takeProfitCount: number;
+    closeCount: number;
+  };
+  availableTickers: string[];
+  lastUpdated: string;
+}
+

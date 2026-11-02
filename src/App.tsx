@@ -62,10 +62,11 @@ import { MultikProModal } from './components/Modals/MultikProModal';
 import { ChangePlanModal } from './components/UserProfile/ChangePlanModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
+import { StatisticsView } from './components/Statistics/StatisticsView';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp'>(() => {
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp'>(() => {
     if (typeof window !== 'undefined' && (window.location.pathname === '/cp' || window.location.pathname.startsWith('/cp'))) {
       return 'cp';
     }
@@ -1267,6 +1268,24 @@ export default function App() {
 
         {activeTab !== 'dashboard' && (
           <>
+            {activeTab === 'statistics' && (
+              <StatisticsView
+                configs={configs}
+                states={states}
+                processStatuses={processStatuses}
+                userId={currentUser?.id}
+                onOpenCreateBot={() => {
+                  setEditingConfig(null);
+                  setActiveTab('wizard');
+                }}
+                onOpenEditBot={(cfg) => {
+                  setEditingConfig(cfg);
+                  setActiveTab('wizard');
+                }}
+                onNavigateToDashboard={() => setActiveTab('dashboard')}
+              />
+            )}
+
             {activeTab === 'wizard' && (
               <StepWizard
                 key={editingConfig?.id || 'new-wizard'}
