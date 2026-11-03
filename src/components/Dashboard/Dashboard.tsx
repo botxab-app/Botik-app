@@ -26,7 +26,8 @@ import {
   ArrowUpDown,
   Share2,
   Check,
-  Store
+  Store,
+  BarChart3
 } from 'lucide-react';
 import { BotConfig, BotState } from '../../types/bot';
 import { BotCard } from './BotCard';
@@ -60,6 +61,7 @@ interface DashboardProps {
   onSimulatePriceChange: (configId: string, changePct: number) => void;
   onSyncConfigFile?: () => void;
   onRequireProModal?: (botName: string) => void;
+  onOpenStatistics?: (botId: string) => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -85,6 +87,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onSimulatePriceChange,
   onSyncConfigFile,
   onRequireProModal,
+  onOpenStatistics,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
@@ -955,6 +958,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               <Terminal className="w-3.5 h-3.5" />
                             </button>
                           )}
+                          {onOpenStatistics && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenStatistics(config.id)}
+                              className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 rounded-lg transition-colors cursor-pointer"
+                              title="Статистика и сделки робота"
+                            >
+                              <BarChart3 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleCardEditClick(config)}
@@ -1004,6 +1017,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onSimulatePriceChange={onSimulatePriceChange}
               onRequireProModal={onRequireProModal}
               onShare={(cfg, st, pi) => setShareBotTarget({ config: cfg, state: st, processInfo: pi })}
+              onOpenStatistics={onOpenStatistics}
             />
           ))}
         </div>

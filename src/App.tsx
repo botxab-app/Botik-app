@@ -96,6 +96,7 @@ function resolveInitialAppTab(): AppTab {
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<AppTab>(() => resolveInitialAppTab());
+  const [statsFocusBotId, setStatsFocusBotId] = useState<string | null>(null);
   const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>('general');
 
   const handleOpenProfileGeneral = () => {
@@ -1290,6 +1291,10 @@ export default function App() {
             onSimulatePriceChange={handleSimulatePriceChange}
             onSyncConfigFile={handleSyncConfigFile}
             onRequireProModal={(botName) => setMultikProModalTarget({ isOpen: true, botName })}
+            onOpenStatistics={(botId) => {
+              setStatsFocusBotId(botId);
+              setActiveTab('statistics');
+            }}
           />
         )}
 
@@ -1301,6 +1306,8 @@ export default function App() {
                 states={states}
                 processStatuses={processStatuses}
                 userId={currentUser?.id}
+                initialBotId={statsFocusBotId}
+                onConsumeInitialBotId={() => setStatsFocusBotId(null)}
                 onOpenCreateBot={() => {
                   setEditingConfig(null);
                   setActiveTab('wizard');

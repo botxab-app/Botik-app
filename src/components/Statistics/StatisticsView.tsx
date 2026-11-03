@@ -35,6 +35,8 @@ interface StatisticsViewProps {
   states: Record<string, BotState>;
   processStatuses: Record<string, BotProcessStatus>;
   userId?: string;
+  initialBotId?: string | null;
+  onConsumeInitialBotId?: () => void;
   onOpenCreateBot: () => void;
   onOpenEditBot: (cfg: BotConfig) => void;
   onNavigateToDashboard: () => void;
@@ -192,6 +194,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   states,
   processStatuses,
   userId,
+  initialBotId,
+  onConsumeInitialBotId,
   onOpenCreateBot,
   onOpenEditBot,
   onNavigateToDashboard,
@@ -208,7 +212,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [period, setPeriod] = useState<PeriodFilter>('all');
   const [brokerFilter, setBrokerFilter] = useState<string>('all');
   const [botTypeFilter, setBotTypeFilter] = useState<string>('all');
-  const [selectedBotId, setSelectedBotId] = useState<string>('all');
+  const [selectedBotId, setSelectedBotId] = useState<string>(() => initialBotId || 'all');
   const [selectedTicker, setSelectedTicker] = useState<string>('all');
   const [selectedTradeType, setSelectedTradeType] = useState<string>('all');
 
@@ -221,6 +225,19 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [openStrategyInfoBotId, setOpenStrategyInfoBotId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialBotId) {
+      setSelectedBotId(initialBotId);
+      setBrokerFilter('all');
+      setBotTypeFilter('all');
+      setSelectedTicker('all');
+      setSelectedTradeType('all');
+      setBotSearchQuery('');
+      setTradeSearchQuery('');
+      onConsumeInitialBotId?.();
+    }
+  }, [initialBotId, onConsumeInitialBotId]);
 
   useEffect(() => {
     try {
@@ -1037,7 +1054,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       {overview.dailyTimeline.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {/* Left 2 Columns: Equity Curve / Daily PnL Chart */}
-          <div className="lg:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col justify-between transition-colors">
+          <div className="lg:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col transition-colors">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-gray-100 dark:border-slate-800/80">
               <div>
                 <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
@@ -1076,7 +1093,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             </div>
 
             {/* Bar / Step Visualization with Y-Axis Scale & Grid Lines */}
-            <div className="mt-4 pt-2">
+            <div className="mt-3 flex-1 flex flex-col min-h-[12rem]">
               {(() => {
                 const points = overview.dailyTimeline;
                 const values = points.map((p) =>
@@ -1098,9 +1115,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 const yTicks = [niceMax, Number((niceMax * 0.75).toFixed(1)), Number((niceMax * 0.5).toFixed(1)), Number((niceMax * 0.25).toFixed(1)), 0];
 
                 return (
-                  <div className="flex items-stretch gap-2 sm:gap-3">
+                  <div className="flex-1 flex items-stretch gap-2 sm:gap-3 min-h-[12rem]">
                     {/* Vertical Y-Axis Scale (RUB) */}
-                    <div className="flex flex-col justify-between h-44 pb-6 pt-2 text-[10px] font-mono tabular-nums text-gray-400 dark:text-slate-500 text-right shrink-0 select-none w-12 sm:w-14">
+                    <div className="flex flex-col justify-between pb-6 pt-5 text-[10px] font-mono tabular-nums text-gray-400 dark:text-slate-500 text-right shrink-0 select-none w-12 sm:w-14">
                       {yTicks.map((tickVal, idx) => (
                         <div key={idx} className="leading-none">
                           {tickVal > 0 ? `+${tickVal.toLocaleString('ru-RU')} ₽` : '0 ₽'}
@@ -1109,9 +1126,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                     </div>
 
                     {/* Plot Area with Horizontal Grid Lines & Bars */}
-                    <div className="relative flex-1 h-44 flex items-end gap-1 sm:gap-2 pt-2 pb-6 px-1">
+                    <div className="relative flex-1">
                       {/* Horizontal Grid Lines */}
-                      <div className="absolute inset-x-0 top-2 bottom-6 flex flex-col justify-between pointer-events-none">
+                      <div className="absolute inset-x-0 top-5 bottom-6 flex flex-col justify-between pointer-events-none">
                         {yTicks.map((_, idx) => (
                           <div
                             key={idx}
@@ -1124,76 +1141,79 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                         ))}
                       </div>
 
-                      {points.map((pt) => {
-                        const val = chartMode === 'cumulative' ? pt.cumulativePnlRub : pt.pnlRub;
-                        const heightPct =
-                          val === 0 ? 4 : Math.max(8, Math.min(100, Math.round((Math.abs(val) / niceMax) * 100)));
-                        const isPos = val >= 0;
-                        return (
-                          <div
-                            key={pt.date}
-                            className="flex-1 flex flex-col items-center justify-end h-full group relative min-w-0 z-10"
-                          >
-                            {/* Hover Tooltip */}
-                            <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-3 z-30 bg-gray-900 dark:bg-slate-800 text-white text-[11px] rounded-lg px-2.5 py-1.5 shadow-md whitespace-nowrap font-mono tabular-nums border border-slate-700">
-                              <div className="font-semibold text-slate-200">{pt.label} (UTC)</div>
-                              <div className={isPos ? 'text-emerald-400' : 'text-rose-400'}>
-                                {chartMode === 'cumulative' ? 'Накоплено: ' : 'За день: '}
-                                {isPos ? '+' : ''}
-                                {val.toLocaleString('ru-RU', {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}{' '}
-                                ₽
-                              </div>
-                              {chartMode === 'cumulative' && (
-                                <div className="text-slate-300 text-[10px]">
-                                  За день: {pt.pnlRub >= 0 ? '+' : ''}
-                                  {pt.pnlRub.toLocaleString('ru-RU', {
+                      {/* Bars Container */}
+                      <div className="absolute inset-x-1 top-5 bottom-6 flex items-stretch gap-1 sm:gap-2">
+                        {points.map((pt) => {
+                          const val = chartMode === 'cumulative' ? pt.cumulativePnlRub : pt.pnlRub;
+                          const heightPct =
+                            val === 0 ? 4 : Math.max(8, Math.min(100, Math.round((Math.abs(val) / niceMax) * 100)));
+                          const isPos = val >= 0;
+                          return (
+                            <div
+                              key={pt.date}
+                              className="flex-1 flex flex-col items-center justify-end h-full group relative min-w-0 z-10"
+                            >
+                              {/* Hover Tooltip */}
+                              <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-3 z-30 bg-gray-900 dark:bg-slate-800 text-white text-[11px] rounded-lg px-2.5 py-1.5 shadow-md whitespace-nowrap font-mono tabular-nums border border-slate-700">
+                                <div className="font-semibold text-slate-200">{pt.label} (UTC)</div>
+                                <div className={isPos ? 'text-emerald-400' : 'text-rose-400'}>
+                                  {chartMode === 'cumulative' ? 'Накоплено: ' : 'За день: '}
+                                  {isPos ? '+' : ''}
+                                  {val.toLocaleString('ru-RU', {
                                     minimumFractionDigits: 2,
                                     maximumFractionDigits: 2,
                                   })}{' '}
                                   ₽
                                 </div>
+                                {chartMode === 'cumulative' && (
+                                  <div className="text-slate-300 text-[10px]">
+                                    За день: {pt.pnlRub >= 0 ? '+' : ''}
+                                    {pt.pnlRub.toLocaleString('ru-RU', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}{' '}
+                                    ₽
+                                  </div>
+                                )}
+                                <div className="text-slate-400 text-[10px]">Сделок: {pt.tradesCount}</div>
+                              </div>
+
+                              {/* Value label above non-zero bar */}
+                              {val !== 0 && (
+                                <span
+                                  className={`mb-1 text-[9px] sm:text-[10px] font-mono tabular-nums font-semibold leading-none truncate max-w-full ${
+                                    isPos
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-rose-600 dark:text-rose-400'
+                                  }`}
+                                >
+                                  {isPos ? '+' : ''}
+                                  {val.toLocaleString('ru-RU', {
+                                    minimumFractionDigits: val % 1 === 0 ? 0 : 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </span>
                               )}
-                              <div className="text-slate-400 text-[10px]">Сделок: {pt.tradesCount}</div>
-                            </div>
 
-                            {/* Value label above non-zero bar */}
-                            {val !== 0 && (
-                              <span
-                                className={`mb-1 text-[9px] sm:text-[10px] font-mono tabular-nums font-semibold leading-none truncate max-w-full ${
-                                  isPos
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-rose-600 dark:text-rose-400'
+                              <div
+                                style={{ height: `${heightPct}%` }}
+                                className={`w-full max-w-[34px] rounded-t-md transition-all ${
+                                  val === 0
+                                    ? 'bg-gray-200/80 dark:bg-slate-800/90'
+                                    : isPos
+                                    ? chartMode === 'cumulative'
+                                      ? 'bg-indigo-500/85 group-hover:bg-indigo-500'
+                                      : 'bg-emerald-500/85 group-hover:bg-emerald-500'
+                                    : 'bg-rose-500/85 group-hover:bg-rose-500'
                                 }`}
-                              >
-                                {isPos ? '+' : ''}
-                                {val.toLocaleString('ru-RU', {
-                                  minimumFractionDigits: val % 1 === 0 ? 0 : 2,
-                                  maximumFractionDigits: 2,
-                                })}
+                              />
+                              <span className="absolute -bottom-5 text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums truncate w-full text-center">
+                                {pt.label}
                               </span>
-                            )}
-
-                            <div
-                              style={{ height: `${heightPct}%` }}
-                              className={`w-full max-w-[34px] rounded-t-md transition-all ${
-                                val === 0
-                                  ? 'bg-gray-200/80 dark:bg-slate-800/90'
-                                  : isPos
-                                  ? chartMode === 'cumulative'
-                                    ? 'bg-indigo-500/85 group-hover:bg-indigo-500'
-                                    : 'bg-emerald-500/85 group-hover:bg-emerald-500'
-                                  : 'bg-rose-500/85 group-hover:bg-rose-500'
-                              }`}
-                            />
-                            <span className="absolute -bottom-5 text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums truncate w-full text-center">
-                              {pt.label}
-                            </span>
-                          </div>
-                        );
-                      })}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 );

@@ -10,7 +10,8 @@ import {
   Lock,
   Share2,
   MoreHorizontal,
-  Info
+  Info,
+  BarChart3
 } from 'lucide-react';
 import { BotConfig, BotState, SUPPORTED_BROKERS, BrokerType } from '../../types/bot';
 import { UserRole } from '../../types/auth';
@@ -39,6 +40,7 @@ interface BotCardProps {
   onSimulatePriceChange?: (configId: string, changePct: number) => void;
   onRequireProModal?: (botName: string) => void;
   onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
+  onOpenStatistics?: (botId: string) => void;
 }
 
 export const BotCard: React.FC<BotCardProps> = ({
@@ -59,6 +61,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onSaveAsPreset,
   onRequireProModal,
   onShare,
+  onOpenStatistics,
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [showPnlPercent, setShowPnlPercent] = useState(false);
@@ -305,6 +308,17 @@ export const BotCard: React.FC<BotCardProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onOpenStatistics && (
+              <button
+                type="button"
+                onClick={() => onOpenStatistics(config.id)}
+                title="Статистика и сделки робота"
+                className="p-2 rounded-xl text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+              >
+                <BarChart3 className="w-4 h-4" />
+              </button>
+            )}
+
             {onSaveAsPreset && (
               <button
                 type="button"
@@ -684,6 +698,23 @@ export const BotCard: React.FC<BotCardProps> = ({
 
             {isMenuOpen && (
               <div className="absolute right-0 bottom-full mb-1.5 w-52 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100">
+                {onOpenStatistics && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onOpenStatistics(config.id);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <BarChart3 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <div>
+                      <div className="font-medium">Статистика</div>
+                      <div className="text-[10px] text-gray-400 dark:text-slate-400">Аналитика и сделки бота</div>
+                    </div>
+                  </button>
+                )}
+
                 {isAdmin && (
                   <button
                     type="button"
