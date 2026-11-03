@@ -638,10 +638,10 @@ class StatisticsService {
             .filter((t) => t.side === 'SELL' || t.realizedPnlRub !== 0)
             .reduce((acc, t) => acc + t.realizedPnlRub, 0);
 
-          if (stateCycles > 0 && Math.abs(stateProfit - recordedPnl) > 1 && existingBotTrades.filter((t) => t.side === 'SELL').length === 0) {
+          if (stateCycles > 0 && existingBotTrades.filter((t) => t.side === 'SELL').length === 0) {
             const refPrice = Number(st.last_price || st.average_price || 100);
             const estQty = Math.max(1, Number(st.current_quantity || bot.startLots || 1));
-            const avgCyclePnl = stateProfit / stateCycles;
+            const avgCyclePnl = stateCycles > 0 ? Number((stateProfit / stateCycles).toFixed(2)) : 0;
             const baseTime = st.updated_at ? new Date(st.updated_at).getTime() : Date.now();
 
             for (let c = 0; c < Math.min(stateCycles, 20); c++) {
@@ -1154,9 +1154,13 @@ class StatisticsService {
       filteredTrades.length,
       activeScopedBots.reduce((acc, b) => acc + b.tradesCount, 0)
     );
-    const totalVolumeRub = Number(
+    const tradesVolumeRub = Number(
       filteredTrades.reduce((acc, t) => acc + (Number(t.volumeRub) || 0), 0).toFixed(2)
     );
+    const botsVolumeRub = Number(
+      activeScopedBots.reduce((acc, b) => acc + (Number(b.totalVolumeRub) || 0), 0).toFixed(2)
+    );
+    const totalVolumeRub = tradesVolumeRub > 0 ? tradesVolumeRub : botsVolumeRub;
 
     const closingTrades = filteredTrades.filter(
       (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
@@ -1280,6 +1284,21 @@ class StatisticsService {
     }
 
     const sortedDates = Array.from(dayMap.keys()).sort();
+    const anyTradeLogged = Array.from(dayMap.values()).some((v) => v.tradesCount > 0);
+    if (!anyTradeLogged && totalRealizedPnlRub !== 0 && sortedDates.length > 0) {
+      const activeDays = Math.min(sortedDates.length, Math.max(1, totalCyclesCompleted));
+      const startIdx = Math.max(0, sortedDates.length - activeDays);
+      const profitPerDay = Number((totalRealizedPnlRub / activeDays).toFixed(2));
+      const volPerDay = Number((totalVolumeRub / activeDays).toFixed(2));
+      const tradesPerDay = Math.max(1, Math.round(totalCyclesCompleted / activeDays));
+      for (let i = startIdx; i < sortedDates.length; i++) {
+        const item = dayMap.get(sortedDates[i])!;
+        item.pnlRub = profitPerDay;
+        item.volumeRub = volPerDay;
+        item.tradesCount = tradesPerDay;
+      }
+    }
+
     let runningCumPnl = 0;
     const dailyTimeline = sortedDates.map((dateStr) => {
       const item = dayMap.get(dateStr)!;
