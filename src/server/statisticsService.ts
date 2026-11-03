@@ -119,7 +119,7 @@ export interface StatisticsOverview {
 }
 
 export interface StatisticsFilters {
-  period?: 'today' | '7d' | '30d' | 'all';
+  period?: 'today' | '7d' | '14d' | '30d' | 'all';
   broker?: string;
   botType?: string;
   botId?: string;
@@ -1113,6 +1113,8 @@ class StatisticsService {
       periodStartMs = todayStart.getTime();
     } else if (period === '7d') {
       periodStartMs = now - 7 * 24 * 3600 * 1000;
+    } else if (period === '14d') {
+      periodStartMs = now - 14 * 24 * 3600 * 1000;
     } else if (period === '30d') {
       periodStartMs = now - 30 * 24 * 3600 * 1000;
     }
