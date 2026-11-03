@@ -227,7 +227,43 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     });
   }, [botTypeFilter]);
 
-  const getIcon = (iconName: string, isCustom?: boolean) => {
+  const getIcon = (
+    iconName: string,
+    isCustom?: boolean,
+    meta?: { authorAvatar?: string; authorName?: string; authorId?: string }
+  ) => {
+    const isAvatarIcon =
+      iconName === 'UserAvatar' ||
+      iconName?.startsWith('data:image') ||
+      iconName?.startsWith('http') ||
+      iconName?.startsWith('/');
+
+    if (isAvatarIcon) {
+      const isCurrentUserAuthor = !meta?.authorId || meta.authorId === currentUser?.id;
+      const avatarSrc =
+        meta?.authorAvatar ||
+        (isCurrentUserAuthor ? currentUser?.avatar : undefined) ||
+        (iconName?.startsWith('data:image') || iconName?.startsWith('http') || iconName?.startsWith('/')
+          ? iconName
+          : undefined);
+      const displayName = meta?.authorName || (isCurrentUserAuthor ? currentUser?.name : undefined) || 'Т';
+
+      if (avatarSrc) {
+        return (
+          <img
+            src={avatarSrc}
+            alt={displayName}
+            className="w-full h-full object-cover"
+          />
+        );
+      }
+      return (
+        <div className="w-full h-full bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-sm flex items-center justify-center">
+          {displayName.charAt(0).toUpperCase()}
+        </div>
+      );
+    }
+
     switch (iconName) {
       case 'ShieldCheck':
         return <ShieldCheck className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />;
@@ -758,12 +794,12 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                       {/* TOP ROW: ICON + TITLE + EDIT/DELETE */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border ${
+                          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border overflow-hidden ${
                             isMultik
                               ? 'bg-purple-50 dark:bg-purple-950/70 border-purple-100 dark:border-transparent text-purple-600 dark:text-purple-400'
                               : 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-100 dark:border-transparent'
                           }`}>
-                            {getIcon(preset.icon, true)}
+                            {getIcon(preset.icon, true, preset)}
                           </div>
                           <div className="min-w-0">
                             <h3 className="font-bold text-base text-gray-900 dark:text-white truncate" title={preset.name}>
@@ -1099,8 +1135,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             {/* MODAL HEADER */}
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3.5 min-w-0">
-                <div className="w-11 h-11 rounded-2xl bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0">
-                  {getIcon(selectedDetailsItem.icon)}
+                <div className="w-11 h-11 rounded-2xl bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 overflow-hidden">
+                  {getIcon(selectedDetailsItem.icon, false, selectedDetailsItem)}
                 </div>
                 <div className="min-w-0">
                   <h3 className="text-lg font-bold text-gray-900 dark:text-white truncate">

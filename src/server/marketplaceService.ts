@@ -703,6 +703,7 @@ class MarketplaceService {
               priceBonus: cleanPrice,
               authorId: u.id,
               authorName: u.name || 'Трейдер',
+              authorAvatar: u.avatar || preset.authorAvatar,
               pnlPct: metrics.pnlPct,
               tradesCount: metrics.tradesCount,
               cyclesCompleted: metrics.cyclesCompleted,
@@ -759,17 +760,20 @@ class MarketplaceService {
       const isAuthor = Boolean(callerUserId && rec.authorId === callerUserId);
       const isPurchased = Boolean(callerUserId && (isAuthor || rec.purchasedBy.includes(callerUserId)));
       const cfg = rec.presetConfig;
+      const authorUser = userStore.findById(rec.authorId);
+      const resolvedAvatar = authorUser?.avatar || cfg.authorAvatar;
 
       const pub: PublicMarketplacePreset = {
         id: rec.id,
         name: cfg.name || 'Торговый сетап',
-        icon: cfg.icon || (cfg.botType === 'multik' ? 'Zap' : 'Sliders'),
+        icon: cfg.icon || (cfg.botType === 'multik' ? 'Zap' : 'UserAvatar'),
         botType: cfg.botType === 'multik' ? 'multik' : 'antigeil',
         ticker: cfg.ticker || 'SBER',
         badge: cfg.badge || (cfg.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'),
         description: cfg.description || '',
         authorId: rec.authorId,
-        authorName: rec.authorName,
+        authorName: authorUser?.name || rec.authorName,
+        authorAvatar: resolvedAvatar,
         priceBonus: rec.priceBonus,
         pnlPct: rec.pnlPct,
         tradesCount: rec.tradesCount,
@@ -782,7 +786,7 @@ class MarketplaceService {
         isPurchased,
         isAuthor,
         // SECURITY: Only attach secret strategy parameters if purchased or owned by author!
-        ...(isPurchased ? { fullPreset: cfg } : {})
+        ...(isPurchased ? { fullPreset: { ...cfg, authorAvatar: resolvedAvatar } } : {})
       };
 
       return pub;
@@ -846,6 +850,7 @@ class MarketplaceService {
       priceBonus: cleanPrice,
       authorId: userId,
       authorName: user.name || 'Трейдер',
+      authorAvatar: user.avatar || preset.authorAvatar,
       pnlPct: metrics.pnlPct,
       tradesCount: metrics.tradesCount,
       cyclesCompleted: metrics.cyclesCompleted,
@@ -999,6 +1004,7 @@ class MarketplaceService {
     await this.upsertPostgres(rec);
 
     // 4. Add unlocked preset to buyer's customPresets (explicitly resetting marketplace publication flags)
+    const authorUser = userStore.findById(rec.authorId);
     const { marketplaceId: _ignoredMktId, ...cleanPresetConfig } = rec.presetConfig;
     const unlockedCopy: PresetConfig = {
       ...cleanPresetConfig,
@@ -1007,7 +1013,8 @@ class MarketplaceService {
       isMarketplace: false,
       purchasedFromId: rec.id,
       authorId: rec.authorId,
-      authorName: rec.authorName,
+      authorName: authorUser?.name || rec.authorName,
+      authorAvatar: authorUser?.avatar || rec.presetConfig.authorAvatar,
       pnlPct: rec.pnlPct,
       tradesCount: rec.tradesCount,
       cyclesCompleted: rec.cyclesCompleted,

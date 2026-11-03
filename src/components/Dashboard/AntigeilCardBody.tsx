@@ -25,6 +25,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   template = 'modern',
   onShare,
 }) => {
+  const [showPnlPercent, setShowPnlPercent] = React.useState(false);
   const isServerProcessRunning = processInfo?.status === 'running';
 
   const price = processInfo?.state?.last_price || state?.currentPrice || 100;
@@ -40,6 +41,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   const currentInvested = processInfo?.state?.current_invested ?? state?.currentInvested ?? 0;
   const currentQuantity = processInfo?.state?.current_quantity ?? state?.currentQuantity ?? 0;
   const totalPnlRub = processInfo?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
+  const totalPnlPct = config.E > 0 ? (totalPnlRub / config.E) * 100 : 0;
   const cyclesCompleted = processInfo?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0;
 
   const walletUsedPct = config.E > 0 ? (currentInvested / config.E) * 100 : 0;
@@ -143,9 +145,16 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
           <div>
             <span className="text-gray-400 dark:text-slate-400 block text-[10px]">Прибыль (Total P&L):</span>
             <div className="flex items-center gap-1.5">
-              <span className={`font-bold font-mono text-sm ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toFixed(2)} ₽ ({config.E > 0 ? ((totalPnlRub / config.E) * 100).toFixed(2) : 0}%)
-              </span>
+              <button
+                type="button"
+                onClick={() => setShowPnlPercent((prev) => !prev)}
+                title={showPnlPercent ? 'Нажмите, чтобы показать P&L в рублях (₽)' : 'Нажмите, чтобы показать P&L в процентах (%)'}
+                className={`font-bold font-mono text-sm cursor-pointer select-none transition-opacity hover:opacity-80 ${totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
+              >
+                {showPnlPercent
+                  ? `${totalPnlRub >= 0 ? '+' : ''}${totalPnlPct.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} %`
+                  : `${totalPnlRub >= 0 ? '+' : ''}${totalPnlRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽`}
+              </button>
               {onShare && (
                 <button
                   type="button"

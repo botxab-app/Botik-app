@@ -15,6 +15,7 @@ import {
   Lock
 } from 'lucide-react';
 import { BotConfig, BotState, PresetConfig } from '../../types/bot';
+import { User } from '../../types/auth';
 import { BotProcessStatus } from '../../services/botApiService';
 
 interface SavePresetModalProps {
@@ -24,6 +25,7 @@ interface SavePresetModalProps {
   availableBots?: BotConfig[];
   botStates?: Record<string, BotState>;
   processStatuses?: Record<string, BotProcessStatus>;
+  currentUser?: User | null;
   onSavePreset: (
     preset: PresetConfig,
     publishToMarketplace?: boolean,
@@ -44,11 +46,11 @@ const BADGE_PRESETS = [
 const PRICE_PRESETS = [0, 15, 25, 50, 100];
 
 const ICONS = [
-  { id: 'Sliders', label: 'Ползунки', Icon: Sliders },
-  { id: 'ShieldCheck', label: 'Защита', Icon: ShieldCheck },
-  { id: 'Scale', label: 'Баланс', Icon: Scale },
-  { id: 'Zap', label: 'Скорость', Icon: Zap },
-  { id: 'Target', label: 'Цель', Icon: Target }
+  { id: 'UserAvatar', label: 'Аватар пользователя', Icon: Sliders, isAvatar: true },
+  { id: 'ShieldCheck', label: 'Защита', Icon: ShieldCheck, isAvatar: false },
+  { id: 'Scale', label: 'Баланс', Icon: Scale, isAvatar: false },
+  { id: 'Zap', label: 'Скорость', Icon: Zap, isAvatar: false },
+  { id: 'Target', label: 'Цель', Icon: Target, isAvatar: false }
 ];
 
 const formatStrategyNames = (strategies?: string[]) => {
@@ -70,13 +72,14 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   availableBots = [],
   botStates = {},
   processStatuses = {},
+  currentUser,
   onSavePreset
 }) => {
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [name, setName] = useState('');
   const [badge, setBadge] = useState('Мой сетап');
   const [description, setDescription] = useState('');
-  const [selectedIcon, setSelectedIcon] = useState('Sliders');
+  const [selectedIcon, setSelectedIcon] = useState('UserAvatar');
   const [riskLevel, setRiskLevel] = useState<'low' | 'medium' | 'high'>('medium');
   const [customTag, setCustomTag] = useState('');
   const [publishToMarketplace, setPublishToMarketplace] = useState<boolean>(false);
@@ -171,7 +174,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       
       if (isBotMultik) {
         setBadge('Скальпинг');
-        setSelectedIcon('Zap');
+        setSelectedIcon('UserAvatar');
         if (effectiveBot.timeframe === 'M1' || (effectiveBot.strategies?.length || 0) >= 3) {
           setRiskLevel('high');
         } else if (effectiveBot.timeframe === 'H1' || effectiveBot.timeframe === 'D') {
@@ -181,7 +184,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         }
       } else {
         setBadge('Мой сетап');
-        setSelectedIcon('Sliders');
+        setSelectedIcon('UserAvatar');
         if (effectiveBot.P >= 2.5) {
           setRiskLevel('low');
         } else if (effectiveBot.P <= 1.0) {
@@ -224,6 +227,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       badge: trimmedBadge,
       description: description.trim(),
       icon: selectedIcon,
+      authorId: currentUser?.id,
+      authorName: currentUser?.name,
+      authorAvatar: currentUser?.avatar,
       explanation: explanationText,
       recommendedWallet: effectiveBot.E,
       C: effectiveBot.C,
@@ -595,18 +601,33 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   Иконка карточки
                 </label>
                 <div className="flex gap-1.5">
-                  {ICONS.map(({ id, Icon }) => (
+                  {ICONS.map(({ id, label, Icon, isAvatar }) => (
                     <button
                       key={id}
                       type="button"
+                      title={label}
                       onClick={() => setSelectedIcon(id)}
-                      className={`flex-1 p-2 rounded-xl border flex items-center justify-center transition-colors cursor-pointer ${
+                      className={`flex-1 p-1.5 rounded-xl border flex items-center justify-center transition-colors cursor-pointer ${
                         selectedIcon === id
-                          ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+                          ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 ring-1 ring-indigo-500/40'
                           : 'border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-gray-500 dark:text-slate-400 hover:border-gray-300'
                       }`}
                     >
-                      <Icon className="w-4 h-4" />
+                      {isAvatar ? (
+                        <div className="w-5 h-5 rounded-full bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-[10px] flex items-center justify-center overflow-hidden shrink-0">
+                          {currentUser?.avatar ? (
+                            <img
+                              src={currentUser.avatar}
+                              alt={currentUser.name || 'Аватар'}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            (currentUser?.name || currentUser?.email || 'U').charAt(0).toUpperCase()
+                          )}
+                        </div>
+                      ) : (
+                        <Icon className="w-4 h-4" />
+                      )}
                     </button>
                   ))}
                 </div>

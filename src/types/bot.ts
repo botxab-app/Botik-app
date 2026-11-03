@@ -237,6 +237,7 @@ export interface PresetConfig {
   priceBonus?: number;
   authorId?: string;
   authorName?: string;
+  authorAvatar?: string;
   purchasedFromId?: string;
   pnlPct?: number;
   tradesCount?: number;
@@ -255,6 +256,7 @@ export interface PublicMarketplacePreset {
   description: string;
   authorId: string;
   authorName: string;
+  authorAvatar?: string;
   priceBonus: number;
   pnlPct: number;
   tradesCount: number;

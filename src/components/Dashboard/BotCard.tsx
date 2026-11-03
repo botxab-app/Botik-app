@@ -61,6 +61,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onShare,
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [showPnlPercent, setShowPnlPercent] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const isServerProcessRunning = processInfo?.status === 'running';
@@ -71,6 +72,20 @@ export const BotCard: React.FC<BotCardProps> = ({
   const isProOrAdmin = userRole === 'pro' || userRole === 'admin' || Boolean(isAdmin);
 
   const totalPnlRub = processInfo?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
+  const currentInvested = processInfo?.state?.current_invested ?? state?.currentInvested ?? 0;
+  const effectiveCap = processInfo?.state?.effective_capital ?? state?.lastTradeCapital ?? 0;
+  const directPnlPct = processInfo?.state?.total_pnl_pct ?? state?.totalPnlPct;
+
+  const baseDeposit = config.E && config.E > 0
+    ? config.E
+    : (effectiveCap > 0 ? effectiveCap : (currentInvested > 0 ? currentInvested : 0));
+
+  const totalPnlPct = isMultik && typeof directPnlPct === 'number' && directPnlPct !== 0
+    ? directPnlPct
+    : baseDeposit > 0
+      ? (totalPnlRub / baseDeposit) * 100
+      : (typeof directPnlPct === 'number' ? directPnlPct : 0);
+
   const price = processInfo?.state?.last_price || state?.currentPrice || 100;
   const scale = processInfo?.state?.scale ?? state?.scale;
   const avg = processInfo?.state?.average_price || state?.averagePrice || 0;
@@ -500,11 +515,18 @@ export const BotCard: React.FC<BotCardProps> = ({
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium uppercase tracking-wider block">
               P&L:
             </span>
-            <span className={`text-xl sm:text-2xl font-black font-mono tracking-tight ${
-              totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-            }`}>
-              {totalPnlRub >= 0 ? '+' : ''}{totalPnlRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽
-            </span>
+            <button
+              type="button"
+              onClick={() => setShowPnlPercent((prev) => !prev)}
+              title={showPnlPercent ? 'Нажмите, чтобы показать P&L в рублях (₽)' : 'Нажмите, чтобы показать P&L в процентах (%)'}
+              className={`text-xl sm:text-2xl font-black font-mono tracking-tight cursor-pointer select-none transition-opacity hover:opacity-80 active:scale-[0.98] ${
+                totalPnlRub >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {showPnlPercent
+                ? `${totalPnlRub >= 0 ? '+' : ''}${totalPnlPct.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} %`
+                : `${totalPnlRub >= 0 ? '+' : ''}${totalPnlRub.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽`}
+            </button>
             {onShare && (
               <button
                 type="button"
@@ -514,11 +536,6 @@ export const BotCard: React.FC<BotCardProps> = ({
               >
                 <Share2 className="w-3.5 h-3.5" />
               </button>
-            )}
-            {!isMultik && config.E > 0 && (
-              <span className="text-[11px] font-mono text-gray-400 dark:text-slate-500 font-normal">
-                ({((totalPnlRub / config.E) * 100).toFixed(1)}%)
-              </span>
             )}
           </div>
 

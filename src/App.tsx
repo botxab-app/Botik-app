@@ -1482,6 +1482,7 @@ export default function App() {
         availableBots={configs}
         botStates={states}
         processStatuses={processStatuses}
+        currentUser={currentUser}
         onSavePreset={handleSaveCustomPreset}
       />
 

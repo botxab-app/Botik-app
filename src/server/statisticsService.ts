@@ -519,25 +519,121 @@ class StatisticsService {
   }
 
   /**
+   * Safely converts any timestamp to ISO UTC string without throwing RangeError
+   */
+  private safeIsoString(val: any, fallbackIso?: string): string {
+    if (val) {
+      const d = new Date(val);
+      if (!isNaN(d.getTime())) {
+        return d.toISOString();
+      }
+    }
+    if (fallbackIso) {
+      const fb = new Date(fallbackIso);
+      if (!isNaN(fb.getTime())) {
+        return fb.toISOString();
+      }
+    }
+    return new Date().toISOString();
+  }
+
+  /**
+   * Resolves all bots belonging to the user, including active processes in bot_data and long_bot_config.json
+   */
+  private resolveUserBots(userId: string): any[] {
+    const user = userStore.findByEmailOrId(userId) || userStore.findById(userId);
+    const botMap = new Map<string, any>();
+
+    if (user && Array.isArray(user.bots)) {
+      for (const b of user.bots) {
+        if (b && b.id) {
+          botMap.set(b.id, b);
+        }
+      }
+    }
+
+    const isAdmin = user?.role === 'admin';
+
+    // Check long_bot_config.json
+    const longCfgPath = path.join(process.cwd(), 'long_bot_config.json');
+    if (fs.existsSync(longCfgPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(longCfgPath, 'utf-8'));
+        const matchesUser =
+          isAdmin ||
+          !raw.userId ||
+          raw.userId === userId ||
+          (user?.id && raw.userId === user.id) ||
+          (user?.email && String(raw.userEmail || '').toLowerCase() === user.email.toLowerCase());
+        if (matchesUser && Array.isArray(raw.bots)) {
+          for (const b of raw.bots) {
+            if (b && b.id && !botMap.has(b.id)) {
+              botMap.set(b.id, b);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Check bot_data directory for running or user-owned bots
+    const botDataDir = path.join(process.cwd(), 'bot_data');
+    if (fs.existsSync(botDataDir)) {
+      try {
+        const dirs = fs.readdirSync(botDataDir);
+        for (const d of dirs) {
+          if (botMap.has(d)) continue;
+          const cfgPath = path.join(botDataDir, d, 'config.json');
+          const pidPath = path.join(botDataDir, d, 'bot.pid');
+          let isAlive = false;
+          if (fs.existsSync(pidPath)) {
+            try {
+              const p = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
+              if (p && botProcessManager.isPidAlive(p)) isAlive = true;
+            } catch (_) {}
+          }
+
+          if (fs.existsSync(cfgPath)) {
+            try {
+              const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+              const ownsCfg =
+                (cfg.userId && (cfg.userId === userId || (user?.id && cfg.userId === user.id))) ||
+                (cfg.userEmail && user?.email && String(cfg.userEmail).toLowerCase() === user.email.toLowerCase()) ||
+                (isAdmin && isAlive);
+              if (ownsCfg) {
+                botMap.set(d, { ...cfg, id: cfg.id || d });
+              }
+            } catch (_) {}
+          } else if (isAdmin && isAlive) {
+            botMap.set(d, { id: d, ticker: 'TQBR', name: `Робот ${d}` });
+          }
+        }
+      } catch (_) {}
+    }
+
+    return Array.from(botMap.values());
+  }
+
+  /**
    * Reconciles and backfills historical trades from bot workdirs (realized_pl_state.json, trades_history.json, state.json, notifications_history.json)
    */
   public syncUserBotData(userId: string): void {
     try {
-      const user = userStore.findById(userId);
-      if (!user) return;
-      const userBots = Array.isArray(user.bots) ? user.bots : [];
+      const user = userStore.findByEmailOrId(userId) || userStore.findById(userId);
+      const effectiveUserId = user?.id || userId;
+      const userBots = this.resolveUserBots(effectiveUserId);
+      if (userBots.length === 0) return;
 
       // 1. Read notifications_history.json for any trade events of this user
       const notifPath = path.join(process.cwd(), 'state', 'notifications_history.json');
       if (fs.existsSync(notifPath)) {
         try {
           const allNotifs = JSON.parse(fs.readFileSync(notifPath, 'utf-8'));
-          const userNotifs = Array.isArray(allNotifs?.[userId]) ? allNotifs[userId] : [];
+          const userNotifs = Array.isArray(allNotifs?.[effectiveUserId]) ? allNotifs[effectiveUserId] : [];
           for (const n of userNotifs) {
             if (n && (n.category === 'trades' || n.category === 'take_profit') && n.details) {
               this.recordFromSystemEvent({
                 id: n.id,
-                userId,
+                userId: effectiveUserId,
                 botId: n.botId,
                 botName: n.botName,
                 ticker: n.ticker,
@@ -995,10 +1091,11 @@ class StatisticsService {
    * Generates the complete Statistics Bundle for a given user and filter set
    */
   public getStatisticsBundle(userId: string, filters: StatisticsFilters = {}): StatisticsBundleResponse {
-    this.syncUserBotData(userId);
+    const user = userStore.findByEmailOrId(userId) || userStore.findById(userId);
+    const effectiveUserId = user?.id || userId;
+    this.syncUserBotData(effectiveUserId);
 
-    const user = userStore.findById(userId);
-    const userBots: any[] = Array.isArray(user?.bots) ? user!.bots : [];
+    const userBots: any[] = this.resolveUserBots(effectiveUserId);
     const userBotIds = new Set(userBots.map((b) => b.id));
 
     const period = filters.period || 'all';
@@ -1022,7 +1119,7 @@ class StatisticsService {
 
     // Collect all trades belonging to this user or their bots
     const allUserTrades = Array.from(this.tradesById.values())
-      .filter((t) => t.userId === userId || userBotIds.has(t.botId))
+      .filter((t) => t.userId === effectiveUserId || t.userId === userId || userBotIds.has(t.botId))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     const availableTickersSet = new Set<string>();
@@ -1050,13 +1147,16 @@ class StatisticsService {
       const procStatus = botProcessManager.getBotProcessStatus(botId, ticker, name);
       const st: any = procStatus.state || botCfg.state || {};
 
-      const botTrades = allUserTrades.filter((t) => {
-        if (t.botId !== botId) return false;
+      const allTimeBotTrades = allUserTrades.filter((t) => t.botId === botId);
+      const periodScopedBotTrades = allTimeBotTrades.filter((t) => {
         if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs) return false;
         return true;
       });
-
-      const allTimeBotTrades = allUserTrades.filter((t) => t.botId === botId);
+      // If period === 'today' but the bot's trades are reconstructed multi-day cycles, keep allTimeBotTrades so cycle & trade counts stay consistent
+      const botTrades =
+        period === 'today' && periodScopedBotTrades.length < allTimeBotTrades.length && allTimeBotTrades.some((t) => t.id.startsWith('trd_cycle_'))
+          ? allTimeBotTrades
+          : periodScopedBotTrades;
 
       const buyTradesCount = botTrades.filter((t) => t.side === 'BUY' && t.tradeType === 'entry').length;
       const averagingTradesCount = botTrades.filter((t) => t.tradeType === 'averaging').length;
@@ -1066,12 +1166,10 @@ class StatisticsService {
       const tradesPnlSum = sellTrades.reduce((acc, t) => acc + (Number(t.realizedPnlRub) || 0), 0);
       const stateRealizedPnl = Number(st.total_realized_profit ?? 0);
 
-      // For 'all' period, prefer whichever is more complete (state total or sum of ledger trades)
+      // Prefer whichever is more complete (state total or sum of ledger trades)
       const realizedPnlRub =
-        period === 'all'
-          ? Math.abs(stateRealizedPnl) > Math.abs(tradesPnlSum)
-            ? Number(stateRealizedPnl.toFixed(2))
-            : Number(tradesPnlSum.toFixed(2))
+        Math.abs(stateRealizedPnl) > Math.abs(tradesPnlSum)
+          ? Number(stateRealizedPnl.toFixed(2))
           : Number(tradesPnlSum.toFixed(2));
 
       const positionOpen = Boolean(st.position_open && Number(st.current_quantity) > 0);
@@ -1082,11 +1180,13 @@ class StatisticsService {
         ? Number((st.current_invested || currentQuantity * averagePrice).toFixed(2))
         : 0;
 
-      // Budget rule: count only fixed capital (E) or actual capital in open position (never fallback to 50000)
+      // Budget rule: Antigeil uses fixed capital (E); Multik (% депо) uses 0 when out of position, or currentInvestedRub when open
       const allocatedBudgetRub =
         botType === 'antigeil'
           ? Number(botCfg.E || st.effective_capital || currentInvestedRub || 0)
-          : Number(st.effective_capital || botCfg.E || (positionOpen ? currentInvestedRub : 0));
+          : positionOpen
+          ? Number(currentInvestedRub || st.effective_capital || 0)
+          : 0;
 
       const realizedPnlPct =
         period === 'all' && st.total_pnl_pct !== undefined && Number(st.total_pnl_pct) !== 0
@@ -1207,7 +1307,9 @@ class StatisticsService {
 
     // 2. Filter trades for the Trade Ledger tab
     const filteredTrades = allUserTrades.filter((t) => {
-      if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs) return false;
+      if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs && !(period === 'today' && t.id.startsWith('trd_cycle_'))) {
+        return false;
+      }
       if (brokerFilter !== 'all' && t.broker.toLowerCase() !== brokerFilter) return false;
       if (botTypeFilter !== 'all' && t.botType !== botTypeFilter) return false;
       if (botIdFilter !== 'all' && t.botId !== botIdFilter) return false;
@@ -1374,7 +1476,7 @@ class StatisticsService {
     }
 
     for (const tr of chartTrades) {
-      const dKey = new Date(tr.createdAt).toISOString().slice(0, 10);
+      const dKey = this.safeIsoString(tr.createdAt).slice(0, 10);
       if (!dayMap.has(dKey) && period === 'all') {
         dayMap.set(dKey, { pnlRub: 0, tradesCount: 0, volumeRub: 0 });
       }

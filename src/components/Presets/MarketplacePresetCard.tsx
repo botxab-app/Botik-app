@@ -79,7 +79,36 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
     return { linePath: d, areaPath: area };
   }, [item.sparkline, numericPnl, isNegative]);
 
+  const isAvatarIcon =
+    item.icon === 'UserAvatar' ||
+    item.icon?.startsWith('data:image') ||
+    item.icon?.startsWith('http') ||
+    item.icon?.startsWith('/');
+
+  const avatarSrc =
+    item.authorAvatar ||
+    (item.icon?.startsWith('data:image') || item.icon?.startsWith('http') || item.icon?.startsWith('/')
+      ? item.icon
+      : undefined);
+
   const renderIcon = () => {
+    if (isAvatarIcon) {
+      if (avatarSrc) {
+        return (
+          <img
+            src={avatarSrc}
+            alt={item.authorName || 'Автор'}
+            className="w-full h-full rounded-full object-cover"
+          />
+        );
+      }
+      return (
+        <div className="w-full h-full rounded-full bg-gradient-to-tr from-cyan-500 to-blue-600 text-white font-bold text-sm flex items-center justify-center">
+          {(item.authorName || 'Т').charAt(0).toUpperCase()}
+        </div>
+      );
+    }
+
     switch (item.icon) {
       case 'ShieldCheck':
         return <ShieldCheck className="w-5 h-5 text-amber-500 dark:text-amber-400" />;
@@ -124,7 +153,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* ROW 1: ICON + NAME + INFO / UNPUBLISH */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 shadow-inner">
+            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 shadow-inner overflow-hidden">
               {renderIcon()}
             </div>
             <div className="min-w-0">
