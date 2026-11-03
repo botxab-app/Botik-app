@@ -2062,6 +2062,8 @@ class LongBot:
                 self.total_realized_profit = float(saved.get('total_realized_profit', self.total_realized_profit))
                 self.cycles_completed = int(saved.get('cycles_completed', self.cycles_completed))
                 self.last_order_id = str(saved.get('last_order_id', self.last_order_id))
+                if saved.get('last_trade_at'):
+                    self.last_trade_at = str(saved.get('last_trade_at'))
                 self.pending_averaging_client_order_id = saved.get('pending_averaging_client_order_id')
 
                 # Автоматическая коррекция искаженной средней цены (если была поделена на кол-во акций)
@@ -3522,6 +3524,7 @@ class LongBot:
                     history = []
 
             now_iso = datetime.now(timezone.utc).isoformat()
+            self.last_trade_at = now_iso
             rec = {
                 "id": f"trd_{self.bot_id}_{int(time_module.time() * 1000)}_{side}_{quantity}",
                 "botId": self.bot_id,
@@ -3577,6 +3580,7 @@ class LongBot:
                 "bcs_ws_connected": bool(getattr(self, 'bcs_ws_client', None) and self.bcs_ws_client.is_connected),
                 "scale": scale_val,
                 "last_order_id": self.last_order_id,
+                "last_trade_at": getattr(self, 'last_trade_at', None),
                 "pending_averaging_client_order_id": getattr(self, 'pending_averaging_client_order_id', None),
                 "network_error_count": getattr(self, 'network_error_count', 0),
                 "broker": getattr(self, 'broker', 'bcs'),
@@ -3587,7 +3591,7 @@ class LongBot:
                 "pnl_bug_20261102_fixed": bool(getattr(self, 'pnl_bug_20261102_fixed', False)),
                 "workdir": self.workdir,
                 "pid": os.getpid(),
-                "updated_at": datetime.now().isoformat()
+                "updated_at": datetime.now(timezone.utc).isoformat()
             }
 
             # 1. Сохранение в изолированный workdir (Основной источник правды)

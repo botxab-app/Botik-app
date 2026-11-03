@@ -433,14 +433,21 @@ class BcsAdapter(BaseExchangeAdapter):
             if t_cand not in priority_terms:
                 priority_terms.append(t_cand)
 
-        # 1. Ищем ненулевую позицию по приоритету горизонтов (T365 всегда главный в БКС)
+        # 1. В БКС плановый торговый портфель с учетом всех сделок дня всегда отражается в T365.
+        # Если срез T365 явно присутствует, возвращаем его (даже если q_val == 0.0 после закрытия позиции!),
+        # чтобы не подтягивать устаревшие нерассчитанные остатки из T0/T1 до вечернего клиринга.
+        if "T365" in by_term:
+            q_val, avg_val = _agg_term(by_term["T365"])
+            return q_val, (avg_val if abs(q_val) > 0 else 0.0)
+
+        # 2. Если T365 отсутствует в срезе — ищем ненулевую позицию по приоритету остальных горизонтов
         for t_cand in priority_terms:
             if t_cand in by_term:
                 q_val, avg_val = _agg_term(by_term[t_cand])
                 if abs(q_val) > 0:
                     return q_val, avg_val
 
-        # 2. Fallback: любая ненулевая запись среди всех горизонтов
+        # 3. Fallback: любая ненулевая запись среди всех горизонтов
         for t_cand, p_list in by_term.items():
             q_val, avg_val = _agg_term(p_list)
             if abs(q_val) > 0:

@@ -158,6 +158,8 @@ class MABot(BCSBaseBot):
         self.signal_counter = 0
         self.required_confirmations = 1
         self.adverse_exit_percent = max(0.0, float(adverse_exit_percent))
+        self._adverse_exit_block_until: Dict[str, float] = {'long': 0.0, 'short': 0.0}
+        self._last_adverse_block_log: Dict[str, float] = {'long': 0.0, 'short': 0.0}
         self.pending_signal = None
         self._latched_macd_signal: Optional[str] = None
         self._state_lock = threading.Lock()
@@ -1037,8 +1039,11 @@ class MABot(BCSBaseBot):
                                 broker=getattr(self, 'broker_name', 'БКС'),
                                 details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                             )
+                            if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'buy' and not self.deferred_order.get('is_closing'):
+                                self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                             self.cancel_orders_by_side('buy')
-                            self.close_long()
+                            if self.close_long():
+                                self._adverse_exit_block_until['long'] = time_module.time() + 120.0
                             self.last_signal = 'SELL'
                             self.save_state()
                             time_module.sleep(2)
@@ -1072,8 +1077,11 @@ class MABot(BCSBaseBot):
                                 broker=getattr(self, 'broker_name', 'БКС'),
                                 details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                             )
+                            if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'sell' and not self.deferred_order.get('is_closing'):
+                                self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                             self.cancel_orders_by_side('sell')
-                            self.close_short()
+                            if self.close_short():
+                                self._adverse_exit_block_until['short'] = time_module.time() + 120.0
                             self.last_signal = 'BUY'
                             self.save_state()
                             time_module.sleep(2)
@@ -1254,7 +1262,17 @@ class MABot(BCSBaseBot):
                                 self.cancel_orders_by_side('sell')
 
                             if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
-                                if self.daily_loss_exceeded:
+                                now_entry = time_module.time()
+                                long_block_until = getattr(self, '_adverse_exit_block_until', {}).get('long', 0.0)
+                                if now_entry < long_block_until:
+                                    rem_sec = long_block_until - now_entry
+                                    if now_entry - getattr(self, '_last_adverse_block_log', {}).get('long', 0.0) >= 30.0:
+                                        self._last_adverse_block_log['long'] = now_entry
+                                        logger.info(
+                                            f"⏳ [ADVERSE-EXIT Guard] Повторный вход в LONG по {self.ticker} временно заблокирован "
+                                            f"(осталось {rem_sec:.0f} с из 120 с после защитного выхода)."
+                                        )
+                                elif self.daily_loss_exceeded:
                                     if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
                                         logger.warning(
                                             f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
@@ -1311,7 +1329,17 @@ class MABot(BCSBaseBot):
 
                             # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
                             if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
-                                if getattr(self, '_short_disabled', False):
+                                now_entry = time_module.time()
+                                short_block_until = getattr(self, '_adverse_exit_block_until', {}).get('short', 0.0)
+                                if now_entry < short_block_until:
+                                    rem_sec = short_block_until - now_entry
+                                    if now_entry - getattr(self, '_last_adverse_block_log', {}).get('short', 0.0) >= 30.0:
+                                        self._last_adverse_block_log['short'] = now_entry
+                                        logger.info(
+                                            f"⏳ [ADVERSE-EXIT Guard] Повторный вход в SHORT по {self.ticker} временно заблокирован "
+                                            f"(осталось {rem_sec:.0f} с из 120 с после защитного выхода)."
+                                        )
+                                elif getattr(self, '_short_disabled', False):
                                     if time_module.time() - getattr(self, '_last_short_disabled_warn', 0) > 60:
                                         logger.warning(
                                             f"⛔ [Circuit Breaker] Открытие шорта по {self.ticker} заблокировано (получено 3 REJECTED ранее). "

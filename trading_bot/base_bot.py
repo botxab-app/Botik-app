@@ -1387,13 +1387,20 @@ class BCSBaseBot:
         clean_t = self.ticker.strip().upper()
         settle_code = self._get_position_settle_code() or 'T1'
         by_term = getattr(self, '_ws_positions_by_term', {})
-        for t_cand in ('T365', settle_code, 'T1', 'T2', 'T0'):
+        # Если в кэше WS есть T365 — возвращаем его напрямую (даже если quantity == 0.0 после закрытия),
+        # не проваливаясь в старые нерассчитанные остатки T0/T1
+        pos_t365 = by_term.get(f'{clean_t}_T365')
+        if isinstance(pos_t365, dict):
+            q_365 = float(pos_t365.get('quantity', 0.0) or 0.0)
+            avg_365 = float(pos_t365.get('average_price', 0.0) or 0.0) if abs(q_365) > 0 else 0.0
+            return q_365, avg_365
+        for t_cand in (settle_code, 'T1', 'T2', 'T0'):
             pos = by_term.get(f'{clean_t}_{t_cand}')
             if isinstance(pos, dict) and abs(float(pos.get('quantity', 0.0) or 0.0)) > 0:
                 return float(pos.get('quantity', 0.0)), float(pos.get('average_price', 0.0))
-        pos_t365 = by_term.get(f'{clean_t}_T365') or by_term.get(f'{clean_t}_{settle_code}')
-        if isinstance(pos_t365, dict):
-            return float(pos_t365.get('quantity', 0.0)), float(pos_t365.get('average_price', 0.0))
+        pos_settle = by_term.get(f'{clean_t}_{settle_code}')
+        if isinstance(pos_settle, dict):
+            return float(pos_settle.get('quantity', 0.0)), float(pos_settle.get('average_price', 0.0))
         if self.position_open:
             return self.current_quantity, self.average_price
         if self.short_position_open:
@@ -1504,6 +1511,22 @@ class BCSBaseBot:
             return
         qty = float(ws_qty or 0.0)
         avg = float(ws_avg_price or 0.0)
+
+        # Защита от перезаписи локальной позиции запоздавшим пакетом из фонового Portfolio WS
+        # в течение 15 секунд после подтвержденного исполнения сделки (_last_local_fill_ts)
+        recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
+        local_signed = (
+            float(self.current_quantity)
+            if self.position_open
+            else (-float(self.short_quantity) if self.short_position_open else 0.0)
+        )
+        if recent_fill_age < 15.0 and abs(qty - local_signed) > 1e-6:
+            logger.debug(
+                f"🛡️ [Position Guard WS] Игнорируем устаревший пакет портфеля ({term or settle_code}) по {self.ticker} "
+                f"({qty} шт.) в течение {recent_fill_age:.1f}с после сделки: "
+                f"сохраняем актуальную локальную позицию ({local_signed} шт.)."
+            )
+            return
 
         with self._position_lock:
             if qty > 0:
@@ -2603,6 +2626,35 @@ class BCSBaseBot:
                         if delta_qty > 0:
                             self._apply_local_execution(side_code, delta_qty, exec_price)
                             meta['applied_qty'] = exec_qty
+                        else:
+                            # Даже если Execution WS уже учел объем ранее (delta_qty == 0),
+                            # обновляем метку времени локальной сделки и гарантируем консистентность позиции
+                            self._last_local_fill_ts = time_module.time()
+                            with self._position_lock:
+                                if meta.get('is_closing'):
+                                    prev_q = float(meta.get('prev_qty') or 0.0)
+                                    if side_code == '1' and self.short_position_open and exec_qty >= max(1.0, prev_q) - 1e-6:
+                                        self.short_quantity = 0.0
+                                        self.short_position_open = False
+                                        self.short_average_price = 0.0
+                                        self.short_invested = 0.0
+                                    elif side_code == '2' and self.position_open and exec_qty >= max(1.0, prev_q) - 1e-6:
+                                        self.current_quantity = 0.0
+                                        self.position_open = False
+                                        self.average_price = 0.0
+                                        self.current_invested = 0.0
+                                elif exec_qty > 0 and not self.position_open and not self.short_position_open:
+                                    # Если открывающий ордер исполнен, но локальная позиция была сброшена устаревшим WS-пакетом
+                                    if side_code == '1':
+                                        self.current_quantity = exec_qty
+                                        self.position_open = True
+                                        self.average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
+                                        self.current_invested = self.current_quantity * self.average_price
+                                    elif side_code == '2' and meta.get('is_short'):
+                                        self.short_quantity = exec_qty
+                                        self.short_position_open = True
+                                        self.short_average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
+                                        self.short_invested = self.short_quantity * self.short_average_price
                         self._remove_active_order(oid)
                         self.sync_positions(force_rest=True)
                         self.update_balance()
