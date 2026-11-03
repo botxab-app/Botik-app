@@ -64,14 +64,38 @@ import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { StatisticsView } from './components/Statistics/StatisticsView';
 
+type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
+
+const VALID_APP_TABS: Set<AppTab> = new Set([
+  'dashboard',
+  'statistics',
+  'wizard',
+  'calculator',
+  'presets',
+  'knowledge',
+  'token',
+  'profile',
+  'cp',
+]);
+
+function resolveInitialAppTab(): AppTab {
+  if (typeof window === 'undefined') return 'dashboard';
+  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as AppTab;
+  if (pathSeg && VALID_APP_TABS.has(pathSeg)) {
+    return pathSeg;
+  }
+  try {
+    const savedTab = sessionStorage.getItem('botik_active_tab') as AppTab | null;
+    if (savedTab && VALID_APP_TABS.has(savedTab)) {
+      return savedTab;
+    }
+  } catch (_) {}
+  return 'dashboard';
+}
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp'>(() => {
-    if (typeof window !== 'undefined' && (window.location.pathname === '/cp' || window.location.pathname.startsWith('/cp'))) {
-      return 'cp';
-    }
-    return 'dashboard';
-  });
+  const [activeTab, setActiveTab] = useState<AppTab>(() => resolveInitialAppTab());
   const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>('general');
 
   const handleOpenProfileGeneral = () => {
@@ -141,25 +165,25 @@ export default function App() {
   const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
   const [marketplaceRefreshKey, setMarketplaceRefreshKey] = useState<number>(0);
 
-  // URL route synchronization (/cp <-> activeTab)
+  // URL route & sessionStorage synchronization across all tabs (persists active section across F5 reloads)
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    if (activeTab === 'cp') {
-      if (window.location.pathname !== '/cp') {
-        window.history.pushState(null, '', '/cp');
-      }
-    } else {
-      if (window.location.pathname === '/cp') {
-        window.history.pushState(null, '', '/');
-      }
+    try {
+      sessionStorage.setItem('botik_active_tab', activeTab);
+    } catch (_) {}
+
+    const targetPath = activeTab === 'dashboard' ? '/' : `/${activeTab}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
     }
 
     const handlePopState = () => {
-      if (window.location.pathname === '/cp' || window.location.pathname.startsWith('/cp')) {
-        setActiveTab('cp');
+      const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as AppTab;
+      if (pathSeg && VALID_APP_TABS.has(pathSeg)) {
+        setActiveTab(pathSeg);
       } else {
-        setActiveTab((prev) => (prev === 'cp' ? 'dashboard' : prev));
+        setActiveTab('dashboard');
       }
     };
 
@@ -379,12 +403,15 @@ export default function App() {
               const cur = next[proc.botId];
               if (cur && proc.state) {
                 updated = true;
-                const procCycles = proc.state.cycles_completed ?? cur.cyclesCompleted;
-                const procTrades =
+                const procCycles = proc.state.cycles_completed ?? cur.cyclesCompleted ?? 0;
+                const hasOpenPos = Boolean(proc.state.position_open && Number(proc.state.current_quantity) > 0);
+                const explicitTrades =
                   proc.state.multik_state?.trades_count ??
-                  (proc.state as any).trades_count ??
-                  proc.state.cycles_completed ??
-                  cur.tradesCount;
+                  (proc.state as any).trades_count;
+                const procTrades =
+                  explicitTrades !== undefined && Number(explicitTrades) > procCycles
+                    ? Number(explicitTrades)
+                    : procCycles * 2 + (hasOpenPos ? 1 : 0);
                 next[proc.botId] = {
                   ...cur,
                   status: proc.status === 'running' ? 'running' : cur.status === 'running' ? 'stopped' : cur.status,

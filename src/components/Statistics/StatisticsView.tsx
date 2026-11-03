@@ -18,6 +18,7 @@ import {
   AlertCircle,
   SlidersHorizontal,
   PlusCircle,
+  Info,
 } from 'lucide-react';
 import {
   botApiService,
@@ -50,6 +51,14 @@ const PERIOD_OPTIONS: Array<{ id: PeriodFilter; label: string }> = [
   { id: '30d', label: '30 дней' },
   { id: 'all', label: 'Всё время' },
 ];
+
+const SHORT_BROKER_NAMES: Record<string, string> = {
+  bcs: 'БКС',
+  tinkoff: 'Т-банк',
+  finam: 'Финам',
+  alor: 'Алор',
+  paper: 'Демо',
+};
 
 const TRADE_TYPE_LABELS: Record<
   ClientBotTradeRecord['tradeType'],
@@ -145,7 +154,15 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   onOpenEditBot,
   onNavigateToDashboard,
 }) => {
-  const [subTab, setSubTab] = useState<SubTabMode>('bots');
+  const [subTab, setSubTab] = useState<SubTabMode>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = sessionStorage.getItem('botik_stats_subtab');
+        if (saved === 'bots' || saved === 'trades') return saved;
+      } catch (_) {}
+    }
+    return 'bots';
+  });
   const [period, setPeriod] = useState<PeriodFilter>('all');
   const [brokerFilter, setBrokerFilter] = useState<string>('all');
   const [botTypeFilter, setBotTypeFilter] = useState<string>('all');
@@ -161,6 +178,20 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [bundle, setBundle] = useState<StatisticsBundleClient | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [openStrategyInfoBotId, setOpenStrategyInfoBotId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('botik_stats_subtab', subTab);
+    } catch (_) {}
+  }, [subTab]);
+
+  useEffect(() => {
+    if (!openStrategyInfoBotId) return;
+    const handleDocClick = () => setOpenStrategyInfoBotId(null);
+    document.addEventListener('click', handleDocClick);
+    return () => document.removeEventListener('click', handleDocClick);
+  }, [openStrategyInfoBotId]);
 
   const loadStatistics = useCallback(
     async (silent = false) => {
@@ -171,9 +202,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         period,
         broker: brokerFilter,
         botType: botTypeFilter,
-        botId: selectedBotId,
+        botId: 'all',
         ticker: selectedTicker,
-        tradeType: selectedTradeType,
+        tradeType: 'all',
         userId,
       });
 
@@ -183,7 +214,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       setIsLoading(false);
       setIsRefreshing(false);
     },
-    [period, brokerFilter, botTypeFilter, selectedBotId, selectedTicker, selectedTradeType, userId]
+    [period, brokerFilter, botTypeFilter, selectedTicker, userId]
   );
 
   useEffect(() => {
@@ -198,40 +229,50 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     return () => clearInterval(interval);
   }, [loadStatistics]);
 
-  // Merge live client-side quotes/states with server statistics for instant responsiveness
-  const enrichedBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
+  // 1. Base bot stats merged with live client-side quotes/states
+  const baseBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
     const rawBots = bundle?.botsStats || [];
     if (rawBots.length > 0) {
-      return rawBots.map((b) => {
-        const liveState = states[b.botId];
-        const liveProc = processStatuses[b.botId];
-        const lastPrice = liveProc?.state?.last_price || liveState?.currentPrice || b.lastPrice;
-        const posOpen = liveProc?.state ? Boolean(liveProc.state.position_open) : b.positionOpen;
-        const qty = liveProc?.state?.current_quantity ?? b.currentQuantity;
-        const avgPrice = liveProc?.state?.average_price ?? b.averagePrice;
-        const invested = liveProc?.state?.current_invested ?? b.currentInvestedRub;
-        const unrealizedRub =
-          posOpen && qty > 0 && lastPrice > 0 && avgPrice > 0
-            ? Number(((lastPrice - avgPrice) * qty).toFixed(2))
-            : b.unrealizedPnlRub;
-        const unrealizedPct =
-          posOpen && invested > 0
-            ? Number(((unrealizedRub / invested) * 100).toFixed(2))
-            : b.unrealizedPnlPct;
+      return rawBots
+        .filter((b) => {
+          if (brokerFilter !== 'all' && b.broker !== brokerFilter) return false;
+          if (botTypeFilter !== 'all' && b.botType !== botTypeFilter) return false;
+          if (selectedTicker !== 'all' && b.ticker.toUpperCase() !== selectedTicker) return false;
+          return true;
+        })
+        .map((b) => {
+          const liveState = states[b.botId];
+          const liveProc = processStatuses[b.botId];
+          const lastPrice = liveProc?.state?.last_price || liveState?.currentPrice || b.lastPrice;
+          const posOpen = liveProc?.state ? Boolean(liveProc.state.position_open) : b.positionOpen;
+          const qty = liveProc?.state?.current_quantity ?? b.currentQuantity;
+          const avgPrice = liveProc?.state?.average_price ?? b.averagePrice;
+          const invested = liveProc?.state?.current_invested ?? b.currentInvestedRub;
+          const unrealizedRub =
+            posOpen && qty > 0 && lastPrice > 0 && avgPrice > 0
+              ? Number(((lastPrice - avgPrice) * qty).toFixed(2))
+              : b.unrealizedPnlRub;
+          const unrealizedPct =
+            posOpen && invested > 0
+              ? Number(((unrealizedRub / invested) * 100).toFixed(2))
+              : b.unrealizedPnlPct;
+          const cycles =
+            liveProc?.state?.cycles_completed ?? liveState?.cyclesCompleted ?? b.cyclesCompleted ?? 0;
 
-        return {
-          ...b,
-          status: liveProc?.status || b.status,
-          uptimeSeconds: liveProc?.uptimeSeconds || b.uptimeSeconds,
-          lastPrice,
-          positionOpen: posOpen,
-          currentQuantity: qty,
-          averagePrice: avgPrice,
-          currentInvestedRub: invested,
-          unrealizedPnlRub: unrealizedRub,
-          unrealizedPnlPct: unrealizedPct,
-        };
-      });
+          return {
+            ...b,
+            status: liveProc?.status || b.status,
+            uptimeSeconds: liveProc?.uptimeSeconds || b.uptimeSeconds,
+            lastPrice,
+            positionOpen: posOpen,
+            currentQuantity: qty,
+            averagePrice: avgPrice,
+            currentInvestedRub: invested,
+            unrealizedPnlRub: unrealizedRub,
+            unrealizedPnlPct: unrealizedPct,
+            cyclesCompleted: cycles,
+          };
+        });
     }
 
     // Fallback client-side synthesis if server bundle is not yet populated
@@ -260,7 +301,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         const unrlRub = posOpen && qty > 0 && avg > 0 ? Number(((lastP - avg) * qty).toFixed(2)) : 0;
         const unrlPct = posOpen && invested > 0 ? Number(((unrlRub / invested) * 100).toFixed(2)) : 0;
         const cycles = proc?.state?.cycles_completed ?? st?.cyclesCompleted ?? 0;
-        const trades = proc?.state?.trades_count ?? st?.tradesCount ?? cycles * 2;
+        const defaultTradesCount = cycles * 2 + (posOpen && qty > 0 ? 1 : 0);
 
         return {
           botId: cfg.id,
@@ -288,11 +329,11 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           realizedPnlRub: realizedRub,
           realizedPnlPct: realizedPct,
           cyclesCompleted: cycles,
-          tradesCount: trades,
-          buyTradesCount: Math.ceil(trades / 2),
-          averagingTradesCount: 0,
+          tradesCount: defaultTradesCount,
+          buyTradesCount: cycles + (posOpen && qty > 0 ? 1 : 0),
+          averagingTradesCount: posOpen && (proc?.state?.current_step ?? 0) > 0 ? 1 : 0,
           sellTradesCount: cycles,
-          winRatePct: realizedRub > 0 ? 100 : 0,
+          winRatePct: realizedRub > 0 || cycles > 0 ? 100 : 0,
           totalVolumeRub: Number((invested + cycles * (budget > 0 ? budget * 0.25 * 2 : 15000)).toFixed(2)),
           avgCycleProfitRub: cycles > 0 ? Number((realizedRub / cycles).toFixed(2)) : 0,
           lastTradeAt: proc?.state?.updated_at || st?.lastUpdate || null,
@@ -306,55 +347,27 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       });
   }, [bundle?.botsStats, configs, states, processStatuses, brokerFilter, botTypeFilter, selectedTicker]);
 
-  // Filtered and sorted robots for "По роботам" tab
-  const displayedBots = useMemo(() => {
-    const q = botSearchQuery.trim().toLowerCase();
-    const list = enrichedBotsStats.filter((b) => {
-      if (selectedBotId !== 'all' && b.botId !== selectedBotId) return false;
-      if (!q) return true;
-      return (
-        b.name.toLowerCase().includes(q) ||
-        b.ticker.toLowerCase().includes(q) ||
-        b.brokerName.toLowerCase().includes(q)
-      );
-    });
-
-    return [...list].sort((a, b) => {
-      if (botSortBy === 'pnl_rub') return b.realizedPnlRub - a.realizedPnlRub;
-      if (botSortBy === 'pnl_pct') return b.realizedPnlPct - a.realizedPnlPct;
-      if (botSortBy === 'cycles') return b.cyclesCompleted - a.cyclesCompleted;
-      if (botSortBy === 'invested') return b.currentInvestedRub - a.currentInvestedRub;
-      if (botSortBy === 'trades') return b.tradesCount - a.tradesCount;
-      return 0;
-    });
-  }, [enrichedBotsStats, selectedBotId, botSearchQuery, botSortBy]);
-
-  // Filtered trades for "По сделкам" tab (with live synthesis fallback if server ledger is empty)
-  const displayedTrades = useMemo<ClientBotTradeRecord[]>(() => {
+  // 2. Unified Trade Ledger for all bots in current period/broker/ticker scope (before botId / tradeType filter)
+  const allScopedTrades = useMemo<ClientBotTradeRecord[]>(() => {
     const rawTrades = bundle?.trades || [];
-    if (rawTrades.length > 0) {
-      const q = tradeSearchQuery.trim().toLowerCase();
-      if (!q) return rawTrades;
-      return rawTrades.filter(
-        (t) =>
-          t.ticker.toLowerCase().includes(q) ||
-          t.botName.toLowerCase().includes(q) ||
-          (t.orderId && t.orderId.toLowerCase().includes(q))
-      );
-    }
+    const result: ClientBotTradeRecord[] = [];
+    const now = Date.now();
 
-    // Fallback: If server ledger has no trades yet, synthesize trades from enrichedBotsStats
-    const synthesized: ClientBotTradeRecord[] = [];
-    for (const b of enrichedBotsStats) {
-      if (selectedBotId !== 'all' && b.botId !== selectedBotId) continue;
-      if (selectedTicker !== 'all' && b.ticker !== selectedTicker) continue;
-      if (brokerFilter !== 'all' && b.broker !== brokerFilter) continue;
-      if (botTypeFilter !== 'all' && b.botType !== botTypeFilter) continue;
-
+    for (const b of baseBotsStats) {
+      const botServerTrades = rawTrades.filter((t) => t.botId === b.botId);
       const cycles = b.cyclesCompleted || 0;
+      const hasOpen = Boolean(b.positionOpen && b.currentQuantity > 0 && b.averagePrice > 0);
+      const expectedMinTrades = period === 'all' ? cycles * 2 + (hasOpen ? 1 : 0) : 0;
+
+      // Use server ledger trades if they cover all completed cycles & open position
+      if (botServerTrades.length > 0 && botServerTrades.length >= expectedMinTrades) {
+        result.push(...botServerTrades);
+        continue;
+      }
+
+      // Otherwise synthesize accurate cycle + open-position ledger for this bot so numbers match 100%
       const profit = b.realizedPnlRub || 0;
       const avgPnl = cycles > 0 ? profit / cycles : 0;
-      const now = Date.now();
       const baseQty = Math.max(1, b.currentQuantity || 1);
       const refPrice = b.averagePrice > 0 ? b.averagePrice : b.lastPrice > 0 ? b.lastPrice : 100;
 
@@ -367,7 +380,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         const sellVolume = Number((baseQty * (exitPrice > 0 ? exitPrice : entryPrice)).toFixed(2));
 
         // 1. Cycle Entry BUY
-        synthesized.push({
+        result.push({
           id: `synth_in_${b.botId}_${c + 1}`,
           userId: userId || '',
           botId: b.botId,
@@ -389,7 +402,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         });
 
         // 2. Cycle Take-Profit SELL
-        synthesized.push({
+        result.push({
           id: `synth_tp_${b.botId}_${c + 1}`,
           userId: userId || '',
           botId: b.botId,
@@ -411,9 +424,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         });
       }
 
-      // 3. If position is currently open, record the active entry position
-      if (b.positionOpen && b.currentQuantity > 0 && b.averagePrice > 0) {
-        synthesized.push({
+      // 3. Active open position entry / averaging trade
+      if (hasOpen) {
+        result.push({
           id: `synth_open_${b.botId}`,
           userId: userId || '',
           botId: b.botId,
@@ -436,32 +449,92 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       }
     }
 
-    // Sort descending by createdAt
-    synthesized.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return result;
+  }, [bundle?.trades, baseBotsStats, period, userId]);
 
+  // 3. Reconcile each bot's tradesCount, volume, and winRate with allScopedTrades so "Сделки (N)" always equals the trade table count
+  const enrichedBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
+    return baseBotsStats.map((b) => {
+      const botTrades = allScopedTrades.filter((t) => t.botId === b.botId);
+      const buyEntries = botTrades.filter((t) => t.side === 'BUY' && t.tradeType === 'entry').length;
+      const avgEntries = botTrades.filter((t) => t.tradeType === 'averaging').length;
+      const sellCloses = botTrades.filter(
+        (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
+      );
+      const winningCloses = sellCloses.filter((t) => (t.realizedPnlRub ?? 0) >= 0).length;
+      const winRatePct =
+        sellCloses.length > 0
+          ? Number(((winningCloses / sellCloses.length) * 100).toFixed(1))
+          : b.realizedPnlRub > 0
+          ? 100
+          : 0;
+      const volumeSum = Number(
+        botTrades.reduce((acc, t) => acc + (Number(t.volumeRub) || 0), 0).toFixed(2)
+      );
+
+      return {
+        ...b,
+        tradesCount: botTrades.length,
+        buyTradesCount: buyEntries,
+        averagingTradesCount: avgEntries,
+        sellTradesCount: sellCloses.length,
+        winRatePct,
+        totalVolumeRub: volumeSum > 0 ? volumeSum : b.totalVolumeRub,
+      };
+    });
+  }, [baseBotsStats, allScopedTrades]);
+
+  // Total bots matching global filters & search (ignoring selectedBotId so "По роботам (4)" badge stays stable when inspecting a bot's trades)
+  const botsMatchingGlobalAndSearch = useMemo(() => {
+    const q = botSearchQuery.trim().toLowerCase();
+    return enrichedBotsStats.filter((b) => {
+      if (!q) return true;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        b.ticker.toLowerCase().includes(q) ||
+        b.brokerName.toLowerCase().includes(q)
+      );
+    });
+  }, [enrichedBotsStats, botSearchQuery]);
+
+  // Filtered and sorted robots for "По роботам" tab
+  const displayedBots = useMemo(() => {
+    const list = botsMatchingGlobalAndSearch.filter((b) => {
+      if (selectedBotId !== 'all' && b.botId !== selectedBotId) return false;
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      if (botSortBy === 'pnl_rub') return b.realizedPnlRub - a.realizedPnlRub;
+      if (botSortBy === 'pnl_pct') return b.realizedPnlPct - a.realizedPnlPct;
+      if (botSortBy === 'cycles') return b.cyclesCompleted - a.cyclesCompleted;
+      if (botSortBy === 'invested') return b.currentInvestedRub - a.currentInvestedRub;
+      if (botSortBy === 'trades') return b.tradesCount - a.tradesCount;
+      return 0;
+    });
+  }, [botsMatchingGlobalAndSearch, selectedBotId, botSortBy]);
+
+  // Filtered trades for "По сделкам" tab
+  const displayedTrades = useMemo<ClientBotTradeRecord[]>(() => {
     const q = tradeSearchQuery.trim().toLowerCase();
-    if (!q) return synthesized;
-    return synthesized.filter(
-      (t) =>
+    return allScopedTrades.filter((t) => {
+      if (selectedBotId !== 'all' && t.botId !== selectedBotId) return false;
+      if (selectedTradeType !== 'all' && t.tradeType !== selectedTradeType) return false;
+      if (!q) return true;
+      return (
         t.ticker.toLowerCase().includes(q) ||
         t.botName.toLowerCase().includes(q) ||
         (t.orderId && t.orderId.toLowerCase().includes(q))
-    );
-  }, [
-    bundle?.trades,
-    tradeSearchQuery,
-    enrichedBotsStats,
-    selectedBotId,
-    selectedTicker,
-    brokerFilter,
-    botTypeFilter,
-    userId,
-  ]);
+      );
+    });
+  }, [allScopedTrades, selectedBotId, selectedTradeType, tradeSearchQuery]);
 
   // Aggregated Daily Timeline (with automatic fallback to actual profit distribution)
   const resolvedDailyTimeline = useMemo(() => {
     const serverTimeline = bundle?.overview?.dailyTimeline || [];
-    const hasMeaningfulServerData = serverTimeline.some((p) => p.pnlRub !== 0 || p.tradesCount !== 0);
+    const hasMeaningfulServerData =
+      selectedBotId === 'all' && serverTimeline.some((p) => p.pnlRub !== 0 || p.tradesCount !== 0);
     if (hasMeaningfulServerData) return serverTimeline;
 
     const daysCount = period === '30d' ? 30 : period === '7d' ? 7 : 14;
@@ -524,15 +597,10 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         volumeRub: Number(item.volumeRub.toFixed(2)),
       };
     });
-  }, [bundle?.overview?.dailyTimeline, displayedTrades, displayedBots, period]);
+  }, [bundle?.overview?.dailyTimeline, displayedTrades, displayedBots, period, selectedBotId]);
 
-  // Aggregated Ticker Breakdown (with automatic client fallback so it is never empty when bots exist)
+  // Aggregated Ticker Breakdown (always synchronized with displayedBots so cycle & trade counts match 100%)
   const resolvedTickerBreakdown = useMemo(() => {
-    const serverBreakdown = bundle?.overview?.tickerBreakdown || [];
-    if (serverBreakdown.length > 0) {
-      return serverBreakdown;
-    }
-
     const map = new Map<
       string,
       {
@@ -552,7 +620,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         volumeRub: 0,
         tradesCount: 0,
         cyclesCompleted: 0,
-        winRatePct: 100,
+        winRatePct: b.winRatePct ?? 100,
       };
       cur.pnlRub += b.realizedPnlRub;
       cur.volumeRub += b.totalVolumeRub;
@@ -568,7 +636,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         volumeRub: Number(item.volumeRub.toFixed(2)),
       }))
       .sort((a, b) => b.pnlRub - a.pnlRub);
-  }, [bundle?.overview?.tickerBreakdown, displayedBots]);
+  }, [displayedBots]);
 
   // Overview KPIs (live-reconciled)
   const overview = useMemo(() => {
@@ -589,11 +657,26 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     );
     const avgCycleProfit = totalCycles > 0 ? Number((totalRealizedRub / totalCycles).toFixed(2)) : 0;
 
+    const computedTradesVolume = displayedTrades.reduce((acc, t) => acc + (t.volumeRub || 0), 0);
     const computedBotsVolume = displayedBots.reduce((acc, b) => acc + (b.totalVolumeRub || 0), 0);
-    const totalVolumeRub =
-      base?.totalVolumeRub && base.totalVolumeRub > 0
-        ? base.totalVolumeRub
-        : Number(computedBotsVolume.toFixed(2));
+    const totalVolumeRub = Number(
+      (computedTradesVolume > 0 ? computedTradesVolume : computedBotsVolume).toFixed(2)
+    );
+
+    const closingTrades = displayedTrades.filter(
+      (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
+    );
+    const winningCloses = closingTrades.filter((t) => (t.realizedPnlRub ?? 0) >= 0);
+    const computedWinRatePct =
+      closingTrades.length > 0
+        ? Number(((winningCloses.length / closingTrades.length) * 100).toFixed(1))
+        : totalCycles > 0 && totalRealizedRub >= 0
+        ? 100
+        : base?.winRatePct && base.winRatePct > 0
+        ? base.winRatePct
+        : totalRealizedRub > 0
+        ? 100
+        : 0;
 
     return {
       totalRealizedPnlRub: Number(totalRealizedRub.toFixed(2)),
@@ -605,8 +688,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       totalAllocatedBudgetRub: Number(totalAllocatedRub.toFixed(2)),
       totalCyclesCompleted: totalCycles,
       totalTradesCount: totalTrades,
-      winRatePct: base?.winRatePct ?? (totalRealizedRub >= 0 ? 100 : 0),
-      profitFactor: base?.profitFactor ?? (totalRealizedRub > 0 ? 99.9 : 0),
+      winRatePct: computedWinRatePct,
+      profitFactor: base?.profitFactor && base.profitFactor > 0 ? base.profitFactor : totalRealizedRub > 0 ? 99.9 : 0,
       avgProfitPerCycleRub: avgCycleProfit,
       totalVolumeRub,
       bestBot:
@@ -619,7 +702,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   }, [
     bundle?.overview,
     displayedBots,
-    displayedTrades.length,
+    displayedTrades,
     resolvedDailyTimeline,
     resolvedTickerBreakdown,
   ]);
@@ -627,6 +710,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const handleInspectBotTrades = (botId: string) => {
     setSelectedBotId(botId);
     setSubTab('trades');
+  };
+
+  const handleSwitchToBotsTab = () => {
+    if (subTab === 'trades' && selectedBotId !== 'all') {
+      setSelectedBotId('all');
+    }
+    setSubTab('bots');
   };
 
   const handleExportTradesCsv = () => {
@@ -703,35 +793,35 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex items-center justify-between sm:justify-start gap-2 sm:gap-2.5 w-full lg:w-auto">
           {/* Primary Segmented Control: По роботам / По сделкам */}
-          <div className="inline-flex items-center p-1 rounded-2xl bg-gray-100 dark:bg-slate-900 border border-gray-200/70 dark:border-transparent shadow-2xs">
+          <div className="flex flex-1 sm:flex-initial items-center p-1 rounded-2xl bg-gray-100 dark:bg-slate-900 border border-gray-200/70 dark:border-transparent shadow-2xs min-w-0">
             <button
               type="button"
-              onClick={() => setSubTab('bots')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              onClick={handleSwitchToBotsTab}
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 subTab === 'bots'
                   ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
                   : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-slate-200'
               }`}
             >
-              <Bot className="w-4 h-4" />
+              <Bot className="w-4 h-4 shrink-0" />
               <span>По роботам</span>
               <span className="font-mono tabular-nums text-xs opacity-75">
-                ({displayedBots.length})
+                ({subTab === 'trades' ? botsMatchingGlobalAndSearch.length : displayedBots.length})
               </span>
             </button>
 
             <button
               type="button"
               onClick={() => setSubTab('trades')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 subTab === 'trades'
                   ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
                   : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-slate-200'
               }`}
             >
-              <History className="w-4 h-4" />
+              <History className="w-4 h-4 shrink-0" />
               <span>По сделкам</span>
               <span className="font-mono tabular-nums text-xs opacity-75">
                 ({displayedTrades.length})
@@ -743,7 +833,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             type="button"
             onClick={() => loadStatistics(true)}
             disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 text-gray-700 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs hover:bg-gray-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-1.5 p-2.5 sm:px-3.5 sm:py-2 rounded-2xl text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 text-gray-700 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs hover:bg-gray-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             title="Обновить аналитику"
           >
             <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-indigo-500' : ''}`} />
@@ -752,10 +842,10 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         </div>
       </div>
 
-      {/* GLOBAL FILTER BAR - BORDERLESS FULL-WIDTH RESPONSIVE TOOLBAR (NO PODLOZHKA) */}
+      {/* GLOBAL FILTER BAR - BORDERLESS & TRANSPARENT */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2.5 sm:gap-3">
         {/* Period selector */}
-        <div className="inline-flex items-center p-1 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs shrink-0 self-start lg:self-auto">
+        <div className="inline-flex items-center p-1 rounded-2xl bg-transparent shrink-0 self-start lg:self-auto">
           {PERIOD_OPTIONS.map((opt) => (
             <button
               key={opt.id}
@@ -779,7 +869,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             value={brokerFilter}
             onChange={(e) => setBrokerFilter(e.target.value)}
             aria-label="Фильтр по брокеру"
-            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/50 cursor-pointer transition-colors"
+            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-transparent text-gray-800 dark:text-slate-200 border-0 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 cursor-pointer transition-colors [&>option]:bg-white [&>option]:dark:bg-slate-900 [&>option]:text-gray-900 [&>option]:dark:text-slate-100"
           >
             <option value="all">Все брокеры</option>
             <option value="bcs">БКС Мир Инвестиций</option>
@@ -794,7 +884,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             value={botTypeFilter}
             onChange={(e) => setBotTypeFilter(e.target.value)}
             aria-label="Фильтр по типу стратегии"
-            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/50 cursor-pointer transition-colors"
+            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-transparent text-gray-800 dark:text-slate-200 border-0 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 cursor-pointer transition-colors [&>option]:bg-white [&>option]:dark:bg-slate-900 [&>option]:text-gray-900 [&>option]:dark:text-slate-100"
           >
             <option value="all">Все алгоритмы</option>
             <option value="antigeil">Antigeil (Сетка усреднения)</option>
@@ -806,7 +896,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             value={selectedTicker}
             onChange={(e) => setSelectedTicker(e.target.value)}
             aria-label="Фильтр по тикеру"
-            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/50 cursor-pointer transition-colors"
+            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-transparent text-gray-800 dark:text-slate-200 border-0 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 cursor-pointer transition-colors [&>option]:bg-white [&>option]:dark:bg-slate-900 [&>option]:text-gray-900 [&>option]:dark:text-slate-100"
           >
             <option value="all">Все тикеры ({availableTickers.length})</option>
             {availableTickers.map((t) => (
@@ -821,7 +911,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             value={selectedBotId}
             onChange={(e) => setSelectedBotId(e.target.value)}
             aria-label="Фильтр по конкретному роботу"
-            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-white dark:bg-slate-900 text-gray-800 dark:text-slate-200 border border-gray-200/80 dark:border-transparent shadow-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/50 cursor-pointer truncate transition-colors"
+            className="w-full px-3 py-2 rounded-2xl text-xs font-medium bg-transparent text-gray-800 dark:text-slate-200 border-0 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 cursor-pointer truncate transition-colors [&>option]:bg-white [&>option]:dark:bg-slate-900 [&>option]:text-gray-900 [&>option]:dark:text-slate-100"
           >
             <option value="all">Все роботы ({configs.length})</option>
             {configs.map((c) => (
@@ -848,12 +938,178 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
               setSelectedBotId('all');
               setSelectedTradeType('all');
             }}
-            className="px-3 py-2 rounded-2xl text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/80 transition-colors cursor-pointer whitespace-nowrap self-center shrink-0"
+            className="px-3 py-2 rounded-2xl text-xs font-medium bg-transparent text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer whitespace-nowrap self-center shrink-0"
           >
             Сбросить
           </button>
         )}
       </div>
+
+      {/* CHARTS & TICKER BREAKDOWN SECTION (PLACED DIRECTLY UNDER FILTERS) */}
+      {overview.dailyTimeline.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* Left 2 Columns: Equity Curve / Daily PnL Chart */}
+          <div className="lg:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col justify-between transition-colors">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-gray-100 dark:border-slate-800/80">
+              <div>
+                <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
+                  Динамика доходности портфеля
+                </h2>
+                <p className="text-xs text-gray-500 dark:text-slate-400">
+                  Хронология зафиксированной прибыли и торговой активности по дням
+                </p>
+              </div>
+              <div className="inline-flex items-center p-0.5 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-transparent self-start shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => setChartMode('cumulative')}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    chartMode === 'cumulative'
+                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-xs font-semibold'
+                      : 'text-gray-600 dark:text-slate-400'
+                  }`}
+                >
+                  Накопленный P&L
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartMode('daily')}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    chartMode === 'daily'
+                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-xs font-semibold'
+                      : 'text-gray-600 dark:text-slate-400'
+                  }`}
+                >
+                  По дням
+                </button>
+              </div>
+            </div>
+
+            {/* Bar / Step Visualization */}
+            <div className="mt-4 pt-2">
+              {(() => {
+                const points = overview.dailyTimeline;
+                const values = points.map((p) =>
+                  chartMode === 'cumulative' ? p.cumulativePnlRub : p.pnlRub
+                );
+                const maxVal = Math.max(...values.map((v) => Math.abs(v)), 1);
+
+                return (
+                  <div className="h-44 flex items-end gap-1.5 sm:gap-2 pt-6 pb-2 px-1">
+                    {points.map((pt) => {
+                      const val = chartMode === 'cumulative' ? pt.cumulativePnlRub : pt.pnlRub;
+                      const heightPct = Math.max(6, Math.round((Math.abs(val) / maxVal) * 100));
+                      const isPos = val >= 0;
+                      return (
+                        <div
+                          key={pt.date}
+                          className="flex-1 flex flex-col items-center justify-end h-full group relative min-w-0"
+                        >
+                          {/* Hover Tooltip */}
+                          <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-2 z-20 bg-gray-900 dark:bg-slate-800 text-white text-[11px] rounded-lg px-2.5 py-1.5 shadow-md whitespace-nowrap font-mono tabular-nums border border-slate-700">
+                            <div>{pt.label}</div>
+                            <div className={isPos ? 'text-emerald-400' : 'text-rose-400'}>
+                              {isPos ? '+' : ''}
+                              {val.toLocaleString('ru-RU', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}{' '}
+                              ₽
+                            </div>
+                            <div className="text-slate-400">Сделок: {pt.tradesCount}</div>
+                          </div>
+
+                          <div
+                            style={{ height: `${heightPct}%` }}
+                            className={`w-full max-w-[36px] rounded-t-md transition-all ${
+                              val === 0
+                                ? 'bg-gray-200 dark:bg-slate-800'
+                                : isPos
+                                ? 'bg-emerald-500/85 group-hover:bg-emerald-500'
+                                : 'bg-rose-500/85 group-hover:bg-rose-500'
+                            }`}
+                          />
+                          <span className="mt-2 text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums truncate w-full text-center">
+                            {pt.label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
+          {/* Right Column: Profit Breakdown by Ticker */}
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col justify-between transition-colors">
+            <div className="pb-3 border-b border-gray-100 dark:border-slate-800/80">
+              <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
+                Результативность по тикерам
+              </h2>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Суммарный вклад каждого инструмента MOEX
+              </p>
+            </div>
+
+            {overview.tickerBreakdown.length === 0 ? (
+              <div className="py-10 text-center text-xs text-gray-500 dark:text-slate-400 mb-auto">
+                Нет данных по инструментам за выбранный период
+              </div>
+            ) : (
+              <div className="divide-y divide-gray-100 dark:divide-slate-800/70 mt-2 mb-auto max-h-52 overflow-y-auto pr-1">
+                {overview.tickerBreakdown.map((item) => (
+                  <div
+                    key={item.ticker}
+                    className="py-2.5 flex items-center justify-between text-xs gap-2"
+                  >
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedTicker(selectedTicker === item.ticker ? 'all' : item.ticker)
+                        }
+                        className="font-bold text-gray-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                      >
+                        {item.ticker}
+                      </button>
+                      <div className="text-gray-500 dark:text-slate-400 font-mono tabular-nums">
+                        {item.cyclesCompleted} цикл. · {item.tradesCount} сдел.
+                      </div>
+                    </div>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div
+                        className={`font-semibold ${
+                          item.pnlRub >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {item.pnlRub >= 0 ? '+' : ''}
+                        {item.pnlRub.toLocaleString('ru-RU', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}{' '}
+                        ₽
+                      </div>
+                      <div className="text-[11px] text-gray-400 dark:text-slate-500">
+                        Оборот: {item.volumeRub.toLocaleString('ru-RU', { maximumFractionDigits: 0 })} ₽
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-3 pt-3 border-t border-gray-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-gray-500 dark:text-slate-400">
+              <span>Всего инструментов в работе</span>
+              <span className="font-mono tabular-nums font-semibold text-gray-800 dark:text-slate-200">
+                {overview.tickerBreakdown.length}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 4-COLUMN PORTFOLIO KPI STRIP (BORDERLESS CARDS) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1021,172 +1277,6 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         </div>
       </div>
 
-      {/* CHARTS & TICKER BREAKDOWN SECTION (BORDERLESS DESIGN) */}
-      {overview.dailyTimeline.length > 0 && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {/* Left 2 Columns: Equity Curve / Daily PnL Chart */}
-          <div className="lg:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col justify-between transition-colors">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-gray-100 dark:border-slate-800/80">
-              <div>
-                <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
-                  Динамика доходности портфеля
-                </h2>
-                <p className="text-xs text-gray-500 dark:text-slate-400">
-                  Хронология зафиксированной прибыли и торговой активности по дням
-                </p>
-              </div>
-              <div className="inline-flex items-center p-0.5 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-transparent self-start shadow-2xs">
-                <button
-                  type="button"
-                  onClick={() => setChartMode('cumulative')}
-                  className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                    chartMode === 'cumulative'
-                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-xs font-semibold'
-                      : 'text-gray-600 dark:text-slate-400'
-                  }`}
-                >
-                  Накопленный P&L
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setChartMode('daily')}
-                  className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                    chartMode === 'daily'
-                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-xs font-semibold'
-                      : 'text-gray-600 dark:text-slate-400'
-                  }`}
-                >
-                  По дням
-                </button>
-              </div>
-            </div>
-
-            {/* Bar / Step Visualization */}
-            <div className="mt-4 pt-2">
-              {(() => {
-                const points = overview.dailyTimeline;
-                const values = points.map((p) =>
-                  chartMode === 'cumulative' ? p.cumulativePnlRub : p.pnlRub
-                );
-                const maxVal = Math.max(...values.map((v) => Math.abs(v)), 1);
-
-                return (
-                  <div className="h-44 flex items-end gap-1.5 sm:gap-2 pt-6 pb-2 px-1">
-                    {points.map((pt) => {
-                      const val = chartMode === 'cumulative' ? pt.cumulativePnlRub : pt.pnlRub;
-                      const heightPct = Math.max(6, Math.round((Math.abs(val) / maxVal) * 100));
-                      const isPos = val >= 0;
-                      return (
-                        <div
-                          key={pt.date}
-                          className="flex-1 flex flex-col items-center justify-end h-full group relative min-w-0"
-                        >
-                          {/* Hover Tooltip */}
-                          <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-2 z-20 bg-gray-900 dark:bg-slate-800 text-white text-[11px] rounded-lg px-2.5 py-1.5 shadow-md whitespace-nowrap font-mono tabular-nums border border-slate-700">
-                            <div>{pt.label}</div>
-                            <div className={isPos ? 'text-emerald-400' : 'text-rose-400'}>
-                              {isPos ? '+' : ''}
-                              {val.toLocaleString('ru-RU', {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}{' '}
-                              ₽
-                            </div>
-                            <div className="text-slate-400">Сделок: {pt.tradesCount}</div>
-                          </div>
-
-                          <div
-                            style={{ height: `${heightPct}%` }}
-                            className={`w-full max-w-[36px] rounded-t-md transition-all ${
-                              val === 0
-                                ? 'bg-gray-200 dark:bg-slate-800'
-                                : isPos
-                                ? 'bg-emerald-500/85 group-hover:bg-emerald-500'
-                                : 'bg-rose-500/85 group-hover:bg-rose-500'
-                            }`}
-                          />
-                          <span className="mt-2 text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums truncate w-full text-center">
-                            {pt.label}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-
-          {/* Right Column: Profit Breakdown by Ticker */}
-          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-col justify-between transition-colors">
-            <div className="pb-3 border-b border-gray-100 dark:border-slate-800/80">
-              <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
-                Результативность по тикерам
-              </h2>
-              <p className="text-xs text-gray-500 dark:text-slate-400">
-                Суммарный вклад каждого инструмента MOEX
-              </p>
-            </div>
-
-            {overview.tickerBreakdown.length === 0 ? (
-              <div className="py-10 text-center text-xs text-gray-500 dark:text-slate-400">
-                Нет данных по инструментам за выбранный период
-              </div>
-            ) : (
-              <div className="divide-y divide-gray-100 dark:divide-slate-800/70 my-auto max-h-52 overflow-y-auto pr-1">
-                {overview.tickerBreakdown.map((item) => (
-                  <div
-                    key={item.ticker}
-                    className="py-2.5 flex items-center justify-between text-xs gap-2"
-                  >
-                    <div className="min-w-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSelectedTicker(selectedTicker === item.ticker ? 'all' : item.ticker)
-                        }
-                        className="font-bold text-gray-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                      >
-                        {item.ticker}
-                      </button>
-                      <div className="text-gray-500 dark:text-slate-400 font-mono tabular-nums">
-                        {item.cyclesCompleted} цикл. · {item.tradesCount} сдел.
-                      </div>
-                    </div>
-                    <div className="text-right font-mono tabular-nums shrink-0">
-                      <div
-                        className={`font-semibold ${
-                          item.pnlRub >= 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {item.pnlRub >= 0 ? '+' : ''}
-                        {item.pnlRub.toLocaleString('ru-RU', {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}{' '}
-                        ₽
-                      </div>
-                      <div className="text-[11px] text-gray-400 dark:text-slate-500">
-                        Оборот: {item.volumeRub.toLocaleString('ru-RU', { maximumFractionDigits: 0 })} ₽
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="mt-3 pt-3 border-t border-gray-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-gray-500 dark:text-slate-400">
-              <span>Всего инструментов в работе</span>
-              <span className="font-mono tabular-nums font-semibold text-gray-800 dark:text-slate-200">
-                {overview.tickerBreakdown.length}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* ===================================================================== */}
       {/* SUB-VIEW 1: СТАТИСТИКА ПО РОБОТАМ (BORDERLESS CARD)                   */}
       {/* ===================================================================== */}
@@ -1289,17 +1379,45 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                           <div className="font-semibold text-gray-900 dark:text-slate-100">
                             {bot.name}
                           </div>
-                          <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <div className="relative text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 whitespace-nowrap">
                             <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
                               {bot.ticker}
                             </span>
-                            <span aria-hidden="true">·</span>
+                            <span aria-hidden="true">/</span>
                             <span>{bot.botType === 'multik' ? 'Multik' : 'Antigeil'}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{bot.brokerName}</span>
-                          </div>
-                          <div className="text-[11px] text-gray-400 dark:text-slate-500 font-mono tabular-nums mt-0.5">
-                            {bot.strategySummary}
+                            <span aria-hidden="true">/</span>
+                            <span>{SHORT_BROKER_NAMES[bot.broker] || bot.brokerName}</span>
+                            <span aria-hidden="true">/</span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenStrategyInfoBotId((prev) =>
+                                  prev === bot.botId ? null : bot.botId
+                                );
+                              }}
+                              className={`inline-flex items-center justify-center rounded-md p-0.5 transition-colors cursor-pointer ${
+                                openStrategyInfoBotId === bot.botId
+                                  ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/80'
+                                  : 'text-gray-400 dark:text-slate-500 hover:text-indigo-500 dark:hover:text-indigo-400'
+                              }`}
+                              title="Параметры настроек робота"
+                              aria-label="Параметры настроек робота"
+                            >
+                              <Info className="w-3.5 h-3.5" />
+                            </button>
+
+                            {openStrategyInfoBotId === bot.botId && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute left-0 top-full mt-1.5 z-30 px-3 py-2 rounded-xl bg-gray-900 dark:bg-slate-800 text-white text-[11px] font-mono tabular-nums shadow-lg border border-slate-700/80 whitespace-nowrap"
+                              >
+                                <div className="text-[10px] font-sans font-medium text-slate-400 mb-0.5">
+                                  Параметры стратегии:
+                                </div>
+                                <div className="text-slate-100">{bot.strategySummary}</div>
+                              </div>
+                            )}
                           </div>
                         </td>
 
@@ -1491,8 +1609,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       {/* ===================================================================== */}
       {subTab === 'trades' && (
         <div className="space-y-4">
-          {/* Summary Strip for Filtered Trades */}
-          <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200/80 dark:border-transparent shadow-xs flex flex-wrap items-center justify-between gap-4 text-xs transition-colors">
+          {/* Summary Strip for Filtered Trades (no podlozhka) */}
+          <div className="py-1 px-1 flex flex-wrap items-center justify-between gap-4 text-xs">
             <div className="flex flex-wrap items-center gap-4 sm:gap-6">
               <div>
                 <span className="text-gray-500 dark:text-slate-400">Операций в выборке: </span>

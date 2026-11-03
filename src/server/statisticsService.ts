@@ -638,13 +638,14 @@ class StatisticsService {
             .filter((t) => t.side === 'SELL' || t.realizedPnlRub !== 0)
             .reduce((acc, t) => acc + t.realizedPnlRub, 0);
 
-          if (stateCycles > 0 && existingBotTrades.filter((t) => t.side === 'SELL').length === 0) {
+          const existingSells = existingBotTrades.filter((t) => t.side === 'SELL');
+          if (stateCycles > existingSells.length) {
             const refPrice = Number(st.last_price || st.average_price || 100);
             const estQty = Math.max(1, Number(st.current_quantity || bot.startLots || 1));
             const avgCyclePnl = stateCycles > 0 ? Number((stateProfit / stateCycles).toFixed(2)) : 0;
             const baseTime = st.updated_at ? new Date(st.updated_at).getTime() : Date.now();
 
-            for (let c = 0; c < Math.min(stateCycles, 20); c++) {
+            for (let c = existingSells.length; c < Math.min(stateCycles, 50); c++) {
               const cycleTime = new Date(baseTime - (stateCycles - c) * 3600000);
               const entryTime = new Date(cycleTime.getTime() - 1200000);
               const entryP = Number((refPrice * 0.992).toFixed(4));
@@ -708,7 +709,7 @@ class StatisticsService {
               .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
             const latestTrade = currentTrades[0];
-            if (!hasAnyTrades || (latestTrade && latestTrade.side === 'SELL')) {
+            if (currentTrades.length === 0 || (latestTrade && latestTrade.side === 'SELL')) {
               const qty = Number(st.current_quantity);
               const avgP = Number(st.average_price);
               const openTs = st.updated_at || new Date().toISOString();
@@ -1018,7 +1019,11 @@ class StatisticsService {
 
       const tradesCount =
         period === 'all'
-          ? Math.max(Number(st.trades_count || 0), botTrades.length, cyclesCompleted * 2)
+          ? Math.max(
+              Number(st.trades_count || 0),
+              botTrades.length,
+              cyclesCompleted * 2 + (positionOpen ? 1 : 0)
+            )
           : botTrades.length;
 
       const winningCloses = sellTrades.filter((t) => t.realizedPnlRub >= 0).length;
