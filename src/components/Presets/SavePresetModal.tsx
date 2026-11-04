@@ -523,10 +523,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                       <input
                         type="number"
                         min={0}
-                        max={2000}
                         value={priceBonus}
                         onChange={(e) => setPriceBonus(Math.max(0, parseInt(e.target.value, 10) || 0))}
-                        className="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-center font-bold text-gray-900 dark:text-white outline-hidden"
+                        className="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700 rounded-xl text-center font-bold text-gray-900 dark:text-white outline-hidden"
                       />
                     </div>
                   </div>

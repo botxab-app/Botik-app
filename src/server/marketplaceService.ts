@@ -693,7 +693,7 @@ class MarketplaceService {
           if (!alreadyExists && isVerified) {
             const now = preset.createdAt || new Date().toISOString();
             const mktId = preset.marketplaceId || `mkt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-            const cleanPrice = Math.max(0, Math.min(5000, Math.round(Number(preset.priceBonus) || 0)));
+            const cleanPrice = Math.max(0, Math.round(Number(preset.priceBonus) || 0));
 
             const enrichedPreset: PresetConfig = {
               ...preset,
@@ -818,7 +818,7 @@ class MarketplaceService {
       };
     }
 
-    const cleanPrice = Math.max(0, Math.min(5000, Math.round(Number(priceBonus) || 0)));
+    const cleanPrice = Math.max(0, Math.round(Number(priceBonus) || 0));
     const metrics = this.resolveBotMetrics(
       preset.sourceBotId,
       preset.recommendedWallet,
