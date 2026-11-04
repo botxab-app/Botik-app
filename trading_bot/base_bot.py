@@ -867,13 +867,15 @@ class BCSBaseBot:
                     adapter=self.adapter,
                     on_candle_update=self._on_candle_update,
                     on_price_update=self._on_price_update,
-                    on_orderbook_update=self._on_orderbook_update
+                    on_orderbook_update=self._on_orderbook_update,
+                    on_order_update=self._on_finam_order_state,
+                    on_trade_update=self._on_finam_order_trade,
                 )
                 self.candle_subscriber.start(instruments, time_frame)
                 self.ws_connected = True
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
-                logger.info(f"🚀 [Финам] gRPC / WebSocket Stream успешно запущен для {instruments} (ТФ: {time_frame})")
+                logger.info(f"🚀 [Финам] gRPC / WebSocket Stream (Quotes, Bars, Orders, Trades) запущен для {instruments} (ТФ: {time_frame})")
                 return
 
         self.candle_subscriber = LastCandleSubscriber(
@@ -1134,6 +1136,335 @@ class BCSBaseBot:
                     )
         except Exception as e:
             logger.debug(f"[T-Bank TradesStream] Ошибка обработки сделки: {e}")
+
+    def _on_finam_order_state(self, order_event: Dict[str, Any]):
+        """
+        Обработчик событий потоков Финам SubscribeOrders / SubscribeOrderTrade / WS ORDERS.
+        Мгновенно синхронизирует статусы поручений с учетом полной матрицы 29 статусов Finam OrderStatus.
+        """
+        try:
+            if not isinstance(order_event, dict):
+                return
+            event_ticker = str(order_event.get("ticker") or "").split("@")[0].strip().upper()
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
+            order_id = str(order_event.get("order_id") or "").strip()
+            cid = str(order_event.get("client_order_id") or "").strip()
+
+            placed_ids = getattr(self, "_placed_order_ids", set())
+            with self._active_order_lock:
+                tracked_key = None
+                meta = None
+                if cid and cid in self._active_order_meta:
+                    tracked_key = cid
+                    meta = self._active_order_meta.get(cid)
+                elif order_id and order_id in self._active_order_meta:
+                    tracked_key = order_id
+                    meta = self._active_order_meta.get(order_id)
+                else:
+                    for k, m in self._active_order_meta.items():
+                        if order_id and str(m.get("order_id") or "") == order_id:
+                            tracked_key = k
+                            meta = m
+                            break
+
+            is_own_order = bool(
+                tracked_key
+                or (cid and (cid in self.active_orders or cid in placed_ids))
+                or (order_id and (order_id in self.active_orders or order_id in placed_ids))
+            )
+            event_acc = str(order_event.get("account_id") or "").strip()
+            if event_acc and not self._is_same_account(event_acc) and not is_own_order:
+                return
+
+            raw_st = str(order_event.get("status") or "").upper()
+            exec_qty = float(order_event.get("executed_quantity") or 0.0)
+            stream_avg_price = float(order_event.get("avg_price") or 0.0)
+            limit_price = float(order_event.get("limit_price") or 0.0)
+            avg_price = stream_avg_price or limit_price
+            comm = float(order_event.get("commission") or 0.0)
+            status_desc = str(order_event.get("status_description") or "").strip()
+
+            # Если из SubscribeTrades уже пришли реальные сделки по этому order_id — берем точную средневзвешенную цену и комиссию
+            if order_id and hasattr(self, "adapter") and hasattr(self.adapter, "get_cached_order_trade_stats"):
+                t_qty, t_avg_p, t_comm = self.adapter.get_cached_order_trade_stats(order_id)
+                if t_qty > exec_qty:
+                    exec_qty = t_qty
+                if t_avg_p > 0:
+                    avg_price = t_avg_p
+                if t_comm > 0:
+                    comm = t_comm
+
+            used_fallback_price = False
+            if avg_price <= 0 and meta:
+                avg_price = float(meta.get("price") or self.cached_price or 0.0)
+                used_fallback_price = True
+
+            side_str = str(order_event.get("side") or "").upper()
+            side_code = (
+                "1"
+                if "BUY" in side_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
+                else "2"
+            )
+
+            # Полная классификация по 29 статусам Finam Trade API:
+            # Переходные статусы (PENDING_CANCEL, PENDING_NEW, SUSPENDED, FORWARDING, WAIT, GUARD_TIME, CORRECTION)
+            # НЕ являются терминальными и не должны удалять заявку из active_orders до финального подтверждения биржи.
+            is_partial = "PARTIAL" in raw_st
+            is_filled = not is_partial and (
+                "FILLED" in raw_st
+                or "EXECUTED" in raw_st
+            )
+            is_pending = (
+                "PENDING_CANCEL" in raw_st
+                or "PENDING_NEW" in raw_st
+                or "PENDING" in raw_st
+                or "FORWARDING" in raw_st
+                or "SUSPENDED" in raw_st
+                or "GUARD_TIME" in raw_st
+                or "CORRECTION" in raw_st
+                or "LINK_WAIT" in raw_st
+                or raw_st in ("ORDER_STATUS_WAIT", "WAIT")
+            )
+            is_cancelled = not is_pending and any(
+                k in raw_st for k in ("CANCEL", "REPLACED", "DONE_FOR_DAY", "EXPIRED")
+            )
+            is_rejected = not is_pending and any(
+                k in raw_st for k in ("REJECT", "DENIED", "FAILED", "DISABLED")
+            )
+
+            if is_filled:
+                if exec_qty <= 0 and meta:
+                    exec_qty = float(meta.get("quantity") or 0.0)
+                logger.info(
+                    f"⚡ [Финам OrdersStream] Ордер {order_id} (cid={cid}) ИСПОЛНЕН (FILLED): "
+                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
+                )
+                with self._active_order_lock:
+                    if meta is not None:
+                        meta["status"] = OrderStatus.FILLED
+                        if order_id:
+                            meta["order_id"] = order_id
+                        if meta.get("is_short") and not meta.get("is_closing"):
+                            self._short_reject_count = 0
+                    self._last_chase_count = 0
+                    def_ord = getattr(self, "deferred_order", None)
+                    if not (
+                        meta
+                        and meta.get("is_closing")
+                        and isinstance(def_ord, dict)
+                        and def_ord.get("reason") in ("REVERSE_TO_LONG", "REVERSE_TO_SHORT")
+                    ):
+                        self.clear_deferred_order()
+
+                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    delta_qty = max(0.0, exec_qty - already_applied)
+                    if meta is not None and exec_qty > 0:
+                        meta["applied_qty"] = exec_qty
+
+                    # Сохраняем снимок исполненного ордера для возможного дообновления цены/комиссии из SubscribeTrades
+                    if not hasattr(self, "_finam_recent_filled_orders"):
+                        self._finam_recent_filled_orders = {}
+                    if order_id:
+                        self._finam_recent_filled_orders[order_id] = {
+                            "order_id": order_id,
+                            "client_order_id": cid or order_id,
+                            "side_code": side_code,
+                            "exec_qty": exec_qty,
+                            "applied_price": avg_price,
+                            "applied_commission": comm,
+                            "used_fallback_price": used_fallback_price,
+                            "is_closing": bool((meta or {}).get("is_closing", False)),
+                            "is_short": bool((meta or {}).get("is_short", False)),
+                            "meta": dict(meta) if isinstance(meta, dict) else {},
+                            "timestamp": time_module.time(),
+                        }
+
+                if exec_qty > 0 and avg_price > 0:
+                    self._update_realized_pl_from_execution(
+                        {
+                            "orderId": order_id or cid,
+                            "clientOrderId": cid or order_id,
+                            "ticker": self.ticker,
+                            "side": side_code,
+                            "executedQuantity": exec_qty,
+                            "price": avg_price,
+                            "commission": comm,
+                        },
+                        _already_deduped=True,
+                        meta=meta,
+                    )
+                if delta_qty > 0:
+                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                for rm_key in (tracked_key, cid, order_id):
+                    if rm_key:
+                        self._remove_active_order(rm_key)
+                self.update_balance()
+                self.sync_positions(force_rest=True)
+
+            elif is_partial:
+                with self._active_order_lock:
+                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    delta_qty = max(0.0, exec_qty - already_applied)
+                    if meta is not None:
+                        meta["status"] = OrderStatus.PARTIALLY_FILLED
+                        if order_id:
+                            meta["order_id"] = order_id
+                        if not meta.get("partial_fill_at"):
+                            meta["partial_fill_at"] = time_module.time()
+                        if delta_qty > 0:
+                            meta["applied_qty"] = exec_qty
+                if delta_qty > 0:
+                    self._apply_local_execution(side_code, delta_qty, avg_price)
+
+            elif is_pending:
+                with self._active_order_lock:
+                    if meta is not None:
+                        if order_id:
+                            meta["order_id"] = order_id
+                        if "PENDING_CANCEL" in raw_st:
+                            logger.debug(f"⏳ [Финам OrdersStream] Ордер {order_id} в процессе отмены ({raw_st})...")
+
+            elif is_cancelled or is_rejected:
+                with self._active_order_lock:
+                    if meta is not None:
+                        meta["status"] = OrderStatus.CANCELLED if is_cancelled else OrderStatus.REJECTED
+                        if is_rejected and status_desc and self._is_session_or_clearing_error(status_desc):
+                            logger.info(
+                                f"⏸️ [Финам OrdersStream] Отказ по ордеру {order_id} из-за сессии/аукциона ({status_desc}). "
+                                f"Сохранена отложенная заявка вдогонку."
+                            )
+                            self._register_deferred_order(meta, reason="SESSION_CLOSED")
+                        elif is_cancelled and not meta.get("cancelled_by_bot"):
+                            logger.info(
+                                f"🔄 [Финам OrdersStream] Заявка {order_id} снята биржей ({raw_st}). Регистрация заявки вдогонку..."
+                            )
+                            self._register_deferred_order(meta, reason="SESSION_END_CANCELLED")
+                for rm_key in (tracked_key, cid, order_id):
+                    if rm_key:
+                        self._remove_active_order(rm_key)
+        except Exception as e:
+            logger.debug(f"[Финам OrdersStream] Ошибка обработки состояния ордера: {e}")
+
+    def _on_finam_order_trade(self, trade_event: Dict[str, Any]):
+        """
+        Обработчик событий потоков Финам SubscribeTrades / SubscribeOrderTrade / WS TRADES.
+        Устраняет гонку потоков между SubscribeOrders и SubscribeTrades:
+        - если сделка пришла раньше статуса FILLED — обогащает активный ордер точной ценой и комиссией;
+        - если сделка пришла на несколько миллисекунд позже статуса FILLED — дообновляет фактическую
+          цену исполнения, комиссию, среднюю цену позиции и реализованный P&L.
+        """
+        try:
+            if not isinstance(trade_event, dict):
+                return
+            event_ticker = str(trade_event.get("ticker") or "").split("@")[0].strip().upper()
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
+            trade_id = str(trade_event.get("trade_id") or "").strip()
+            order_id = str(trade_event.get("order_id") or "").strip()
+            cid = str(trade_event.get("client_order_id") or "").strip()
+            tp = float(trade_event.get("price") or 0.0)
+            tq = float(trade_event.get("quantity") or 0.0)
+            comm = float(trade_event.get("commission") or 0.0)
+            side_str = str(trade_event.get("side") or "").upper()
+
+            if trade_id:
+                with self.ws_orders_lock:
+                    if trade_id in self._processed_execution_ids:
+                        return
+                    self._processed_execution_ids.add(trade_id)
+
+            if tq <= 0 or tp <= 0:
+                return
+
+            logger.info(
+                f"⚡ [Финам TradesStream] Сделка {trade_id or '-'} по ордеру {order_id}: "
+                f"{'BUY' if 'BUY' in side_str else 'SELL'} {tq:.0f} шт. по {tp:.4f} ₽ "
+                f"(комиссия: {comm:.4f} ₽)"
+            )
+
+            # Получаем агрегированные данные по всем сделкам этого ордера из кэша адаптера
+            agg_qty, agg_avg_price, agg_comm = tq, tp, abs(comm)
+            if order_id and hasattr(self, "adapter") and hasattr(self.adapter, "get_cached_order_trade_stats"):
+                c_qty, c_avg_p, c_comm = self.adapter.get_cached_order_trade_stats(order_id)
+                if c_qty > 0 and c_avg_p > 0:
+                    agg_qty, agg_avg_price, agg_comm = c_qty, c_avg_p, c_comm
+
+            # 1. Если ордер еще числится в _active_order_meta (SubscribeTrades опередил SubscribeOrders)
+            with self._active_order_lock:
+                active_meta = None
+                if cid and cid in self._active_order_meta:
+                    active_meta = self._active_order_meta.get(cid)
+                elif order_id and order_id in self._active_order_meta:
+                    active_meta = self._active_order_meta.get(order_id)
+                else:
+                    for _, m in self._active_order_meta.items():
+                        if order_id and str(m.get("order_id") or "") == order_id:
+                            active_meta = m
+                            break
+                if active_meta is not None:
+                    active_meta["price"] = agg_avg_price
+                    active_meta["commission"] = agg_comm
+                    if order_id:
+                        active_meta["order_id"] = order_id
+
+            # 2. Если SubscribeOrders(FILLED) сработал чуть раньше SubscribeTrades — дообновляем P&L и цену позиции
+            recent_map = getattr(self, "_finam_recent_filled_orders", {})
+            recent_info = recent_map.get(order_id) if order_id else None
+
+            with self.ws_orders_lock:
+                # Проверяем, есть ли закрывающая сделка по этому ордеру в execution_history
+                matched_hist = None
+                for entry in reversed(self.execution_history):
+                    e_oid = str(entry.get("order_id") or "").strip()
+                    if e_oid and (e_oid == order_id or (cid and e_oid == cid)):
+                        matched_hist = entry
+                        break
+
+                if matched_hist is not None:
+                    old_price = float(matched_hist.get("price", 0.0) or 0.0)
+                    old_comm = float(matched_hist.get("commission", 0.0) or 0.0)
+                    old_pl = float(matched_hist.get("pl", 0.0) or 0.0)
+                    entry_avg = float(matched_hist.get("entry_price", 0.0) or 0.0)
+                    closing_qty = float(matched_hist.get("quantity", 0.0) or 0.0)
+                    h_side = str(matched_hist.get("side") or "")
+
+                    if closing_qty > 0 and entry_avg > 0 and (abs(old_price - agg_avg_price) > 1e-6 or abs(old_comm - agg_comm) > 1e-6):
+                        if h_side == "1":
+                            new_pl = closing_qty * (entry_avg - agg_avg_price) - agg_comm
+                        else:
+                            new_pl = closing_qty * (agg_avg_price - entry_avg) - agg_comm
+                        pl_diff = new_pl - old_pl
+                        self.realized_pl += pl_diff
+                        self.daily_realized_pl += pl_diff
+                        matched_hist["price"] = agg_avg_price
+                        matched_hist["commission"] = agg_comm
+                        matched_hist["pl"] = round(new_pl, 4)
+                        self._save_realized_pl_state()
+                        self._save_daily_loss_state()
+                        logger.info(
+                            f"🔄 [Финам TradesStream] Уточнен P&L по ордеру {order_id} из фактической сделки: "
+                            f"цена {old_price:.4f} -> {agg_avg_price:.4f} ₽, комиссия {agg_comm:.4f} ₽, "
+                            f"скорректированный P&L сделки: {new_pl:+.2f} ₽ (итого: {self.realized_pl:+.2f} ₽)"
+                        )
+
+            # Если это был открывающий ордер, исполненный по ориентировочной цене (used_fallback_price)
+            if recent_info and recent_info.get("used_fallback_price") and not recent_info.get("is_closing"):
+                old_applied_p = float(recent_info.get("applied_price") or 0.0)
+                if abs(old_applied_p - agg_avg_price) > 1e-6:
+                    with self._position_lock:
+                        if recent_info.get("side_code") == "1" and self.position_open and self.current_quantity > 0:
+                            self.average_price = agg_avg_price
+                            self.current_invested = self.current_quantity * self.average_price
+                        elif recent_info.get("side_code") == "2" and self.short_position_open and self.short_quantity > 0:
+                            self.short_average_price = agg_avg_price
+                            self.short_invested = self.short_quantity * self.short_average_price
+                    recent_info["applied_price"] = agg_avg_price
+                    recent_info["used_fallback_price"] = False
+        except Exception as e:
+            logger.debug(f"[Финам TradesStream] Ошибка обработки сделки: {e}")
 
     def _start_orderbook_websocket(self):
         if self.orderbook_ws_thread is not None and self.orderbook_ws_thread.is_alive():
@@ -2810,7 +3141,7 @@ class BCSBaseBot:
             res = None
             if hasattr(self, 'adapter') and self.adapter:
                 alt_oid = meta.get('order_id')
-                if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid:
+                if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank', 'finam') and alt_oid:
                     res = self.adapter.get_order_status(alt_oid, client_order_id=oid)
                     if not res and alt_oid != oid:
                         res = self.adapter.get_order_status(oid, client_order_id=alt_oid)
@@ -3255,7 +3586,7 @@ class BCSBaseBot:
             try:
                 primary_check_id = (
                     alt_oid
-                    if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid)
+                    if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank', 'finam') and alt_oid)
                     else client_order_id
                 )
                 st = self.adapter.get_order_status(primary_check_id, client_order_id=client_order_id)
@@ -3300,7 +3631,7 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             primary_cancel_id = (
                 alt_oid
-                if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid)
+                if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank', 'finam') and alt_oid)
                 else client_order_id
             )
             try:

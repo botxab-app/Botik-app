@@ -195,8 +195,11 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self.stream_subscriber: Optional[Any] = None
 
         self._auth_verified: bool = False
+        self._last_grpc_attempt_time: float = 0.0
         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    GRPC_FAILBACK_INTERVAL = 60.0
 
     @property
     def broker_id(self) -> str:
@@ -207,10 +210,59 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return self._broker_name
 
     def get_grpc_client(self) -> Optional[TinkoffGrpcClient]:
-        """Возвращает активный gRPC клиент T-Invest API, если gRPC доступен."""
+        """Возвращает активный gRPC клиент T-Invest API (с авто-восстановлением Failback)."""
         if self._use_grpc and self._grpc_client:
             return self._grpc_client
+        if self.probe_or_restore_grpc():
+            return self._grpc_client
         return None
+
+    def probe_or_restore_grpc(self, force: bool = False) -> bool:
+        """
+        Проверяет или восстанавливает ведущий gRPC-канал T-Invest API (Failback).
+        Если ранее адаптер временно переключился на REST-шлюз из-за сетевого сбоя,
+        пересоздает/сбрасывает канал TinkoffGrpcClient и возвращает режим _use_grpc = True.
+        """
+        if not GRPC_AVAILABLE or not self.api_token:
+            return False
+
+        now = time_module.time()
+        if self._use_grpc and self._grpc_client is not None and not force:
+            return True
+
+        if not force and (now - self._last_grpc_attempt_time < self.GRPC_FAILBACK_INTERVAL):
+            return False
+
+        self._last_grpc_attempt_time = now
+        was_fallback = not self._use_grpc and self._auth_verified
+        try:
+            if self._grpc_client is None:
+                self._grpc_client = TinkoffGrpcClient(
+                    api_token=self.api_token,
+                    app_name=self.APP_NAME,
+                    sandbox=self.sandbox,
+                )
+            else:
+                self._grpc_client.reset_channel(switch_target=force)
+
+            data = self._grpc_client.get_accounts(timeout=6.0)
+            accounts = data.get("accounts", [])
+            if accounts is not None:
+                if accounts and not self.account_id:
+                    self.account_id = accounts[0].get("id")
+                self._use_grpc = True
+                self._auth_verified = True
+                self._broker_name = "Т-Банк (T-Invest gRPC API)"
+                if was_fallback:
+                    logger.info(
+                        f"🔄 [Т-Банк gRPC Failback] Ведущий gRPC-канал успешно восстановлен ({self._grpc_client.current_target})!"
+                    )
+                return True
+        except Exception as e:
+            logger.debug(f"[Т-Банк gRPC Probe] Канал gRPC пока недоступен: {e}")
+            self._use_grpc = False
+            self._broker_name = "Т-Банк (T-Invest API v2)"
+        return False
 
     def update_cached_stream_price(self, price: float):
         """Обновляет мгновенную цену из gRPC/WS потока MarketDataStream."""
@@ -263,16 +315,20 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if not self.api_token:
             return False
         if self._auth_verified and self.account_id:
+            if not self._use_grpc and GRPC_AVAILABLE:
+                self.probe_or_restore_grpc(force=False)
             return True
 
-        # 1. Приоритет: нативный gRPC (invest-public-api.tbank.ru:443)
-        if self._use_grpc and self._grpc_client:
+        # 1. Приоритет: нативный ведущий gRPC (invest-public-api.tbank.ru:443)
+        if GRPC_AVAILABLE and self._grpc_client:
             try:
+                self._last_grpc_attempt_time = time_module.time()
                 data = self._grpc_client.get_accounts(timeout=10.0)
                 accounts = data.get("accounts", [])
                 if accounts:
                     if not self.account_id:
                         self.account_id = accounts[0].get("id")
+                    self._use_grpc = True
                     self._auth_verified = True
                     self._broker_name = "Т-Банк (T-Invest gRPC API)"
                     logger.info(
@@ -281,7 +337,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     )
                     return True
             except Exception as grpc_err:
-                logger.warning(f"⚠️ [Т-Банк gRPC] Переключение на REST-шлюз после ошибки gRPC: {grpc_err}")
+                logger.warning(f"⚠️ [Т-Банк gRPC] Переключение на временный REST-шлюз после ошибки gRPC: {grpc_err}")
                 self._use_grpc = False
                 self._broker_name = "Т-Банк (T-Invest API v2)"
 

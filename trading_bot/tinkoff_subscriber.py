@@ -208,8 +208,13 @@ class TinkoffStreamSubscriber:
 
     PRIMARY_WS_URL = "wss://invest-public-api.tbank.ru/ws/tinkoff.public.invest.api.contract.v1.MarketDataStreamService/MarketDataStream"
     BACKUP_WS_URL = "wss://invest-public-api.tinkoff.ru/ws/tinkoff.public.invest.api.contract.v1.MarketDataStreamService/MarketDataStream"
+    ORDER_STATE_WS_URL = "wss://invest-public-api.tbank.ru/ws/tinkoff.public.invest.api.contract.v1.OrdersStreamService/OrderStateStream"
+    TRADES_WS_URL = "wss://invest-public-api.tbank.ru/ws/tinkoff.public.invest.api.contract.v1.OrdersStreamService/TradesStream"
     PRIMARY_REST_URL = "https://invest-public-api.tbank.ru/rest"
     BACKUP_REST_URL = "https://invest-public-api.tinkoff.ru/rest"
+
+    GRPC_FAILBACK_INTERVAL = 60.0
+    FAST_GRPC_RETRIES = 2
 
     INTERVAL_MAP = {
         "M1": "SUBSCRIPTION_INTERVAL_ONE_MINUTE",
@@ -283,6 +288,31 @@ class TinkoffStreamSubscriber:
         self.last_price: float = 0.0
         self.last_update_time: float = 0.0
         self.transport_mode: str = "grpc" if self._use_grpc else "ws"
+
+    def _probe_grpc_ready(self) -> bool:
+        """
+        Бесшовная проверка доступности ведущего gRPC-канала Т-Банка во время работы на резервном WebSocket.
+        Не закрывает активный WebSocket, пока gRPC реально не ответит.
+        """
+        if not GRPC_AVAILABLE or not self.token:
+            return False
+        try:
+            if self.adapter and hasattr(self.adapter, "probe_or_restore_grpc"):
+                if self.adapter.probe_or_restore_grpc(force=True):
+                    self._grpc_client = self.adapter.get_grpc_client() or self._grpc_client
+                    self._use_grpc = True
+                    return True
+            if self._grpc_client is None:
+                self._grpc_client = TinkoffGrpcClient(api_token=self.token)
+            else:
+                self._grpc_client.reset_channel(switch_target=True)
+            data = self._grpc_client.get_accounts(timeout=5.0)
+            if isinstance(data, dict) and "accounts" in data:
+                self._use_grpc = True
+                return True
+        except Exception as e:
+            logger.debug(f"[T-Bank gRPC Probe] Ведущий gRPC пока недоступен: {e}")
+        return False
 
     def _resolve_instrument_id(self, ticker: str) -> Optional[str]:
         clean = (ticker or "").strip().upper()
@@ -369,7 +399,7 @@ class TinkoffStreamSubscriber:
             except Exception:
                 pass
 
-        if self._use_grpc and self._grpc_client and self.account_id:
+        if self.account_id:
             if self.on_order_state_update is not None:
                 self._order_state_thread = threading.Thread(
                     target=self._order_state_stream_loop,
@@ -416,85 +446,174 @@ class TinkoffStreamSubscriber:
                 th.join(timeout=1.5)
         logger.info("🛑 [T-Bank Stream] Стрим остановлен")
 
+    def _run_ws_orders_fallback(self, ws_url: str, sub_payload: Dict[str, Any], event_key: str, callback: Callable, stream_label: str):
+        """
+        Резервный WebSocket-клиент для OrderStateStream / TradesStream при временной недоступности gRPC
+        с автоматическим возвратом (Failback) на ведущий gRPC каждые 60 секунд.
+        """
+        ws_obj = None
+        try:
+            headers = {
+                "Authorization": f"Bearer {self.token}",
+                "x-app-name": "botik.martingale",
+            }
+            if websocket is not None:
+                ws_obj = websocket.WebSocket(sslopt={"cert_reqs": ssl.CERT_NONE})
+                ws_obj.settimeout(15.0)
+                ws_obj.connect(ws_url, header=headers, subprotocols=["json", self.token], timeout=10)
+            else:
+                ws_obj = _PurePythonWebSocket()
+                ws_obj.connect(ws_url, headers=headers, subprotocols=["json", self.token], timeout=15.0, verify_ssl=False)
+
+            ws_obj.send(json.dumps(sub_payload))
+            logger.info(f"✅ [T-Bank {stream_label} WS] Резервный WebSocket подключен (активен мониторинг возврата на gRPC)")
+
+            last_probe = time.time()
+            while self._is_running:
+                if GRPC_AVAILABLE and (time.time() - last_probe >= self.GRPC_FAILBACK_INTERVAL):
+                    last_probe = time.time()
+                    if self._probe_grpc_ready():
+                        logger.info(f"🔄 [T-Bank {stream_label} Failback] Возврат с резервного WS на ведущий gRPC!")
+                        break
+                try:
+                    frame = ws_obj.recv()
+                    if not frame:
+                        break
+                    ev = json.loads(frame)
+                    if isinstance(ev, dict) and event_key in ev and callback:
+                        callback(ev[event_key])
+                except socket.timeout:
+                    continue
+                except Exception as r_err:
+                    if websocket is not None and isinstance(r_err, getattr(websocket, "WebSocketTimeoutException", ())):
+                        continue
+                    break
+        except Exception as e:
+            logger.debug(f"[T-Bank {stream_label} WS] Ошибка резервного потока: {e}")
+        finally:
+            if ws_obj:
+                try:
+                    ws_obj.close()
+                except Exception:
+                    pass
+
     def _order_state_stream_loop(self):
         """
-        Фоновый поток подписки на статусы поручений Т-Банка
-        (OrdersStreamService/OrderStateStream).
+        Фоновый поток подписки на статусы поручений Т-Банка (OrdersStreamService/OrderStateStream).
+        Приоритет — ведущий gRPC-канал (с быстрым реконнектом); резерв — WebSocket с Failback на gRPC каждые 60 сек.
         """
-        while self._is_running and self._use_grpc and self._grpc_client and self.account_id:
-            try:
-                logger.info(
-                    f"📡 [T-Bank OrdersStream] Подключение к OrderStateStream (счёт: {self.account_id})..."
-                )
-                stream = self._grpc_client.order_state_stream(
-                    accounts=[str(self.account_id)],
-                    ping_delay_millis=60000,
-                )
-                self._order_state_stream = stream
-                self.orders_stream_connected = True
-                for event in stream:
+        while self._is_running and self.account_id:
+            if GRPC_AVAILABLE and self._grpc_client:
+                for attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
-                    if not isinstance(event, dict):
-                        continue
-                    if "subscription" in event:
+                    try:
                         logger.info(
-                            f"✅ [T-Bank OrdersStream] Подписка OrderStateStream активна (stream_id={event['subscription'].get('streamId')})"
+                            f"📡 [T-Bank OrdersStream] Подключение к ведущему gRPC OrderStateStream (счёт: {self.account_id})..."
                         )
-                        continue
-                    if "orderState" in event and self.on_order_state_update:
-                        try:
-                            self.on_order_state_update(event["orderState"])
-                        except Exception as cb_err:
-                            logger.debug(f"[T-Bank OrdersStream] Ошибка callback OrderStateStream: {cb_err}")
-            except Exception as err:
-                if self._is_running:
-                    logger.debug(f"[T-Bank OrdersStream] Переподключение OrderStateStream: {err}")
-            finally:
-                self.orders_stream_connected = False
-                self._order_state_stream = None
+                        stream = self._grpc_client.order_state_stream(
+                            accounts=[str(self.account_id)],
+                            ping_delay_millis=60000,
+                        )
+                        self._order_state_stream = stream
+                        self.orders_stream_connected = True
+                        for event in stream:
+                            if not self._is_running:
+                                break
+                            if not isinstance(event, dict):
+                                continue
+                            if "subscription" in event:
+                                logger.info(
+                                    f"✅ [T-Bank OrdersStream] Подписка gRPC OrderStateStream активна (stream_id={event['subscription'].get('streamId')})"
+                                )
+                                continue
+                            if "orderState" in event and self.on_order_state_update:
+                                try:
+                                    self.on_order_state_update(event["orderState"])
+                                except Exception as cb_err:
+                                    logger.debug(f"[T-Bank OrdersStream] Ошибка callback OrderStateStream: {cb_err}")
+                    except Exception as err:
+                        if self._is_running:
+                            logger.debug(f"[T-Bank OrdersStream] Сбой gRPC OrderStateStream (попытка {attempt + 1}): {err}")
+                    finally:
+                        self.orders_stream_connected = False
+                        self._order_state_stream = None
+                    if self._is_running and attempt + 1 < self.FAST_GRPC_RETRIES:
+                        time.sleep(1.5)
+
+            if not self._is_running:
+                break
+
+            # Резервный WebSocket OrderStateStream с автоматическим Failback на gRPC
+            if self.on_order_state_update:
+                self._run_ws_orders_fallback(
+                    ws_url=self.ORDER_STATE_WS_URL,
+                    sub_payload={"accounts": [str(self.account_id)], "pingDelayMillis": 60000},
+                    event_key="orderState",
+                    callback=self.on_order_state_update,
+                    stream_label="OrdersStream",
+                )
             if self._is_running:
-                time.sleep(5.0)
+                time.sleep(3.0)
 
     def _trades_stream_loop(self):
         """
-        Фоновый поток подписки на сделки по поручениям Т-Банка
-        (OrdersStreamService/TradesStream).
+        Фоновый поток подписки на сделки по поручениям Т-Банка (OrdersStreamService/TradesStream).
+        Приоритет — ведущий gRPC-канал (с быстрым реконнектом); резерв — WebSocket с Failback на gRPC каждые 60 сек.
         """
-        while self._is_running and self._use_grpc and self._grpc_client and self.account_id:
-            try:
-                logger.info(
-                    f"📡 [T-Bank TradesStream] Подключение к TradesStream (счёт: {self.account_id})..."
-                )
-                stream = self._grpc_client.trades_stream(
-                    accounts=[str(self.account_id)],
-                    ping_delay_ms=60000,
-                )
-                self._trades_stream = stream
-                self.trades_stream_connected = True
-                for event in stream:
+        while self._is_running and self.account_id:
+            if GRPC_AVAILABLE and self._grpc_client:
+                for attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
-                    if not isinstance(event, dict):
-                        continue
-                    if "subscription" in event:
+                    try:
                         logger.info(
-                            f"✅ [T-Bank TradesStream] Подписка TradesStream активна (stream_id={event['subscription'].get('streamId')})"
+                            f"📡 [T-Bank TradesStream] Подключение к ведущему gRPC TradesStream (счёт: {self.account_id})..."
                         )
-                        continue
-                    if "orderTrades" in event and self.on_trades_update:
-                        try:
-                            self.on_trades_update(event["orderTrades"])
-                        except Exception as cb_err:
-                            logger.debug(f"[T-Bank TradesStream] Ошибка callback TradesStream: {cb_err}")
-            except Exception as err:
-                if self._is_running:
-                    logger.debug(f"[T-Bank TradesStream] Переподключение TradesStream: {err}")
-            finally:
-                self.trades_stream_connected = False
-                self._trades_stream = None
+                        stream = self._grpc_client.trades_stream(
+                            accounts=[str(self.account_id)],
+                            ping_delay_ms=60000,
+                        )
+                        self._trades_stream = stream
+                        self.trades_stream_connected = True
+                        for event in stream:
+                            if not self._is_running:
+                                break
+                            if not isinstance(event, dict):
+                                continue
+                            if "subscription" in event:
+                                logger.info(
+                                    f"✅ [T-Bank TradesStream] Подписка gRPC TradesStream активна (stream_id={event['subscription'].get('streamId')})"
+                                )
+                                continue
+                            if "orderTrades" in event and self.on_trades_update:
+                                try:
+                                    self.on_trades_update(event["orderTrades"])
+                                except Exception as cb_err:
+                                    logger.debug(f"[T-Bank TradesStream] Ошибка callback TradesStream: {cb_err}")
+                    except Exception as err:
+                        if self._is_running:
+                            logger.debug(f"[T-Bank TradesStream] Сбой gRPC TradesStream (попытка {attempt + 1}): {err}")
+                    finally:
+                        self.trades_stream_connected = False
+                        self._trades_stream = None
+                    if self._is_running and attempt + 1 < self.FAST_GRPC_RETRIES:
+                        time.sleep(1.5)
+
+            if not self._is_running:
+                break
+
+            # Резервный WebSocket TradesStream с автоматическим Failback на gRPC
+            if self.on_trades_update:
+                self._run_ws_orders_fallback(
+                    ws_url=self.TRADES_WS_URL,
+                    sub_payload={"accounts": [str(self.account_id)], "pingDelayMs": 60000},
+                    event_key="orderTrades",
+                    callback=self.on_trades_update,
+                    stream_label="TradesStream",
+                )
             if self._is_running:
-                time.sleep(5.0)
+                time.sleep(3.0)
 
     def _build_subscription_messages(self) -> List[Dict[str, Any]]:
         """Формирует список запросов подписки (свечи, тики, стакан) для отправки в поток."""
@@ -566,13 +685,13 @@ class TinkoffStreamSubscriber:
 
         try:
             logger.info(
-                f"🌐 [T-Bank gRPC Stream] Подключение к MarketDataStream ({self._grpc_client.current_target})..."
+                f"🌐 [T-Bank gRPC Stream] Подключение к ведущему MarketDataStream ({self._grpc_client.current_target})..."
             )
             response_stream = self._grpc_client.market_data_stream(_request_iterator())
             self._grpc_stream = response_stream
             self.is_connected = True
             self.transport_mode = "grpc"
-            logger.info("✅ [T-Bank gRPC Stream] Успешное подключение к нативному gRPC MarketDataStream Т-Банка!")
+            logger.info("✅ [T-Bank gRPC Stream] Успешное подключение к ведущему gRPC MarketDataStream Т-Банка!")
 
             for event_dict in response_stream:
                 if not self._is_running:
@@ -582,7 +701,7 @@ class TinkoffStreamSubscriber:
             return True
         except Exception as grpc_err:
             if self._is_running:
-                logger.warning(f"⚠️ [T-Bank gRPC Stream] Разрыв или ошибка gRPC потока ({grpc_err}), переключение...")
+                logger.warning(f"⚠️ [T-Bank gRPC Stream] Разрыв или ошибка gRPC потока ({grpc_err}), переподключение...")
                 self._grpc_client.reset_channel(switch_target=True)
             return False
         finally:
@@ -590,23 +709,41 @@ class TinkoffStreamSubscriber:
             self._grpc_stream = None
 
     def _stream_loop(self):
-        """Основной цикл двунаправленного потока с приоритетом gRPC и fallback на WebSocket."""
+        """
+        Основной цикл двунаправленного потока:
+        1. Приоритет — ведущий бинарный gRPC HTTP/2 поток (с быстрыми попытками реконнекта).
+        2. Резерв — WebSocket-шлюз Т-Банка.
+        3. Каждые GRPC_FAILBACK_INTERVAL (60 сек) в режиме WebSocket проверяется готовность gRPC
+           и выполняется автоматический возврат (Failback) на ведущий gRPC-канал.
+        """
         ws_url_list = [self.PRIMARY_WS_URL, self.BACKUP_WS_URL]
         url_idx = 0
         verify_ssl = True
 
         while self._is_running:
-            # 1. Пробуем нативный gRPC HTTP/2 стрим, если grpcio установлен
-            if self._use_grpc and self._grpc_client:
-                ok = self._run_grpc_stream()
+            # 1. Пробуем ведущий нативный gRPC HTTP/2 стрим (до FAST_GRPC_RETRIES быстрых попыток)
+            if GRPC_AVAILABLE and self._grpc_client:
+                self._use_grpc = True
+                grpc_recovered = False
+                for grpc_attempt in range(self.FAST_GRPC_RETRIES):
+                    if not self._is_running:
+                        break
+                    started_at = time.time()
+                    ok = self._run_grpc_stream()
+                    if not self._is_running:
+                        break
+                    if ok or (time.time() - started_at > 30.0):
+                        grpc_recovered = True
+                        break
+                    if grpc_attempt + 1 < self.FAST_GRPC_RETRIES:
+                        time.sleep(1.5)
                 if not self._is_running:
                     break
-                if not ok:
-                    # Если gRPC стрим не смог установиться (например, прокси режет HTTP/2),
-                    # пробуем цикл через WebSocket
-                    pass
+                if grpc_recovered:
+                    time.sleep(1.0)
+                    continue
 
-            # 2. WebSocket стрим (через websocket-client или встроенный _PurePythonWebSocket)
+            # 2. Временный резервный WebSocket стрим с периодической проверкой Failback на gRPC
             url = ws_url_list[url_idx % len(ws_url_list)]
             try:
                 sub_messages = self._build_subscription_messages()
@@ -615,7 +752,7 @@ class TinkoffStreamSubscriber:
                     time.sleep(self._reconnect_delay)
                     continue
 
-                logger.info(f"🌐 [T-Bank Stream] Подключение к MarketDataStream ({url.split('/')[2]})...")
+                logger.info(f"🌐 [T-Bank Stream WS] Временное подключение к резервному MarketDataStream ({url.split('/')[2]})...")
                 headers = {
                     "Authorization": f"Bearer {self.token}",
                     "x-app-name": "botik.martingale",
@@ -624,6 +761,7 @@ class TinkoffStreamSubscriber:
                 if websocket is not None:
                     ssl_opts = {"cert_reqs": ssl.CERT_REQUIRED} if verify_ssl else {"cert_reqs": ssl.CERT_NONE}
                     ws = websocket.WebSocket(sslopt=ssl_opts)
+                    ws.settimeout(15.0)
                     ws.connect(
                         url,
                         header=headers,
@@ -636,19 +774,30 @@ class TinkoffStreamSubscriber:
                         url,
                         headers=headers,
                         subprotocols=["json", self.token],
-                        timeout=10.0,
+                        timeout=15.0,
                         verify_ssl=verify_ssl,
                     )
 
                 self._ws = ws
                 self.is_connected = True
                 self.transport_mode = "ws"
-                logger.info("✅ [T-Bank Stream] Успешное подключение к Bidirectional MarketDataStream Т-Банка!")
+                logger.info("✅ [T-Bank Stream WS] Резервный WebSocket подключен (активен мониторинг возврата на ведущий gRPC)!")
 
                 for msg in sub_messages:
                     ws.send(json.dumps(msg))
 
+                last_grpc_failback_probe = time.time()
                 while self._is_running:
+                    # Проактивная проверка возврата на ведущий gRPC каждые 60 сек
+                    if GRPC_AVAILABLE and (time.time() - last_grpc_failback_probe >= self.GRPC_FAILBACK_INTERVAL):
+                        last_grpc_failback_probe = time.time()
+                        if self._probe_grpc_ready():
+                            logger.info(
+                                "🔄 [T-Bank Stream Failback] Ведущий gRPC-канал снова доступен! "
+                                "Переключение с резервного WebSocket обратно на ведущий gRPC..."
+                            )
+                            break
+
                     try:
                         frame = ws.recv()
                         if not frame:
@@ -664,8 +813,6 @@ class TinkoffStreamSubscriber:
                         break
 
             except ssl.SSLCertVerificationError as ssl_err:
-                # Если в контейнере не установлен корневой сертификат НУЦ Минцифры РФ,
-                # переключаем верификацию TLS, чтобы не блокировать котировки
                 if verify_ssl:
                     logger.warning(
                         f"⚠️ [T-Bank Stream] Сертификат НУЦ Минцифры не найден в системном хранилище ({ssl_err}). "

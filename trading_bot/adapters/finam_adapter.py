@@ -173,45 +173,110 @@ def _proto_decimal_to_float(dec: Any, default: float = 0.0) -> float:
     return _to_decimal(dec, default)
 
 
-def _map_grpc_order_status(raw_status: Any) -> OrderStatus:
-    """Маппинг статусов заявок Protobuf gRPC в доменную модель OrderStatus."""
+def _get_grpc_order_status_name(raw_status: Any) -> str:
+    """Возвращает нормализованное строковое имя статуса из Protobuf enum int/объекта/строки."""
     if raw_status is None:
-        return OrderStatus.UNKNOWN
-
-    status_name = ""
+        return ""
     if isinstance(raw_status, int) and GRPC_AVAILABLE:
         try:
-            status_name = GrpcOrderStatus.DESCRIPTOR.values_by_number[raw_status].name
+            return str(GrpcOrderStatus.DESCRIPTOR.values_by_number[raw_status].name).upper()
         except Exception:
-            status_name = str(raw_status)
-    elif hasattr(raw_status, "name"):
-        status_name = raw_status.name
-    else:
-        status_name = str(raw_status).upper()
+            return str(raw_status).upper()
+    if hasattr(raw_status, "name"):
+        return str(raw_status.name).upper()
+    return str(raw_status).strip().upper()
 
-    if "FILLED" in status_name and "PARTIAL" not in status_name:
-        return OrderStatus.FILLED
-    if "EXECUTED" in status_name:
-        return OrderStatus.FILLED
+
+def _map_grpc_order_status(raw_status: Any) -> OrderStatus:
+    """
+    Маппинг всех 29 статусов заявок Finam Trade API (Protobuf gRPC / REST) в доменную модель OrderStatus.
+    Полный список enum OrderStatus Финам:
+    - UNSPECIFIED -> UNKNOWN
+    - FILLED, EXECUTED, SL_EXECUTED, TP_EXECUTED -> FILLED
+    - PARTIALLY_FILLED -> PARTIALLY_FILLED
+    - PENDING_CANCEL, PENDING_NEW, SUSPENDED, FORWARDING, SL_FORWARDING, TP_FORWARDING,
+      WAIT, LINK_WAIT, SL_GUARD_TIME, TP_GUARD_TIME, TP_CORRECTION, TP_CORR_GUARD_TIME -> PENDING
+    - NEW, WATCHING -> NEW
+    - CANCELED, REPLACED, DONE_FOR_DAY, EXPIRED -> CANCELLED
+    - REJECTED, DENIED_BY_BROKER, REJECTED_BY_EXCHANGE, FAILED, DISABLED -> REJECTED
+    """
+    status_name = _get_grpc_order_status_name(raw_status)
+    if not status_name or "UNSPECIFIED" in status_name:
+        return OrderStatus.UNKNOWN
+
+    # 1. Частичное исполнение (проверяем до FILLED)
     if "PARTIAL" in status_name:
         return OrderStatus.PARTIALLY_FILLED
-    if "CANCEL" in status_name or "REPLACED" in status_name or "DONE_FOR_DAY" in status_name or "EXPIRED" in status_name:
-        return OrderStatus.CANCELLED
-    if "REJECT" in status_name or "DENIED" in status_name or "FAILED" in status_name or "DISABLED" in status_name:
-        return OrderStatus.REJECTED
-    if "NEW" in status_name or "WAIT" in status_name or "WATCHING" in status_name or "FORWARDING" in status_name:
+
+    # 2. Полное исполнение (включая исполненные SL/TP и условные заявки)
+    if (
+        status_name in ("ORDER_STATUS_FILLED", "FILLED", "ORDER_STATUS_EXECUTED", "EXECUTED")
+        or "SL_EXECUTED" in status_name
+        or "TP_EXECUTED" in status_name
+        or ("FILLED" in status_name and "PARTIAL" not in status_name)
+        or "EXECUTED" in status_name
+    ):
+        return OrderStatus.FILLED
+
+    # 3. Переходные и условные активные состояния (включая ORDER_STATUS_PENDING_CANCEL и ORDER_STATUS_PENDING_NEW)
+    if (
+        "PENDING_CANCEL" in status_name
+        or "PENDING_NEW" in status_name
+        or "PENDING" in status_name
+        or "FORWARDING" in status_name
+        or "SUSPENDED" in status_name
+        or "GUARD_TIME" in status_name
+        or "CORRECTION" in status_name
+        or "LINK_WAIT" in status_name
+        or status_name in ("ORDER_STATUS_WAIT", "WAIT")
+    ):
+        return OrderStatus.PENDING
+
+    # 4. Активные заявки, выставленные в стакан или находящиеся в режиме наблюдения
+    if "NEW" in status_name or "WATCHING" in status_name:
         return OrderStatus.NEW
 
+    # 5. Терминальные статусы отмены / снятия / истечения
+    if (
+        "CANCEL" in status_name
+        or "REPLACED" in status_name
+        or "DONE_FOR_DAY" in status_name
+        or "EXPIRED" in status_name
+    ):
+        return OrderStatus.CANCELLED
+
+    # 6. Терминальные статусы отказа брокера или биржи
+    if (
+        "REJECT" in status_name
+        or "DENIED" in status_name
+        or "FAILED" in status_name
+        or "DISABLED" in status_name
+    ):
+        return OrderStatus.REJECTED
+
     return OrderStatus.UNKNOWN
+
+
+def _extract_order_state_error(state: Any) -> str:
+    """Извлекает текстовую причину отказа/статуса из OrderState.status_description (Protobuf StringValue или str)."""
+    if state is None:
+        return ""
+    desc = getattr(state, "status_description", None)
+    if desc is None:
+        return ""
+    if hasattr(desc, "value"):
+        return str(desc.value or "").strip()
+    return str(desc or "").strip()
 
 
 class FinamAdapter(BaseExchangeAdapter):
     """
     Адаптер для взаимодействия с брокером Финам:
-    - Приоритет: официальный gRPC клиент finam-sdk (HTTP/2, двунаправленные каналы).
+    - Приоритет: официальный gRPC клиент finam-sdk (HTTP/2, двунаправленные каналы) с автоматическим Failback.
     - Резерв: REST API v1 (api.finam.ru/v1) с периодическим обновлением JWT.
     """
     BASE_URL = "https://api.finam.ru/v1"
+    GRPC_FAILBACK_INTERVAL = 60.0
 
     def __init__(self, api_token: str, client_id: Optional[str] = None, workdir: str = "."):
         self._broker_id = "finam"
@@ -227,9 +292,15 @@ class FinamAdapter(BaseExchangeAdapter):
         self.clock_drift_seconds: Optional[float] = None
         self.last_clock_sync_time: float = 0.0
 
-        # Флаг использования gRPC vs REST fallback
+        # Флаг использования gRPC vs REST fallback + таймер возврата на ведущий gRPC
         self._use_grpc: bool = False
         self._grpc_client: Optional[Any] = None
+        self._last_grpc_attempt_time: float = 0.0
+
+        # Маппинг client_order_id <-> системный order_id и кэш реальных сделок (из SubscribeTrades / SubscribeOrderTrade)
+        self._client_to_order_id: Dict[str, str] = {}
+        self._order_to_client_id: Dict[str, str] = {}
+        self._order_trades_cache: Dict[str, Dict[str, Any]] = {}
 
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=2)
@@ -238,6 +309,92 @@ class FinamAdapter(BaseExchangeAdapter):
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
+
+    def record_order_mapping(self, order_id: Optional[str], client_order_id: Optional[str]) -> None:
+        """Сохраняет двустороннюю связь между биржевым order_id и клиентским client_order_id."""
+        oid = str(order_id or "").strip()
+        cid = str(client_order_id or "").strip()
+        if oid and cid and oid != cid:
+            self._client_to_order_id[cid] = oid
+            self._order_to_client_id[oid] = cid
+
+    def record_trade_execution(
+        self,
+        order_id: str,
+        trade_id: str,
+        price: float,
+        qty: float,
+        commission: float = 0.0,
+    ) -> None:
+        """
+        Агрегирует фактические сделки из потока SubscribeTrades / SubscribeOrderTrade
+        для точного расчета средневзвешенной цены исполнения (avg_price) и комиссии по order_id.
+        """
+        oid = str(order_id or "").strip()
+        if not oid or price <= 0 or qty <= 0:
+            return
+        tid = str(trade_id or f"{oid}_{price}_{qty}").strip()
+        entry = self._order_trades_cache.get(oid)
+        if entry is None:
+            entry = {
+                "trade_ids": set(),
+                "total_qty": 0.0,
+                "total_cost": 0.0,
+                "avg_price": 0.0,
+                "commission": 0.0,
+            }
+            self._order_trades_cache[oid] = entry
+        if tid in entry["trade_ids"]:
+            return
+        entry["trade_ids"].add(tid)
+        entry["total_qty"] += float(qty)
+        entry["total_cost"] += float(price) * float(qty)
+        entry["commission"] += abs(float(commission or 0.0))
+        if entry["total_qty"] > 0:
+            entry["avg_price"] = entry["total_cost"] / entry["total_qty"]
+
+    def get_cached_order_trade_stats(self, order_id: str) -> Tuple[float, float, float]:
+        """Возвращает (executed_qty, avg_price, commission) из кэша потоковых сделок."""
+        oid = str(order_id or "").strip()
+        entry = self._order_trades_cache.get(oid)
+        if not entry:
+            return 0.0, 0.0, 0.0
+        return (
+            float(entry.get("total_qty", 0.0) or 0.0),
+            float(entry.get("avg_price", 0.0) or 0.0),
+            float(entry.get("commission", 0.0) or 0.0),
+        )
+
+    def _resolve_exchange_order_id(self, order_or_client_id: str, client_order_id: Optional[str] = None) -> str:
+        """
+        Преобразует переданный идентификатор в системный биржевой order_id Финам.
+        Если передан client_order_id, ищет системный order_id в кэше или через быстрый запрос GetOrders.
+        """
+        raw_id = str(order_or_client_id or "").strip()
+        cid = str(client_order_id or "").strip()
+        if raw_id in self._client_to_order_id:
+            return self._client_to_order_id[raw_id]
+        if cid and cid in self._client_to_order_id:
+            return self._client_to_order_id[cid]
+        if raw_id in self._order_to_client_id:
+            return raw_id
+
+        # Если raw_id выглядит как нечисловой client_order_id (hex/uuid), пробуем синхронизировать карту через GetOrders
+        if raw_id and not raw_id.isdigit() and self._use_grpc and self._grpc_client and GRPC_AVAILABLE and self.client_id:
+            try:
+                orders_resp = self._grpc_client.orders.GetOrders(OrdersRequest(account_id=self.client_id))
+                for st in getattr(orders_resp, "orders", []):
+                    st_oid = str(getattr(st, "order_id", "") or "").strip()
+                    st_cid = str(getattr(getattr(st, "order", None), "client_order_id", "") or "").strip()
+                    if st_oid and st_cid:
+                        self.record_order_mapping(st_oid, st_cid)
+                if raw_id in self._client_to_order_id:
+                    return self._client_to_order_id[raw_id]
+                if cid and cid in self._client_to_order_id:
+                    return self._client_to_order_id[cid]
+            except Exception:
+                pass
+        return raw_id
 
     def _match_or_select_account_id(self, available_ids: List[str]) -> None:
         """
@@ -330,12 +487,73 @@ class FinamAdapter(BaseExchangeAdapter):
         return False
 
     def get_grpc_client(self) -> Optional[Any]:
-        """Возвращает инициализированный gRPC клиент FinamClient при его наличии."""
+        """Возвращает инициализированный gRPC клиент FinamClient при его наличии (с авто-восстановлением)."""
         if self._use_grpc and self._grpc_client:
             return self._grpc_client
-        if self.authenticate():
+        if self.probe_or_restore_grpc():
             return self._grpc_client
         return None
+
+    def probe_or_restore_grpc(self, force: bool = False) -> bool:
+        """
+        Проверяет работоспособность или восстанавливает ведущий gRPC-канал FinamClient (Failback).
+        Если соединение активно — проверяет актуальность токена; если ранее был переход на REST/WS —
+        пересоздает FinamClient и возвращает адаптер в ведущий режим gRPC.
+        """
+        if not GRPC_AVAILABLE or not self.api_token or self.api_token.startswith("ey"):
+            return False
+
+        now = time_module.time()
+        if self._use_grpc and self._grpc_client is not None and not force:
+            try:
+                tok = self._grpc_client.get_token()
+                if tok:
+                    self.jwt_token = tok
+                    return True
+            except Exception:
+                self._use_grpc = False
+
+        if not force and (now - self._last_grpc_attempt_time < self.GRPC_FAILBACK_INTERVAL):
+            return False
+
+        self._last_grpc_attempt_time = now
+        was_fallback = not self._use_grpc and self._auth_verified
+        try:
+            if self._grpc_client is not None:
+                try:
+                    self._grpc_client.close()
+                except Exception:
+                    pass
+                self._grpc_client = None
+
+            client = FinamClient(secret=self.api_token)
+            tok = client.get_token()
+            if tok:
+                self._grpc_client = client
+                self._use_grpc = True
+                self.jwt_token = tok
+                self.jwt_expiry = _extract_jwt_expiry(tok)
+                self._auth_verified = True
+                if was_fallback:
+                    logger.info("🔄 [Финам gRPC Failback] Ведущий gRPC-канал FinamClient успешно восстановлен!")
+                else:
+                    logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
+
+                try:
+                    det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
+                    raw_accs = getattr(det, "account_ids", []) or []
+                    acc_list = [str(a).strip() for a in raw_accs if str(a).strip()]
+                    self._match_or_select_account_id(acc_list)
+                except Exception as det_err:
+                    logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
+
+                self.sync_server_clock()
+                return True
+        except Exception as grpc_err:
+            logger.debug(f"[Финам gRPC Probe] Канал gRPC пока недоступен: {grpc_err}")
+            self._use_grpc = False
+            self._grpc_client = None
+        return False
 
     def get_jwt_token(self, force: bool = False) -> Optional[str]:
         """Возвращает актуальный JWT токен, при необходимости обновляя его."""
@@ -390,7 +608,8 @@ class FinamAdapter(BaseExchangeAdapter):
     def authenticate(self, force: bool = False) -> bool:
         """
         Выполняет авторизацию в Finam Trade API:
-        1. Если доступен пакет finam-sdk и токен не является статичным JWT — создается FinamClient (gRPC).
+        1. Ведущий канал: официальный gRPC клиент finam-sdk. Если ранее произошел временный переход на REST,
+           каждые GRPC_FAILBACK_INTERVAL (60 сек) предпринимается автоматическая попытка вернуться на gRPC.
         2. Фоновый поток TokenManager в finam-sdk автоматически поддерживает и обновляет JWT.
         3. Если gRPC недоступен или токен передан в виде чистого JWT (ey...) — используется REST sessions.
         """
@@ -398,53 +617,22 @@ class FinamAdapter(BaseExchangeAdapter):
             logger.error("❌ [Финам Adapter] API токен / Secret Key не указан!")
             return False
 
-        # Шаг 1: Пробуем официальный gRPC клиент finam-sdk (если токен - это Secret Key, а не чистый JWT)
+        # Шаг 1: Пробуем ведущий gRPC клиент finam-sdk (или восстанавливаем его по таймеру Failback)
         if GRPC_AVAILABLE and not self.api_token.startswith("ey"):
-            if self._grpc_client is not None and not force:
+            if self._use_grpc and self._grpc_client is not None and not force:
                 try:
                     tok = self._grpc_client.get_token()
                     if tok:
                         self.jwt_token = tok
-                        self._use_grpc = True
                         self._auth_verified = True
                         return True
                 except Exception:
-                    pass
+                    self._use_grpc = False
 
-            try:
-                if self._grpc_client is not None:
-                    try:
-                        self._grpc_client.close()
-                    except Exception:
-                        pass
-                    self._grpc_client = None
-
-                logger.info("🔌 [Финам gRPC] Инициализация защищенного gRPC канала FinamClient...")
-                client = FinamClient(secret=self.api_token)
-                tok = client.get_token()
-                if tok:
-                    self._grpc_client = client
-                    self._use_grpc = True
-                    self.jwt_token = tok
-                    self.jwt_expiry = _extract_jwt_expiry(tok)
-                    self._auth_verified = True
-                    logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
-
-                    # Автоопределение и валидация счёта клиента через TokenDetails
-                    try:
-                        det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
-                        raw_accs = getattr(det, "account_ids", []) or []
-                        acc_list = [str(a).strip() for a in raw_accs if str(a).strip()]
-                        self._match_or_select_account_id(acc_list)
-                    except Exception as det_err:
-                        logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
-
-                    self.sync_server_clock()
-                    return True
-            except Exception as grpc_err:
-                logger.warning(f"⚠️ [Финам Adapter] Не удалось подключиться через gRPC ({grpc_err}). Переход на REST fallback...")
-                self._use_grpc = False
-                self._grpc_client = None
+            if self.probe_or_restore_grpc(force=force or not self._auth_verified):
+                return True
+            if not self._auth_verified:
+                logger.warning("⚠️ [Финам Adapter] Не удалось подключиться через gRPC. Переход на временный REST fallback...")
 
         # Шаг 2: Резервный REST API fallback
         now = time_module.time()
@@ -1150,17 +1338,46 @@ class FinamAdapter(BaseExchangeAdapter):
 
                 req = GrpcOrder(**order_kwargs)
                 state = self._grpc_client.orders.PlaceOrder(req)
-                oid = str(state.order_id or cid)
-                logger.info(f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
+                oid = str(getattr(state, "order_id", "") or cid).strip()
+                self.record_order_mapping(oid, cid)
+                mapped_status = _map_grpc_order_status(getattr(state, "status", None))
+                if mapped_status == OrderStatus.UNKNOWN:
+                    mapped_status = OrderStatus.NEW
+                exec_qty = _proto_decimal_to_float(getattr(state, "executed_quantity", None), 0.0)
+                err_desc = _extract_order_state_error(state)
+
+                if mapped_status == OrderStatus.REJECTED:
+                    logger.error(
+                        f"❌ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отклонена биржей/шлюзом "
+                        f"[ID: {oid}]: {err_desc or state.status}"
+                    )
+                    return OrderResult(
+                        success=False,
+                        order_id=oid,
+                        client_order_id=cid,
+                        status=OrderStatus.REJECTED,
+                        executed_qty=exec_qty,
+                        avg_price=0.0,
+                        error_message=err_desc or f"Заявка отклонена ({state.status})",
+                        broker=self._broker_id,
+                        raw_data={"order_id": oid, "client_order_id": cid, "status": state.status, "status_description": err_desc},
+                    )
+
+                _, cached_avg_p, _ = self.get_cached_order_trade_stats(oid)
+                eff_price = cached_avg_p or price or (self._cached_stream_price or 0.0)
+                logger.info(
+                    f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} принята! "
+                    f"[order_id: {oid}, client_order_id: {cid}, статус: {mapped_status.value}]"
+                )
                 return OrderResult(
                     success=True,
                     order_id=oid,
                     client_order_id=cid,
-                    status=OrderStatus.NEW,
-                    executed_qty=0.0,
-                    avg_price=price or 0.0,
+                    status=mapped_status,
+                    executed_qty=exec_qty,
+                    avg_price=eff_price,
                     broker=self._broker_id,
-                    raw_data={"order_id": oid, "client_order_id": cid, "status": state.status}
+                    raw_data={"order_id": oid, "client_order_id": cid, "status": state.status, "status_description": err_desc}
                 )
             except Exception as e:
                 err_msg = str(e)
@@ -1171,14 +1388,31 @@ class FinamAdapter(BaseExchangeAdapter):
                     try:
                         req = GrpcOrder(**order_kwargs)
                         state = self._grpc_client.orders.PlaceOrder(req)
-                        oid = str(state.order_id or cid)
+                        oid = str(getattr(state, "order_id", "") or cid).strip()
+                        self.record_order_mapping(oid, cid)
+                        mapped_status = _map_grpc_order_status(getattr(state, "status", None))
+                        if mapped_status == OrderStatus.UNKNOWN:
+                            mapped_status = OrderStatus.NEW
+                        exec_qty = _proto_decimal_to_float(getattr(state, "executed_quantity", None), 0.0)
+                        err_desc = _extract_order_state_error(state)
+                        if mapped_status == OrderStatus.REJECTED:
+                            return OrderResult(
+                                success=False,
+                                order_id=oid,
+                                client_order_id=cid,
+                                status=OrderStatus.REJECTED,
+                                executed_qty=exec_qty,
+                                error_message=err_desc or f"Заявка отклонена ({state.status})",
+                                broker=self._broker_id,
+                                raw_data={"order_id": oid, "client_order_id": cid, "status": state.status},
+                            )
                         logger.info(f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
                         return OrderResult(
                             success=True,
                             order_id=oid,
                             client_order_id=cid,
-                            status=OrderStatus.NEW,
-                            executed_qty=0.0,
+                            status=mapped_status,
+                            executed_qty=exec_qty,
                             avg_price=price or 0.0,
                             broker=self._broker_id,
                             raw_data={"order_id": oid, "client_order_id": cid, "status": state.status}
@@ -1241,14 +1475,29 @@ class FinamAdapter(BaseExchangeAdapter):
 
                 if resp.status_code == 200:
                     res = resp.json() if resp.text.strip() else {}
-                    oid = str(res.get("order_id") or res.get("orderId") or cid)
+                    oid = str(res.get("order_id") or res.get("orderId") or cid).strip()
+                    self.record_order_mapping(oid, cid)
+                    mapped_st = _map_grpc_order_status(res.get("status"))
+                    if mapped_st == OrderStatus.UNKNOWN:
+                        mapped_st = OrderStatus.NEW
+                    err_desc = str(res.get("status_description") or res.get("message") or "").strip()
+                    if mapped_st == OrderStatus.REJECTED:
+                        return OrderResult(
+                            success=False,
+                            order_id=oid,
+                            client_order_id=cid,
+                            status=OrderStatus.REJECTED,
+                            error_message=err_desc or "Заявка отклонена (REST)",
+                            broker=self._broker_id,
+                            raw_data=res,
+                        )
                     logger.info(f"⚡ [Финам REST] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
                     return OrderResult(
                         success=True,
                         order_id=oid,
                         client_order_id=cid,
-                        status=OrderStatus.NEW,
-                        executed_qty=0.0,
+                        status=mapped_st,
+                        executed_qty=_to_decimal(res.get("executed_quantity"), 0.0),
                         avg_price=price or 0.0,
                         broker=self._broker_id,
                         raw_data=res
@@ -1282,68 +1531,184 @@ class FinamAdapter(BaseExchangeAdapter):
                     broker=self._broker_id
                 )
 
-    def cancel_order(self, order_id: str) -> bool:
-        """Отмена активной заявки через gRPC OrdersService.CancelOrder или REST."""
-        if not self.authenticate() or not self.client_id or not order_id:
+    def cancel_order(self, order_id: str, client_order_id: Optional[str] = None) -> bool:
+        """
+        Отмена активной заявки через gRPC OrdersService.CancelOrder (с REST fallback).
+        Автоматически разрешает client_order_id в системный биржевой order_id Финам.
+        Возвращает True, если заявка перешла в CANCELED / PENDING_CANCEL (или уже была снята).
+        Возвращает False, если заявка уже успела исполниться (FILLED/EXECUTED) или отмена отклонена.
+        """
+        if not self.authenticate() or not self.client_id or not (order_id or client_order_id):
             return False
 
-        # 1. Попытка через gRPC
+        target_oid = self._resolve_exchange_order_id(order_id, client_order_id)
+        if not target_oid:
+            return False
+
+        cancel_accepted_keywords = (
+            "CANCELED",
+            "CANCELLED",
+            "PENDING_CANCEL",
+            "DONE_FOR_DAY",
+            "EXPIRED",
+            "REPLACED",
+            "DISABLED",
+        )
+
+        # 1. Попытка через ведущий gRPC OrdersService.CancelOrder
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
             try:
-                req = CancelOrderRequest(account_id=self.client_id, order_id=str(order_id).strip())
-                self._grpc_client.orders.CancelOrder(req)
-                logger.info(f"🛑 [Финам gRPC] Заявка {order_id} успешно отменена")
+                req = CancelOrderRequest(account_id=self.client_id, order_id=target_oid)
+                state = self._grpc_client.orders.CancelOrder(req)
+                raw_st_name = _get_grpc_order_status_name(getattr(state, "status", None)) if state else "ORDER_STATUS_CANCELED"
+                st_mapped = _map_grpc_order_status(getattr(state, "status", None)) if state else OrderStatus.CANCELLED
+                if any(k in raw_st_name for k in cancel_accepted_keywords) or st_mapped == OrderStatus.CANCELLED:
+                    logger.info(
+                        f"🛑 [Финам gRPC] Заявка {target_oid} (client_id={client_order_id or order_id}) "
+                        f"принята к отмене / отменена (статус={raw_st_name or st_mapped.value})"
+                    )
+                    return True
+                if st_mapped in (OrderStatus.FILLED, OrderStatus.REJECTED):
+                    logger.warning(
+                        f"⚠️ [Финам gRPC] Заявка {target_oid} не может быть отменена: "
+                        f"текущий статус на бирже {raw_st_name} ({st_mapped.value})"
+                    )
+                    return False
+                logger.info(
+                    f"🛑 [Финам gRPC] Запрос отмены заявки {target_oid} выполнен (статус={raw_st_name or st_mapped.value})"
+                )
                 return True
             except Exception as e:
-                logger.debug(f"[Финам gRPC] Ошибка CancelOrder: {e}")
+                err_str = str(e).lower()
+                if "already" in err_str or "canceled" in err_str or "cancelled" in err_str:
+                    return True
+                if "filled" in err_str or "executed" in err_str:
+                    return False
+                logger.debug(f"[Финам gRPC] Ошибка CancelOrder({target_oid}): {e}")
 
-        # 2. Резерв через REST
+        # 2. Резерв через REST DELETE /v1/accounts/{account_id}/orders/{order_id}
         try:
-            resp = self._request_api("DELETE", f"accounts/{self.client_id}/orders/{order_id}", timeout=10)
-            return bool(resp and resp.status_code == 200)
+            resp = self._request_api("DELETE", f"accounts/{self.client_id}/orders/{target_oid}", timeout=10)
+            if resp and resp.status_code == 200:
+                if resp.text and resp.text.strip():
+                    try:
+                        data = resp.json()
+                        if isinstance(data, dict) and data.get("status"):
+                            raw_rest_st = _get_grpc_order_status_name(data.get("status"))
+                            mapped_rest_st = _map_grpc_order_status(data.get("status"))
+                            if mapped_rest_st in (OrderStatus.FILLED, OrderStatus.REJECTED) and not any(
+                                k in raw_rest_st for k in cancel_accepted_keywords
+                            ):
+                                logger.warning(
+                                    f"⚠️ [Финам REST] Заявка {target_oid} не отменена (статус={raw_rest_st})"
+                                )
+                                return False
+                    except Exception:
+                        pass
+                return True
+            return False
         except Exception:
             return False
 
+    def _build_order_result_from_grpc_state(
+        self,
+        state: Any,
+        fallback_order_id: str,
+        fallback_client_order_id: Optional[str] = None,
+    ) -> OrderResult:
+        """Конвертирует protobuf OrderState в унифицированный OrderResult с учетом сделок из SubscribeTrades."""
+        oid = str(getattr(state, "order_id", "") or fallback_order_id).strip()
+        ord_msg = getattr(state, "order", None)
+        cid = str(
+            getattr(ord_msg, "client_order_id", "")
+            or self._order_to_client_id.get(oid)
+            or fallback_client_order_id
+            or oid
+        ).strip()
+        self.record_order_mapping(oid, cid)
+
+        status = _map_grpc_order_status(getattr(state, "status", None))
+        exec_qty = _proto_decimal_to_float(getattr(state, "executed_quantity", None), 0.0)
+        trade_qty, trade_avg_price, trade_comm = self.get_cached_order_trade_stats(oid)
+        if trade_qty > exec_qty:
+            exec_qty = trade_qty
+
+        avg_p = trade_avg_price
+        if avg_p <= 0 and ord_msg and getattr(ord_msg, "limit_price", None):
+            avg_p = _proto_decimal_to_float(ord_msg.limit_price, 0.0)
+        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and self._cached_stream_price:
+            avg_p = float(self._cached_stream_price)
+
+        err_desc = _extract_order_state_error(state)
+        res = OrderResult(
+            success=True,
+            order_id=oid,
+            client_order_id=cid,
+            status=status,
+            executed_qty=exec_qty,
+            avg_price=avg_p,
+            error_message=err_desc if status == OrderStatus.REJECTED else None,
+            broker=self._broker_id,
+            raw_data={
+                "order_id": oid,
+                "client_order_id": cid,
+                "status": getattr(state, "status", None),
+                "status_description": err_desc,
+                "commission": trade_comm,
+            },
+        )
+        setattr(res, "commission", trade_comm)
+        return res
+
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        """Проверка статуса заявки через gRPC OrdersService или REST."""
-        if not self.authenticate() or not self.client_id or not order_id:
+        """
+        Проверка статуса заявки через gRPC OrdersService.GetOrder (с fallback на gRPC GetOrders и REST).
+        Корректно разрешает как биржевой order_id, так и клиентский client_order_id.
+        """
+        if not self.authenticate() or not self.client_id or not (order_id or client_order_id):
             return None
 
-        clean_id = str(order_id).strip()
+        clean_id = str(order_id or "").strip()
         c_target = str(client_order_id or clean_id).strip()
+        target_oid = self._resolve_exchange_order_id(clean_id, c_target)
 
-        # 1. Попытка через gRPC OrdersService.GetOrder
+        # 1. Основной путь: gRPC OrdersService.GetOrder по системному order_id
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
+            if target_oid:
+                try:
+                    req = GetOrderRequest(account_id=self.client_id, order_id=target_oid)
+                    state = self._grpc_client.orders.GetOrder(req)
+                    if state:
+                        return self._build_order_result_from_grpc_state(state, target_oid, c_target)
+                except Exception as e:
+                    logger.debug(f"[Финам gRPC] GetOrder({target_oid}) fallback к GetOrders: {e}")
+
+            # 1b. Резервный поиск внутри gRPC через OrdersService.GetOrders (по order_id или client_order_id)
             try:
-                req = GetOrderRequest(account_id=self.client_id, order_id=clean_id)
-                state = self._grpc_client.orders.GetOrder(req)
-                if state:
-                    status = _map_grpc_order_status(state.status)
-                    exec_qty = _proto_decimal_to_float(state.executed_quantity)
-                    avg_p = 0.0
-                    if state.order and state.order.limit_price:
-                        avg_p = _proto_decimal_to_float(state.order.limit_price)
-                    return OrderResult(
-                        success=True,
-                        order_id=str(state.order_id or clean_id),
-                        client_order_id=str(client_order_id or getattr(state.order, "client_order_id", "") or clean_id),
-                        status=status,
-                        executed_qty=exec_qty,
-                        avg_price=avg_p,
-                        broker=self._broker_id,
-                        raw_data={"order_id": state.order_id, "status": state.status}
-                    )
+                orders_resp = self._grpc_client.orders.GetOrders(OrdersRequest(account_id=self.client_id))
+                for st in getattr(orders_resp, "orders", []):
+                    st_oid = str(getattr(st, "order_id", "") or "").strip()
+                    st_cid = str(getattr(getattr(st, "order", None), "client_order_id", "") or "").strip()
+                    if st_oid and st_cid:
+                        self.record_order_mapping(st_oid, st_cid)
+                    if (
+                        (target_oid and st_oid == target_oid)
+                        or (clean_id and (st_oid == clean_id or st_cid == clean_id))
+                        or (c_target and (st_oid == c_target or st_cid == c_target))
+                    ):
+                        return self._build_order_result_from_grpc_state(st, st_oid or target_oid, c_target)
             except Exception as e:
-                logger.debug(f"[Финам gRPC] GetOrder {clean_id} error: {e}")
+                logger.debug(f"[Финам gRPC] GetOrders fallback error: {e}")
 
         # 2. Резерв через REST
         data = None
-        try:
-            resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{clean_id}", timeout=8)
-            if resp and resp.status_code == 200 and resp.text.strip():
-                data = resp.json()
-        except Exception:
-            pass
+        if target_oid:
+            try:
+                resp = self._request_api("GET", f"accounts/{self.client_id}/orders/{target_oid}", timeout=8)
+                if resp and resp.status_code == 200 and resp.text.strip():
+                    data = resp.json()
+            except Exception:
+                pass
 
         if not data or not isinstance(data, dict):
             try:
@@ -1355,8 +1720,21 @@ class FinamAdapter(BaseExchangeAdapter):
                         if not isinstance(o, dict):
                             continue
                         oid = str(o.get("order_id") or o.get("orderId") or "").strip()
-                        cid = str(o.get("client_order_id") or o.get("clientOrderId") or "").strip()
-                        if oid == clean_id or cid == clean_id or (c_target and cid == c_target):
+                        ord_nested = o.get("order") if isinstance(o.get("order"), dict) else {}
+                        cid = str(
+                            o.get("client_order_id")
+                            or o.get("clientOrderId")
+                            or ord_nested.get("client_order_id")
+                            or ""
+                        ).strip()
+                        if oid and cid:
+                            self.record_order_mapping(oid, cid)
+                        if (
+                            (target_oid and oid == target_oid)
+                            or oid == clean_id
+                            or cid == clean_id
+                            or (c_target and (oid == c_target or cid == c_target))
+                        ):
                             data = o
                             break
             except Exception:
@@ -1365,60 +1743,82 @@ class FinamAdapter(BaseExchangeAdapter):
         if not data or not isinstance(data, dict):
             return None
 
-        raw_status = str(data.get("status") or "").upper()
-        status = OrderStatus.UNKNOWN
-        if "FILLED" in raw_status and "PARTIAL" not in raw_status:
-            status = OrderStatus.FILLED
-        elif "PARTIAL" in raw_status:
-            status = OrderStatus.PARTIALLY_FILLED
-        elif "CANCEL" in raw_status:
-            status = OrderStatus.CANCELLED
-        elif "REJECT" in raw_status:
-            status = OrderStatus.REJECTED
-        elif "NEW" in raw_status or "ACTIVE" in raw_status or "PLACED" in raw_status:
-            status = OrderStatus.NEW
+        oid_str = str(data.get("order_id") or data.get("orderId") or target_oid or clean_id).strip()
+        ord_nested = data.get("order") if isinstance(data.get("order"), dict) else {}
+        cid_str = str(
+            client_order_id
+            or data.get("client_order_id")
+            or ord_nested.get("client_order_id")
+            or self._order_to_client_id.get(oid_str)
+            or clean_id
+        ).strip()
+        self.record_order_mapping(oid_str, cid_str)
 
+        status = _map_grpc_order_status(data.get("status"))
         exec_qty = _to_decimal(data.get("executed_quantity") or data.get("filled_quantity") or 0.0)
-        avg_p = _to_decimal(data.get("average_price") or data.get("price") or 0.0)
+        trade_qty, trade_avg_p, trade_comm = self.get_cached_order_trade_stats(oid_str)
+        if trade_qty > exec_qty:
+            exec_qty = trade_qty
 
-        return OrderResult(
+        avg_p = (
+            trade_avg_p
+            or _to_decimal(data.get("average_price") or data.get("price") or ord_nested.get("limit_price") or 0.0)
+        )
+        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and self._cached_stream_price:
+            avg_p = float(self._cached_stream_price)
+
+        err_desc = str(
+            data.get("status_description")
+            or data.get("statusDescription")
+            or data.get("reject_reason")
+            or data.get("message")
+            or ""
+        ).strip()
+
+        res = OrderResult(
             success=True,
-            order_id=str(data.get("order_id") or data.get("orderId") or clean_id),
-            client_order_id=str(client_order_id or data.get("client_order_id") or clean_id),
+            order_id=oid_str,
+            client_order_id=cid_str,
             status=status,
             executed_qty=exec_qty,
             avg_price=avg_p,
+            error_message=err_desc if status == OrderStatus.REJECTED else None,
             broker=self._broker_id,
             raw_data=data
         )
+        setattr(res, "commission", trade_comm)
+        return res
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
-        """Получение списка активных заявок через gRPC OrdersService.GetOrders или REST."""
+        """
+        Получение списка ТОЛЬКО активных заявок (NEW, PARTIALLY_FILLED, PENDING)
+        через gRPC OrdersService.GetOrders или REST.
+        Исключает уже исполненные (FILLED), отмененные (CANCELLED) и отклоненные (REJECTED) ордера.
+        """
         if not self.authenticate() or not self.client_id:
             return []
 
         clean = (ticker or "").split("@")[0].strip().upper()
+        active_statuses = (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING)
 
-        # 1. Попытка через gRPC OrdersService.GetOrders
+        # 1. Попытка через ведущий gRPC OrdersService.GetOrders
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
             try:
                 orders_resp = self._grpc_client.orders.GetOrders(OrdersRequest(account_id=self.client_id))
-                results = []
+                results: List[OrderResult] = []
                 for st in getattr(orders_resp, "orders", []):
-                    sym = str(getattr(st.order, "symbol", "") or "").split("@")[0].strip().upper()
-                    if clean and sym != clean:
+                    ord_msg = getattr(st, "order", None)
+                    oid = str(getattr(st, "order_id", "") or "").strip()
+                    cid = str(getattr(ord_msg, "client_order_id", "") or oid).strip()
+                    if oid and cid:
+                        self.record_order_mapping(oid, cid)
+                    sym = str(getattr(ord_msg, "symbol", "") or "").split("@")[0].strip().upper()
+                    if clean and sym and sym != clean:
                         continue
-                    oid = str(st.order_id or "")
-                    cid = str(getattr(st.order, "client_order_id", "") or oid)
-                    status = _map_grpc_order_status(st.status)
-                    results.append(OrderResult(
-                        success=True,
-                        order_id=oid,
-                        client_order_id=cid,
-                        status=status,
-                        broker=self._broker_id,
-                        raw_data={"order_id": oid, "status": st.status}
-                    ))
+                    status = _map_grpc_order_status(getattr(st, "status", None))
+                    if status not in active_statuses:
+                        continue
+                    results.append(self._build_order_result_from_grpc_state(st, oid, cid))
                 return results
             except Exception as e:
                 logger.debug(f"[Финам gRPC] GetOrders error: {e}")
@@ -1431,15 +1831,28 @@ class FinamAdapter(BaseExchangeAdapter):
                 orders = data.get("orders", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
                 results = []
                 for o in (orders if isinstance(orders, list) else []):
-                    sym = str(o.get("symbol") or "").split("@")[0].strip().upper()
-                    if clean and sym != clean:
+                    if not isinstance(o, dict):
                         continue
-                    oid = str(o.get("order_id") or o.get("orderId") or "")
+                    ord_nested = o.get("order") if isinstance(o.get("order"), dict) else {}
+                    oid = str(o.get("order_id") or o.get("orderId") or "").strip()
+                    cid = str(o.get("client_order_id") or ord_nested.get("client_order_id") or oid).strip()
+                    if oid and cid:
+                        self.record_order_mapping(oid, cid)
+                    raw_sym = str(o.get("symbol") or ord_nested.get("symbol") or "").split("@")[0].strip().upper()
+                    if clean and raw_sym and raw_sym != clean:
+                        continue
+                    status = _map_grpc_order_status(o.get("status"))
+                    if status not in active_statuses:
+                        continue
+                    exec_qty = _to_decimal(o.get("executed_quantity") or o.get("filled_quantity") or 0.0)
+                    avg_p = _to_decimal(o.get("average_price") or o.get("price") or ord_nested.get("limit_price") or 0.0)
                     results.append(OrderResult(
                         success=True,
                         order_id=oid,
-                        client_order_id=str(o.get("client_order_id") or oid),
-                        status=OrderStatus.NEW,
+                        client_order_id=cid,
+                        status=status,
+                        executed_qty=exec_qty,
+                        avg_price=avg_p,
                         broker=self._broker_id,
                         raw_data=o
                     ))
