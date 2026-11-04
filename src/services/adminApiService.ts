@@ -1,6 +1,8 @@
 /**
  * Service for interacting with Admin Control Panel API (/cp)
  */
+import { PromoBannersConfig } from '../types/banner';
+import { bannerApiService } from './bannerApiService';
 
 export interface AdminOverviewData {
   users: {
@@ -506,6 +508,56 @@ class AdminApiService {
     } catch (_) {
       // Non-blocking background analytics beacon
     }
+  }
+
+  public async getBanners(adminUserId: string): Promise<PromoBannersConfig> {
+    const data = await this.requestJson(
+      `${this.baseUrl}/banners`,
+      {
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось загрузить настройки баннеров'
+    );
+    if (data.data) {
+      bannerApiService.setCachedConfig(data.data);
+    }
+    return data.data;
+  }
+
+  public async updateBanners(adminUserId: string, config: Partial<PromoBannersConfig>): Promise<PromoBannersConfig> {
+    const data = await this.requestJson(
+      `${this.baseUrl}/banners`,
+      {
+        method: 'PUT',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+        body: JSON.stringify(config),
+      },
+      'Не удалось сохранить настройки баннеров',
+      0
+    );
+    if (data.data) {
+      bannerApiService.setCachedConfig(data.data);
+    }
+    return data.data;
+  }
+
+  public async resetBanners(adminUserId: string): Promise<PromoBannersConfig> {
+    const data = await this.requestJson(
+      `${this.baseUrl}/banners/reset`,
+      {
+        method: 'POST',
+        headers: this.getHeaders(adminUserId),
+        credentials: 'include',
+      },
+      'Не удалось сбросить баннеры',
+      0
+    );
+    if (data.data) {
+      bannerApiService.setCachedConfig(data.data);
+    }
+    return data.data;
   }
 }
 

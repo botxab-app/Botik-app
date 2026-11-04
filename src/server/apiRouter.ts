@@ -13,6 +13,7 @@ import { bonusService } from './bonusService';
 import { dailyDigestService } from './notifications/dailyDigestService';
 import { marketplaceService } from './marketplaceService';
 import { statisticsService } from './statisticsService';
+import { bannerService } from './bannerService';
 
 export const apiRouter = express.Router();
 
@@ -3477,5 +3478,61 @@ apiRouter.delete('/marketplace/:id', async (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err.message || 'Ошибка удаления из Маркетплейса' });
   }
 });
+
+// --- Promo Banners & Carousel API Endpoints ---
+
+// 1. Get promo banners config (public for Dashboard & PresetsView)
+apiRouter.get('/banners', (_req: Request, res: Response) => {
+  try {
+    const config = bannerService.getConfig();
+    res.json({ success: true, data: config });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки баннеров' });
+  }
+});
+
+// 2. Track click on a promo banner button
+apiRouter.post('/banners/:id/click', async (req: Request, res: Response) => {
+  try {
+    const clicksCount = await bannerService.registerClick(req.params.id);
+    res.json({ success: true, clicksCount });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка учета клика' });
+  }
+});
+
+// 3. Admin: Get promo banners config
+apiRouter.get('/admin/banners', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    const config = bannerService.getConfig();
+    res.json({ success: true, data: config });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки настроек баннеров' });
+  }
+});
+
+// 4. Admin: Update promo banners config
+apiRouter.put('/admin/banners', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    const updated = await bannerService.updateConfig(req.body || {});
+    res.json({ success: true, data: updated, message: 'Настройки баннеров успешно сохранены' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сохранения настроек баннеров' });
+  }
+});
+
+// 5. Admin: Reset promo banners to default
+apiRouter.post('/admin/banners/reset', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    const reset = await bannerService.resetToDefaults();
+    res.json({ success: true, data: reset, message: 'Баннеры сброшены к стандартным настройкам' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сброса баннеров' });
+  }
+});
+
 
 

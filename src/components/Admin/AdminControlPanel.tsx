@@ -43,6 +43,7 @@ import {
 } from '../../services/adminApiService';
 import { AdminBroadcast } from './AdminBroadcast';
 import { AdminAnalyticsView } from './AdminAnalyticsView';
+import { AdminBannersView } from './AdminBannersView';
 import { EmergencyStopModal } from './EmergencyStopModal';
 
 interface AdminControlPanelProps {
@@ -51,7 +52,7 @@ interface AdminControlPanelProps {
   onOpenLogsForBot?: (botId: string, ticker: string) => void;
 }
 
-type AdminTab = 'overview' | 'fleet' | 'users' | 'broadcast' | 'analytics' | 'system';
+type AdminTab = 'overview' | 'fleet' | 'users' | 'banners' | 'broadcast' | 'analytics' | 'system';
 
 export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   currentUser,
@@ -481,6 +482,18 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
               {users.length}
             </span>
           )}
+        </button>
+
+        <button
+          onClick={() => setActiveTab('banners')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'banners'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
+              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <Sparkles className="w-4 h-4 text-purple-500" />
+          <span>Баннеры</span>
         </button>
 
         <button
@@ -1351,6 +1364,11 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
           </div>
         </div>
+      )}
+
+      {/* TAB: PROMO BANNERS CAROUSEL */}
+      {activeTab === 'banners' && currentUser && (
+        <AdminBannersView adminUserId={currentUser.id} />
       )}
 
       {/* TAB: EMAIL BROADCAST */}

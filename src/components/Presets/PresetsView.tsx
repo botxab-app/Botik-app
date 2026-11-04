@@ -26,6 +26,8 @@ import { PresetConfig, PublicMarketplacePreset } from '../../types/bot';
 import { User } from '../../types/auth';
 import { botApiService } from '../../services/botApiService';
 import { MarketplacePresetCard } from './MarketplacePresetCard';
+import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
+import { BannerInternalTarget } from '../../types/banner';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -38,6 +40,7 @@ interface PresetsViewProps {
   onCustomPresetsUpdate?: (presets: PresetConfig[]) => void;
   onOpenBonusWallet?: () => void;
   marketplaceRefreshKey?: number;
+  onBannerNavigate?: (target: BannerInternalTarget) => void;
 }
 
 export const PresetsView: React.FC<PresetsViewProps> = ({ 
@@ -50,7 +53,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   onUserUpdate,
   onCustomPresetsUpdate,
   onOpenBonusWallet,
-  marketplaceRefreshKey = 0
+  marketplaceRefreshKey = 0,
+  onBannerNavigate
 }) => {
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'antigeil'>('all');
@@ -494,6 +498,12 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* PROMO BANNER CAROUSEL */}
+      <PromoBannerCarousel
+        placement="presets"
+        onInternalNavigate={onBannerNavigate}
+      />
 
       {/* STATUS FEEDBACK BANNER */}
       {statusBanner && (

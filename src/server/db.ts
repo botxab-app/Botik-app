@@ -243,6 +243,12 @@ export async function initPostgresSchema(): Promise<boolean> {
         order_id VARCHAR(128),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS platform_settings (
+        key VARCHAR(128) PRIMARY KEY,
+        value JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // 2. Create indexes

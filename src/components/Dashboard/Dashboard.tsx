@@ -37,6 +37,8 @@ import { getTariffByRole } from '../../types/tariff';
 import { StopAllConfirmModal } from '../Modals/StopAllConfirmModal';
 import { EditActiveBotModal } from '../Modals/EditActiveBotModal';
 import { SharePnlModal, ShareBotTarget } from '../Modals/SharePnlModal';
+import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
+import { BannerInternalTarget } from '../../types/banner';
 
 interface DashboardProps {
   configs: BotConfig[];
@@ -62,6 +64,7 @@ interface DashboardProps {
   onSyncConfigFile?: () => void;
   onRequireProModal?: (botName: string) => void;
   onOpenStatistics?: (botId: string) => void;
+  onBannerNavigate?: (target: BannerInternalTarget) => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -88,6 +91,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onSyncConfigFile,
   onRequireProModal,
   onOpenStatistics,
+  onBannerNavigate,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
@@ -244,6 +248,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   return (
     <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6">
       
+      {/* PROMO BANNER CAROUSEL */}
+      <PromoBannerCarousel
+        placement="dashboard"
+        onInternalNavigate={onBannerNavigate}
+      />
+
       {/* TOP AGGREGATE STATS CARDS */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
         

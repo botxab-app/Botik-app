@@ -63,6 +63,7 @@ import { ChangePlanModal } from './components/UserProfile/ChangePlanModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { StatisticsView } from './components/Statistics/StatisticsView';
+import { BannerInternalTarget } from './types/banner';
 
 type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
 
@@ -107,6 +108,39 @@ export default function App() {
   const handleOpenBonusWallet = () => {
     setProfileSubTab('bonuses');
     setActiveTab('profile');
+  };
+
+  const handleBannerInternalNavigate = (target: BannerInternalTarget) => {
+    switch (target) {
+      case 'presets':
+        setActiveTab('presets');
+        break;
+      case 'wizard':
+        setEditingConfig(null);
+        setActiveTab('wizard');
+        break;
+      case 'bonuses':
+        handleOpenBonusWallet();
+        break;
+      case 'pro_modal':
+        setIsChangePlanModalOpen(true);
+        break;
+      case 'token':
+        setActiveTab('token');
+        break;
+      case 'statistics':
+        setActiveTab('statistics');
+        break;
+      case 'knowledge':
+        setActiveTab('knowledge');
+        break;
+      case 'donate':
+        setShowDonateModal(true);
+        break;
+      default:
+        setActiveTab('presets');
+        break;
+    }
   };
 
   const [isLoadedFromServer, setIsLoadedFromServer] = useState<boolean>(false);
@@ -1295,6 +1329,7 @@ export default function App() {
               setStatsFocusBotId(botId);
               setActiveTab('statistics');
             }}
+            onBannerNavigate={handleBannerInternalNavigate}
           />
         )}
 
@@ -1385,6 +1420,7 @@ export default function App() {
                 }}
                 onOpenBonusWallet={handleOpenBonusWallet}
                 marketplaceRefreshKey={marketplaceRefreshKey}
+                onBannerNavigate={handleBannerInternalNavigate}
               />
             )}
 
