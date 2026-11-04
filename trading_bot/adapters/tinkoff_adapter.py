@@ -34,6 +34,9 @@ try:
         INSTRUMENT_ID_TYPE_TICKER,
         INSTRUMENT_ID_TYPE_FIGI,
         INSTRUMENT_ID_TYPE_UID,
+        ORDER_ID_TYPE_EXCHANGE,
+        ORDER_ID_TYPE_REQUEST,
+        detect_order_id_type,
         float_to_quotation_dict,
         quotation_to_float,
     )
@@ -44,6 +47,9 @@ except ImportError:
         INSTRUMENT_ID_TYPE_TICKER,
         INSTRUMENT_ID_TYPE_FIGI,
         INSTRUMENT_ID_TYPE_UID,
+        ORDER_ID_TYPE_EXCHANGE,
+        ORDER_ID_TYPE_REQUEST,
+        detect_order_id_type,
         float_to_quotation_dict,
         quotation_to_float,
     )
@@ -885,9 +891,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
                 avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 tracking_sfx = f" [tracking_id: {self._grpc_client.last_tracking_id}]" if self._grpc_client.last_tracking_id else ""
                 logger.info(
-                    f"⚡ [Т-Банк gRPC] Ордер {side.value} {lots} лот ({quantity} шт.) {clean} размещен! [ID: {oid}]{tracking_sfx}"
+                    f"⚡ [Т-Банк gRPC] Ордер {side.value} {lots} лот ({quantity} шт.) {clean} размещен! [ID: {oid}, req_id: {cid}]{tracking_sfx}"
                 )
                 return OrderResult(
                     success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
@@ -896,6 +903,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     status=st,
                     executed_qty=float(exec_qty),
                     avg_price=avg_p,
+                    commission=comm,
                     error_message=res.get("message") if st == OrderStatus.REJECTED else None,
                     broker=self._broker_id,
                     raw_data=res,
@@ -936,6 +944,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
                 avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
                 return OrderResult(
                     success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
@@ -944,6 +953,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     status=st,
                     executed_qty=float(exec_qty),
                     avg_price=avg_p,
+                    commission=comm,
                     error_message=res.get("message") if st == OrderStatus.REJECTED else None,
                     broker=self._broker_id,
                     raw_data=res,
@@ -969,43 +979,256 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 broker=self._broker_id,
             )
 
-    def cancel_order(self, order_id: str) -> bool:
-        if not self.authenticate() or not self.account_id or not order_id:
-            return False
-        try:
-            if self._use_grpc and self._grpc_client:
-                self._grpc_client.cancel_order(self.account_id, order_id, timeout=10.0)
-                return True
-            service = "SandboxService" if self.sandbox else "OrdersService"
-            method = "CancelSandboxOrder" if self.sandbox else "CancelOrder"
-            sc, _, _ = self._rest_post(
-                service,
-                method,
-                {"accountId": self.account_id, "orderId": order_id},
-                timeout=10.0,
-            )
-            return sc == 200
-        except Exception:
+    def cancel_order(self, order_id: str, client_order_id: Optional[str] = None) -> bool:
+        """
+        Отменяет заявку в Т-Банке через OrdersService/CancelOrder (gRPC / REST).
+        Автоматически определяет тип идентификатора (ORDER_ID_TYPE_EXCHANGE для биржевого order_id
+        или ORDER_ID_TYPE_REQUEST для 36-символьного UUID идемпотентности) и при необходимости
+        выполняет резервную попытку по второму идентификатору.
+        """
+        if not self.authenticate() or not self.account_id or (not order_id and not client_order_id):
             return False
 
-    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        if not self.authenticate() or not self.account_id or not order_id:
-            return None
-        try:
-            if self._use_grpc and self._grpc_client:
-                res = self._grpc_client.get_order_state(self.account_id, order_id, timeout=5.0)
-            else:
+        candidates: List[Tuple[str, int]] = []
+        for raw_id in (order_id, client_order_id):
+            s_id = str(raw_id or "").strip()
+            if not s_id:
+                continue
+            id_type = detect_order_id_type(s_id)
+            if (s_id, id_type) not in candidates:
+                candidates.append((s_id, id_type))
+
+        # Приоритет отдаем биржевому order_id (ORDER_ID_TYPE_EXCHANGE = 1)
+        candidates.sort(key=lambda item: 0 if item[1] == ORDER_ID_TYPE_EXCHANGE else 1)
+
+        last_err: Optional[str] = None
+        for cand_id, cand_type in candidates:
+            cand_type_str = (
+                "ORDER_ID_TYPE_REQUEST"
+                if cand_type == ORDER_ID_TYPE_REQUEST
+                else "ORDER_ID_TYPE_EXCHANGE"
+            )
+            try:
+                if self._use_grpc and self._grpc_client:
+                    self._grpc_client.cancel_order(
+                        self.account_id,
+                        cand_id,
+                        order_id_type=cand_type,
+                        timeout=10.0,
+                    )
+                    logger.info(
+                        f"🛑 [Т-Банк gRPC] Заявка {cand_id} ({cand_type_str}) успешно отменена."
+                    )
+                    return True
+
                 service = "SandboxService" if self.sandbox else "OrdersService"
-                method = "GetSandboxOrderState" if self.sandbox else "GetOrderState"
-                sc, res, _ = self._rest_post(
+                method = "CancelSandboxOrder" if self.sandbox else "CancelOrder"
+                sc, _, err_msg = self._rest_post(
                     service,
                     method,
-                    {"accountId": self.account_id, "orderId": order_id},
-                    timeout=5.0,
+                    {
+                        "accountId": self.account_id,
+                        "orderId": cand_id,
+                        "orderIdType": cand_type_str,
+                    },
+                    timeout=10.0,
                 )
-                if sc != 200:
-                    return None
+                if sc == 200:
+                    logger.info(
+                        f"🛑 [Т-Банк Adapter] Заявка {cand_id} ({cand_type_str}) успешно отменена."
+                    )
+                    return True
+                last_err = err_msg or f"HTTP {sc}"
+            except Exception as e:
+                last_err = str(e)
+                logger.debug(
+                    f"[Т-Банк Adapter] Попытка отмены заявки {cand_id} ({cand_type_str}) не удалась: {e}"
+                )
 
+        if last_err:
+            logger.warning(
+                f"⚠️ [Т-Банк Adapter] Не удалось отменить заявку {order_id} (alt={client_order_id}): {last_err}"
+            )
+        return False
+
+    def replace_order(
+        self,
+        order_id: str,
+        quantity: int,
+        price: float,
+        client_order_id: Optional[str] = None,
+        ticker: Optional[str] = None,
+    ) -> OrderResult:
+        """
+        Изменяет активную лимитную заявку в Т-Банке через нативный метод OrdersService/ReplaceOrder.
+        В качестве order_id требуется биржевой идентификатор заявки (exchange order_id).
+        """
+        cid = (client_order_id or str(uuid.uuid4()))[:36]
+        if not self.authenticate() or not self.account_id or not order_id:
+            return OrderResult(
+                success=False,
+                order_id=order_id or "",
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться или пустой order_id для ReplaceOrder",
+                broker=self._broker_id,
+            )
+
+        clean = (ticker or "").strip().upper()
+        lot_size = 1
+        if clean:
+            info = self.get_ticker_info(clean)
+            if info and info.lot_size > 0:
+                lot_size = info.lot_size
+        lots = max(1, int(quantity) // lot_size)
+
+        if self._use_grpc and self._grpc_client:
+            try:
+                res = self._grpc_client.replace_order(
+                    account_id=self.account_id,
+                    order_id=str(order_id),
+                    idempotency_key=cid,
+                    quantity=lots,
+                    price=price,
+                    timeout=10.0,
+                )
+                new_oid = str(res.get("orderId") or order_id)
+                raw_st = str(res.get("executionReportStatus") or "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                lots_exec = int(res.get("lotsExecuted", 0) or 0)
+                exec_qty = lots_exec * lot_size
+                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
+                logger.info(
+                    f"🔄 [Т-Банк gRPC] Заявка {order_id} переставлена через ReplaceOrder -> [ID: {new_oid}, цена: {price}]"
+                )
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=new_oid,
+                    client_order_id=cid,
+                    status=st,
+                    executed_qty=float(exec_qty),
+                    avg_price=avg_p,
+                    commission=comm,
+                    error_message=res.get("message") if st == OrderStatus.REJECTED else None,
+                    broker=self._broker_id,
+                    raw_data=res,
+                )
+            except Exception as grpc_err:
+                logger.warning(f"⚠️ [Т-Банк gRPC] Ошибка ReplaceOrder ({order_id}): {grpc_err}")
+                return OrderResult(
+                    success=False,
+                    order_id=str(order_id),
+                    client_order_id=cid,
+                    status=OrderStatus.REJECTED,
+                    error_message=str(grpc_err),
+                    broker=self._broker_id,
+                )
+
+        service = "SandboxService" if self.sandbox else "OrdersService"
+        method = "ReplaceSandboxOrder" if self.sandbox else "ReplaceOrder"
+        payload: Dict[str, Any] = {
+            "accountId": self.account_id,
+            "orderId": str(order_id),
+            "idempotencyKey": cid,
+            "quantity": str(lots),
+            "price": float_to_quotation(price),
+            "priceType": "PRICE_TYPE_CURRENCY",
+        }
+        try:
+            sc, res, err_msg = self._rest_post(service, method, payload, timeout=10.0)
+            if sc == 200:
+                new_oid = str(res.get("orderId") or order_id)
+                raw_st = str(res.get("executionReportStatus") or "")
+                st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
+                lots_exec = int(res.get("lotsExecuted", 0) or 0)
+                exec_qty = lots_exec * lot_size
+                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=new_oid,
+                    client_order_id=cid,
+                    status=st,
+                    executed_qty=float(exec_qty),
+                    avg_price=avg_p,
+                    commission=comm,
+                    error_message=res.get("message") if st == OrderStatus.REJECTED else None,
+                    broker=self._broker_id,
+                    raw_data=res,
+                )
+            return OrderResult(
+                success=False,
+                order_id=str(order_id),
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=err_msg or f"HTTP {sc}",
+                broker=self._broker_id,
+            )
+        except Exception as e:
+            return OrderResult(
+                success=False,
+                order_id=str(order_id),
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id,
+            )
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        if not self.authenticate() or not self.account_id or (not order_id and not client_order_id):
+            return None
+
+        candidates: List[Tuple[str, int]] = []
+        for raw_id in (order_id, client_order_id):
+            s_id = str(raw_id or "").strip()
+            if not s_id:
+                continue
+            id_type = detect_order_id_type(s_id)
+            if (s_id, id_type) not in candidates:
+                candidates.append((s_id, id_type))
+        candidates.sort(key=lambda item: 0 if item[1] == ORDER_ID_TYPE_EXCHANGE else 1)
+
+        res: Optional[Dict[str, Any]] = None
+        for cand_id, cand_type in candidates:
+            cand_type_str = (
+                "ORDER_ID_TYPE_REQUEST"
+                if cand_type == ORDER_ID_TYPE_REQUEST
+                else "ORDER_ID_TYPE_EXCHANGE"
+            )
+            try:
+                if self._use_grpc and self._grpc_client:
+                    res = self._grpc_client.get_order_state(
+                        self.account_id,
+                        cand_id,
+                        order_id_type=cand_type,
+                        timeout=5.0,
+                    )
+                    if res:
+                        break
+                else:
+                    service = "SandboxService" if self.sandbox else "OrdersService"
+                    method = "GetSandboxOrderState" if self.sandbox else "GetOrderState"
+                    sc, data, _ = self._rest_post(
+                        service,
+                        method,
+                        {
+                            "accountId": self.account_id,
+                            "orderId": cand_id,
+                            "orderIdType": cand_type_str,
+                        },
+                        timeout=5.0,
+                    )
+                    if sc == 200 and data:
+                        res = data
+                        break
+            except Exception:
+                continue
+
+        if not res:
+            return None
+
+        try:
             raw_st = str(res.get("executionReportStatus") or "")
             st = self.STATUS_MAP.get(raw_st, OrderStatus.UNKNOWN)
 
@@ -1024,14 +1247,18 @@ class TinkoffAdapter(BaseExchangeAdapter):
             lots_exec = int(res.get("lotsExecuted", 0) or 0)
             exec_qty = float(lots_exec * lot_size)
             avg_p = self._extract_order_avg_price(res, exec_qty, lot_size)
+            exec_comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
+            srv_comm = quotation_to_float(res.get("serviceCommission"))
+            total_comm = exec_comm + srv_comm
 
             return OrderResult(
                 success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
                 order_id=str(res.get("orderId") or order_id),
-                client_order_id=client_order_id or str(res.get("orderRequestId") or order_id),
+                client_order_id=str(res.get("orderRequestId") or client_order_id or order_id),
                 status=st,
                 executed_qty=exec_qty,
                 avg_price=avg_p,
+                commission=total_comm,
                 broker=self._broker_id,
                 raw_data=res,
             )
@@ -1062,6 +1289,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 o_figi = str(o.get("figi") or "")
                 o_uid = str(o.get("instrumentUid") or "")
                 o_ticker = str(o.get("ticker") or "").strip().upper()
+                if not o_ticker:
+                    o_ticker = self._id_to_ticker.get(o_uid) or self._id_to_ticker.get(o_figi) or ""
                 if clean:
                     matched = (
                         (o_ticker and o_ticker == clean)
@@ -1076,17 +1305,34 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
                     continue
+
+                lot_size = 1
+                ref_ticker = o_ticker or clean
+                if ref_ticker:
+                    t_info = self.get_ticker_info(ref_ticker)
+                    if t_info and t_info.lot_size > 0:
+                        lot_size = t_info.lot_size
+
+                lots_req = int(o.get("lotsRequested", 0) or 0)
+                lots_exec = int(o.get("lotsExecuted", 0) or 0)
+                exec_qty = float(lots_exec * lot_size)
+                avg_p = self._extract_order_avg_price(o, exec_qty, lot_size)
+                comm = quotation_to_float(o.get("executedCommission")) or quotation_to_float(o.get("initialCommission"))
                 oid = str(o.get("orderId") or "")
+                enriched = dict(o)
+                enriched["lot_size"] = lot_size
+                enriched["quantity"] = int(lots_req * lot_size)
                 results.append(
                     OrderResult(
                         success=True,
                         order_id=oid,
                         client_order_id=str(o.get("orderRequestId") or oid),
                         status=st,
-                        executed_qty=float(o.get("lotsExecuted", 0) or 0),
-                        avg_price=quotation_to_float(o.get("averagePositionPrice")) or quotation_to_float(o.get("initialSecurityPrice")),
+                        executed_qty=exec_qty,
+                        avg_price=avg_p,
+                        commission=comm,
                         broker=self._broker_id,
-                        raw_data=o,
+                        raw_data=enriched,
                     )
                 )
             return results
@@ -1252,6 +1498,25 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     ],
                 }
 
+            if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
+                # Внебиржевая/дилерская сессия Т-Банка ночью (00:00–06:50 МСК / 21:00–03:50 UTC)
+                # выставляет отложенные заявки REX... и блокирует средства без реального стакана MOEX
+                now_utc = datetime.now(timezone.utc)
+                utc_minutes = now_utc.hour * 60 + now_utc.minute
+                is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
+                if is_moex_night or not market_avail:
+                    return {
+                        "isWorkDay": True,
+                        "dailySchedule": [
+                            {
+                                "tradingSessionType": f"Ночная пауза MOEX ({st})",
+                                "tradingSessionStatus": "CLOSED",
+                                "startDate": "00:00:00",
+                                "endDate": "23:59:59",
+                            }
+                        ],
+                    }
+
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
@@ -1275,18 +1540,29 @@ class TinkoffAdapter(BaseExchangeAdapter):
         """
         Проверяет доступность торговой сессии через T-Bank MarketDataService/GetTradingStatus.
         Определяет статус выходных торгов и сессий в реальном времени.
+        Блокирует ночной внебиржевой дилерский режим (00:00–06:50 МСК), чтобы не создавать зависшие заявки REX.
         """
         clean = (ticker or "SBER").strip().upper()
+        now_utc = datetime.now(timezone.utc)
+        utc_minutes = now_utc.hour * 60 + now_utc.minute
+        is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
+
         status_data = self.get_trading_status(clean)
         if status_data and isinstance(status_data, dict):
             st = str(status_data.get("tradingStatus") or "").upper()
-            api_avail = status_data.get("apiTradeAvailableFlag", True)
+            api_avail = bool(status_data.get("apiTradeAvailableFlag", True))
+            limit_avail = bool(status_data.get("limitOrderAvailableFlag", True))
+            market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
+
+            if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
+                if is_moex_night or not (limit_avail and market_avail):
+                    return False, f"Т-Банк API: {st} (ночная пауза MOEX — биржевой стакан закрыт)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_SESSION_OPEN",
-            ) and api_avail:
+            ) and api_avail and (limit_avail or market_avail):
                 return True, f"Т-Банк API: {st} (торги активны)"
 
             if st in (
@@ -1295,7 +1571,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
                 "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
                 "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
-            ) and api_avail:
+            ) and api_avail and limit_avail:
                 return True, f"Т-Банк API: {st} (период аукциона)"
 
             if (
@@ -1308,8 +1584,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
                 )
                 or not api_avail
+                or not (limit_avail or market_avail)
             ):
                 return False, f"Т-Банк API: {st} (торги закрыты)"
+
+        if is_moex_night:
+            return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
 
         # Резервный источник: проверка через MOEX ISS
         try:
@@ -1328,3 +1608,4 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 return False, "MOEX ISS: торги закрыты (статус N)"
 
         return True, "Сессия открыта"
+

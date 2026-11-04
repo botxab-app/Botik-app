@@ -34,7 +34,7 @@ export const BANNER_THEME_PALETTES: Record<BannerColorTheme, ThemePalette> = {
     id: 'purple',
     name: 'Фиолетовый неон (Veles Style)',
     bgGradient: 'linear-gradient(105deg, #130428 0%, #24074d 38%, #3c0d7a 72%, #230648 100%)',
-    borderClass: 'border-purple-500/30',
+    borderClass: 'border-0',
     glowTopLeft: 'radial-gradient(circle, rgba(168, 85, 247, 0.52) 0%, rgba(126, 34, 206, 0.18) 45%, transparent 72%)',
     glowRight: 'radial-gradient(circle, rgba(192, 38, 211, 0.55) 0%, rgba(124, 58, 237, 0.25) 48%, transparent 75%)',
     glowBottomLeft: 'radial-gradient(circle, rgba(139, 92, 246, 0.42) 0%, transparent 70%)',
@@ -47,13 +47,13 @@ export const BANNER_THEME_PALETTES: Record<BannerColorTheme, ThemePalette> = {
     ringStop1: '#f5d0fe',
     ringStop2: '#a855f7',
     sparkleColor: '#d8b4fe',
-    badgeBg: 'bg-purple-500/25 text-purple-100 border-purple-400/40',
+    badgeBg: 'bg-purple-500/25 text-purple-100',
   },
   emerald: {
     id: 'emerald',
     name: 'Изумрудный профит (Emerald)',
     bgGradient: 'linear-gradient(105deg, #031c18 0%, #06392f 38%, #075946 72%, #042821 100%)',
-    borderClass: 'border-emerald-500/30',
+    borderClass: 'border-0',
     glowTopLeft: 'radial-gradient(circle, rgba(16, 185, 129, 0.48) 0%, rgba(5, 150, 105, 0.16) 45%, transparent 72%)',
     glowRight: 'radial-gradient(circle, rgba(45, 212, 191, 0.5) 0%, rgba(16, 185, 129, 0.22) 48%, transparent 75%)',
     glowBottomLeft: 'radial-gradient(circle, rgba(52, 211, 153, 0.38) 0%, transparent 70%)',
@@ -66,13 +66,13 @@ export const BANNER_THEME_PALETTES: Record<BannerColorTheme, ThemePalette> = {
     ringStop1: '#ccfbf1',
     ringStop2: '#10b981',
     sparkleColor: '#6ee7b7',
-    badgeBg: 'bg-emerald-500/25 text-emerald-100 border-emerald-400/40',
+    badgeBg: 'bg-emerald-500/25 text-emerald-100',
   },
   blue: {
     id: 'blue',
     name: 'Синий океан (Cyber Sapphire)',
     bgGradient: 'linear-gradient(105deg, #051029 0%, #0c2459 38%, #153e8a 72%, #081940 100%)',
-    borderClass: 'border-cyan-500/30',
+    borderClass: 'border-0',
     glowTopLeft: 'radial-gradient(circle, rgba(56, 189, 248, 0.48) 0%, rgba(37, 99, 235, 0.18) 45%, transparent 72%)',
     glowRight: 'radial-gradient(circle, rgba(6, 182, 212, 0.52) 0%, rgba(59, 130, 246, 0.25) 48%, transparent 75%)',
     glowBottomLeft: 'radial-gradient(circle, rgba(96, 165, 250, 0.38) 0%, transparent 70%)',
@@ -85,13 +85,13 @@ export const BANNER_THEME_PALETTES: Record<BannerColorTheme, ThemePalette> = {
     ringStop1: '#e0f2fe',
     ringStop2: '#38bdf8',
     sparkleColor: '#7dd3fc',
-    badgeBg: 'bg-cyan-500/25 text-cyan-100 border-cyan-400/40',
+    badgeBg: 'bg-cyan-500/25 text-cyan-100',
   },
   amber: {
     id: 'amber',
     name: 'Золотой турнир (Amber Gold)',
     bgGradient: 'linear-gradient(105deg, #210e03 0%, #4a1d05 38%, #782f08 72%, #331303 100%)',
-    borderClass: 'border-amber-500/30',
+    borderClass: 'border-0',
     glowTopLeft: 'radial-gradient(circle, rgba(245, 158, 11, 0.48) 0%, rgba(217, 119, 6, 0.18) 45%, transparent 72%)',
     glowRight: 'radial-gradient(circle, rgba(251, 191, 36, 0.5) 0%, rgba(234, 88, 12, 0.25) 48%, transparent 75%)',
     glowBottomLeft: 'radial-gradient(circle, rgba(252, 211, 77, 0.36) 0%, transparent 70%)',
@@ -104,7 +104,7 @@ export const BANNER_THEME_PALETTES: Record<BannerColorTheme, ThemePalette> = {
     ringStop1: '#fef3c7',
     ringStop2: '#f59e0b',
     sparkleColor: '#fcd34d',
-    badgeBg: 'bg-amber-500/25 text-amber-100 border-amber-400/40',
+    badgeBg: 'bg-amber-500/25 text-amber-100',
   },
 };
 
@@ -585,7 +585,7 @@ export const PromoBannerCard: React.FC<SingleBannerCardProps> = ({
 
   return (
     <div
-      className={`relative w-full overflow-hidden rounded-2xl sm:rounded-[22px] border ${palette.borderClass} shadow-lg select-none transition-all duration-300 group`}
+      className="relative w-full overflow-hidden rounded-2xl sm:rounded-[22px] shadow-lg select-none transition-all duration-300 group"
       style={{
         background: palette.bgGradient,
       }}
@@ -662,7 +662,7 @@ export const PromoBannerCard: React.FC<SingleBannerCardProps> = ({
         <div className="space-y-1.5 sm:space-y-2">
           {banner.badgeText && banner.badgeText.trim() !== '' && (
             <span
-              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold uppercase tracking-wider border backdrop-blur-xs ${palette.badgeBg}`}
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold uppercase tracking-wider backdrop-blur-xs ${palette.badgeBg}`}
             >
               {banner.badgeText}
             </span>

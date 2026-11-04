@@ -125,6 +125,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [activeBotToEdit, setActiveBotToEdit] = useState<BotConfig | null>(null);
   const [isSharePnlModalOpen, setIsSharePnlOpen] = useState(false);
   const [shareBotTarget, setShareBotTarget] = useState<ShareBotTarget | null>(null);
+  const [pnlPercentByBot, setPnlPercentByBot] = useState<Record<string, boolean>>({});
 
   // Close actions dropdown on click outside
   useEffect(() => {
@@ -838,8 +839,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   const state = states[config.id];
                   const proc = processStatuses[config.id];
                   const isRunning = proc?.status === 'running' || state?.status === 'running' || state?.status === 'take_profit';
-                  const pnl = state?.totalPnlRub || 0;
                   const botType = config.botType || 'antigeil';
+                  const isMultik = botType === 'multik';
+                  const pnl = proc?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
+                  const currentInvested = proc?.state?.current_invested ?? state?.currentInvested ?? 0;
+                  const effectiveCap = proc?.state?.effective_capital ?? state?.lastTradeCapital ?? 0;
+                  const directPnlPct = proc?.state?.total_pnl_pct ?? state?.totalPnlPct;
+                  const baseDeposit = config.E && config.E > 0
+                    ? config.E
+                    : (effectiveCap > 0 ? effectiveCap : (currentInvested > 0 ? currentInvested : 0));
+                  const pnlPct = isMultik && typeof directPnlPct === 'number' && directPnlPct !== 0
+                    ? directPnlPct
+                    : baseDeposit > 0
+                      ? (pnl / baseDeposit) * 100
+                      : (typeof directPnlPct === 'number' ? directPnlPct : 0);
+                  const showPnlPercent = Boolean(pnlPercentByBot[config.id]);
                   const price = proc?.state?.last_price || state?.currentPrice;
                   const cycles = proc?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0;
                   const trades = proc?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0;
@@ -923,9 +937,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       </td>
                       <td className="py-3 px-4 font-mono font-semibold">
                         <div className="flex items-center gap-1.5">
-                          <span className={pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
-                            {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} ₽
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPnlPercentByBot((prev) => ({
+                                ...prev,
+                                [config.id]: !prev[config.id],
+                              }))
+                            }
+                            title={showPnlPercent ? 'Нажмите, чтобы показать P&L в рублях (₽)' : 'Нажмите, чтобы показать P&L в процентах (%)'}
+                            className={`font-mono font-semibold cursor-pointer select-none transition-opacity hover:opacity-80 active:scale-[0.98] ${
+                              pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {showPnlPercent
+                              ? `${pnl >= 0 ? '+' : ''}${pnlPct.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} %`
+                              : `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ₽`}
+                          </button>
                           <button
                             type="button"
                             onClick={() => setShareBotTarget({ config, state, processInfo: proc })}

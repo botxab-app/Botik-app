@@ -238,17 +238,31 @@ class TinkoffStreamSubscriber:
         on_price_update: Optional[Callable] = None,
         on_orderbook_update: Optional[Callable] = None,
         adapter: Optional[Any] = None,
+        account_id: Optional[str] = None,
+        on_order_state_update: Optional[Callable] = None,
+        on_trades_update: Optional[Callable] = None,
     ):
         self.token = (token or "").strip()
         self.adapter = adapter
+        self.account_id = (
+            (account_id or "").strip()
+            or (getattr(adapter, "account_id", "") if adapter else "")
+            or None
+        )
         self.on_candle_update = on_candle_update
         self.on_price_update = on_price_update
         self.on_orderbook_update = on_orderbook_update
+        self.on_order_state_update = on_order_state_update
+        self.on_trades_update = on_trades_update
 
         self._is_running = False
         self._thread: Optional[threading.Thread] = None
+        self._order_state_thread: Optional[threading.Thread] = None
+        self._trades_thread: Optional[threading.Thread] = None
         self._ws: Optional[Any] = None
         self._grpc_stream: Optional[Any] = None
+        self._order_state_stream: Optional[Any] = None
+        self._trades_stream: Optional[Any] = None
 
         self._use_grpc: bool = bool(GRPC_AVAILABLE and self.token)
         self._grpc_client: Optional[TinkoffGrpcClient] = (
@@ -264,6 +278,8 @@ class TinkoffStreamSubscriber:
         self._last_candles: Dict[str, Candle] = {}
         self._reconnect_delay = 3.0
         self.is_connected = False
+        self.orders_stream_connected = False
+        self.trades_stream_connected = False
         self.last_price: float = 0.0
         self.last_update_time: float = 0.0
         self.transport_mode: str = "grpc" if self._use_grpc else "ws"
@@ -333,7 +349,7 @@ class TinkoffStreamSubscriber:
         return None
 
     def start(self, instruments: List[Dict[str, str]], time_frame: str = "M5"):
-        """Запуск фонового двунаправленного стрима котировок, свечей и стакана."""
+        """Запуск фонового двунаправленного стрима котировок, свечей, стакана и ордеров Т-Банка."""
         if self._is_running:
             return
 
@@ -343,6 +359,32 @@ class TinkoffStreamSubscriber:
 
         self._thread = threading.Thread(target=self._stream_loop, daemon=True, name="TBank-Stream")
         self._thread.start()
+
+        # Запускаем стримы отслеживания заявок и сделок (OrdersStreamService: OrderStateStream + TradesStream)
+        if not self.account_id and self.adapter:
+            try:
+                if hasattr(self.adapter, "authenticate"):
+                    self.adapter.authenticate()
+                self.account_id = getattr(self.adapter, "account_id", None)
+            except Exception:
+                pass
+
+        if self._use_grpc and self._grpc_client and self.account_id:
+            if self.on_order_state_update is not None:
+                self._order_state_thread = threading.Thread(
+                    target=self._order_state_stream_loop,
+                    daemon=True,
+                    name="TBank-OrderStateStream",
+                )
+                self._order_state_thread.start()
+            if self.on_trades_update is not None:
+                self._trades_thread = threading.Thread(
+                    target=self._trades_stream_loop,
+                    daemon=True,
+                    name="TBank-TradesStream",
+                )
+                self._trades_thread.start()
+
         proto_label = "gRPC HTTP/2" if self._use_grpc else "WebSocket"
         logger.info(
             f"⚡ [T-Bank Stream] Фоновый двунаправленный поток ({proto_label}) запущен для {instruments} (ТФ: {self._timeframe})"
@@ -352,21 +394,107 @@ class TinkoffStreamSubscriber:
         """Остановка фонового стрима."""
         self._is_running = False
         self.is_connected = False
-        if self._grpc_stream is not None:
-            try:
-                self._grpc_stream.cancel()
-            except Exception:
-                pass
-            self._grpc_stream = None
+        self.orders_stream_connected = False
+        self.trades_stream_connected = False
+        for stream_attr in ("_grpc_stream", "_order_state_stream", "_trades_stream"):
+            st_obj = getattr(self, stream_attr, None)
+            if st_obj is not None:
+                try:
+                    st_obj.cancel()
+                except Exception:
+                    pass
+                setattr(self, stream_attr, None)
         if self._ws is not None:
             try:
                 self._ws.close()
             except Exception:
                 pass
             self._ws = None
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        for th_attr in ("_thread", "_order_state_thread", "_trades_thread"):
+            th = getattr(self, th_attr, None)
+            if th and th.is_alive():
+                th.join(timeout=1.5)
         logger.info("🛑 [T-Bank Stream] Стрим остановлен")
+
+    def _order_state_stream_loop(self):
+        """
+        Фоновый поток подписки на статусы поручений Т-Банка
+        (OrdersStreamService/OrderStateStream).
+        """
+        while self._is_running and self._use_grpc and self._grpc_client and self.account_id:
+            try:
+                logger.info(
+                    f"📡 [T-Bank OrdersStream] Подключение к OrderStateStream (счёт: {self.account_id})..."
+                )
+                stream = self._grpc_client.order_state_stream(
+                    accounts=[str(self.account_id)],
+                    ping_delay_millis=60000,
+                )
+                self._order_state_stream = stream
+                self.orders_stream_connected = True
+                for event in stream:
+                    if not self._is_running:
+                        break
+                    if not isinstance(event, dict):
+                        continue
+                    if "subscription" in event:
+                        logger.info(
+                            f"✅ [T-Bank OrdersStream] Подписка OrderStateStream активна (stream_id={event['subscription'].get('streamId')})"
+                        )
+                        continue
+                    if "orderState" in event and self.on_order_state_update:
+                        try:
+                            self.on_order_state_update(event["orderState"])
+                        except Exception as cb_err:
+                            logger.debug(f"[T-Bank OrdersStream] Ошибка callback OrderStateStream: {cb_err}")
+            except Exception as err:
+                if self._is_running:
+                    logger.debug(f"[T-Bank OrdersStream] Переподключение OrderStateStream: {err}")
+            finally:
+                self.orders_stream_connected = False
+                self._order_state_stream = None
+            if self._is_running:
+                time.sleep(5.0)
+
+    def _trades_stream_loop(self):
+        """
+        Фоновый поток подписки на сделки по поручениям Т-Банка
+        (OrdersStreamService/TradesStream).
+        """
+        while self._is_running and self._use_grpc and self._grpc_client and self.account_id:
+            try:
+                logger.info(
+                    f"📡 [T-Bank TradesStream] Подключение к TradesStream (счёт: {self.account_id})..."
+                )
+                stream = self._grpc_client.trades_stream(
+                    accounts=[str(self.account_id)],
+                    ping_delay_ms=60000,
+                )
+                self._trades_stream = stream
+                self.trades_stream_connected = True
+                for event in stream:
+                    if not self._is_running:
+                        break
+                    if not isinstance(event, dict):
+                        continue
+                    if "subscription" in event:
+                        logger.info(
+                            f"✅ [T-Bank TradesStream] Подписка TradesStream активна (stream_id={event['subscription'].get('streamId')})"
+                        )
+                        continue
+                    if "orderTrades" in event and self.on_trades_update:
+                        try:
+                            self.on_trades_update(event["orderTrades"])
+                        except Exception as cb_err:
+                            logger.debug(f"[T-Bank TradesStream] Ошибка callback TradesStream: {cb_err}")
+            except Exception as err:
+                if self._is_running:
+                    logger.debug(f"[T-Bank TradesStream] Переподключение TradesStream: {err}")
+            finally:
+                self.trades_stream_connected = False
+                self._trades_stream = None
+            if self._is_running:
+                time.sleep(5.0)
 
     def _build_subscription_messages(self) -> List[Dict[str, Any]]:
         """Формирует список запросов подписки (свечи, тики, стакан) для отправки в поток."""

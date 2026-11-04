@@ -126,6 +126,44 @@ EXECUTION_REPORT_STATUS_MAP = {
     5: "EXECUTION_REPORT_STATUS_PARTIALLYFILL",
 }
 
+# Enum: OrderIdType (OrdersService: CancelOrderRequest / GetOrderStateRequest)
+ORDER_ID_TYPE_UNSPECIFIED = 0
+ORDER_ID_TYPE_EXCHANGE = 1
+ORDER_ID_TYPE_REQUEST = 2
+
+ORDER_ID_TYPE_MAP = {
+    0: "ORDER_ID_TYPE_UNSPECIFIED",
+    1: "ORDER_ID_TYPE_EXCHANGE",
+    2: "ORDER_ID_TYPE_REQUEST",
+    "ORDER_ID_TYPE_UNSPECIFIED": 0,
+    "ORDER_ID_TYPE_EXCHANGE": 1,
+    "ORDER_ID_TYPE_REQUEST": 2,
+}
+
+# Enum: PriceType
+PRICE_TYPE_UNSPECIFIED = 0
+PRICE_TYPE_POINT = 1
+PRICE_TYPE_CURRENCY = 2
+
+
+def detect_order_id_type(order_id: str, order_id_type: Optional[Any] = None) -> int:
+    """
+    Определяет тип идентификатора заявки по контракту T-Invest API (OrderIdType):
+    - ORDER_ID_TYPE_REQUEST (2) — если передан 36-символьный UUID ключ идемпотентности (orderRequestId)
+    - ORDER_ID_TYPE_EXCHANGE (1) — если передан биржевой номер заявки (например, '86221996826' или 'REX0H54KSL387UF8I28Y')
+    """
+    if order_id_type is not None:
+        if isinstance(order_id_type, str):
+            return ORDER_ID_TYPE_MAP.get(order_id_type.strip().upper(), ORDER_ID_TYPE_UNSPECIFIED)
+        return int(order_id_type)
+    oid = str(order_id or "").strip()
+    if len(oid) == 36 and oid.count("-") == 4:
+        return ORDER_ID_TYPE_REQUEST
+    if oid:
+        return ORDER_ID_TYPE_EXCHANGE
+    return ORDER_ID_TYPE_UNSPECIFIED
+
+
 # Enum: CandleInterval (MarketDataService.GetCandles)
 CANDLE_INTERVAL_ENUM_MAP = {
     "CANDLE_INTERVAL_UNSPECIFIED": 0,
@@ -801,8 +839,23 @@ def decode_post_order_resp(buf: bytes) -> Dict[str, Any]:
     }
 
 
-def encode_cancel_order_req(account_id: str, order_id: str) -> bytes:
-    return _encode_string_field(1, account_id) + _encode_string_field(2, order_id)
+def encode_cancel_order_req(
+    account_id: str,
+    order_id: str,
+    order_id_type: Optional[Any] = None,
+) -> bytes:
+    """
+    CancelOrderRequest (orders.proto):
+    1: string account_id
+    2: string order_id
+    3: optional OrderIdType order_id_type (1 = EXCHANGE, 2 = REQUEST)
+    """
+    id_type_val = detect_order_id_type(order_id, order_id_type)
+    return (
+        _encode_string_field(1, account_id)
+        + _encode_string_field(2, order_id)
+        + _encode_varint_field(3, id_type_val)
+    )
 
 
 def decode_cancel_order_resp(buf: bytes) -> Dict[str, Any]:
@@ -810,8 +863,43 @@ def decode_cancel_order_resp(buf: bytes) -> Dict[str, Any]:
     return {"time": decode_timestamp_iso(_get_bytes(f, 1))}
 
 
-def encode_get_order_state_req(account_id: str, order_id: str) -> bytes:
-    return _encode_string_field(1, account_id) + _encode_string_field(2, order_id)
+def encode_get_order_state_req(
+    account_id: str,
+    order_id: str,
+    price_type: int = 0,
+    order_id_type: Optional[Any] = None,
+) -> bytes:
+    """
+    GetOrderStateRequest (orders.proto):
+    1: string account_id
+    2: string order_id
+    3: PriceType price_type
+    4: optional OrderIdType order_id_type (1 = EXCHANGE, 2 = REQUEST)
+    """
+    id_type_val = detect_order_id_type(order_id, order_id_type)
+    return (
+        _encode_string_field(1, account_id)
+        + _encode_string_field(2, order_id)
+        + _encode_varint_field(3, int(price_type or 0))
+        + _encode_varint_field(4, id_type_val)
+    )
+
+
+def decode_order_trade(buf: bytes) -> Dict[str, Any]:
+    """
+    OrderTrade (orders.proto):
+    1: google.protobuf.Timestamp date_time
+    2: Quotation price (цена за 1 инструмент)
+    3: int64 quantity (количество в штуках)
+    4: string trade_id
+    """
+    tf = _parse_proto_fields(buf)
+    return {
+        "dateTime": decode_timestamp_iso(_get_bytes(tf, 1)),
+        "price": decode_quotation(_get_bytes(tf, 2)),
+        "quantity": _get_int64(tf, 3, 0),
+        "tradeId": _get_str(tf, 4),
+    }
 
 
 def decode_order_state(buf: bytes) -> Dict[str, Any]:
@@ -819,6 +907,7 @@ def decode_order_state(buf: bytes) -> Dict[str, Any]:
     st_enum = _get_int32(f, 2, 0)
     dir_enum = _get_int32(f, 12, 0)
     type_enum = _get_int32(f, 17, 0)
+    stages = [decode_order_trade(b) for b in _get_bytes_list(f, 14)]
     return {
         "orderId": _get_str(f, 1),
         "executionReportStatus": EXECUTION_REPORT_STATUS_MAP.get(st_enum, "EXECUTION_REPORT_STATUS_UNSPECIFIED"),
@@ -833,6 +922,8 @@ def decode_order_state(buf: bytes) -> Dict[str, Any]:
         "figi": _get_str(f, 11),
         "direction": ORDER_DIRECTION_MAP.get(dir_enum, "ORDER_DIRECTION_UNSPECIFIED"),
         "initialSecurityPrice": decode_money_value(_get_bytes(f, 13)),
+        "stages": stages,
+        "serviceCommission": decode_money_value(_get_bytes(f, 15)),
         "currency": _get_str(f, 16),
         "orderType": ORDER_TYPE_MAP.get(type_enum, "ORDER_TYPE_UNSPECIFIED"),
         "orderDate": decode_timestamp_iso(_get_bytes(f, 18)),
@@ -851,6 +942,185 @@ def decode_get_orders_resp(buf: bytes) -> Dict[str, Any]:
     f = _parse_proto_fields(buf)
     orders = [decode_order_state(b) for b in _get_bytes_list(f, 1)]
     return {"orders": orders}
+
+
+def encode_replace_order_req(
+    account_id: str,
+    order_id: str,
+    idempotency_key: str,
+    quantity: int,
+    price: Optional[float] = None,
+    price_type: int = PRICE_TYPE_CURRENCY,
+) -> bytes:
+    """
+    ReplaceOrderRequest (orders.proto):
+    1: string account_id
+    6: string order_id (биржевой номер заявки)
+    7: string idempotency_key (новый уникальный идентификатор запроса до 36 символов)
+    11: int64 quantity (количество лотов)
+    12: optional Quotation price (цена за 1 инструмент)
+    13: optional PriceType price_type (PRICE_TYPE_CURRENCY = 2)
+    """
+    out = (
+        _encode_string_field(1, account_id)
+        + _encode_string_field(6, order_id)
+        + _encode_string_field(7, idempotency_key)
+        + _encode_varint_field(11, int(quantity))
+    )
+    if price is not None:
+        out += _encode_bytes_field(12, encode_quotation_from_float(price))
+    if price_type:
+        out += _encode_varint_field(13, int(price_type))
+    return out
+
+
+# --- OrdersStreamService (OrderStateStream & TradesStream) ---
+def encode_order_state_stream_req(accounts: List[str], ping_delay_millis: int = 60000) -> bytes:
+    """
+    OrderStateStreamRequest (orders.proto):
+    1: repeated string accounts
+    15: optional int32 ping_delay_millis (1000..120000)
+    """
+    out = bytearray()
+    for acc in accounts:
+        if acc:
+            out.extend(_encode_string_field(1, str(acc)))
+    if ping_delay_millis:
+        out.extend(_encode_varint_field(15, int(ping_delay_millis)))
+    return bytes(out)
+
+
+def decode_order_state_stream_resp(buf: bytes) -> Dict[str, Any]:
+    """
+    OrderStateStreamResponse (orders.proto):
+    oneof payload:
+      1: OrderState order_state
+      2: Ping ping
+      3: SubscriptionResponse subscription
+    Внимание: теги полей внутри OrderStateStreamResponse.OrderState отличаются от унарного OrderState!
+    """
+    f = _parse_proto_fields(buf)
+    out: Dict[str, Any] = {}
+
+    os_buf = _get_bytes(f, 1)
+    if os_buf is not None:
+        osf = _parse_proto_fields(os_buf)
+        st_enum = _get_int32(osf, 5, 0)
+        dir_enum = _get_int32(osf, 10, 0)
+        type_enum = _get_int32(osf, 12, 0)
+        trades = [decode_order_trade(b) for b in _get_bytes_list(osf, 33)]
+        out["orderState"] = {
+            "orderId": _get_str(osf, 1),
+            "orderRequestId": _get_str(osf, 2),
+            "clientCode": _get_str(osf, 3),
+            "createdAt": decode_timestamp_iso(_get_bytes(osf, 4)),
+            "executionReportStatus": EXECUTION_REPORT_STATUS_MAP.get(st_enum, "EXECUTION_REPORT_STATUS_UNSPECIFIED"),
+            "statusInfo": _get_int32(osf, 6, 0),
+            "ticker": _get_str(osf, 7),
+            "classCode": _get_str(osf, 8),
+            "lotSize": _get_int32(osf, 9, 1) or 1,
+            "direction": ORDER_DIRECTION_MAP.get(dir_enum, "ORDER_DIRECTION_UNSPECIFIED"),
+            "timeInForce": _get_int32(osf, 11, 0),
+            "orderType": ORDER_TYPE_MAP.get(type_enum, "ORDER_TYPE_UNSPECIFIED"),
+            "accountId": _get_str(osf, 13),
+            "initialOrderPrice": decode_money_value(_get_bytes(osf, 22)),
+            "orderPrice": decode_money_value(_get_bytes(osf, 23)),
+            "amount": decode_money_value(_get_bytes(osf, 24)),
+            "executedOrderPrice": decode_money_value(_get_bytes(osf, 25)),
+            "currency": _get_str(osf, 26),
+            "lotsRequested": _get_int64(osf, 27, 0),
+            "lotsExecuted": _get_int64(osf, 28, 0),
+            "lotsLeft": _get_int64(osf, 29, 0),
+            "lotsCancelled": _get_int64(osf, 30, 0),
+            "marker": _get_int32(osf, 31, 0),
+            "trades": trades,
+            "completionTime": decode_timestamp_iso(_get_bytes(osf, 35)),
+            "exchange": _get_str(osf, 36),
+            "instrumentUid": _get_str(osf, 41),
+        }
+
+    ping_buf = _get_bytes(f, 2)
+    if ping_buf is not None:
+        pf = _parse_proto_fields(ping_buf)
+        out["ping"] = {
+            "time": decode_timestamp_iso(_get_bytes(pf, 1)),
+            "streamId": _get_str(pf, 2),
+        }
+
+    sub_buf = _get_bytes(f, 3)
+    if sub_buf is not None:
+        sf = _parse_proto_fields(sub_buf)
+        out["subscription"] = {
+            "trackingId": _get_str(sf, 1),
+            "status": _get_int32(sf, 2, 0),
+            "streamId": _get_str(sf, 4),
+            "accounts": _get_str_list(sf, 5),
+        }
+
+    return out
+
+
+def encode_trades_stream_req(accounts: List[str], ping_delay_ms: int = 60000) -> bytes:
+    """
+    TradesStreamRequest (orders.proto):
+    1: repeated string accounts
+    15: optional int32 ping_delay_ms (5000..180000)
+    """
+    out = bytearray()
+    for acc in accounts:
+        if acc:
+            out.extend(_encode_string_field(1, str(acc)))
+    if ping_delay_ms:
+        out.extend(_encode_varint_field(15, int(ping_delay_ms)))
+    return bytes(out)
+
+
+def decode_trades_stream_resp(buf: bytes) -> Dict[str, Any]:
+    """
+    TradesStreamResponse (orders.proto):
+    oneof payload:
+      1: OrderTrades order_trades
+      2: Ping ping
+      3: SubscriptionResponse subscription
+    """
+    f = _parse_proto_fields(buf)
+    out: Dict[str, Any] = {}
+
+    ot_buf = _get_bytes(f, 1)
+    if ot_buf is not None:
+        otf = _parse_proto_fields(ot_buf)
+        dir_enum = _get_int32(otf, 3, 0)
+        trades = [decode_order_trade(b) for b in _get_bytes_list(otf, 5)]
+        out["orderTrades"] = {
+            "orderId": _get_str(otf, 1),
+            "createdAt": decode_timestamp_iso(_get_bytes(otf, 2)),
+            "direction": ORDER_DIRECTION_MAP.get(dir_enum, "ORDER_DIRECTION_UNSPECIFIED"),
+            "figi": _get_str(otf, 4),
+            "trades": trades,
+            "accountId": _get_str(otf, 6),
+            "instrumentUid": _get_str(otf, 7),
+        }
+
+    ping_buf = _get_bytes(f, 2)
+    if ping_buf is not None:
+        pf = _parse_proto_fields(ping_buf)
+        out["ping"] = {
+            "time": decode_timestamp_iso(_get_bytes(pf, 1)),
+            "streamId": _get_str(pf, 2),
+        }
+
+    sub_buf = _get_bytes(f, 3)
+    if sub_buf is not None:
+        sf = _parse_proto_fields(sub_buf)
+        out["subscription"] = {
+            "trackingId": _get_str(sf, 1),
+            "status": _get_int32(sf, 2, 0),
+            "streamId": _get_str(sf, 4),
+            "accounts": _get_str_list(sf, 5),
+        }
+
+    return out
+
 
 
 # --- MarketDataStreamService ---
@@ -1232,24 +1502,37 @@ class TinkoffGrpcClient:
         )
         return self._unary_call(service, method, req, decode_post_order_resp, timeout=timeout)
 
-    def cancel_order(self, account_id: str, order_id: str, timeout: float = 10.0) -> Dict[str, Any]:
+    def cancel_order(
+        self,
+        account_id: str,
+        order_id: str,
+        order_id_type: Optional[Any] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
         service = "SandboxService" if self.sandbox else "OrdersService"
         method = "CancelSandboxOrder" if self.sandbox else "CancelOrder"
         return self._unary_call(
             service,
             method,
-            encode_cancel_order_req(account_id, order_id),
+            encode_cancel_order_req(account_id, order_id, order_id_type=order_id_type),
             decode_cancel_order_resp,
             timeout=timeout,
         )
 
-    def get_order_state(self, account_id: str, order_id: str, timeout: float = 5.0) -> Dict[str, Any]:
+    def get_order_state(
+        self,
+        account_id: str,
+        order_id: str,
+        price_type: int = 0,
+        order_id_type: Optional[Any] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
         service = "SandboxService" if self.sandbox else "OrdersService"
         method = "GetSandboxOrderState" if self.sandbox else "GetOrderState"
         return self._unary_call(
             service,
             method,
-            encode_get_order_state_req(account_id, order_id),
+            encode_get_order_state_req(account_id, order_id, price_type=price_type, order_id_type=order_id_type),
             decode_order_state,
             timeout=timeout,
         )
@@ -1265,6 +1548,58 @@ class TinkoffGrpcClient:
             timeout=timeout,
         )
 
+    def replace_order(
+        self,
+        account_id: str,
+        order_id: str,
+        idempotency_key: str,
+        quantity: int,
+        price: Optional[float] = None,
+        price_type: int = PRICE_TYPE_CURRENCY,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        service = "SandboxService" if self.sandbox else "OrdersService"
+        method = "ReplaceSandboxOrder" if self.sandbox else "ReplaceOrder"
+        req = encode_replace_order_req(
+            account_id=account_id,
+            order_id=order_id,
+            idempotency_key=idempotency_key,
+            quantity=quantity,
+            price=price,
+            price_type=price_type,
+        )
+        return self._unary_call(service, method, req, decode_post_order_resp, timeout=timeout)
+
+    def order_state_stream(self, accounts: List[str], ping_delay_millis: int = 60000) -> Iterator[Dict[str, Any]]:
+        """
+        Серверный gRPC-поток OrdersStreamService/OrderStateStream.
+        Возвращает итератор декодированных событий OrderStateStreamResponse в реальном времени.
+        """
+        full_method = f"/{PACKAGE}.OrdersStreamService/OrderStateStream"
+        ch = self._get_channel()
+        stream_rpc = ch.unary_stream(
+            full_method,
+            request_serializer=lambda x: x,
+            response_deserializer=decode_order_state_stream_resp,
+        )
+        req_bytes = encode_order_state_stream_req(accounts=accounts, ping_delay_millis=ping_delay_millis)
+        return stream_rpc(req_bytes, metadata=self._metadata())
+
+    def trades_stream(self, accounts: List[str], ping_delay_ms: int = 60000) -> Iterator[Dict[str, Any]]:
+        """
+        Серверный gRPC-поток OrdersStreamService/TradesStream.
+        Возвращает итератор декодированных сделок пользователя (TradesStreamResponse) в реальном времени.
+        """
+        full_method = f"/{PACKAGE}.OrdersStreamService/TradesStream"
+        ch = self._get_channel()
+        stream_rpc = ch.unary_stream(
+            full_method,
+            request_serializer=lambda x: x,
+            response_deserializer=decode_trades_stream_resp,
+        )
+        req_bytes = encode_trades_stream_req(accounts=accounts, ping_delay_ms=ping_delay_ms)
+        return stream_rpc(req_bytes, metadata=self._metadata())
+
     def market_data_stream(self, request_iterator: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
         """
         Двунаправленный gRPC-поток MarketDataStreamService/MarketDataStream.
@@ -1278,3 +1613,4 @@ class TinkoffGrpcClient:
             response_deserializer=decode_market_data_stream_resp,
         )
         return stream_rpc(request_iterator, metadata=self._metadata())
+

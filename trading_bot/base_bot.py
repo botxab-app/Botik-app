@@ -821,18 +821,24 @@ class BCSBaseBot:
         if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank"):
             if TinkoffStreamSubscriber is not None:
                 token = getattr(self.adapter, "api_token", "") or self.refresh_token
+                acc_id = getattr(self.adapter, "account_id", None) or getattr(self, "account_id", None)
                 self.candle_subscriber = TinkoffStreamSubscriber(
                     token=token,
                     on_candle_update=self._on_candle_update,
                     on_price_update=self._on_price_update,
                     on_orderbook_update=self._on_orderbook_update,
-                    adapter=self.adapter
+                    adapter=self.adapter,
+                    account_id=acc_id,
+                    on_order_state_update=self._on_tbank_order_state,
+                    on_trades_update=self._on_tbank_order_trades,
                 )
                 self.candle_subscriber.start(instruments, time_frame)
                 self.ws_connected = True
+                self.orders_stream_connected = True
+                self.execution_stream_connected = True
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
-                logger.info(f"🚀 [T-Bank] Bidirectional gRPC / WebSocket MarketDataStream успешно подключен для {instruments} (ТФ: {time_frame})")
+                logger.info(f"🚀 [T-Bank] Bidirectional gRPC / WebSocket MarketDataStream + OrdersStream успешно подключены для {instruments} (ТФ: {time_frame})")
                 return
 
         if getattr(self, "broker_id", "bcs") == "alor":
@@ -907,6 +913,227 @@ class BCSBaseBot:
         if self.candle_subscriber:
             self.candle_subscriber.stop()
             self.candle_subscriber = None
+
+    def _on_tbank_order_state(self, order_state: Dict[str, Any]):
+        """
+        Обработчик событий gRPC-потока Т-Банка OrdersStreamService/OrderStateStream.
+        Мгновенно синхронизирует статусы поручений (FILL, PARTIALLYFILL, CANCELLED, REJECTED).
+        """
+        try:
+            if not isinstance(order_state, dict):
+                return
+            event_ticker = str(order_state.get("ticker") or "").strip().upper()
+            if not event_ticker and hasattr(self, "adapter") and self.adapter:
+                uid = str(order_state.get("instrumentUid") or "")
+                event_ticker = getattr(self.adapter, "_id_to_ticker", {}).get(uid, "")
+            if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
+                return
+
+            event_account = str(order_state.get("accountId") or "").strip()
+            order_id = str(order_state.get("orderId") or "").strip()
+            req_id = str(order_state.get("orderRequestId") or "").strip()
+
+            placed_ids = getattr(self, "_placed_order_ids", set())
+            with self._active_order_lock:
+                tracked_key = None
+                meta = None
+                if req_id and req_id in self._active_order_meta:
+                    tracked_key = req_id
+                    meta = self._active_order_meta.get(req_id)
+                elif order_id and order_id in self._active_order_meta:
+                    tracked_key = order_id
+                    meta = self._active_order_meta.get(order_id)
+                else:
+                    for k, m in self._active_order_meta.items():
+                        if order_id and str(m.get("order_id") or "") == order_id:
+                            tracked_key = k
+                            meta = m
+                            break
+
+            is_own_order = bool(
+                tracked_key
+                or (req_id and (req_id in self.active_orders or req_id in placed_ids))
+                or (order_id and (order_id in self.active_orders or order_id in placed_ids))
+            )
+            if not self._is_same_account(event_account) and not is_own_order:
+                return
+
+            raw_st = str(order_state.get("executionReportStatus") or "")
+            lot_size = int(order_state.get("lotSize") or getattr(self, "lot_size", 1) or 1)
+            lots_exec = int(order_state.get("lotsExecuted", 0) or 0)
+            exec_qty = float(lots_exec * lot_size)
+
+            # Определяем среднюю цену исполнения 1 акции из сделок (trades) или orderPrice
+            avg_price = 0.0
+            trades = order_state.get("trades") or []
+            if isinstance(trades, list) and trades:
+                total_t_val = 0.0
+                total_t_qty = 0
+                for tr in trades:
+                    tp_dict = tr.get("price") or {}
+                    tp = float(int(tp_dict.get("units", 0) or 0)) + float(int(tp_dict.get("nano", 0) or 0)) / 1e9
+                    tq = int(tr.get("quantity", 0) or 0)
+                    if tp > 0 and tq > 0:
+                        total_t_val += tp * tq
+                        total_t_qty += tq
+                if total_t_qty > 0:
+                    avg_price = total_t_val / total_t_qty
+            if avg_price <= 0 and meta:
+                avg_price = float(meta.get("price") or self.cached_price or 0.0)
+
+            dir_str = str(order_state.get("direction") or "")
+            side_code = (
+                "1"
+                if "BUY" in dir_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
+                else "2"
+            )
+
+            if raw_st == "EXECUTION_REPORT_STATUS_FILL":
+                logger.info(
+                    f"⚡ [T-Bank OrdersStream] Ордер {order_id} (req={req_id}) ИСПОЛНЕН (FILL): "
+                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
+                )
+                with self._active_order_lock:
+                    if meta is not None:
+                        meta["status"] = OrderStatus.FILLED
+                        if order_id:
+                            meta["order_id"] = order_id
+                        if meta.get("is_short") and not meta.get("is_closing"):
+                            self._short_reject_count = 0
+                    self._last_chase_count = 0
+                    def_ord = getattr(self, "deferred_order", None)
+                    if not (
+                        meta
+                        and meta.get("is_closing")
+                        and isinstance(def_ord, dict)
+                        and def_ord.get("reason") in ("REVERSE_TO_LONG", "REVERSE_TO_SHORT")
+                    ):
+                        self.clear_deferred_order()
+
+                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    delta_qty = max(0.0, exec_qty - already_applied)
+                    if meta is not None and exec_qty > 0:
+                        meta["applied_qty"] = exec_qty
+
+                if exec_qty > 0 and avg_price > 0:
+                    self._update_realized_pl_from_execution(
+                        {
+                            "orderId": order_id or req_id,
+                            "clientOrderId": req_id or order_id,
+                            "ticker": self.ticker,
+                            "side": side_code,
+                            "executedQuantity": exec_qty,
+                            "price": avg_price,
+                            "commission": 0.0,
+                        },
+                        _already_deduped=True,
+                        meta=meta,
+                    )
+                if delta_qty > 0:
+                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                if tracked_key:
+                    self._remove_active_order(tracked_key)
+                elif req_id:
+                    self._remove_active_order(req_id)
+                elif order_id:
+                    self._remove_active_order(order_id)
+                self.update_balance()
+                self.sync_positions(force_rest=True)
+
+            elif raw_st == "EXECUTION_REPORT_STATUS_PARTIALLYFILL":
+                with self._active_order_lock:
+                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    delta_qty = max(0.0, exec_qty - already_applied)
+                    if meta is not None:
+                        meta["status"] = OrderStatus.PARTIALLY_FILLED
+                        if not meta.get("partial_fill_at"):
+                            meta["partial_fill_at"] = time_module.time()
+                        if delta_qty > 0:
+                            meta["applied_qty"] = exec_qty
+                if delta_qty > 0:
+                    self._apply_local_execution(side_code, delta_qty, avg_price)
+
+            elif raw_st in ("EXECUTION_REPORT_STATUS_CANCELLED", "EXECUTION_REPORT_STATUS_REJECTED"):
+                with self._active_order_lock:
+                    if meta is not None:
+                        meta["status"] = (
+                            OrderStatus.CANCELLED
+                            if raw_st == "EXECUTION_REPORT_STATUS_CANCELLED"
+                            else OrderStatus.REJECTED
+                        )
+                        if (
+                            raw_st == "EXECUTION_REPORT_STATUS_CANCELLED"
+                            and not meta.get("cancelled_by_bot")
+                        ):
+                            logger.info(
+                                f"🔄 [T-Bank OrdersStream] Заявка {order_id} снята биржей. Регистрация заявки вдогонку..."
+                            )
+                            self._register_deferred_order(meta, reason="SESSION_END_CANCELLED")
+                if tracked_key:
+                    self._remove_active_order(tracked_key)
+                elif req_id:
+                    self._remove_active_order(req_id)
+                elif order_id:
+                    self._remove_active_order(order_id)
+        except Exception as e:
+            logger.debug(f"[T-Bank OrdersStream] Ошибка обработки состояния ордера: {e}")
+
+    def _on_tbank_order_trades(self, order_trades: Dict[str, Any]):
+        """
+        Обработчик событий gRPC-потока Т-Банка OrdersStreamService/TradesStream.
+        """
+        try:
+            if not isinstance(order_trades, dict):
+                return
+            event_account = str(order_trades.get("accountId") or "").strip()
+            order_id = str(order_trades.get("orderId") or "").strip()
+            uid = str(order_trades.get("instrumentUid") or "")
+            figi = str(order_trades.get("figi") or "")
+
+            event_ticker = ""
+            if hasattr(self, "adapter") and self.adapter:
+                id_map = getattr(self.adapter, "_id_to_ticker", {})
+                event_ticker = id_map.get(uid) or id_map.get(figi) or ""
+            if event_ticker and self.ticker and event_ticker.upper() != self.ticker.strip().upper():
+                return
+
+            with self._active_order_lock:
+                meta = self._active_order_meta.get(order_id)
+                if not meta:
+                    for _, m in self._active_order_meta.items():
+                        if order_id and str(m.get("order_id") or "") == order_id:
+                            meta = m
+                            break
+
+            placed_ids = getattr(self, "_placed_order_ids", set())
+            is_own_order = bool(meta or (order_id and (order_id in self.active_orders or order_id in placed_ids)))
+            if not self._is_same_account(event_account) and not is_own_order:
+                return
+
+            dir_str = str(order_trades.get("direction") or "")
+            side_code = (
+                "1"
+                if "BUY" in dir_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
+                else "2"
+            )
+
+            for tr in order_trades.get("trades") or []:
+                trade_id = str(tr.get("tradeId") or "").strip()
+                if trade_id:
+                    with self.ws_orders_lock:
+                        if trade_id in self._processed_execution_ids:
+                            continue
+                        self._processed_execution_ids.add(trade_id)
+                tp_dict = tr.get("price") or {}
+                tp = float(int(tp_dict.get("units", 0) or 0)) + float(int(tp_dict.get("nano", 0) or 0)) / 1e9
+                tq = float(tr.get("quantity", 0) or 0)
+                if tq > 0 and tp > 0:
+                    logger.info(
+                        f"⚡ [T-Bank TradesStream] Сделка {trade_id} по ордеру {order_id}: "
+                        f"{'BUY' if side_code == '1' else 'SELL'} {tq:.0f} шт. по {tp:.4f} ₽"
+                    )
+        except Exception as e:
+            logger.debug(f"[T-Bank TradesStream] Ошибка обработки сделки: {e}")
 
     def _start_orderbook_websocket(self):
         if self.orderbook_ws_thread is not None and self.orderbook_ws_thread.is_alive():
@@ -2583,9 +2810,14 @@ class BCSBaseBot:
             res = None
             if hasattr(self, 'adapter') and self.adapter:
                 alt_oid = meta.get('order_id')
-                res = self.adapter.get_order_status(oid, client_order_id=alt_oid)
-                if not res and alt_oid and alt_oid != oid:
+                if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid:
                     res = self.adapter.get_order_status(alt_oid, client_order_id=oid)
+                    if not res and alt_oid != oid:
+                        res = self.adapter.get_order_status(oid, client_order_id=alt_oid)
+                else:
+                    res = self.adapter.get_order_status(oid, client_order_id=alt_oid)
+                    if not res and alt_oid and alt_oid != oid:
+                        res = self.adapter.get_order_status(alt_oid, client_order_id=oid)
             
             if res:
                 with self._active_order_lock:
@@ -2769,10 +3001,65 @@ class BCSBaseBot:
                                     f"(нехватка ликвидности на уровне {meta.get('price')}). Перестановка заявки вдогонку по актуальному стакану..."
                                 )
                                 meta['cancelled_by_bot'] = True
-                                self.cancel_order(oid)
-                                self._remove_active_order(oid)
-                                self._register_deferred_order(meta, reason="LIMIT_CHASE_TIMEOUT")
-                                self.sync_positions()
+                                cancelled_ok = self.cancel_order(oid)
+                                if cancelled_ok:
+                                    self._remove_active_order(oid)
+                                    self._register_deferred_order(meta, reason="LIMIT_CHASE_TIMEOUT")
+                                    self.sync_positions()
+                                else:
+                                    # Если отмена не прошла — проверяем, не исполнилась ли заявка только что или не висит ли она еще на бирже
+                                    still_on_exchange = False
+                                    if hasattr(self, 'adapter') and self.adapter:
+                                        try:
+                                            alt_oid = meta.get('order_id')
+                                            post_st = self.adapter.get_order_status(alt_oid or oid, client_order_id=oid)
+                                            if post_st and post_st.status == OrderStatus.FILLED:
+                                                logger.info(
+                                                    f"✅ [Order Chasing] Заявка {oid} успела полностью исполниться перед отменой (FILLED)!"
+                                                )
+                                                exec_price = float(post_st.avg_price or meta.get('price') or self.cached_price or 0.0)
+                                                exec_qty = float(post_st.executed_qty or meta.get('quantity') or 0.0)
+                                                already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                                                delta_qty = max(0.0, exec_qty - already_applied)
+                                                side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                                                self._update_realized_pl_from_execution(
+                                                    {
+                                                        'orderId': post_st.order_id or alt_oid or oid,
+                                                        'clientOrderId': post_st.client_order_id or oid,
+                                                        'ticker': self.ticker,
+                                                        'side': side_code,
+                                                        'executedQuantity': exec_qty,
+                                                        'price': exec_price,
+                                                        'commission': float(getattr(post_st, 'commission', 0.0) or 0.0),
+                                                    },
+                                                    _already_deduped=True,
+                                                    meta=meta,
+                                                )
+                                                if delta_qty > 0:
+                                                    self._apply_local_execution(side_code, delta_qty, exec_price)
+                                                    meta['applied_qty'] = exec_qty
+                                                self._last_chase_count = 0
+                                                self.clear_deferred_order()
+                                                self._remove_active_order(oid)
+                                                self.sync_positions(force_rest=True)
+                                                self.update_balance()
+                                                continue
+                                            active_b_orders = self.adapter.get_active_orders(self.ticker)
+                                            b_ids = {str(o.order_id) for o in active_b_orders} | {str(o.client_order_id) for o in active_b_orders}
+                                            if oid in b_ids or (alt_oid and str(alt_oid) in b_ids):
+                                                still_on_exchange = True
+                                        except Exception:
+                                            pass
+                                    if still_on_exchange:
+                                        meta['cancelled_by_bot'] = False
+                                        logger.warning(
+                                            f"⚠️ [Order Chasing] Заявка {oid} (order_id={meta.get('order_id')}) всё ещё активна на бирже, "
+                                            f"отмена не подтверждена. Повторная заявка НЕ выставляется во избежание дублирования."
+                                        )
+                                    else:
+                                        self._remove_active_order(oid)
+                                        self._register_deferred_order(meta, reason="LIMIT_CHASE_TIMEOUT")
+                                        self.sync_positions()
             else:
                 # Если прошло более 8 секунд, а ордер так и не найден в активных заявках брокера
                 if now - created_at > 8.0:
@@ -2961,19 +3248,38 @@ class BCSBaseBot:
             meta = self._active_order_meta.get(client_order_id)
             if meta is not None:
                 meta['cancelled_by_bot'] = True
+            alt_oid = meta.get('order_id') if meta else None
 
-        # Перед отменой проверяем, не успел ли ордер частично исполниться на бирже
+        # Перед отменой проверяем, не успел ли ордер исполниться (частично или полностью) на бирже
         if hasattr(self, 'adapter') and self.adapter and meta is not None:
             try:
-                alt_oid = meta.get('order_id')
-                st = self.adapter.get_order_status(client_order_id, client_order_id=alt_oid)
+                primary_check_id = (
+                    alt_oid
+                    if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid)
+                    else client_order_id
+                )
+                st = self.adapter.get_order_status(primary_check_id, client_order_id=client_order_id)
                 if st and float(st.executed_qty or 0.0) > 0:
                     total_exec = float(st.executed_qty or 0.0)
                     already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
                     delta_qty = max(0.0, total_exec - already_applied)
+                    exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
+                    side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                    if st.status == OrderStatus.FILLED:
+                        self._update_realized_pl_from_execution(
+                            {
+                                'orderId': st.order_id or alt_oid or client_order_id,
+                                'clientOrderId': st.client_order_id or client_order_id,
+                                'ticker': self.ticker,
+                                'side': side_code,
+                                'executedQuantity': total_exec,
+                                'price': exec_price,
+                                'commission': float(getattr(st, 'commission', 0.0) or 0.0),
+                            },
+                            _already_deduped=True,
+                            meta=meta,
+                        )
                     if delta_qty > 0:
-                        exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
-                        side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                         self._apply_local_execution(side_code, delta_qty, exec_price)
                         with self._active_order_lock:
                             meta['applied_qty'] = total_exec
@@ -2982,14 +3288,27 @@ class BCSBaseBot:
                             with self._active_order_lock:
                                 meta['quantity'] = max(0, int(orig_qty - total_exec))
                         logger.info(
-                            f"📊 [Cancel Sync] Учтено частичное исполнение ордера {client_order_id} перед отменой: "
-                            f"{delta_qty:.0f} шт. (всего исполнено {total_exec:.0f} шт.)."
+                            f"📊 [Cancel Sync] Учтено исполнение ордера {client_order_id} перед отменой: "
+                            f"{delta_qty:.0f} шт. (всего исполнено {total_exec:.0f} шт., статус={st.status.value})."
                         )
+                    if st.status == OrderStatus.FILLED:
+                        self._remove_active_order(client_order_id)
+                        return False
             except Exception as e:
                 logger.debug(f"Ошибка проверки статуса ордера {client_order_id} перед отменой: {e}")
 
         if hasattr(self, 'adapter') and self.adapter:
-            ok = self.adapter.cancel_order(client_order_id)
+            primary_cancel_id = (
+                alt_oid
+                if (getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and alt_oid)
+                else client_order_id
+            )
+            try:
+                ok = self.adapter.cancel_order(primary_cancel_id, client_order_id=client_order_id)
+            except TypeError:
+                ok = self.adapter.cancel_order(primary_cancel_id)
+                if not ok and primary_cancel_id != client_order_id:
+                    ok = self.adapter.cancel_order(client_order_id)
             if ok:
                 self._remove_active_order(client_order_id)
             return ok
@@ -3023,7 +3342,11 @@ class BCSBaseBot:
                 for ro in remote_active:
                     to_cancel = ro.order_id or ro.client_order_id
                     if to_cancel and to_cancel not in orders:
-                        if self.adapter.cancel_order(to_cancel):
+                        try:
+                            ok = self.adapter.cancel_order(to_cancel, client_order_id=ro.client_order_id)
+                        except TypeError:
+                            ok = self.adapter.cancel_order(to_cancel)
+                        if ok:
                             cancelled += 1
             except Exception as e:
                 logger.debug(f"Ошибка отмены удаленных заявок: {e}")

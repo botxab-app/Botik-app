@@ -857,6 +857,7 @@ class MABot(BCSBaseBot):
         cash = self.get_available_cash()
         now = time_module.time()
         if cash is not None and cash < min_required_cash:
+            self._order_retry_cooldown_until = max(getattr(self, '_order_retry_cooldown_until', 0.0), now + 30.0)
             scale = getattr(self, 'price_scale', 2) or 2
             logger.warning(
                 f"⚠️ [Multik] Недостаточно средств для открытия LONG ({self.ticker}): "
@@ -910,6 +911,7 @@ class MABot(BCSBaseBot):
         cash = self.get_available_cash()
         now = time_module.time()
         if cash is not None and cash < min_required_cash:
+            self._order_retry_cooldown_until = max(getattr(self, '_order_retry_cooldown_until', 0.0), now + 30.0)
             scale = getattr(self, 'price_scale', 2) or 2
             logger.warning(
                 f"⚠️ [Multik] Недостаточно средств для открытия SHORT ({self.ticker}): "
@@ -1218,12 +1220,44 @@ class MABot(BCSBaseBot):
                 ):
                     valid_def, def_info = self.is_deferred_signal_still_valid(self.deferred_order, curr_p)
                     if valid_def:
+                        # Для Т-Банка перед выставлением заявки вдогонку проверяем через GetOrders,
+                        # не осталась ли на бирже старая неотмененная заявка, блокирующая средства/бумаги
+                        if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and hasattr(self, 'adapter') and self.adapter:
+                            try:
+                                lingering = self.adapter.get_active_orders(self.ticker)
+                                if lingering:
+                                    for lo in lingering:
+                                        logger.info(
+                                            f"🧹 [Т-Банк GetOrders] Найдена активная заявка {lo.order_id} перед подачей вдогонку — снимаем и обновляем баланс..."
+                                        )
+                                        self.adapter.cancel_order(lo.order_id, client_order_id=lo.client_order_id)
+                                    time_module.sleep(0.5)
+                                    self.update_balance()
+                                    self.sync_positions(force_rest=True)
+                            except Exception as lo_err:
+                                logger.debug(f"[Multik] Ошибка проверки GetOrders перед заявкой вдогонку: {lo_err}")
+
                         signal = 'BUY' if str(self.deferred_order.get('side')).lower() == 'buy' else 'SELL'
                         is_deferred_execution = True
                         logger.info(f"🎯 [Заявка вдогонку] Активация отложенной заявки {signal} по {self.ticker} ({def_info})")
                     else:
                         self.clear_deferred_order(def_info)
                         self._last_chase_count = 0
+
+                if signal and curr_p and market_open:
+                    # Анти-дребезг (Anti-Whipsaw Guard): не допускаем мгновенного разворота по индикаторному шуму
+                    # в первые 30 секунд после предыдущей сделки (защитный ADVERSE-EXIT и BREAKDOWN-CROSS работают выше без задержки)
+                    since_last_sig_trade = time_module.time() - getattr(self, '_last_signal_trade_ts', 0.0)
+                    if (
+                        not is_deferred_execution
+                        and since_last_sig_trade < 30.0
+                        and getattr(self, 'last_signal', None)
+                        and signal != getattr(self, 'last_signal', None)
+                    ):
+                        logger.debug(
+                            f"🛡️ [Anti-Whipsaw] Игнорируем встречный сигнал {signal} через {since_last_sig_trade:.1f}с после сделки {self.last_signal}."
+                        )
+                        signal = None
 
                 if signal and curr_p and market_open:
                     if not connection_ready:
@@ -1240,6 +1274,7 @@ class MABot(BCSBaseBot):
                                 logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
                                 if self.close_short():
                                     self.last_signal = 'BUY'
+                                    self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
@@ -1255,6 +1290,9 @@ class MABot(BCSBaseBot):
                                             },
                                             reason="REVERSE_TO_LONG"
                                         )
+                                elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                    self.deferred_order['chases_count'] = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                    self._order_retry_cooldown_until = time_module.time() + 30.0
                         else:
                             # Отменяем старые неисполненные встречные ордера на продажу перед новым входом в лонг
                             if self.has_pending_sell_orders():
@@ -1283,6 +1321,7 @@ class MABot(BCSBaseBot):
                                 elif self.can_open_new_position(is_short=False):
                                     if self.open_long(self.max_position_percent):
                                         self.last_signal = 'BUY'
+                                        self._last_signal_trade_ts = time_module.time()
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'buy':
                                             self.deferred_order = None
                                         emit_trading_event(
@@ -1296,6 +1335,13 @@ class MABot(BCSBaseBot):
                                             broker=getattr(self, 'broker_name', 'БКС'),
                                             details={"signal": "BUY", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
+                                    elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                        self.deferred_order['chases_count'] = new_chases
+                                        self._order_retry_cooldown_until = time_module.time() + 30.0
+                                        if new_chases >= 5:
+                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {new_chases} попыток")
+                                            self._last_chase_count = 0
 
                     elif signal == 'SELL':
                         if self.position_open:
@@ -1306,6 +1352,7 @@ class MABot(BCSBaseBot):
                                 logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
                                 if self.close_long():
                                     self.last_signal = 'SELL'
+                                    self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие LONG выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT
@@ -1321,6 +1368,9 @@ class MABot(BCSBaseBot):
                                             },
                                             reason="REVERSE_TO_SHORT"
                                         )
+                                elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                    self.deferred_order['chases_count'] = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                    self._order_retry_cooldown_until = time_module.time() + 30.0
                         else:
                             # Отменяем старые неисполненные встречные ордера на покупку при развороте тренда вниз
                             if self.has_pending_buy_orders():
@@ -1357,6 +1407,7 @@ class MABot(BCSBaseBot):
                                 elif self.can_open_new_position(is_short=True):
                                     if self.open_short(self.max_position_percent):
                                         self.last_signal = 'SELL'
+                                        self._last_signal_trade_ts = time_module.time()
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'sell':
                                             self.deferred_order = None
                                         emit_trading_event(
@@ -1370,6 +1421,13 @@ class MABot(BCSBaseBot):
                                             broker=getattr(self, 'broker_name', 'БКС'),
                                             details={"signal": "SELL", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
+                                    elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                        self.deferred_order['chases_count'] = new_chases
+                                        self._order_retry_cooldown_until = time_module.time() + 30.0
+                                        if new_chases >= 5:
+                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {new_chases} попыток")
+                                            self._last_chase_count = 0
 
                 self.save_state()
                 time_module.sleep(5)
