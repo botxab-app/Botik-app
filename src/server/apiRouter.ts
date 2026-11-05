@@ -858,43 +858,8 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         ...b,
         id: b.id,
         userId: user?.id,
-        ticker: b.ticker,
-        name: b.name,
-        botType: b.botType,
-        tradeMode: b.tradeMode,
-        timeframe: b.timeframe,
-        strategies: b.strategies,
-        strategyWeights: b.strategyWeights,
-        signalCombineMode: b.signalCombineMode,
-        fastPeriod: b.fastPeriod,
-        slowPeriod: b.slowPeriod,
-        maStrategy: b.maStrategy,
-        divergencePercent: b.divergencePercent,
-        divergenceEntryDistance: b.divergenceEntryDistance,
-        useMacd: b.useMacd,
-        macdFast: b.macdFast,
-        macdSlow: b.macdSlow,
-        macdSignal: b.macdSignal,
-        useMacdHist: b.useMacdHist,
-        histBarsThreshold: b.histBarsThreshold,
-        useRsi: b.useRsi,
-        rsiPeriod: b.rsiPeriod,
-        rsiOverbought: b.rsiOverbought,
-        rsiOversold: b.rsiOversold,
-        maxPositionPercent: b.maxPositionPercent,
-        dailyLossLimit: b.dailyLossLimit,
-        adverseExitPercent: b.adverseExitPercent,
-        openTestPosition: b.openTestPosition,
-        E: b.E,
-        P: b.P,
-        Z: b.Z,
-        C: b.C,
-        orderType: b.orderType,
-        broker: b.broker,
-        keyId: b.keyId,
-        brokerAccountId: b.brokerAccountId,
+        userEmail: user?.email,
         token: b.keyId ? undefined : (b.refreshToken || b.token || req.body.token),
-        ignoreSchedule: b.ignoreSchedule
       });
       if (resStart.success) {
         runningCount++;
@@ -1083,7 +1048,10 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
     }
 
     // Auto-heal: Ensure all active running processes belonging to this user are present in bots array
-    const userBots = [...(userData.bots || [])];
+    // and enrich any missing parameters from workdir config.json / state.json
+    const userBots = (userData.bots || []).map((b: any) =>
+      b && b.id ? userStore.mergeBotConfigPreservingDefined({}, b, b.id) : b
+    );
     const fleet = botProcessManager.getAllFleetProcesses();
     for (const fp of fleet) {
       if (!userBots.some((b: any) => b.id === fp.botId)) {
@@ -1097,8 +1065,9 @@ apiRouter.get('/user/data', (req: Request, res: Response) => {
               (cfg.userEmail && cfg.userEmail.toLowerCase() === caller.user.email.toLowerCase());
 
             if (isOwner) {
-              userBots.push(cfg);
-              userStore.addOrUpdateBot(userId, cfg);
+              const fullCfg = userStore.mergeBotConfigPreservingDefined({}, cfg, fp.botId);
+              userBots.push(fullCfg);
+              userStore.addOrUpdateBot(userId, fullCfg);
             }
           } catch (_) {}
         }
@@ -1156,7 +1125,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
     }
 
     // Sync to long_bot_config.json for active Python runners (with AES-256-GCM encrypted token & 0600 permissions)
-    if (bots && Array.isArray(bots)) {
+    if (updated.bots && Array.isArray(updated.bots)) {
       const configPath = path.join(process.cwd(), 'long_bot_config.json');
       const rawToken = userStore.getDecryptedToken(updated.id);
       const encryptedToken = encryptSensitive(rawToken);
@@ -1164,16 +1133,12 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
         refresh_token: encryptedToken,
         userId: updated.id,
         userEmail: updated.email,
-        bots: bots.map((c: any) => ({
+        bots: updated.bots.map((c: any) => ({
+          ...c,
           id: c.id,
           name: c.name,
           ticker: c.ticker,
           classCode: 'TQBR',
-          E: c.E,
-          P: c.P,
-          Z: c.Z,
-          C: c.C,
-          orderType: c.orderType,
           token: encryptedToken
         }))
       };
@@ -1228,15 +1193,11 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
         userId: user.id,
         userEmail: user.email,
         bots: (user.bots || []).map((c: any) => ({
+          ...c,
           id: c.id,
           name: c.name,
           ticker: c.ticker,
           classCode: 'TQBR',
-          E: c.E,
-          P: c.P,
-          Z: c.Z,
-          C: c.C,
-          orderType: c.orderType,
           token: encryptedToken
         }))
       };
@@ -2339,14 +2300,15 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
 
         const workdir = path.join(process.cwd(), 'bot_data', activeBotId);
         const cfgPath = path.join(workdir, 'config.json');
+        let diskCfg: any = {};
         if (fs.existsSync(cfgPath)) {
           try {
-            const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
             if (!ownerId && diskCfg.userId) ownerId = diskCfg.userId;
             if (!ownerEmail && diskCfg.userEmail) ownerEmail = diskCfg.userEmail;
-            if (!botConfig) botConfig = diskCfg;
           } catch (_) {}
         }
+        botConfig = userStore.mergeBotConfigPreservingDefined(diskCfg, botConfig || {}, activeBotId);
 
         // Check if this bot belongs to a registered user
         let matchedUser = rawUsers.find(
@@ -2367,9 +2329,8 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
 
         if (matchedUser) {
           // AUTO-ADOPT: Restore bot into userStore and PostgreSQL
-          const restoredBot = {
+          const restoredBot = userStore.mergeBotConfigPreservingDefined(botConfig || {}, {
             id: activeBotId,
-            ...(botConfig || {}),
             userId: matchedUser.id,
             userEmail: matchedUser.email,
             ticker: realTicker,
@@ -2378,14 +2339,10 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
             isRunning: true,
             pid: live.pid,
             updatedAt: new Date().toISOString()
-          };
+          }, activeBotId);
 
           try {
             userStore.addOrUpdateBot(matchedUser.id, restoredBot);
-            if (fs.existsSync(workdir)) {
-              const cfgToSave = { ...(botConfig || {}), ...restoredBot };
-              fs.writeFileSync(cfgPath, JSON.stringify(cfgToSave, null, 2), { encoding: 'utf-8', mode: 0o600 });
-            }
           } catch (_) {}
 
           allFleetItems.push({

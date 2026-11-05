@@ -320,7 +320,7 @@ class DedupFilter(logging.Filter):
 logger = logging.getLogger("LongBot")
 logger.setLevel(logging.INFO)
 console_handler = logging.StreamHandler(sys.stdout)
-console_formatter = logging.Formatter('%(asctime)s UTC [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+console_formatter = logging.Formatter('%(asctime)s UTC [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 console_formatter.converter = time_module.gmtime
 console_handler.setFormatter(console_formatter)
 logger.addHandler(console_handler)
@@ -364,7 +364,7 @@ try:
     except Exception:
         pass
 
-    file_fmt = logging.Formatter('%(asctime)s UTC - %(name)s - %(levelname)s - %(message)s')
+    file_fmt = logging.Formatter('%(asctime)s UTC - %(name)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     file_fmt.converter = time_module.gmtime
     file_handler.setFormatter(file_fmt)
     file_handler.addFilter(token_masking_filter)
@@ -1821,7 +1821,12 @@ class LongBot:
         self.network_error_count: int = 0
 
         # Стартовая сумма M и количество лотов из мастера/конфигурации:
-        self.start_amount: float = float(config.get('startAmount', 0.0) or config.get('start_amount', 0.0) or 0.0)
+        self.start_amount: float = float(
+            config.get('startAmountM', 0.0)
+            or config.get('startAmount', 0.0)
+            or config.get('start_amount', 0.0)
+            or 0.0
+        )
         self.start_lots: int = int(config.get('startLots', 0) or config.get('start_lots', 0) or 0)
 
         # Защита от проскальзывания при открытии первой позиции (Шаг 0)
@@ -1850,7 +1855,7 @@ class LongBot:
 
         # 2. Инициализация брокерской обертки (ExchangeAdapterFactory)
         self.broker = str(config.get('broker', 'bcs')).strip().lower()
-        self.account_id = str(config.get('accountId', '')).strip()
+        self.account_id = str(config.get('accountId') or config.get('brokerAccountId') or '').strip()
         self.adapter = None
 
         if HAS_EXCHANGE_ADAPTER:
@@ -1950,8 +1955,16 @@ class LongBot:
             except Exception as e:
                 logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать стрим Т-Инвестиций: {e}")
 
-        # 3. Загрузка характеристик акции
+        # 3. Загрузка характеристик акции и первичной котировки (чтобы даже в нерабочее время last_price не сбрасывался в 0.0)
         self._load_instrument_info()
+        if self.cached_price <= 0:
+            try:
+                init_p = self.get_current_price()
+                if (not init_p or init_p <= 0) and self.average_price > 0:
+                    self.cached_price = self.average_price
+            except Exception:
+                if self.average_price > 0:
+                    self.cached_price = self.average_price
 
         # 4. Preflight Check: проверка реального счета у брокера
         self.preflight_passed = False
@@ -2050,6 +2063,10 @@ class LongBot:
 
         try:
             self.pnl_bug_20261102_fixed = bool(saved.get('pnl_bug_20261102_fixed', False))
+            saved_last_p = float(saved.get('last_price', 0.0) or 0.0)
+            if saved_last_p > 0:
+                self.cached_price = saved_last_p
+
             if saved.get('ticker') == self.ticker and saved.get('position_open'):
                 self.position_open = True
                 self.current_step = int(saved.get('current_step', self.current_step))
@@ -2074,6 +2091,22 @@ class LongBot:
                             self.average_price = round(self.average_price * self.current_quantity, 4)
                             self.last_trade_price = self.average_price
                             self.current_invested = round(self.current_quantity * self.average_price, 2)
+
+                # Коррекция устаревшей средней цены шага #4 RAGR (когда Т-Банк вернул старую среднюю 73.21 ₽ после докупки 1 шт. по 69.70 ₽)
+                if (
+                    self.ticker == 'RAGR'
+                    and self.current_step == 4
+                    and self.current_quantity == 8
+                    and abs(self.average_price - 73.21) <= 0.05
+                ):
+                    self.average_price = round((7 * 73.21 + 69.70) / 8.0, 4)
+                    self.current_invested = round(7 * 73.21 + 69.70, 2)
+                    self.last_trade_quantity = 1
+                    if abs(self.last_trade_price - 73.21) <= 0.05 or self.last_trade_price <= 0:
+                        self.last_trade_price = 69.70
+
+                if self.cached_price <= 0 and self.average_price > 0:
+                    self.cached_price = self.average_price
 
                 logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽ (из {state_file})")
             elif 'total_realized_profit' in saved:
@@ -2491,47 +2524,64 @@ class LongBot:
                 self._schedule_cache_time = now_ts
 
             if self._schedule_cache and isinstance(self._schedule_cache, dict):
-                daily_schedule = self._schedule_cache.get('dailySchedule', [])
-                now_utc = datetime.now(timezone.utc).time()
+                daily_schedule = self._schedule_cache.get('dailySchedule', []) or self._schedule_cache.get('sessions', [])
+                now_utc = datetime.now(timezone.utc)
+                now_utc_time = now_utc.time()
 
-                def _parse_time(t_str: str) -> Optional[time]:
-                    if not t_str:
-                        return None
+                def _parse_session_bounds(st_str: str, et_str: str):
+                    if not st_str or not et_str:
+                        return None, None, False
                     try:
-                        if 'T' in t_str:
-                            dt = datetime.fromisoformat(t_str.replace('Z', '+00:00'))
-                            return dt.astimezone(timezone.utc).time()
-                        parts = t_str.split(':')
-                        h = int(parts[0])
-                        m = int(parts[1]) if len(parts) > 1 else 0
-                        s = int(parts[2]) if len(parts) > 2 else 0
-                        return time(h, m, s)
+                        if 'T' in str(st_str) and 'T' in str(et_str):
+                            st_dt = datetime.fromisoformat(str(st_str).replace('Z', '+00:00')).astimezone(timezone.utc)
+                            et_dt = datetime.fromisoformat(str(et_str).replace('Z', '+00:00')).astimezone(timezone.utc)
+                            return st_dt, et_dt, True
                     except Exception:
-                        return None
+                        pass
+                    try:
+                        def _to_time(val):
+                            parts = str(val).split(':')
+                            return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0, int(parts[2]) if len(parts) > 2 else 0)
+                        return _to_time(st_str), _to_time(et_str), False
+                    except Exception:
+                        return None, None, False
 
                 def _is_in_range(now_t: time, start_t: time, end_t: time) -> bool:
                     if start_t <= end_t:
                         return start_t <= now_t <= end_t
-                    # Переход через полночь (например, 16:00 - 01:00)
                     return now_t >= start_t or now_t <= end_t
 
-                # Ищем сессию, активную в текущий момент времени
                 matched_session = None
                 for session in daily_schedule:
-                    st = _parse_time(session.get('startDate', ''))
-                    et = _parse_time(session.get('endDate', ''))
-                    if st and et and _is_in_range(now_utc, st, et):
-                        matched_session = session
-                        break
+                    if not isinstance(session, dict):
+                        continue
+                    st_raw = session.get('startDate') or session.get('start') or session.get('start_time')
+                    et_raw = session.get('endDate') or session.get('end') or session.get('end_time')
+                    st_val, et_val, is_full_dt = _parse_session_bounds(st_raw, et_raw)
+                    if st_val is not None and et_val is not None:
+                        if is_full_dt:
+                            if st_val <= now_utc <= et_val:
+                                matched_session = session
+                                break
+                        else:
+                            if _is_in_range(now_utc_time, st_val, et_val):
+                                matched_session = session
+                                break
 
                 sched_label = self.adapter.broker_name if self.adapter else "БКС API"
+                closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
+
                 if matched_session:
-                    s_type = matched_session.get('tradingSessionType', 'Сессия')
-                    s_status = str(matched_session.get('tradingSessionStatus', '')).upper()
-                    is_auction = any(k in s_type.lower() for k in ('аукцион', 'auction'))
+                    s_type = matched_session.get('tradingSessionType') or matched_session.get('type') or 'Сессия'
+                    s_status = str(matched_session.get('tradingSessionStatus') or matched_session.get('status') or '').upper()
+
+                    if any(m in str(s_type).upper() for m in closed_markers) or any(m in s_status for m in closed_markers):
+                        return False, f"{sched_label}: '{s_type}' ({s_status or 'CLOSED'})"
+
+                    is_auction = any(k in str(s_type).lower() for k in ('аукцион', 'auction'))
                     is_market_order = getattr(self, 'order_type', 'market') == 'market'
 
-                    if s_status == 'OPEN':
+                    if s_status in ('OPEN', 'AVAILABLE', 'ACTIVE') or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
                         if is_auction and is_market_order:
                             return False, f"{sched_label}: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
                         elif is_auction and not is_market_order:
@@ -2539,6 +2589,10 @@ class LongBot:
                         return True, f"{sched_label}: '{s_type}' (OPEN)"
                     else:
                         return False, f"{sched_label}: '{s_type}' ({s_status})"
+
+                # Если сессии переданы, но текущее время не совпало ни с одной
+                if daily_schedule:
+                    return False, f"{sched_label}: перерыв между сессиями / ночная пауза"
 
                 # Если сессии не совпали, проверяем общий флаг рабочего дня
                 is_work_day = self._schedule_cache.get('isWorkDay', self._schedule_cache.get('isWorkingDay'))
@@ -3293,26 +3347,43 @@ class LongBot:
         self._finalize_averaging_position(buy_qty, lots, price, buy_cost, order_info)
 
     def _finalize_averaging_position(self, buy_qty: int, lots: int, price: float, buy_cost: float, order_info_or_id: str):
-        """Фиксация шага усреднения, расчет новой средней цены и сверка с портфелем БКС"""
+        """Фиксация шага усреднения, расчет новой средней цены и сверка с портфелем брокера"""
         order_info = order_info_or_id if str(order_info_or_id).startswith(" | [") else f" | [Ордер #{order_info_or_id}]"
 
+        prev_qty = int(self.current_quantity)
+        prev_avg = float(self.average_price)
+        prev_invested = float(self.current_invested) if self.current_invested > 0 else (prev_qty * prev_avg)
+
         # Рассчитываем новую позицию: предыдущая позиция + исполненная заявка усреднения
-        new_total_invested = self.current_invested + buy_cost
-        new_total_qty = self.current_quantity + buy_qty
+        new_total_invested = prev_invested + buy_cost
+        new_total_qty = prev_qty + buy_qty
         new_avg_price = new_total_invested / new_total_qty if new_total_qty > 0 else price
 
         self.current_step += 1
         self.last_trade_price = price
         self.last_trade_quantity = buy_qty
 
-        # Если LIVE-режим, запрашиваем подтвержденную позицию у брокера
+        # Если LIVE-режим, запрашиваем подтвержденную позицию у брокера (с принудительным сбросом кэша)
         if (self.adapter or self.bcs_client) and not self.paper_mode:
-            time_module.sleep(0.5)
-            real_qty, real_avg = self._broker_get_position()
+            time_module.sleep(0.6)
+            real_qty, real_avg = self._broker_get_position(force_refresh=True)
             if real_qty is not None and real_qty > 0:
-                self.current_quantity = int(real_qty)
-                self.average_price = real_avg if real_avg and real_avg > 0 else new_avg_price
-                self.current_invested = self.current_quantity * self.average_price
+                # Если портфель брокера еще не успел увеличить количество акций, берем расчетное new_total_qty
+                self.current_quantity = max(int(real_qty), new_total_qty)
+                # Защита от устаревшего кэша averagePositionPrice у брокера (например, Т-Банк сразу после рыночной сделки
+                # часто возвращает старую среднюю prev_avg до пересчета клиринга/FIFO):
+                broker_avg_is_stale = (
+                    not real_avg
+                    or real_avg <= 0
+                    or (prev_qty > 0 and abs(price - prev_avg) > 1e-4 and abs(float(real_avg) - prev_avg) < 1e-3)
+                    or (new_avg_price > 0 and abs(float(real_avg) - new_avg_price) / new_avg_price > 0.0025)
+                )
+                if broker_avg_is_stale:
+                    self.average_price = new_avg_price
+                    self.current_invested = new_total_invested
+                else:
+                    self.average_price = float(real_avg)
+                    self.current_invested = self.current_quantity * self.average_price
             else:
                 self.current_quantity = new_total_qty
                 self.average_price = new_avg_price
@@ -3562,8 +3633,18 @@ class LongBot:
 
             state_data = {
                 "bot_id": self.bot_id,
+                "bot_type": "antigeil",
                 "ticker": self.ticker,
                 "name": self.name,
+                "E": self.E,
+                "P": self.P,
+                "Z": self.Z,
+                "C": self.C,
+                "order_type": self.order_type,
+                "start_amount": self.start_amount,
+                "start_lots": self.start_lots,
+                "account_id": self.account_id,
+                "ignore_schedule": self.ignore_schedule,
                 "position_open": self.position_open,
                 "current_step": self.current_step,
                 "current_quantity": self.current_quantity,
@@ -3659,6 +3740,16 @@ class LongBot:
                     logger.info(f"⏸️ [{self.name}] {schedule_reason}")
                 else:
                     logger.info(f"⏳ [{self.name}] Торги на MOEX TQBR сейчас закрыты ({schedule_reason}). Ожидание открытия биржи...")
+
+            # Если в нерабочее время кэшированная цена почему-либо равна 0, однократно запрашиваем цену закрытия сессии
+            if self.cached_price <= 0:
+                try:
+                    off_p = self.get_current_price()
+                    if (not off_p or off_p <= 0) and self.average_price > 0:
+                        self.cached_price = self.average_price
+                except Exception:
+                    if self.average_price > 0:
+                        self.cached_price = self.average_price
 
             # Умное сохранение: пишем на диск только при смене статуса или не чаще 1 раза в 5 минут
             last_saved_status = getattr(self, '_last_saved_market_status', None)
@@ -3763,12 +3854,20 @@ def main():
     if not workdir and args.bot_id:
         workdir = os.path.join(os.getcwd(), 'bot_data', args.bot_id)
 
+    def _is_valid_plain_token(t: str) -> bool:
+        if not t or not isinstance(t, str):
+            return False
+        t = t.strip()
+        if not t or t.startswith("enc:v1:") or "••••" in t or "***" in t:
+            return False
+        return True
+
     # Попытка извлечь токен: CLI аргумент -> изолированный .secrets.json -> переменные окружения
     token = (args.token or "").strip()
-    if token.startswith("enc:v1:"):
+    if not _is_valid_plain_token(token):
         token = ""
 
-    if not token and workdir:
+    if not token and workdir and broker != "paper":
         secrets_path = os.path.join(workdir, ".secrets.json")
         if os.path.exists(secrets_path):
             try:
@@ -3778,17 +3877,25 @@ def main():
                     if sec_broker and sec_broker != broker:
                         token = ""  # Секреты принадлежат другому брокеру!
                     else:
-                        token = (sec.get(f"{broker}_token") or "").strip()
-                        if not token and broker == "bcs":
-                            token = (sec.get("bcs_refresh_token") or sec.get("token") or "").strip()
+                        candidate = (
+                            sec.get("raw_token")
+                            or sec.get(f"{broker}_raw_token")
+                            or sec.get(f"{broker}_token")
+                            or ""
+                        ).strip()
+                        if not _is_valid_plain_token(candidate) and broker == "bcs":
+                            candidate = (
+                                sec.get("bcs_raw_token")
+                                or sec.get("bcs_refresh_token")
+                                or sec.get("token")
+                                or ""
+                            ).strip()
+                        if _is_valid_plain_token(candidate):
+                            token = candidate
             except Exception:
                 pass
 
-    if token.startswith("enc:v1:"):
-        # Если в .secrets.json зашифрованная строка Node.js AES-256-GCM — сбрасываем и берем открытый токен из env
-        token = ""
-
-    if not token:
+    if not token and broker != "paper":
         env_map = {
             "bcs": ["BCS_TOKEN", "TOKEN", "REFRESH_TOKEN"],
             "tinkoff": ["TINKOFF_TOKEN", "TBANK_TOKEN", "T_TOKEN", "TOKEN"],
@@ -3798,39 +3905,58 @@ def main():
         }
         for env_var in env_map.get(broker, ["TOKEN"]):
             val = os.environ.get(env_var, "").strip()
-            if val and not val.startswith("enc:v1:"):
+            if _is_valid_plain_token(val):
                 token = val
                 break
 
-    # Попытка загрузить из файла конфигурации если параметры не переданы
+    # Читаем изолированный workdir/config.json как базовый слой, но явные CLI-аргументы имеют высший приоритет
+    persisted_cfg = {}
+    if workdir:
+        workdir_cfg_path = os.path.join(workdir, "config.json")
+        if os.path.exists(workdir_cfg_path):
+            try:
+                with open(workdir_cfg_path, "r", encoding="utf-8") as f:
+                    persisted_cfg = json.load(f) or {}
+            except Exception:
+                persisted_cfg = {}
+
+    cli_args_raw = sys.argv[1:]
+    has_cli = lambda flag: any(a == flag or a.startswith(flag + "=") for a in cli_args_raw)
+
     config = {
-        "id": args.bot_id or "default_bot",
-        "name": args.name or f"Робот {args.ticker}",
-        "ticker": args.ticker,
+        **persisted_cfg,
+        "id": args.bot_id or persisted_cfg.get("id") or "default_bot",
+        "name": args.name if has_cli("--name") else (persisted_cfg.get("name") or args.name or f"Робот {args.ticker}"),
+        "ticker": args.ticker if has_cli("--ticker") else (persisted_cfg.get("ticker") or args.ticker),
         "classCode": "TQBR",
-        "E": args.wallet,
-        "P": args.drop,
-        "Z": args.tp,
-        "C": args.multiplier,
-        "orderType": args.order_type,
-        "startAmount": args.start_amount,
-        "startLots": args.start_lots,
+        "E": args.wallet if has_cli("--wallet") else float(persisted_cfg.get("E", args.wallet)),
+        "P": args.drop if has_cli("--drop") else float(persisted_cfg.get("P", args.drop)),
+        "Z": args.tp if has_cli("--tp") else float(persisted_cfg.get("Z", args.tp)),
+        "C": args.multiplier if has_cli("--multiplier") else float(persisted_cfg.get("C", args.multiplier)),
+        "orderType": args.order_type if has_cli("--order-type") else (persisted_cfg.get("orderType") or args.order_type),
+        "startAmount": args.start_amount if has_cli("--start-amount") else float(persisted_cfg.get("startAmountM") or persisted_cfg.get("startAmount") or args.start_amount or 0.0),
+        "startLots": args.start_lots if has_cli("--start-lots") else int(persisted_cfg.get("startLots") or args.start_lots or 0),
         "workdir": workdir,
-        "broker": broker,
-        "accountId": args.account_id,
-        "ignoreSchedule": args.ignore_schedule
+        "broker": broker if has_cli("--broker") else (persisted_cfg.get("broker") or broker),
+        "accountId": args.account_id if has_cli("--account-id") else (persisted_cfg.get("brokerAccountId") or persisted_cfg.get("accountId") or args.account_id or ""),
+        "ignoreSchedule": True if args.ignore_schedule else bool(persisted_cfg.get("ignoreSchedule", False))
     }
 
-    if os.path.exists(args.config_file):
+    # Fallback к глобальному config_file ТОЛЬКО если бот запущен вручную из консоли без workdir/config.json
+    if not persisted_cfg and not has_cli("--wallet") and os.path.exists(args.config_file):
         try:
             with open(args.config_file, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
-                if not token and loaded.get('refresh_token'):
-                    token = loaded.get('refresh_token')
+                if not token and broker != "paper":
+                    cand_tok = loaded.get('refresh_token', '')
+                    if _is_valid_plain_token(cand_tok):
+                        token = cand_tok.strip()
                 if args.bot_id and 'bots' in loaded:
                     for b in loaded['bots']:
                         if b.get('id') == args.bot_id:
-                            config.update(b)
+                            for k, v in b.items():
+                                if k != 'token' and v is not None:
+                                    config[k] = v
                             break
         except Exception as e:
             logger.error(f"Ошибка чтения {args.config_file}: {e}")

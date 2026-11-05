@@ -102,83 +102,91 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     const raw = initialConfig?.strategies || ['ma_cross'];
     return raw.map(s => s === 'ma_divergence' ? 'ma_divergence_v2_price' : s);
   });
+  const liveMultikState = (initialConfig as any)?.state?.multik_state;
+
   const [strategyWeights, setStrategyWeights] = useState<Record<string, number>>(() => {
-    const base = { ...(initialConfig?.strategyWeights || {
+    const rawWeights = initialConfig?.strategyWeights || liveMultikState?.strategy_weights;
+    const base = {
       ma_cross: 1,
       ma_divergence_v2_price: 1,
       macd: 1,
       macd_hist: 1,
       rsi: 1,
-    }) };
-    if (base.ma_divergence && !base.ma_divergence_v2_price) {
-      base.ma_divergence_v2_price = base.ma_divergence;
+      ...(rawWeights && typeof rawWeights === 'object' ? rawWeights : {})
+    };
+    if ((base as any).ma_divergence && !base.ma_divergence_v2_price) {
+      base.ma_divergence_v2_price = (base as any).ma_divergence;
     }
     return base;
   });
   const [useMa, setUseMa] = useState<boolean>(() => {
     if (initialConfig?.useMa !== undefined) return initialConfig.useMa;
+    if (liveMultikState?.use_ma !== undefined) return Boolean(liveMultikState.use_ma);
     if (initialConfig?.strategies) {
       return initialConfig.strategies.some(s => s.startsWith('ma_'));
     }
     return true;
   });
   const [signalCombineMode, setSignalCombineMode] = useState<'any' | 'all' | 'majority' | 'weighted'>(
-    initialConfig?.signalCombineMode || 'any'
+    initialConfig?.signalCombineMode || liveMultikState?.signal_combine_mode || 'any'
   );
   const [fastPeriod, setFastPeriod] = useState<number>(
-    initialConfig?.fastPeriod || 9
+    initialConfig?.fastPeriod ?? liveMultikState?.fast_period ?? 9
   );
   const [slowPeriod, setSlowPeriod] = useState<number>(
-    initialConfig?.slowPeriod || 21
+    initialConfig?.slowPeriod ?? liveMultikState?.slow_period ?? 21
   );
   const [maStrategy, setMaStrategy] = useState<'cross' | 'divergence' | 'divergence_v2_price'>(() => {
-    if (initialConfig?.maStrategy === 'divergence') return 'divergence_v2_price';
-    return initialConfig?.maStrategy || 'cross';
+    const raw = initialConfig?.maStrategy || liveMultikState?.ma_strategy;
+    if (raw === 'divergence') return 'divergence_v2_price';
+    if (raw === 'divergence_v2_price' || raw === 'cross') return raw;
+    if (initialConfig?.strategies?.some(s => s.startsWith('ma_divergence'))) return 'divergence_v2_price';
+    return 'cross';
   });
   const [divergencePercent, setDivergencePercent] = useState<number>(
-    initialConfig?.divergencePercent || 0.5
+    initialConfig?.divergencePercent ?? liveMultikState?.divergence_percent ?? 0.5
   );
   const [divergenceEntryDistance, setDivergenceEntryDistance] = useState<number>(
-    initialConfig?.divergenceEntryDistance !== undefined ? initialConfig.divergenceEntryDistance : 0.01
+    initialConfig?.divergenceEntryDistance ?? liveMultikState?.divergence_entry_distance ?? 0.01
   );
   const [useMacd, setUseMacd] = useState<boolean>(
-    initialConfig?.useMacd ?? false
+    initialConfig?.useMacd ?? liveMultikState?.use_macd ?? Boolean(initialConfig?.strategies?.includes('macd'))
   );
   const [macdFast, setMacdFast] = useState<number>(
-    initialConfig?.macdFast || 12
+    initialConfig?.macdFast ?? liveMultikState?.macd_fast ?? 12
   );
   const [macdSlow, setMacdSlow] = useState<number>(
-    initialConfig?.macdSlow || 26
+    initialConfig?.macdSlow ?? liveMultikState?.macd_slow ?? 26
   );
   const [macdSignal, setMacdSignal] = useState<number>(
-    initialConfig?.macdSignal || 9
+    initialConfig?.macdSignal ?? liveMultikState?.macd_signal ?? 9
   );
   const [useMacdHist, setUseMacdHist] = useState<boolean>(
-    initialConfig?.useMacdHist ?? Boolean(initialConfig?.strategies?.includes('macd_hist')) ?? false
+    initialConfig?.useMacdHist ?? liveMultikState?.use_macd_hist ?? Boolean(initialConfig?.strategies?.includes('macd_hist'))
   );
   const [histBarsThreshold, setHistBarsThreshold] = useState<number>(
-    initialConfig?.histBarsThreshold || 3
+    initialConfig?.histBarsThreshold ?? liveMultikState?.hist_bars_threshold ?? 3
   );
   const [useRsi, setUseRsi] = useState<boolean>(
-    initialConfig?.useRsi ?? false
+    initialConfig?.useRsi ?? liveMultikState?.use_rsi ?? Boolean(initialConfig?.strategies?.includes('rsi'))
   );
   const [rsiPeriod, setRsiPeriod] = useState<number>(
-    initialConfig?.rsiPeriod || 14
+    initialConfig?.rsiPeriod ?? liveMultikState?.rsi_period ?? 14
   );
   const [rsiOverbought, setRsiOverbought] = useState<number>(
-    initialConfig?.rsiOverbought || 70
+    initialConfig?.rsiOverbought ?? liveMultikState?.rsi_overbought ?? 70
   );
   const [rsiOversold, setRsiOversold] = useState<number>(
-    initialConfig?.rsiOversold || 30
+    initialConfig?.rsiOversold ?? liveMultikState?.rsi_oversold ?? 30
   );
   const [maxPositionPercent, setMaxPositionPercent] = useState<number>(
-    initialConfig?.maxPositionPercent || 50
+    initialConfig?.maxPositionPercent ?? liveMultikState?.max_position_percent ?? 50
   );
   const [dailyLossLimit, setDailyLossLimit] = useState<number>(
-    initialConfig?.dailyLossLimit || 0
+    initialConfig?.dailyLossLimit ?? liveMultikState?.daily_loss_limit ?? 0
   );
   const [adverseExitPercent, setAdverseExitPercent] = useState<number>(
-    initialConfig?.adverseExitPercent ?? 0.7
+    initialConfig?.adverseExitPercent ?? liveMultikState?.adverse_exit_percent ?? 0.7
   );
   const [openTestPosition, setOpenTestPosition] = useState<boolean>(
     initialConfig?.openTestPosition ?? false
@@ -237,18 +245,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   }, []);
 
   // Strategy parameters matching martingale v 3.py
+  const liveBotState = (initialConfig as any)?.state;
   const [E, setE] = useState<number>(() => {
     if (initialConfig?.E !== undefined) return initialConfig.E;
+    if (liveBotState?.E !== undefined) return Number(liveBotState.E);
     return initialConfig?.botType === 'multik' ? 0 : 50000;
   });
   const [eInputValue, setEInputValue] = useState<string>(() => {
     if (initialConfig?.E !== undefined) return String(initialConfig.E);
+    if (liveBotState?.E !== undefined) return String(liveBotState.E);
     return initialConfig?.botType === 'multik' ? '0' : '50000';
   });
-  const [C, setC] = useState<number>(initialConfig?.C ?? 0.8);
-  const [P, setP] = useState<number>(initialConfig?.P ?? 1.5);
-  const [Z, setZ] = useState<number>(initialConfig?.Z ?? 0.8);
-  const [orderType, setOrderType] = useState<'market' | 'limit'>(initialConfig?.orderType || 'market');
+  const [C, setC] = useState<number>(initialConfig?.C ?? liveBotState?.C ?? 0.8);
+  const [P, setP] = useState<number>(initialConfig?.P ?? liveBotState?.P ?? 1.5);
+  const [Z, setZ] = useState<number>(initialConfig?.Z ?? liveBotState?.Z ?? 0.8);
+  const [orderType, setOrderType] = useState<'market' | 'limit'>(
+    initialConfig?.orderType || liveBotState?.order_type || 'market'
+  );
   const [name, setName] = useState<string>(
     initialConfig?.name || `Робот ${initialConfig?.ticker || 'SBER'} #1`
   );
@@ -337,6 +350,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   // Helper to get saved token strictly for a specific broker
   const getSavedTokenForBroker = (b: BrokerType): string => {
     if (b === 'paper') return '';
+    const matchingNamedKey =
+      keysList.find(k => k.broker === b && k.id === selectedKeyId && k.token) ||
+      keysList.find(k => k.broker === b && k.isDefault && k.token) ||
+      keysList.find(k => k.broker === b && k.token);
+    if (matchingNamedKey?.token) {
+      return matchingNamedKey.token.trim();
+    }
     if (b === 'bcs') {
       return (
         brokerTokens.bcs ||
@@ -362,13 +382,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [showInlineToken, setShowInlineToken] = useState<boolean>(false);
   const [tradingModeError, setTradingModeError] = useState<string | null>(null);
 
-  // Update inlineTokenInput if brokerTokens load after initial render and input is empty
+  // Update inlineTokenInput if brokerTokens or keysList load after initial render and input is empty
   useEffect(() => {
     const saved = getSavedTokenForBroker(broker);
     if (saved && !inlineTokenInput) {
       setInlineTokenInput(saved);
     }
-  }, [brokerTokens, broker]);
+  }, [brokerTokens, keysList, broker, selectedKeyId]);
 
   // Check if current selected broker has a valid token in persistent storage
   const currentBrokerSavedToken = getSavedTokenForBroker(broker);
@@ -386,6 +406,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
   const [tradingMode, setTradingMode] = useState<'live' | 'simulation'>(() => {
     if (initialConfig?.broker === 'paper') return 'simulation';
+    if (initialConfig?.broker && initialConfig.broker !== 'paper') return 'live';
+    if (initialConfig?.keyId) return 'live';
     return isBrokerTokenInStorage ? 'live' : 'simulation';
   });
 
@@ -623,12 +645,14 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       P,
       Z,
       orderType,
+      ...(initialConfig?.startAmountM !== undefined ? { startAmountM: initialConfig.startAmountM } : {}),
+      ...(initialConfig?.startLots !== undefined ? { startLots: initialConfig.startLots } : {}),
       refreshToken: tradingMode === 'live' && effectiveBroker !== 'paper' && !currentEffectiveToken.includes('••••') ? currentEffectiveToken : '',
       color,
       notes: notes || (tradingMode === 'simulation' ? 'Режим: Демо-симуляция' : `Коннектор: ${SUPPORTED_BROKERS[effectiveBroker]?.name || 'Live'}`),
       createdAt: initialConfig?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      autoRestart: true,
+      autoRestart: initialConfig?.autoRestart ?? true,
       ...(botType === 'multik' ? {
         tradeMode,
         timeframe: timeframe as any,

@@ -764,14 +764,27 @@ class BcsAdapter(BaseExchangeAdapter):
                             return 0.0
                         b_price = _get_p(bids[0]) if bids else 0.0
                         a_price = _get_p(asks[0]) if asks else 0.0
-                        if b_price > 0 and a_price > 0:
+                        if b_price > 0 and a_price > 0 and a_price >= b_price and ((a_price - b_price) / b_price) <= 0.02:
                             return (b_price + a_price) / 2
-                        elif b_price > 0:
-                            return b_price
-                        elif a_price > 0:
-                            return a_price
             except Exception:
                 pass
+
+        # Резервный источник: MOEX ISS TQBR (LAST или LCURRENTPRICE)
+        try:
+            import requests
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                md = data.get("marketdata", {}).get("data", [])
+                cols = data.get("marketdata", {}).get("columns", [])
+                if md and cols:
+                    row = dict(zip(cols, md[0]))
+                    price = row.get("LAST") or row.get("LCURRENTPRICE")
+                    if price and float(price) > 0:
+                        return float(price)
+        except Exception:
+            pass
 
         return None
 
@@ -1278,18 +1291,35 @@ class BcsAdapter(BaseExchangeAdapter):
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Проверяет доступность торговой сессии на основе расписания БКС и MOEX ISS.
+        Проверяет доступность торговой сессии на основе MOEX ISS, расписания БКС и торговых часов.
         Не блокирует торги в выходные дни, если биржа или брокер проводят сессию.
         """
+        from datetime import time as dt_time, timedelta
         clean = (ticker or "SBER").strip().upper()
+
+        # 1. Приоритетная проверка официального статуса торгов MOEX ISS
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+
+        # 2. Проверяем расписание БКС
         sched = self.get_trading_schedule(clean, "TQBR")
         if sched and isinstance(sched, dict):
-            # 1. Проверяем флаг нерабочего дня от БКС
             is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
             if is_work_day is False:
                 return False, "БКС API: выходной / неторговый день"
 
-            # 2. Проверяем активные сессии
             daily_schedule = sched.get("dailySchedule", [])
             if daily_schedule:
                 now_utc = datetime.now(timezone.utc).time()
@@ -1326,24 +1356,16 @@ class BcsAdapter(BaseExchangeAdapter):
                         return True, f"БКС API: '{s_type}' (OPEN)"
                     else:
                         return False, f"БКС API: '{s_type}' ({s_status})"
+                else:
+                    # Расписание получено, но текущее время не попадает ни в одну торговую сессию
+                    return False, "БКС API: перерыв между сессиями / ночная пауза"
 
-        # Резервный источник: проверка через MOEX ISS
-        try:
-            from ..utils import get_moex_trading_status
-        except ImportError:
-            try:
-                from utils import get_moex_trading_status
-            except ImportError:
-                get_moex_trading_status = None
+        # 3. Резервный расчет по времени торговых сессий MOEX (МСК UTC+3)
+        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
+        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+            return True, "По расписанию сессий MOEX (МСК)"
 
-        if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
-            if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
-            elif moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
-
-        return True, "Сессия открыта"
+        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         """Возвращает список активных неисполненных заявок по тикеру или всему портфелю"""

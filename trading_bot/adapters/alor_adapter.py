@@ -493,7 +493,8 @@ class AlorAdapter(BaseExchangeAdapter):
         return []
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии для инструментов Алор через MOEX ISS."""
+        """Проверяет доступность торговой сессии для инструментов Алор через MOEX ISS и торговые часы."""
+        from datetime import time as dt_time, timedelta
         clean = (ticker or "SBER").strip().upper()
         try:
             from ..utils import get_moex_trading_status
@@ -505,10 +506,15 @@ class AlorAdapter(BaseExchangeAdapter):
 
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
             if moex_st in ("T", "A"):
                 return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
-            elif moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
 
-        return True, "Сессия открыта"
+        # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
+        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
+        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+            return True, "По расписанию сессий MOEX (МСК)"
+
+        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
 

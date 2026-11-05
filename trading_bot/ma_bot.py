@@ -304,15 +304,25 @@ class MABot(BCSBaseBot):
                     "trade_mode": self.trade_mode,
                     "trades_count": trades_cnt,
                     "use_ma": getattr(self, "use_ma", True),
+                    "ma_strategy": getattr(self, "ma_strategy", "cross"),
+                    "divergence_percent": getattr(self, "divergence_percent", 0.5),
+                    "divergence_entry_distance": getattr(self, "divergence_entry_distance", 0.01),
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
                     "strategies": self.strategies,
                     "timeframe": self.candle_timeframe,
                     "fast_period": self.fast_period,
                     "slow_period": self.slow_period,
+                    "use_macd": getattr(self, "use_macd", False),
                     "macd_fast": self.macd_fast,
                     "macd_slow": self.macd_slow,
                     "macd_signal": self.macd_signal,
+                    "use_macd_hist": getattr(self, "use_macd_hist", False),
+                    "hist_bars_threshold": getattr(self, "hist_bars_threshold", 3),
+                    "use_rsi": getattr(self, "use_rsi", False),
                     "rsi_period": self.rsi_period,
+                    "rsi_overbought": getattr(self, "rsi_overbought", 70),
+                    "rsi_oversold": getattr(self, "rsi_oversold", 30),
+                    "max_position_percent": getattr(self, "max_position_percent", 50.0),
                     "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
                     "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
                     "ma_spread": round(self.get_ma_spread() or 0.0, eff_scale) if self.get_ma_spread() is not None else None,
@@ -405,6 +415,16 @@ class MABot(BCSBaseBot):
         if not curr_p or curr_p <= 0:
             return
 
+        last_c = self.store.last_candle()
+        if last_c is not None:
+            ref_close = float(last_c.get('close', 0.0) or 0.0)
+            if ref_close > 0 and abs(curr_p - ref_close) / ref_close > 0.15:
+                logger.debug(
+                    f"⚠️ [Multik] Отфильтрован аномальный тик {curr_p:.4f} ₽ по {self.ticker} "
+                    f"(отклонение >15% от последней свечи {ref_close:.4f} ₽)"
+                )
+                return
+
         self.cached_price = curr_p
 
         # Если торговая сессия закрыта (ночь, клиринг, нерабочий день), не генерируем искусственные бары в будущее!
@@ -415,7 +435,6 @@ class MABot(BCSBaseBot):
 
         bucket_time = self._get_current_bucket_time()
         bucket_key = candle_key({'time': bucket_time})
-        last_c = self.store.last_candle()
 
         if last_c is not None:
             last_key = candle_key(last_c)
@@ -999,6 +1018,9 @@ class MABot(BCSBaseBot):
                 # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
                 self.reconcile_active_orders()
 
+                # Автоматический сброс суточного лимита потерь при наступлении новой сессии (03:45 UTC)
+                self.check_daily_loss_limit()
+
                 # Периодическая сверка открытой позиции и баланса с портфелем брокера (раз в 30 сек),
                 # чтобы робот всегда видел фактическую позицию (T365) даже при тихом режиме WS или ручных сделках
                 now_loop = time_module.time()
@@ -1011,86 +1033,101 @@ class MABot(BCSBaseBot):
                         logger.debug(f"[Multik] Ошибка периодической сверки портфеля: {sync_err}")
 
                 # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
+                market_open = self.is_market_open()
                 adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
-                if curr_p and connection_ready:
-                    if self.position_open and self.average_price > 0:
-                        loss_delta = self.average_price - curr_p
-                        loss_pct = (loss_delta / self.average_price) * 100.0
-                        if loss_pct >= adverse_threshold_pct:
-                            if self.has_pending_sell_orders():
-                                logger.debug(
-                                    f"⏳ [ADVERSE-EXIT] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
-                                    f"ожидаем исполнения без повторной отмены..."
-                                )
-                                self.save_state()
-                                time_module.sleep(2)
-                                continue
-                            logger.warning(
-                                f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
-                                f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции!"
-                            )
-                            emit_trading_event(
-                                bot_id=getattr(self, 'bot_id', self.ticker),
-                                category="risk_alerts",
-                                severity="warn",
-                                title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
-                                message=f"Отклонение цены против позиции LONG на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
-                                ticker=self.ticker,
-                                bot_name=getattr(self, 'name', self.ticker),
-                                broker=getattr(self, 'broker_name', 'БКС'),
-                                details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
-                            )
-                            if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'buy' and not self.deferred_order.get('is_closing'):
-                                self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
-                            self.cancel_orders_by_side('buy')
-                            if self.close_long():
-                                self._adverse_exit_block_until['long'] = time_module.time() + 120.0
-                            self.last_signal = 'SELL'
-                            self.save_state()
-                            time_module.sleep(2)
-                            continue
+                if curr_p and connection_ready and market_open:
+                    # Проверка адекватности котировки относительно последней свечи (защита от неликвидного стакана)
+                    price_sane = True
+                    if self.candles and len(self.candles) > 0:
+                        ref_c = float(self.candles[-1].get('close', 0.0) or 0.0)
+                        if ref_c > 0 and abs(curr_p - ref_c) / ref_c > 0.15:
+                            price_sane = False
 
-                    elif self.short_position_open and self.short_average_price > 0:
-                        loss_delta = curr_p - self.short_average_price
-                        loss_pct = (loss_delta / self.short_average_price) * 100.0
-                        if loss_pct >= adverse_threshold_pct:
-                            if self.has_pending_buy_orders():
-                                logger.debug(
-                                    f"⏳ [ADVERSE-EXIT] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
-                                    f"ожидаем исполнения без повторной отмены..."
+                    has_deferred_closing = bool(
+                        getattr(self, 'deferred_order', None) and self.deferred_order.get('is_closing')
+                    )
+                    adverse_cooldown_active = (now_loop - getattr(self, '_last_adverse_exit_attempt_ts', 0.0)) < 60.0
+
+                    if price_sane and not has_deferred_closing and not adverse_cooldown_active:
+                        if self.position_open and self.average_price > 0:
+                            loss_delta = self.average_price - curr_p
+                            loss_pct = (loss_delta / self.average_price) * 100.0
+                            if loss_pct >= adverse_threshold_pct and loss_pct <= 25.0:
+                                if self.has_pending_sell_orders():
+                                    logger.debug(
+                                        f"⏳ [ADVERSE-EXIT] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
+                                        f"ожидаем исполнения без повторной отмены..."
+                                    )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                self._last_adverse_exit_attempt_ts = now_loop
+                                logger.warning(
+                                    f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
+                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции!"
                                 )
+                                emit_trading_event(
+                                    bot_id=getattr(self, 'bot_id', self.ticker),
+                                    category="risk_alerts",
+                                    severity="warn",
+                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
+                                    message=f"Отклонение цены против позиции LONG на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    ticker=self.ticker,
+                                    bot_name=getattr(self, 'name', self.ticker),
+                                    broker=getattr(self, 'broker_name', 'БКС'),
+                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
+                                )
+                                if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'buy' and not self.deferred_order.get('is_closing'):
+                                    self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
+                                self.cancel_orders_by_side('buy')
+                                if self.close_long():
+                                    self._adverse_exit_block_until['long'] = time_module.time() + 120.0
+                                self.last_signal = 'SELL'
                                 self.save_state()
                                 time_module.sleep(2)
                                 continue
-                            logger.warning(
-                                f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
-                                f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции!"
-                            )
-                            emit_trading_event(
-                                bot_id=getattr(self, 'bot_id', self.ticker),
-                                category="risk_alerts",
-                                severity="warn",
-                                title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
-                                message=f"Отклонение цены против позиции SHORT на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
-                                ticker=self.ticker,
-                                bot_name=getattr(self, 'name', self.ticker),
-                                broker=getattr(self, 'broker_name', 'БКС'),
-                                details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
-                            )
-                            if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'sell' and not self.deferred_order.get('is_closing'):
-                                self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
-                            self.cancel_orders_by_side('sell')
-                            if self.close_short():
-                                self._adverse_exit_block_until['short'] = time_module.time() + 120.0
-                            self.last_signal = 'BUY'
-                            self.save_state()
-                            time_module.sleep(2)
-                            continue
+
+                        elif self.short_position_open and self.short_average_price > 0:
+                            loss_delta = curr_p - self.short_average_price
+                            loss_pct = (loss_delta / self.short_average_price) * 100.0
+                            if loss_pct >= adverse_threshold_pct and loss_pct <= 25.0:
+                                if self.has_pending_buy_orders():
+                                    logger.debug(
+                                        f"⏳ [ADVERSE-EXIT] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
+                                        f"ожидаем исполнения без повторной отмены..."
+                                    )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                self._last_adverse_exit_attempt_ts = now_loop
+                                logger.warning(
+                                    f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
+                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции!"
+                                )
+                                emit_trading_event(
+                                    bot_id=getattr(self, 'bot_id', self.ticker),
+                                    category="risk_alerts",
+                                    severity="warn",
+                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
+                                    message=f"Отклонение цены против позиции SHORT на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    ticker=self.ticker,
+                                    bot_name=getattr(self, 'name', self.ticker),
+                                    broker=getattr(self, 'broker_name', 'БКС'),
+                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
+                                )
+                                if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'sell' and not self.deferred_order.get('is_closing'):
+                                    self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
+                                self.cancel_orders_by_side('sell')
+                                if self.close_short():
+                                    self._adverse_exit_block_until['short'] = time_module.time() + 120.0
+                                self.last_signal = 'BUY'
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
 
                 signal = self.check_signal()
-                market_open = self.is_market_open()
 
                 # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта
                 if getattr(self, 'deferred_order', None):
@@ -1311,11 +1348,12 @@ class MABot(BCSBaseBot):
                                             f"(осталось {rem_sec:.0f} с из 120 с после защитного выхода)."
                                         )
                                 elif self.daily_loss_exceeded:
-                                    if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                    warn_key = f"{self.daily_loss_date}_{self.daily_loss_limit}_long"
+                                    if getattr(self, '_loss_limit_warned_key', None) != warn_key:
                                         logger.warning(
                                             f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие лонга заблокировано до 03:45 UTC."
                                         )
-                                        self._last_loss_limit_warn = time_module.time()
+                                        self._loss_limit_warned_key = warn_key
                                 elif self.has_pending_buy_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=False):
@@ -1397,11 +1435,12 @@ class MABot(BCSBaseBot):
                                         )
                                         self._last_short_disabled_warn = time_module.time()
                                 elif self.daily_loss_exceeded:
-                                    if time_module.time() - getattr(self, '_last_loss_limit_warn', 0) > 60:
+                                    warn_key = f"{self.daily_loss_date}_{self.daily_loss_limit}_short"
+                                    if getattr(self, '_loss_limit_warned_key', None) != warn_key:
                                         logger.warning(
                                             f"⛔ [RISK] Достигнут суточный лимит потерь (исчерпано: {abs(self.daily_realized_pl):.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). Открытие шорта заблокировано до 03:45 UTC."
                                         )
-                                        self._last_loss_limit_warn = time_module.time()
+                                        self._loss_limit_warned_key = warn_key
                                 elif self.has_pending_sell_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=True):

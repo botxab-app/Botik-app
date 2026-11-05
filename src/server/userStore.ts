@@ -589,30 +589,23 @@ class UserStore {
         for (const b of botsRes.rows) {
           if (ghostBotsToPurgeFromKravkin.has(b.id)) continue; // Skip purged ghost bots!
           const list = botsByUserId.get(b.user_id) || [];
-          const cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
+          let cfg = typeof b.config === 'object' && b.config !== null ? b.config : JSON.parse(b.config || '{}');
           if (b.state) {
             cfg.state = typeof b.state === 'object' ? b.state : JSON.parse(b.state || '{}');
           }
 
-          // Auto-heal Multik MACD configuration for SGZH if it was reset to defaults
-          if (cfg.ticker === 'SGZH' && cfg.botType === 'multik' && (!cfg.strategies || !cfg.strategies.includes('macd'))) {
-            cfg.strategies = ['ma_cross', 'macd'];
-            cfg.useMacd = true;
-            cfg.macdFast = 8;
-            cfg.macdSlow = 18;
-            cfg.macdSignal = 5;
-            cfg.fastPeriod = 5;
-            cfg.slowPeriod = 13;
-            cfg.tradeMode = 'long';
-            cfg.maxPositionPercent = 20;
-            cfg.dailyLossLimit = 10;
-            b.config = cfg;
-            this.syncBotToPostgres(b.user_id, cfg).catch(() => {});
-          }
+          // Enrich any missing (undefined) Multik fields from bot_data/<id>/config.json or state.multik_state without overwriting user settings
+          const beforeKeysCount = Object.keys(cfg).filter(k => cfg[k] !== undefined).length;
+          cfg = this.mergeBotConfigPreservingDefined({}, cfg, b.id);
+          const afterKeysCount = Object.keys(cfg).filter(k => cfg[k] !== undefined).length;
 
           // Ensure Multik bots have E = 0 so no phantom budget appears
+          let needsSync = afterKeysCount > beforeKeysCount;
           if (cfg.botType === 'multik' && cfg.E !== 0) {
             cfg.E = 0;
+            needsSync = true;
+          }
+          if (needsSync) {
             b.config = cfg;
             this.syncBotToPostgres(b.user_id, cfg).catch(() => {});
           }
@@ -637,12 +630,12 @@ class UserStore {
               try {
                 const st = JSON.parse(fs.readFileSync(stPath, 'utf-8'));
                 if (st && st.bot_id) {
-                  cfg = {
+                  cfg = this.mergeBotConfigPreservingDefined({}, {
                     id: st.bot_id,
                     ticker: st.ticker || 'UNKNOWN',
                     name: st.name || `Робот ${st.ticker || st.bot_id}`,
-                    botType: st.bot_type || 'multik'
-                  };
+                    botType: st.bot_type || (st.multik_state ? 'multik' : 'antigeil')
+                  }, d);
                 }
               } catch (_) {}
             }
@@ -1590,6 +1583,135 @@ class UserStore {
     return true;
   }
 
+  /**
+   * Безопасно объединяет конфигурацию бота (из диска, текущей БД и входящего обновления),
+   * исключая затирание существующих настроек полями со значением undefined.
+   */
+  public mergeBotConfigPreservingDefined(existing: any, incoming: any, botId?: string): any {
+    const resolvedId = botId || incoming?.id || existing?.id;
+    let diskCfg: Record<string, any> = {};
+    let fullStateFallback: Record<string, any> = {};
+    let multikStateFallback: Record<string, any> = {};
+
+    if (resolvedId) {
+      const cfgPath = path.join(process.cwd(), 'bot_data', resolvedId, 'config.json');
+      if (fs.existsSync(cfgPath)) {
+        try {
+          diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+        } catch (_) {}
+      }
+
+      const rawStateObj = (incoming?.state && typeof incoming.state === 'object')
+        ? incoming.state
+        : (existing?.state && typeof existing.state === 'object' ? existing.state : null);
+
+      if (rawStateObj) {
+        fullStateFallback = rawStateObj;
+        if (rawStateObj.multik_state && typeof rawStateObj.multik_state === 'object') {
+          multikStateFallback = rawStateObj.multik_state;
+        }
+      } else {
+        const stPath = path.join(process.cwd(), 'bot_data', resolvedId, 'state.json');
+        if (fs.existsSync(stPath)) {
+          try {
+            const st = JSON.parse(fs.readFileSync(stPath, 'utf-8'));
+            if (st && typeof st === 'object') {
+              fullStateFallback = st;
+              if (st.multik_state && typeof st.multik_state === 'object') {
+                multikStateFallback = st.multik_state;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    const stripUndefined = (obj: any): Record<string, any> => {
+      if (!obj || typeof obj !== 'object') return {};
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined) {
+          out[k] = v;
+        }
+      }
+      return out;
+    };
+
+    // Map snake_case fields from live state.json (Antigeil & Multik) as lowest-priority fallback if config was previously stripped
+    const stateRecovered: Record<string, any> = {};
+    if (fullStateFallback && Object.keys(fullStateFallback).length > 0) {
+      if (fullStateFallback.bot_type) stateRecovered.botType = fullStateFallback.bot_type;
+      if (fullStateFallback.broker) stateRecovered.broker = fullStateFallback.broker;
+      if (fullStateFallback.E !== undefined) stateRecovered.E = Number(fullStateFallback.E);
+      if (fullStateFallback.P !== undefined) stateRecovered.P = Number(fullStateFallback.P);
+      if (fullStateFallback.Z !== undefined) stateRecovered.Z = Number(fullStateFallback.Z);
+      if (fullStateFallback.C !== undefined) stateRecovered.C = Number(fullStateFallback.C);
+      if (fullStateFallback.order_type) stateRecovered.orderType = fullStateFallback.order_type;
+      if (fullStateFallback.start_amount !== undefined && Number(fullStateFallback.start_amount) > 0) {
+        stateRecovered.startAmountM = Number(fullStateFallback.start_amount);
+      }
+      if (fullStateFallback.start_lots !== undefined && Number(fullStateFallback.start_lots) > 0) {
+        stateRecovered.startLots = Number(fullStateFallback.start_lots);
+      }
+      if (fullStateFallback.account_id) stateRecovered.brokerAccountId = fullStateFallback.account_id;
+      if (fullStateFallback.ignore_schedule !== undefined) stateRecovered.ignoreSchedule = Boolean(fullStateFallback.ignore_schedule);
+    }
+
+    if (multikStateFallback && Object.keys(multikStateFallback).length > 0) {
+      if (multikStateFallback.trade_mode !== undefined) stateRecovered.tradeMode = multikStateFallback.trade_mode;
+      if (multikStateFallback.timeframe !== undefined) stateRecovered.timeframe = multikStateFallback.timeframe;
+      if (Array.isArray(multikStateFallback.strategies)) stateRecovered.strategies = multikStateFallback.strategies;
+      if (multikStateFallback.signal_combine_mode !== undefined) stateRecovered.signalCombineMode = multikStateFallback.signal_combine_mode;
+      if (multikStateFallback.strategy_weights && Object.keys(multikStateFallback.strategy_weights).length > 0) {
+        stateRecovered.strategyWeights = multikStateFallback.strategy_weights;
+      }
+      if (multikStateFallback.use_ma !== undefined) stateRecovered.useMa = multikStateFallback.use_ma;
+      if (multikStateFallback.fast_period !== undefined) stateRecovered.fastPeriod = multikStateFallback.fast_period;
+      if (multikStateFallback.slow_period !== undefined) stateRecovered.slowPeriod = multikStateFallback.slow_period;
+      if (multikStateFallback.ma_strategy !== undefined) stateRecovered.maStrategy = multikStateFallback.ma_strategy;
+      if (multikStateFallback.divergence_percent !== undefined) stateRecovered.divergencePercent = multikStateFallback.divergence_percent;
+      if (multikStateFallback.divergence_entry_distance !== undefined) stateRecovered.divergenceEntryDistance = multikStateFallback.divergence_entry_distance;
+      if (multikStateFallback.use_macd !== undefined) stateRecovered.useMacd = multikStateFallback.use_macd;
+      if (multikStateFallback.macd_fast !== undefined) stateRecovered.macdFast = multikStateFallback.macd_fast;
+      if (multikStateFallback.macd_slow !== undefined) stateRecovered.macdSlow = multikStateFallback.macd_slow;
+      if (multikStateFallback.macd_signal !== undefined) stateRecovered.macdSignal = multikStateFallback.macd_signal;
+      if (multikStateFallback.use_macd_hist !== undefined) stateRecovered.useMacdHist = multikStateFallback.use_macd_hist;
+      if (multikStateFallback.hist_bars_threshold !== undefined) stateRecovered.histBarsThreshold = multikStateFallback.hist_bars_threshold;
+      if (multikStateFallback.use_rsi !== undefined) stateRecovered.useRsi = multikStateFallback.use_rsi;
+      if (multikStateFallback.rsi_period !== undefined) stateRecovered.rsiPeriod = multikStateFallback.rsi_period;
+      if (multikStateFallback.rsi_overbought !== undefined) stateRecovered.rsiOverbought = multikStateFallback.rsi_overbought;
+      if (multikStateFallback.rsi_oversold !== undefined) stateRecovered.rsiOversold = multikStateFallback.rsi_oversold;
+      if (multikStateFallback.max_position_percent !== undefined) stateRecovered.maxPositionPercent = multikStateFallback.max_position_percent;
+      if (multikStateFallback.daily_loss_limit !== undefined) stateRecovered.dailyLossLimit = multikStateFallback.daily_loss_limit;
+      if (multikStateFallback.adverse_exit_percent !== undefined) stateRecovered.adverseExitPercent = multikStateFallback.adverse_exit_percent;
+    }
+
+    const merged: Record<string, any> = {
+      ...stripUndefined(stateRecovered),
+      ...stripUndefined(diskCfg),
+      ...stripUndefined(existing),
+      ...stripUndefined(incoming)
+    };
+
+    // Ensure strategy boolean flags are consistent with strategies array if missing
+    if (merged.botType === 'multik' && Array.isArray(merged.strategies)) {
+      if (merged.useRsi === undefined) {
+        merged.useRsi = merged.strategies.includes('rsi');
+      }
+      if (merged.useMacd === undefined) {
+        merged.useMacd = merged.strategies.includes('macd');
+      }
+      if (merged.useMacdHist === undefined) {
+        merged.useMacdHist = merged.strategies.includes('macd_hist');
+      }
+      if (merged.useMa === undefined) {
+        merged.useMa = merged.strategies.some((s: string) => s.startsWith('ma_'));
+      }
+    }
+
+    return merged;
+  }
+
   public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; error?: string } {
     const cleanIdentifier = (identifier || '').trim();
     if (!cleanIdentifier) {
@@ -1610,23 +1732,26 @@ class UserStore {
     const currentBots: any[] = Array.isArray(users[idx].bots) ? [...users[idx].bots] : [];
 
     const existingIdx = currentBots.findIndex((b) => b.id === botId);
+    const existingBot = existingIdx !== -1 ? currentBots[existingIdx] : {};
+    const mergedBot = this.mergeBotConfigPreservingDefined(existingBot, botConfig, botId);
+
     const sanitizedBot = {
-      ...botConfig,
+      ...mergedBot,
       id: botId,
       userId: users[idx].id,
       userEmail: users[idx].email,
-      name: String(botConfig.name || `Робот ${botConfig.ticker || 'SBER'}`).trim(),
-      ticker: String(botConfig.ticker || 'SBER').trim().toUpperCase(),
-      E: botConfig.botType === 'multik' ? 0 : (botConfig.E !== undefined && !isNaN(Number(botConfig.E)) ? Number(botConfig.E) : 50000),
-      C: Number(botConfig.C) || 0.8,
-      P: Number(botConfig.P) || 1.5,
-      Z: Number(botConfig.Z) || 0.8,
-      orderType: botConfig.orderType === 'limit' ? 'limit' : 'market',
-      color: botConfig.color || '#10b981',
-      notes: botConfig.notes || '',
+      name: String(mergedBot.name || `Робот ${mergedBot.ticker || 'SBER'}`).trim(),
+      ticker: String(mergedBot.ticker || 'SBER').trim().toUpperCase(),
+      E: mergedBot.botType === 'multik' ? 0 : (mergedBot.E !== undefined && !isNaN(Number(mergedBot.E)) ? Number(mergedBot.E) : 50000),
+      C: Number(mergedBot.C) || 0.8,
+      P: Number(mergedBot.P) || 1.5,
+      Z: Number(mergedBot.Z) || 0.8,
+      orderType: mergedBot.orderType === 'limit' ? 'limit' : 'market',
+      color: mergedBot.color || '#10b981',
+      notes: mergedBot.notes || '',
       updatedAt: new Date().toISOString(),
       createdAt: existingIdx !== -1 && currentBots[existingIdx].createdAt ? currentBots[existingIdx].createdAt : new Date().toISOString(),
-      autoRestart: botConfig.autoRestart !== false
+      autoRestart: mergedBot.autoRestart !== false
     };
 
     if (existingIdx !== -1) {
@@ -1637,6 +1762,18 @@ class UserStore {
 
     users[idx].bots = currentBots;
     this.saveUsers(users);
+
+    // Sync to workdir config.json on disk so disk backup is always up to date with user's exact settings
+    try {
+      const workdir = path.join(process.cwd(), 'bot_data', botId);
+      if (fs.existsSync(workdir)) {
+        const diskCopy = { ...sanitizedBot };
+        delete (diskCopy as any).token;
+        delete (diskCopy as any).refreshToken;
+        delete (diskCopy as any).state;
+        fs.writeFileSync(path.join(workdir, 'config.json'), JSON.stringify(diskCopy, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      }
+    } catch (_) {}
 
     // Direct PostgreSQL persistence
     this.syncBotToPostgres(users[idx].id, sanitizedBot).catch((err) => {
@@ -1697,25 +1834,31 @@ class UserStore {
     }
 
     if (Array.isArray(data.bots)) {
+      const existingBotsList: any[] = Array.isArray(users[idx].bots) ? users[idx].bots : [];
       users[idx].bots = data.bots.map((b: any) => {
-        if (b && b.botType === 'multik' && b.E !== 0) {
-          return { ...b, E: 0 };
+        if (!b || typeof b !== 'object') return b;
+        const existingBot = existingBotsList.find((eb: any) => eb && eb.id === b.id) || {};
+        const merged = this.mergeBotConfigPreservingDefined(existingBot, b, b.id);
+        if (merged.botType === 'multik' && merged.E !== 0) {
+          merged.E = 0;
         }
-        return b;
+        merged.userId = users[idx].id;
+        merged.userEmail = users[idx].email;
+        return merged;
       });
 
-      // Stamp active workdirs on disk with user ownership so orphan processes are permanently claimed
+      // Stamp active workdirs on disk with user ownership and full merged config
       for (const b of users[idx].bots) {
         if (b && b.id) {
-          const cfgPath = path.join(process.cwd(), 'bot_data', b.id, 'config.json');
-          if (fs.existsSync(cfgPath)) {
+          const workdir = path.join(process.cwd(), 'bot_data', b.id);
+          const cfgPath = path.join(workdir, 'config.json');
+          if (fs.existsSync(workdir)) {
             try {
-              const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-              if (!diskCfg.userId || !diskCfg.userEmail) {
-                diskCfg.userId = users[idx].id;
-                diskCfg.userEmail = users[idx].email;
-                fs.writeFileSync(cfgPath, JSON.stringify(diskCfg, null, 2), { encoding: 'utf-8', mode: 0o600 });
-              }
+              const diskCopy = { ...b, userId: users[idx].id, userEmail: users[idx].email };
+              delete (diskCopy as any).token;
+              delete (diskCopy as any).refreshToken;
+              delete (diskCopy as any).state;
+              fs.writeFileSync(cfgPath, JSON.stringify(diskCopy, null, 2), { encoding: 'utf-8', mode: 0o600 });
             } catch (_) {}
           }
         }

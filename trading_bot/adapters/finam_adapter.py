@@ -1067,15 +1067,16 @@ class FinamAdapter(BaseExchangeAdapter):
                 if q_resp and q_resp.quote:
                     p = _proto_decimal_to_float(q_resp.quote.last) or _proto_decimal_to_float(q_resp.quote.close)
                     if p > 0:
+                        self.update_cached_stream_price(p)
                         return p
                     b = _proto_decimal_to_float(q_resp.quote.bid)
                     a = _proto_decimal_to_float(q_resp.quote.ask)
-                    if b > 0 and a > 0:
-                        return (b + a) / 2.0
-                    elif b > 0:
-                        return b
-                    elif a > 0:
-                        return a
+                    # Используем mid-price стакана ТОЛЬКО если оба уровня присутствуют и спред узкий (<= 2%).
+                    # Никогда не берем одиночный bid или ask при пустом стакане (защита от планок в неторговое время).
+                    if b > 0 and a > 0 and a >= b and ((a - b) / b) <= 0.02:
+                        mid = (b + a) / 2.0
+                        if not self._cached_stream_price or abs(mid - self._cached_stream_price) / self._cached_stream_price <= 0.10:
+                            return mid
             except Exception as e:
                 logger.debug(f"[Финам gRPC] LastQuote error for {symbol}: {e}")
 
@@ -1087,7 +1088,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     data = resp.json()
                     p = data.get("price") or data.get("last") or data.get("close")
                     if isinstance(data.get("quote"), dict):
-                        p = p or data["quote"].get("price") or data["quote"].get("last")
+                        p = p or data["quote"].get("price") or data["quote"].get("last") or data["quote"].get("close")
                     if p:
                         val = float(_to_decimal(p))
                         if val > 0:
@@ -1884,9 +1885,19 @@ class FinamAdapter(BaseExchangeAdapter):
                 if sch_resp:
                     sessions = []
                     for s in getattr(sch_resp, "sessions", []):
-                        st_dt = s.start.ToDatetime().replace(tzinfo=timezone.utc) if s.start else None
-                        et_dt = s.end.ToDatetime().replace(tzinfo=timezone.utc) if s.end else None
+                        st_dt = None
+                        et_dt = None
+                        interval = getattr(s, "interval", None)
+                        start_pb = getattr(s, "start", None) or (getattr(interval, "start_time", None) if interval else None) or getattr(s, "start_time", None)
+                        end_pb = getattr(s, "end", None) or (getattr(interval, "end_time", None) if interval else None) or getattr(s, "end_time", None)
+                        if start_pb and hasattr(start_pb, "ToDatetime"):
+                            st_dt = start_pb.ToDatetime().replace(tzinfo=timezone.utc)
+                        if end_pb and hasattr(end_pb, "ToDatetime"):
+                            et_dt = end_pb.ToDatetime().replace(tzinfo=timezone.utc)
+                        raw_type = getattr(s, "type", None) or getattr(s, "trading_session_type", None) or getattr(s, "status", None)
+                        s_type = str(getattr(raw_type, "name", raw_type) or "").strip().upper()
                         sessions.append({
+                            "type": s_type,
                             "start": st_dt.isoformat() if st_dt else "",
                             "end": et_dt.isoformat() if et_dt else ""
                         })
@@ -1909,26 +1920,12 @@ class FinamAdapter(BaseExchangeAdapter):
         return cached[1] if cached else None
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии через расписание Финам / MOEX ISS."""
+        """Проверяет доступность торговой сессии через MOEX ISS и расписание Финам."""
+        from datetime import time as dt_time
         clean = (ticker or "SBER").split("@")[0].strip().upper()
-        sched = self.get_trading_schedule(clean, "TQBR")
-        if sched and isinstance(sched, dict):
-            sessions = sched.get("sessions") or sched.get("schedule", [])
-            if sessions and isinstance(sessions, list):
-                now_utc = datetime.now(timezone.utc)
-                now_t = now_utc.time()
-                for s in sessions:
-                    st_str = s.get("start") or s.get("startDate")
-                    et_str = s.get("end") or s.get("endDate")
-                    if st_str and et_str:
-                        try:
-                            st_dt = datetime.fromisoformat(st_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
-                            et_dt = datetime.fromisoformat(et_str.replace("Z", "+00:00")).astimezone(timezone.utc).time()
-                            if (st_dt <= et_dt and st_dt <= now_t <= et_dt) or (st_dt > et_dt and (now_t >= st_dt or now_t <= et_dt)):
-                                return True, "Финам Trade API: торговая сессия открыта"
-                        except Exception:
-                            pass
 
+        # 1. Приоритетная проверка официального статуса торгов на Московской бирже (MOEX ISS TQBR):
+        #    Гарантированно отсекает ночной дежурный режим (market standby), клиринг и выходные.
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -1939,9 +1936,46 @@ class FinamAdapter(BaseExchangeAdapter):
 
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
-            if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st})"
-            elif moex_st == "N":
+            if moex_st == "N":
                 return False, "MOEX ISS: торги закрыты (статус N)"
+            if moex_st in ("T", "A"):
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
 
-        return True, "Сессия открыта"
+        # 2. Проверка по расписанию Финам с учетом полного UTC времени и фильтрацией закрытых/технических сессий
+        sched = self.get_trading_schedule(clean, "TQBR")
+        if sched and isinstance(sched, dict):
+            sessions = sched.get("sessions") or sched.get("schedule", [])
+            if sessions and isinstance(sessions, list):
+                now_utc = datetime.now(timezone.utc)
+                closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
+                for s in sessions:
+                    if not isinstance(s, dict):
+                        continue
+                    s_type = str(
+                        s.get("type")
+                        or s.get("tradingSessionType")
+                        or s.get("status")
+                        or s.get("tradingSessionStatus")
+                        or ""
+                    ).strip().upper()
+                    interval = s.get("interval") if isinstance(s.get("interval"), dict) else {}
+                    st_str = s.get("start") or s.get("startDate") or s.get("start_time") or interval.get("start_time") or interval.get("startTime")
+                    et_str = s.get("end") or s.get("endDate") or s.get("end_time") or interval.get("end_time") or interval.get("endTime")
+                    if not st_str or not et_str:
+                        continue
+                    try:
+                        st_dt = datetime.fromisoformat(str(st_str).replace("Z", "+00:00")).astimezone(timezone.utc)
+                        et_dt = datetime.fromisoformat(str(et_str).replace("Z", "+00:00")).astimezone(timezone.utc)
+                        if st_dt <= now_utc <= et_dt:
+                            if s_type and any(m in s_type for m in closed_markers):
+                                return False, f"Финам Trade API: неторговый период ({s_type})"
+                            if s_type:
+                                return True, f"Финам Trade API: торговая сессия ({s_type})"
+                    except Exception:
+                        pass
+
+        # 3. Защитный fallback по времени торговых сессий MOEX (МСК UTC+3), если внешние API недоступны
+        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
+        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+            return True, "По расписанию сессий MOEX (МСК)"
+        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"

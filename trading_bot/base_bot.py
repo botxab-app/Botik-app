@@ -307,6 +307,14 @@ class BCSBaseBot:
 
         self.execution_history: List[Dict] = []
         self._processed_order_pl_ids: set = set()
+        self._order_pl_applied_qty: Dict[str, float] = {}
+        self._order_pl_applied_comm: Dict[str, float] = {}
+        self._order_pos_applied_qty: Dict[str, float] = {}
+        self._processed_execution_ids: set = set()
+        self._processed_execution_ids_max: int = 1000
+        self._orders_in_flight: int = 0
+        self._order_meta_history: Dict[str, Dict] = {}
+        self._loss_limit_warned_key: Optional[str] = None
         self.realized_pl_file = os.path.join(self.workdir, "realized_pl_state.json")
 
         self._load_total_pnl_state()
@@ -438,9 +446,6 @@ class BCSBaseBot:
         self._market_log_last_time = 0.0
         self._balance_log_last_time = 0.0
         self._orderbook_log_last_time = 0.0
-
-        self._processed_execution_ids = set()
-        self._processed_execution_ids_max = 1000
 
         self.is_active = True
         self._setup_signal_handlers()
@@ -936,9 +941,12 @@ class BCSBaseBot:
             req_id = str(order_state.get("orderRequestId") or "").strip()
 
             placed_ids = getattr(self, "_placed_order_ids", set())
+            dir_str = str(order_state.get("direction") or "").upper()
+            event_is_buy = "BUY" in dir_str
             with self._active_order_lock:
                 tracked_key = None
                 meta = None
+                meta_hist = getattr(self, "_order_meta_history", {})
                 if req_id and req_id in self._active_order_meta:
                     tracked_key = req_id
                     meta = self._active_order_meta.get(req_id)
@@ -951,13 +959,29 @@ class BCSBaseBot:
                             tracked_key = k
                             meta = m
                             break
+                if meta is None and getattr(self, "_orders_in_flight", 0) > 0:
+                    for k, m in self._active_order_meta.items():
+                        if m.get("in_flight") and not m.get("order_id"):
+                            m_is_buy = str(m.get("side") or "").lower() in ("buy", "long", "1")
+                            if m_is_buy == event_is_buy:
+                                tracked_key = k
+                                meta = m
+                                if order_id:
+                                    m["order_id"] = order_id
+                                    self._placed_order_ids.add(order_id)
+                                    meta_hist[order_id] = m
+                                break
+                if meta is None:
+                    meta = (meta_hist.get(req_id) if req_id else None) or (meta_hist.get(order_id) if order_id else None)
 
             is_own_order = bool(
                 tracked_key
+                or meta is not None
                 or (req_id and (req_id in self.active_orders or req_id in placed_ids))
                 or (order_id and (order_id in self.active_orders or order_id in placed_ids))
             )
-            if not self._is_same_account(event_account) and not is_own_order:
+            # Отсекаем исторический снимок старых ордеров при старте/переподключении стрима и чужие заявки
+            if not is_own_order:
                 return
 
             raw_st = str(order_state.get("executionReportStatus") or "")
@@ -983,7 +1007,6 @@ class BCSBaseBot:
             if avg_price <= 0 and meta:
                 avg_price = float(meta.get("price") or self.cached_price or 0.0)
 
-            dir_str = str(order_state.get("direction") or "")
             side_code = (
                 "1"
                 if "BUY" in dir_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
@@ -991,11 +1014,18 @@ class BCSBaseBot:
             )
 
             if raw_st == "EXECUTION_REPORT_STATUS_FILL":
-                logger.info(
-                    f"⚡ [T-Bank OrdersStream] Ордер {order_id} (req={req_id}) ИСПОЛНЕН (FILL): "
-                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
-                )
                 with self._active_order_lock:
+                    already_applied = max(
+                        float((meta or {}).get("applied_qty", 0.0) or 0.0),
+                        float(self._order_pos_applied_qty.get(req_id, 0.0) if req_id else 0.0),
+                        float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                    )
+                    if exec_qty > 0 and already_applied >= exec_qty - 1e-6:
+                        for rm_key in (tracked_key, req_id, order_id):
+                            if rm_key:
+                                self._remove_active_order(rm_key)
+                        return
+
                     if meta is not None:
                         meta["status"] = OrderStatus.FILLED
                         if order_id:
@@ -1012,11 +1042,19 @@ class BCSBaseBot:
                     ):
                         self.clear_deferred_order()
 
-                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
                     delta_qty = max(0.0, exec_qty - already_applied)
-                    if meta is not None and exec_qty > 0:
-                        meta["applied_qty"] = exec_qty
+                    if exec_qty > 0:
+                        if meta is not None:
+                            meta["applied_qty"] = exec_qty
+                        if req_id:
+                            self._order_pos_applied_qty[req_id] = exec_qty
+                        if order_id:
+                            self._order_pos_applied_qty[order_id] = exec_qty
 
+                logger.info(
+                    f"⚡ [T-Bank OrdersStream] Ордер {order_id} (req={req_id}) ИСПОЛНЕН (FILL): "
+                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
+                )
                 if exec_qty > 0 and avg_price > 0:
                     self._update_realized_pl_from_execution(
                         {
@@ -1033,18 +1071,19 @@ class BCSBaseBot:
                     )
                 if delta_qty > 0:
                     self._apply_local_execution(side_code, delta_qty, avg_price)
-                if tracked_key:
-                    self._remove_active_order(tracked_key)
-                elif req_id:
-                    self._remove_active_order(req_id)
-                elif order_id:
-                    self._remove_active_order(order_id)
+                for rm_key in (tracked_key, req_id, order_id):
+                    if rm_key:
+                        self._remove_active_order(rm_key)
                 self.update_balance()
                 self.sync_positions(force_rest=True)
 
             elif raw_st == "EXECUTION_REPORT_STATUS_PARTIALLYFILL":
                 with self._active_order_lock:
-                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    already_applied = max(
+                        float((meta or {}).get("applied_qty", 0.0) or 0.0),
+                        float(self._order_pos_applied_qty.get(req_id, 0.0) if req_id else 0.0),
+                        float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                    )
                     delta_qty = max(0.0, exec_qty - already_applied)
                     if meta is not None:
                         meta["status"] = OrderStatus.PARTIALLY_FILLED
@@ -1052,6 +1091,11 @@ class BCSBaseBot:
                             meta["partial_fill_at"] = time_module.time()
                         if delta_qty > 0:
                             meta["applied_qty"] = exec_qty
+                    if delta_qty > 0:
+                        if req_id:
+                            self._order_pos_applied_qty[req_id] = exec_qty
+                        if order_id:
+                            self._order_pos_applied_qty[order_id] = exec_qty
                 if delta_qty > 0:
                     self._apply_local_execution(side_code, delta_qty, avg_price)
 
@@ -1109,7 +1153,7 @@ class BCSBaseBot:
 
             placed_ids = getattr(self, "_placed_order_ids", set())
             is_own_order = bool(meta or (order_id and (order_id in self.active_orders or order_id in placed_ids)))
-            if not self._is_same_account(event_account) and not is_own_order:
+            if not is_own_order:
                 return
 
             dir_str = str(order_trades.get("direction") or "")
@@ -1153,9 +1197,12 @@ class BCSBaseBot:
             cid = str(order_event.get("client_order_id") or "").strip()
 
             placed_ids = getattr(self, "_placed_order_ids", set())
+            side_str = str(order_event.get("side") or "").upper()
+            event_is_buy = "BUY" in side_str
             with self._active_order_lock:
                 tracked_key = None
                 meta = None
+                meta_hist = getattr(self, "_order_meta_history", {})
                 if cid and cid in self._active_order_meta:
                     tracked_key = cid
                     meta = self._active_order_meta.get(cid)
@@ -1168,14 +1215,32 @@ class BCSBaseBot:
                             tracked_key = k
                             meta = m
                             break
+                # Если ордер исполнился за 5-10 мс до возврата синхронного PlaceOrder RPC (и в событии нет client_order_id)
+                if meta is None and getattr(self, "_orders_in_flight", 0) > 0:
+                    for k, m in self._active_order_meta.items():
+                        if m.get("in_flight") and not m.get("order_id"):
+                            m_is_buy = str(m.get("side") or "").lower() in ("buy", "long", "1")
+                            if m_is_buy == event_is_buy:
+                                tracked_key = k
+                                meta = m
+                                if order_id:
+                                    m["order_id"] = order_id
+                                    self._placed_order_ids.add(order_id)
+                                    meta_hist[order_id] = m
+                                break
+                if meta is None:
+                    meta = (meta_hist.get(cid) if cid else None) or (meta_hist.get(order_id) if order_id else None)
 
             is_own_order = bool(
                 tracked_key
+                or meta is not None
                 or (cid and (cid in self.active_orders or cid in placed_ids))
                 or (order_id and (order_id in self.active_orders or order_id in placed_ids))
             )
-            event_acc = str(order_event.get("account_id") or "").strip()
-            if event_acc and not self._is_same_account(event_acc) and not is_own_order:
+            # СТРОГАЯ ЗАЩИТА ОТ ПОВТОРА ИСТОРИЧЕСКОГО СНИМКА (SNAPSHOT) ПРИ ПЕРЕЗАПУСКЕ / ПЕРЕПОДКЛЮЧЕНИИ:
+            # При подключении к SubscribeOrders Финам выгружает все исполненные за день заявки в произвольном порядке.
+            # Игнорируем любые заявки, которые не выставлялись текущим процессом робота.
+            if not is_own_order:
                 return
 
             raw_st = str(order_event.get("status") or "").upper()
@@ -1201,7 +1266,6 @@ class BCSBaseBot:
                 avg_price = float(meta.get("price") or self.cached_price or 0.0)
                 used_fallback_price = True
 
-            side_str = str(order_event.get("side") or "").upper()
             side_code = (
                 "1"
                 if "BUY" in side_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
@@ -1237,11 +1301,20 @@ class BCSBaseBot:
             if is_filled:
                 if exec_qty <= 0 and meta:
                     exec_qty = float(meta.get("quantity") or 0.0)
-                logger.info(
-                    f"⚡ [Финам OrdersStream] Ордер {order_id} (cid={cid}) ИСПОЛНЕН (FILLED): "
-                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
-                )
                 with self._active_order_lock:
+                    already_applied = max(
+                        float((meta or {}).get("applied_qty", 0.0) or 0.0),
+                        float(self._order_pos_applied_qty.get(cid, 0.0) if cid else 0.0),
+                        float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                        float(self._order_pos_applied_qty.get(tracked_key, 0.0) if tracked_key else 0.0),
+                    )
+                    # Если этот ордер уже был полностью учтен ранее (например, повтор события при переподключении стрима)
+                    if exec_qty > 0 and already_applied >= exec_qty - 1e-6:
+                        for rm_key in (tracked_key, cid, order_id):
+                            if rm_key:
+                                self._remove_active_order(rm_key)
+                        return
+
                     if meta is not None:
                         meta["status"] = OrderStatus.FILLED
                         if order_id:
@@ -1258,10 +1331,16 @@ class BCSBaseBot:
                     ):
                         self.clear_deferred_order()
 
-                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
                     delta_qty = max(0.0, exec_qty - already_applied)
-                    if meta is not None and exec_qty > 0:
-                        meta["applied_qty"] = exec_qty
+                    if exec_qty > 0:
+                        if meta is not None:
+                            meta["applied_qty"] = exec_qty
+                        if cid:
+                            self._order_pos_applied_qty[cid] = exec_qty
+                        if order_id:
+                            self._order_pos_applied_qty[order_id] = exec_qty
+                        if tracked_key:
+                            self._order_pos_applied_qty[tracked_key] = exec_qty
 
                     # Сохраняем снимок исполненного ордера для возможного дообновления цены/комиссии из SubscribeTrades
                     if not hasattr(self, "_finam_recent_filled_orders"):
@@ -1281,6 +1360,10 @@ class BCSBaseBot:
                             "timestamp": time_module.time(),
                         }
 
+                logger.info(
+                    f"⚡ [Финам OrdersStream] Ордер {order_id} (cid={cid}) ИСПОЛНЕН (FILLED): "
+                    f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
+                )
                 if exec_qty > 0 and avg_price > 0:
                     self._update_realized_pl_from_execution(
                         {
@@ -1305,7 +1388,12 @@ class BCSBaseBot:
 
             elif is_partial:
                 with self._active_order_lock:
-                    already_applied = float((meta or {}).get("applied_qty", 0.0) or 0.0)
+                    already_applied = max(
+                        float((meta or {}).get("applied_qty", 0.0) or 0.0),
+                        float(self._order_pos_applied_qty.get(cid, 0.0) if cid else 0.0),
+                        float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                        float(self._order_pos_applied_qty.get(tracked_key, 0.0) if tracked_key else 0.0),
+                    )
                     delta_qty = max(0.0, exec_qty - already_applied)
                     if meta is not None:
                         meta["status"] = OrderStatus.PARTIALLY_FILLED
@@ -1315,6 +1403,13 @@ class BCSBaseBot:
                             meta["partial_fill_at"] = time_module.time()
                         if delta_qty > 0:
                             meta["applied_qty"] = exec_qty
+                    if delta_qty > 0:
+                        if cid:
+                            self._order_pos_applied_qty[cid] = exec_qty
+                        if order_id:
+                            self._order_pos_applied_qty[order_id] = exec_qty
+                        if tracked_key:
+                            self._order_pos_applied_qty[tracked_key] = exec_qty
                 if delta_qty > 0:
                     self._apply_local_execution(side_code, delta_qty, avg_price)
 
@@ -1369,15 +1464,50 @@ class BCSBaseBot:
             tq = float(trade_event.get("quantity") or 0.0)
             comm = float(trade_event.get("commission") or 0.0)
             side_str = str(trade_event.get("side") or "").upper()
+            event_is_buy = "BUY" in side_str
+
+            if tq <= 0 or tp <= 0:
+                return
+
+            placed_ids = getattr(self, "_placed_order_ids", set())
+            recent_map = getattr(self, "_finam_recent_filled_orders", {})
+            with self._active_order_lock:
+                active_meta = None
+                if cid and cid in self._active_order_meta:
+                    active_meta = self._active_order_meta.get(cid)
+                elif order_id and order_id in self._active_order_meta:
+                    active_meta = self._active_order_meta.get(order_id)
+                else:
+                    for _, m in self._active_order_meta.items():
+                        if order_id and str(m.get("order_id") or "") == order_id:
+                            active_meta = m
+                            break
+                if active_meta is None and getattr(self, "_orders_in_flight", 0) > 0:
+                    for _, m in self._active_order_meta.items():
+                        if m.get("in_flight") and not m.get("order_id"):
+                            m_is_buy = str(m.get("side") or "").lower() in ("buy", "long", "1")
+                            if m_is_buy == event_is_buy:
+                                active_meta = m
+                                if order_id:
+                                    m["order_id"] = order_id
+                                    self._placed_order_ids.add(order_id)
+                                    self._order_meta_history[order_id] = m
+                                break
+
+            is_own_trade = bool(
+                active_meta is not None
+                or (cid and (cid in self.active_orders or cid in placed_ids))
+                or (order_id and (order_id in self.active_orders or order_id in placed_ids or order_id in recent_map))
+            )
+            # Игнорируем исторический снимок старых сделок за день при старте/переподключении SubscribeTrades
+            if not is_own_trade:
+                return
 
             if trade_id:
                 with self.ws_orders_lock:
                     if trade_id in self._processed_execution_ids:
                         return
                     self._processed_execution_ids.add(trade_id)
-
-            if tq <= 0 or tp <= 0:
-                return
 
             logger.info(
                 f"⚡ [Финам TradesStream] Сделка {trade_id or '-'} по ордеру {order_id}: "
@@ -1394,16 +1524,6 @@ class BCSBaseBot:
 
             # 1. Если ордер еще числится в _active_order_meta (SubscribeTrades опередил SubscribeOrders)
             with self._active_order_lock:
-                active_meta = None
-                if cid and cid in self._active_order_meta:
-                    active_meta = self._active_order_meta.get(cid)
-                elif order_id and order_id in self._active_order_meta:
-                    active_meta = self._active_order_meta.get(order_id)
-                else:
-                    for _, m in self._active_order_meta.items():
-                        if order_id and str(m.get("order_id") or "") == order_id:
-                            active_meta = m
-                            break
                 if active_meta is not None:
                     active_meta["price"] = agg_avg_price
                     active_meta["commission"] = agg_comm
@@ -1411,7 +1531,6 @@ class BCSBaseBot:
                         active_meta["order_id"] = order_id
 
             # 2. Если SubscribeOrders(FILLED) сработал чуть раньше SubscribeTrades — дообновляем P&L и цену позиции
-            recent_map = getattr(self, "_finam_recent_filled_orders", {})
             recent_info = recent_map.get(order_id) if order_id else None
 
             with self.ws_orders_lock:
@@ -1682,19 +1801,14 @@ class BCSBaseBot:
                 self.cached_bid = self.last_order_book.bids[0].price
                 self.cached_ask = self.last_order_book.asks[0].price
                 self.cached_spread = self.cached_ask - self.cached_bid
-                if self.cached_price is None or self.cached_price <= 0:
-                    self.cached_price = (self.cached_bid + self.cached_ask) / 2
-                    self.last_price_fetch = time_module.time()
+                if (self.cached_price is None or self.cached_price <= 0) and self.cached_bid > 0 and self.cached_ask >= self.cached_bid:
+                    if ((self.cached_ask - self.cached_bid) / self.cached_bid) <= 0.02:
+                        self.cached_price = (self.cached_bid + self.cached_ask) / 2
+                        self.last_price_fetch = time_module.time()
             elif self.last_order_book.bids:
                 self.cached_bid = self.last_order_book.bids[0].price
-                if self.cached_price is None or self.cached_price <= 0:
-                    self.cached_price = self.cached_bid
-                    self.last_price_fetch = time_module.time()
             elif self.last_order_book.asks:
                 self.cached_ask = self.last_order_book.asks[0].price
-                if self.cached_price is None or self.cached_price <= 0:
-                    self.cached_price = self.cached_ask
-                    self.last_price_fetch = time_module.time()
         except Exception:
             pass
 
@@ -1876,7 +1990,13 @@ class BCSBaseBot:
                         return
                     self._processed_execution_ids.add(execution_id)
             with self._active_order_lock:
-                meta_for_exec = self._active_order_meta.get(client_order_id) or self._active_order_meta.get(order_id)
+                meta_hist = getattr(self, '_order_meta_history', {})
+                meta_for_exec = (
+                    self._active_order_meta.get(client_order_id)
+                    or self._active_order_meta.get(order_id)
+                    or meta_hist.get(client_order_id)
+                    or meta_hist.get(order_id)
+                )
             self._update_realized_pl_from_execution(order_data, _already_deduped=True, meta=meta_for_exec)
             exec_q = float(order_data.get('lastQuantity') or order_data.get('executedQuantity') or order_data.get('filledQuantity') or 0.0)
             exec_p = float(order_data.get('price') or order_data.get('averagePrice') or self.cached_price or 0.0)
@@ -1992,10 +2112,19 @@ class BCSBaseBot:
                 self.short_average_price = 0.0
                 self.short_invested = 0.0
             elif new_signed > 0:
-                if signed_curr > 0 and self.average_price > 0 and p > 0:
-                    total_cost = (signed_curr * self.average_price) + (exec_qty * p)
-                    self.average_price = total_cost / new_signed
+                if signed_curr > 0 and is_buy:
+                    # Докупка в LONG — пересчитываем средневзвешенную цену входа
+                    if self.average_price > 0 and p > 0:
+                        total_cost = (signed_curr * self.average_price) + (exec_qty * p)
+                        self.average_price = total_cost / new_signed
+                    elif p > 0:
+                        self.average_price = p
+                elif signed_curr > 0 and not is_buy:
+                    # Частичное закрытие LONG — средняя цена входа НЕ меняется
+                    if self.average_price <= 0 and p > 0:
+                        self.average_price = p
                 elif p > 0:
+                    # Открытие нового LONG с нуля или переворот из SHORT в LONG
                     self.average_price = p
                 self.current_quantity = new_signed
                 self.position_open = True
@@ -2006,10 +2135,19 @@ class BCSBaseBot:
                 self.short_invested = 0.0
             else:
                 abs_short = abs(new_signed)
-                if signed_curr < 0 and self.short_average_price > 0 and p > 0:
-                    total_cost = (abs(signed_curr) * self.short_average_price) + (exec_qty * p)
-                    self.short_average_price = total_cost / abs_short
+                if signed_curr < 0 and not is_buy:
+                    # Допродажа в SHORT — пересчитываем средневзвешенную цену входа
+                    if self.short_average_price > 0 and p > 0:
+                        total_cost = (abs(signed_curr) * self.short_average_price) + (exec_qty * p)
+                        self.short_average_price = total_cost / abs_short
+                    elif p > 0:
+                        self.short_average_price = p
+                elif signed_curr < 0 and is_buy:
+                    # Частичное закрытие SHORT — средняя цена входа НЕ меняется
+                    if self.short_average_price <= 0 and p > 0:
+                        self.short_average_price = p
                 elif p > 0:
+                    # Открытие нового SHORT с нуля или переворот из LONG в SHORT
                     self.short_average_price = p
                 self.short_quantity = abs_short
                 self.short_position_open = True
@@ -2208,6 +2346,51 @@ class BCSBaseBot:
                     int(data.get('trades_count', 0) or 0),
                     len(self.execution_history)
                 )
+                saved_pl_qty = data.get('order_pl_applied_qty')
+                if isinstance(saved_pl_qty, dict):
+                    for k, v in saved_pl_qty.items():
+                        try:
+                            self._order_pl_applied_qty[str(k)] = float(v or 0.0)
+                        except Exception:
+                            pass
+                saved_pl_comm = data.get('order_pl_applied_comm')
+                if isinstance(saved_pl_comm, dict):
+                    for k, v in saved_pl_comm.items():
+                        try:
+                            self._order_pl_applied_comm[str(k)] = float(v or 0.0)
+                        except Exception:
+                            pass
+                saved_pos_qty = data.get('order_pos_applied_qty')
+                if isinstance(saved_pos_qty, dict):
+                    for k, v in saved_pos_qty.items():
+                        try:
+                            self._order_pos_applied_qty[str(k)] = float(v or 0.0)
+                        except Exception:
+                            pass
+                saved_exec_ids = data.get('processed_execution_ids')
+                if isinstance(saved_exec_ids, list):
+                    for eid in saved_exec_ids[-self._processed_execution_ids_max:]:
+                        if eid:
+                            self._processed_execution_ids.add(str(eid))
+
+                # Дополнительно индексируем уже сохраненные в execution_history ордера,
+                # чтобы при перезапуске бота они никогда не начислялись повторно
+                for entry in self.execution_history:
+                    if isinstance(entry, dict):
+                        e_oid = str(entry.get('order_id') or '').strip()
+                        e_qty = float(entry.get('quantity') or 0.0)
+                        if e_oid and e_qty > 0:
+                            self._order_pl_applied_qty[e_oid] = max(
+                                float(self._order_pl_applied_qty.get(e_oid, 0.0)),
+                                e_qty
+                            )
+                            self._order_pos_applied_qty[e_oid] = max(
+                                float(self._order_pos_applied_qty.get(e_oid, 0.0)),
+                                e_qty
+                            )
+
+                self._sanitize_corrupted_pl_history()
+
             # Дополнительно синхронизируемся с state.json, если в нем сохранены накопленные показатели
             workdir_state = os.path.join(self.workdir, "state.json")
             if os.path.exists(workdir_state):
@@ -2221,14 +2404,160 @@ class BCSBaseBot:
             self.realized_pl = getattr(self, 'realized_pl', 0.0) or 0.0
             self.trades_count = getattr(self, 'trades_count', 0) or 0
 
+    def _sanitize_corrupted_pl_history(self):
+        """
+        Автоматическая очистка фантомных записей P&L, возникших при историческом replay SubscribeOrders
+        (когда серия ордеров за весь день приходила за доли секунды при переподключении стрима,
+        вызывая ложный переворот в SHORT на LONG-боте и деление total_cost на остаток позиции).
+        """
+        try:
+            if not isinstance(self.execution_history, list) or not self.execution_history:
+                return
+
+            trade_mode_cfg = str(getattr(self, 'trade_mode', '') or '').strip().lower()
+            if not trade_mode_cfg:
+                cfg_path = os.path.join(self.workdir, "config.json")
+                if os.path.exists(cfg_path):
+                    try:
+                        with open(cfg_path, 'r', encoding='utf-8') as cf:
+                            cdata = json.load(cf)
+                        trade_mode_cfg = str(cdata.get('tradeMode') or cdata.get('trade_mode') or '').strip().lower()
+                    except Exception:
+                        pass
+
+            def _parse_ts(ts_str: str) -> float:
+                if not ts_str:
+                    return 0.0
+                try:
+                    return datetime.fromisoformat(str(ts_str).replace('Z', '+00:00')).timestamp()
+                except Exception:
+                    return 0.0
+
+            corrupted_indices = set()
+            corrupted_timestamps = []
+
+            for idx, entry in enumerate(self.execution_history):
+                if not isinstance(entry, dict):
+                    continue
+                side = str(entry.get('side') or '').strip()
+                ep = float(entry.get('entry_price') or 0.0)
+                xp = float(entry.get('price') or 0.0)
+                qty = float(entry.get('quantity') or 0.0)
+                pl_val = float(entry.get('pl') or 0.0)
+
+                is_phantom = False
+                # 1. Закрытие SHORT (side == '1') в роботе, настроенном строго на LONG (или наоборот)
+                if trade_mode_cfg == 'long' and side == '1':
+                    is_phantom = True
+                elif trade_mode_cfg == 'short' and side == '2':
+                    is_phantom = True
+                # 2. Аномальный разрыв цены входа и выхода (> 30%) из-за бага деления на остаток позиции
+                elif ep > 0 and xp > 0 and abs(ep - xp) / xp > 0.30:
+                    is_phantom = True
+                # 3. Несоответствие записанного pl математической разнице цен (при наслоении дублей)
+                elif ep > 0 and xp > 0 and qty > 0:
+                    expected_raw = qty * ((ep - xp) if side == '1' else (xp - ep))
+                    comm = float(entry.get('commission') or 0.0)
+                    if abs(pl_val - (expected_raw - comm)) > max(50.0, abs(expected_raw) * 0.25):
+                        is_phantom = True
+
+                if is_phantom:
+                    corrupted_indices.add(idx)
+                    ts_val = _parse_ts(str(entry.get('timestamp') or ''))
+                    if ts_val > 0:
+                        corrupted_timestamps.append(ts_val)
+
+            # 4. Если обнаружен пакетный вброс из SubscribeOrders (несколько сделок за < 3 секунд),
+            # помечаем все записи, попавшие в этот же 3-секундный интервал пакетного replay
+            if corrupted_timestamps:
+                for idx, entry in enumerate(self.execution_history):
+                    if idx in corrupted_indices or not isinstance(entry, dict):
+                        continue
+                    ts_val = _parse_ts(str(entry.get('timestamp') or ''))
+                    if ts_val > 0 and any(abs(ts_val - cts) <= 3.0 for cts in corrupted_timestamps):
+                        corrupted_indices.add(idx)
+
+            if not corrupted_indices:
+                return
+
+            removed_pl = 0.0
+            removed_count = 0
+            clean_history = []
+            for idx, entry in enumerate(self.execution_history):
+                if idx in corrupted_indices:
+                    removed_pl += float(entry.get('pl') or 0.0)
+                    removed_count += 1
+                else:
+                    clean_history.append(entry)
+
+            old_pl = self.realized_pl
+            old_trades = self.trades_count
+            self.execution_history = clean_history
+            self.realized_pl = round(self.realized_pl - removed_pl, 4)
+            self.trades_count = max(len(clean_history), max(0, int(self.trades_count) - removed_count))
+
+            logger.warning(
+                f"🧹 [P&L Self-Heal] Удалено {removed_count} фантомных записей из истории сделок {self.ticker} "
+                f"(сумма искажения: {removed_pl:+.2f} ₽). P&L восстановлен: {old_pl:+.2f} ₽ -> {self.realized_pl:+.2f} ₽ "
+                f"(сделок: {old_trades} -> {self.trades_count})."
+            )
+
+            self._save_realized_pl_state()
+
+            # Синхронно корректируем daily_loss_limit_state.json, если искажение произошло сегодня
+            if os.path.exists(self.daily_loss_state_file):
+                try:
+                    with open(self.daily_loss_state_file, 'r', encoding='utf-8') as df:
+                        ddata = json.load(df)
+                    cur_daily = float(ddata.get('daily_realized_pl', 0.0) or 0.0)
+                    if abs(cur_daily - old_pl) < 5000.0 or cur_daily > abs(removed_pl) * 0.5:
+                        ddata['daily_realized_pl'] = round(cur_daily - removed_pl, 4)
+                        self.daily_realized_pl = ddata['daily_realized_pl']
+                        with open(self.daily_loss_state_file, 'w', encoding='utf-8') as df:
+                            json.dump(ddata, df, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+
+            # Синхронно обновляем state.json в рабочей папке бота
+            workdir_state = os.path.join(self.workdir, "state.json")
+            if os.path.exists(workdir_state):
+                try:
+                    with open(workdir_state, 'r', encoding='utf-8') as sf:
+                        sdata = json.load(sf)
+                    changed_state = False
+                    if 'total_realized_profit' in sdata and abs(float(sdata.get('total_realized_profit') or 0.0) - old_pl) < 1.0:
+                        sdata['total_realized_profit'] = round(self.realized_pl, 4)
+                        changed_state = True
+                    if 'realized_pl' in sdata:
+                        sdata['realized_pl'] = round(self.realized_pl, 4)
+                        changed_state = True
+                    if 'trades_count' in sdata:
+                        sdata['trades_count'] = self.trades_count
+                        changed_state = True
+                    if changed_state:
+                        with open(workdir_state, 'w', encoding='utf-8') as sf:
+                            json.dump(sdata, sf, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug(f"Ошибка в _sanitize_corrupted_pl_history: {e}")
+
     def _save_realized_pl_state(self):
         try:
             self.trades_count = max(int(getattr(self, 'trades_count', 0) or 0), len(self.execution_history))
+            pl_qty_map = dict(list((getattr(self, '_order_pl_applied_qty', {}) or {}).items())[-500:])
+            pl_comm_map = dict(list((getattr(self, '_order_pl_applied_comm', {}) or {}).items())[-500:])
+            pos_qty_map = dict(list((getattr(self, '_order_pos_applied_qty', {}) or {}).items())[-500:])
+            exec_ids_list = list(getattr(self, '_processed_execution_ids', set()) or set())[-500:]
             with open(self.realized_pl_file, 'w', encoding='utf-8') as f:
                 json.dump({
                     'realized_pl': round(self.realized_pl, 4),
                     'trades_count': self.trades_count,
                     'execution_history': self.execution_history[-200:],
+                    'order_pl_applied_qty': pl_qty_map,
+                    'order_pl_applied_comm': pl_comm_map,
+                    'order_pos_applied_qty': pos_qty_map,
+                    'processed_execution_ids': exec_ids_list,
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -2326,6 +2655,10 @@ class BCSBaseBot:
             if event_ticker and self.ticker and event_ticker != self.ticker.strip().upper():
                 return
 
+            # Актуализируем торговые сутки (03:45 UTC) ДО начисления P&L, чтобы первая утренняя сделка
+            # закрытия перенесенной позиции не затиралась при последующем открытии новой позиции
+            self.check_daily_loss_limit()
+
             meta_dict = meta if isinstance(meta, dict) else {}
             client_order_id = str(
                 order_data.get('clientOrderId') or
@@ -2339,22 +2672,67 @@ class BCSBaseBot:
                 ''
             ).strip()
 
-            # Дедупликация по ID ордера, чтобы одна и та же сделка не засчиталась дважды из WS и REST Reconciliation
-            if not hasattr(self, '_processed_order_pl_ids') or self._processed_order_pl_ids is None:
-                self._processed_order_pl_ids = set()
-            with self.ws_orders_lock:
-                if (client_order_id and client_order_id in self._processed_order_pl_ids) or (order_id and order_id in self._processed_order_pl_ids):
-                    return
+            if not meta_dict and (client_order_id or order_id):
+                with self._active_order_lock:
+                    meta_hist = getattr(self, '_order_meta_history', {})
+                    found_meta = (
+                        self._active_order_meta.get(client_order_id)
+                        or self._active_order_meta.get(order_id)
+                        or meta_hist.get(client_order_id)
+                        or meta_hist.get(order_id)
+                    )
+                    if isinstance(found_meta, dict):
+                        meta_dict = found_meta
+                        if not client_order_id:
+                            client_order_id = str(meta_dict.get('client_order_id') or '').strip()
+                        if not order_id:
+                            order_id = str(meta_dict.get('order_id') or '').strip()
+
+            if not hasattr(self, '_order_pl_applied_qty') or self._order_pl_applied_qty is None:
+                self._order_pl_applied_qty = {}
+            if not hasattr(self, '_order_pl_applied_comm') or self._order_pl_applied_comm is None:
+                self._order_pl_applied_comm = {}
 
             raw_side = str(order_data.get('side') or meta_dict.get('side') or '').strip().lower()
             side = '1' if raw_side in ('1', 'buy', 'long') else ('2' if raw_side in ('2', 'sell', 'short') else '')
-            quantity = float(
-                order_data.get('lastQuantity') or
+
+            last_qty_val = float(order_data.get('lastQuantity') or 0.0)
+            cum_exec_qty = float(
                 order_data.get('executedQuantity') or
                 order_data.get('filledQuantity') or
-                meta_dict.get('quantity') or
-                0
+                0.0
             )
+            fallback_qty = float(meta_dict.get('quantity') or 0.0)
+            is_incremental_fill = last_qty_val > 0
+
+            with self.ws_orders_lock:
+                already_pl_qty = max(
+                    float(self._order_pl_applied_qty.get(client_order_id, 0.0) if client_order_id else 0.0),
+                    float(self._order_pl_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                    float(meta_dict.get('pl_applied_qty', 0.0) or 0.0),
+                )
+                already_pl_comm = max(
+                    float(self._order_pl_applied_comm.get(client_order_id, 0.0) if client_order_id else 0.0),
+                    float(self._order_pl_applied_comm.get(order_id, 0.0) if order_id else 0.0),
+                    float(meta_dict.get('pl_applied_comm', 0.0) or 0.0),
+                )
+
+                raw_comm = float(order_data.get('commission', 0) or 0.0)
+                if is_incremental_fill:
+                    # Инкрементальный трейд из Execution WS (например, БКС шлёт каждую сделку в стакане отдельно)
+                    if cum_exec_qty > 0 and already_pl_qty >= cum_exec_qty - 1e-6:
+                        return
+                    if cum_exec_qty > 0 and (already_pl_qty + last_qty_val) > cum_exec_qty + 1e-6:
+                        quantity = max(0.0, cum_exec_qty - already_pl_qty)
+                    else:
+                        quantity = last_qty_val
+                    commission = raw_comm
+                else:
+                    # Кумулятивный отчёт об исполнении ордера (REST Reconciliation, Cancel Sync, OrderState)
+                    total_qty = cum_exec_qty if cum_exec_qty > 0 else fallback_qty
+                    quantity = max(0.0, total_qty - already_pl_qty)
+                    commission = max(0.0, raw_comm - already_pl_comm) if raw_comm > 0 else 0.0
+
             price = float(
                 order_data.get('price') or
                 order_data.get('averagePrice') or
@@ -2362,8 +2740,7 @@ class BCSBaseBot:
                 self.cached_price or
                 0
             )
-            commission = float(order_data.get('commission', 0) or 0)
-            if quantity <= 0 or price <= 0 or not side:
+            if quantity <= 1e-6 or price <= 0 or not side:
                 return
 
             # 2. Реализованный P&L фиксируется при закрытии позиции (включая закрытие по неттингу).
@@ -2378,49 +2755,89 @@ class BCSBaseBot:
             closing_qty = 0.0
             entry_avg = 0.0
 
-            if side == '1':
+            bot_trade_mode = str(getattr(self, 'trade_mode', 'both') or 'both').strip().lower()
+
+            if side == '1' and bot_trade_mode != 'long':
                 if prev_pos_side == 'short' and prev_avg_price > 0:
-                    closing_qty = min(quantity, prev_qty) if prev_qty > 0 else quantity
+                    rem_to_close = max(0.0, prev_qty - already_pl_qty) if prev_qty > 0 else quantity
+                    closing_qty = min(quantity, rem_to_close) if prev_qty > 0 else quantity
                     entry_avg = prev_avg_price
                     pl = closing_qty * (entry_avg - price) - commission
-                    is_closing = True
+                    is_closing = closing_qty > 1e-6
                 elif self.short_position_open and self.short_average_price > 0:
                     closing_qty = min(quantity, self.short_quantity) if self.short_quantity > 0 else quantity
                     entry_avg = self.short_average_price
                     pl = closing_qty * (entry_avg - price) - commission
-                    is_closing = True
-            elif side == '2':
+                    is_closing = closing_qty > 1e-6
+            elif side == '2' and bot_trade_mode != 'short':
                 if prev_pos_side == 'long' and prev_avg_price > 0:
-                    closing_qty = min(quantity, prev_qty) if prev_qty > 0 else quantity
+                    rem_to_close = max(0.0, prev_qty - already_pl_qty) if prev_qty > 0 else quantity
+                    closing_qty = min(quantity, rem_to_close) if prev_qty > 0 else quantity
                     entry_avg = prev_avg_price
                     pl = closing_qty * (price - entry_avg) - commission
-                    is_closing = True
+                    is_closing = closing_qty > 1e-6
                 elif self.position_open and self.average_price > 0:
                     closing_qty = min(quantity, self.current_quantity) if self.current_quantity > 0 else quantity
                     entry_avg = self.average_price
                     pl = closing_qty * (price - entry_avg) - commission
-                    is_closing = True
+                    is_closing = closing_qty > 1e-6
 
             if is_closing:
+                new_applied_qty = already_pl_qty + closing_qty
+                new_applied_comm = already_pl_comm + commission
                 with self.ws_orders_lock:
                     if client_order_id:
-                        self._processed_order_pl_ids.add(client_order_id)
+                        self._order_pl_applied_qty[client_order_id] = new_applied_qty
+                        self._order_pl_applied_comm[client_order_id] = new_applied_comm
                     if order_id:
-                        self._processed_order_pl_ids.add(order_id)
+                        self._order_pl_applied_qty[order_id] = new_applied_qty
+                        self._order_pl_applied_comm[order_id] = new_applied_comm
+                    if isinstance(meta, dict):
+                        meta['pl_applied_qty'] = new_applied_qty
+                        meta['pl_applied_comm'] = new_applied_comm
+                    if isinstance(meta_dict, dict):
+                        meta_dict['pl_applied_qty'] = new_applied_qty
+                        meta_dict['pl_applied_comm'] = new_applied_comm
 
                 self.realized_pl += pl
                 self.daily_realized_pl += pl
-                self.execution_history.append({
-                    'timestamp': datetime.now(timezone.utc).isoformat(),
-                    'order_id': order_id or client_order_id,
-                    'side': side,
-                    'quantity': closing_qty,
-                    'entry_price': entry_avg,
-                    'price': price,
-                    'pl': round(pl, 4),
-                    'commission': commission
-                })
-                self.trades_count = max(int(getattr(self, 'trades_count', 0) or 0) + 1, len(self.execution_history))
+
+                # Проверяем, есть ли уже запись по этому закрывающему ордеру в execution_history (при исполнении несколькими частями)
+                matched_hist = None
+                for entry in reversed(self.execution_history):
+                    e_oid = str(entry.get('order_id') or '').strip()
+                    if e_oid and ((order_id and e_oid == order_id) or (client_order_id and e_oid == client_order_id)):
+                        matched_hist = entry
+                        break
+
+                is_additional_fill = matched_hist is not None
+                if matched_hist is not None:
+                    old_q = float(matched_hist.get('quantity', 0.0) or 0.0)
+                    old_p = float(matched_hist.get('price', 0.0) or 0.0)
+                    old_pl = float(matched_hist.get('pl', 0.0) or 0.0)
+                    old_comm = float(matched_hist.get('commission', 0.0) or 0.0)
+                    total_q = old_q + closing_qty
+                    avg_exit_p = ((old_q * old_p) + (closing_qty * price)) / total_q if total_q > 0 else price
+                    total_order_pl = old_pl + pl
+                    matched_hist['timestamp'] = datetime.now(timezone.utc).isoformat()
+                    matched_hist['quantity'] = total_q
+                    matched_hist['price'] = round(avg_exit_p, 6)
+                    matched_hist['pl'] = round(total_order_pl, 4)
+                    matched_hist['commission'] = round(old_comm + commission, 4)
+                else:
+                    self.execution_history.append({
+                        'timestamp': datetime.now(timezone.utc).isoformat(),
+                        'order_id': order_id or client_order_id,
+                        'side': side,
+                        'quantity': closing_qty,
+                        'entry_price': entry_avg,
+                        'price': price,
+                        'pl': round(pl, 4),
+                        'commission': commission
+                    })
+                    self.trades_count = max(int(getattr(self, 'trades_count', 0) or 0) + 1, len(self.execution_history))
+
+                self.check_daily_loss_limit()
                 self._save_realized_pl_state()
                 self._save_daily_loss_state()
                 if hasattr(self, 'save_state'):
@@ -2430,11 +2847,18 @@ class BCSBaseBot:
                         pass
 
                 scale = getattr(self, 'price_scale', 3) or 3
-                logger.info(
-                    f"💰 [P&L] Зафиксирована сделка закрытия {self.ticker}: {pl:+.2f} ₽ "
-                    f"({closing_qty:.0f} шт., вход {entry_avg:.{scale}f} ₽ -> выход {price:.{scale}f} ₽). "
-                    f"Итоговый P&L: {self.realized_pl:+.2f} ₽ | Сделок: {self.trades_count}"
-                )
+                if is_additional_fill and matched_hist is not None:
+                    logger.info(
+                        f"💰 [P&L] Доисполнение сделки закрытия {self.ticker}: {pl:+.2f} ₽ "
+                        f"(+{closing_qty:.0f} шт. по {price:.{scale}f} ₽; всего по ордеру {matched_hist['quantity']:.0f} шт., "
+                        f"сделка: {matched_hist['pl']:+.2f} ₽). Итоговый P&L: {self.realized_pl:+.2f} ₽ | Сделок: {self.trades_count}"
+                    )
+                else:
+                    logger.info(
+                        f"💰 [P&L] Зафиксирована сделка закрытия {self.ticker}: {pl:+.2f} ₽ "
+                        f"({closing_qty:.0f} шт., вход {entry_avg:.{scale}f} ₽ -> выход {price:.{scale}f} ₽). "
+                        f"Итоговый P&L: {self.realized_pl:+.2f} ₽ | Сделок: {self.trades_count}"
+                    )
 
                 bot_id_val = getattr(self, 'bot_id', self.ticker)
                 bot_name_val = getattr(self, 'name', self.ticker)
@@ -2476,13 +2900,24 @@ class BCSBaseBot:
                     )
             elif commission > 0:
                 # Учет брокерской комиссии при открытии/наборе позиции, чтобы P&L робота совпадал с реальным счетом
+                new_applied_qty = already_pl_qty + quantity
+                new_applied_comm = already_pl_comm + commission
                 with self.ws_orders_lock:
                     if client_order_id:
-                        self._processed_order_pl_ids.add(client_order_id)
+                        self._order_pl_applied_qty[client_order_id] = new_applied_qty
+                        self._order_pl_applied_comm[client_order_id] = new_applied_comm
                     if order_id:
-                        self._processed_order_pl_ids.add(order_id)
+                        self._order_pl_applied_qty[order_id] = new_applied_qty
+                        self._order_pl_applied_comm[order_id] = new_applied_comm
+                    if isinstance(meta, dict):
+                        meta['pl_applied_qty'] = new_applied_qty
+                        meta['pl_applied_comm'] = new_applied_comm
+                    if isinstance(meta_dict, dict):
+                        meta_dict['pl_applied_qty'] = new_applied_qty
+                        meta_dict['pl_applied_comm'] = new_applied_comm
                 self.realized_pl -= commission
                 self.daily_realized_pl -= commission
+                self.check_daily_loss_limit()
                 self._save_realized_pl_state()
                 self._save_daily_loss_state()
                 if hasattr(self, 'save_state'):
@@ -2523,9 +2958,14 @@ class BCSBaseBot:
             self.daily_loss_exceeded = False
             self.daily_loss_date = trading_day
             self.daily_realized_pl = 0.0
+            self._loss_limit_warned_key = None
             self._save_daily_loss_state()
 
         if self.daily_loss_limit is None or self.daily_loss_limit <= 0:
+            if self.daily_loss_exceeded:
+                self.daily_loss_exceeded = False
+                self._loss_limit_warned_key = None
+                self._save_daily_loss_state()
             return False, 0.0
 
         was_exceeded = bool(getattr(self, 'daily_loss_exceeded', False))
@@ -2549,10 +2989,16 @@ class BCSBaseBot:
                     }
                 )
             return True, current_loss
+
+        if was_exceeded:
+            self.daily_loss_exceeded = False
+            self._loss_limit_warned_key = None
+            self._save_daily_loss_state()
         return False, current_loss
 
     def set_daily_loss_limit(self, limit_rub: float):
         self.daily_loss_limit = max(0.0, float(limit_rub))
+        self.check_daily_loss_limit()
 
     def _recalc_pnl_from_current_balance(self):
         total_equity = self._calculate_total_equity()
@@ -2789,9 +3235,12 @@ class BCSBaseBot:
             return p
 
         if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
-            self.cached_price = (self.last_order_book.bids[0].price + self.last_order_book.asks[0].price) / 2
-            self.last_price_fetch = now
-            return self.cached_price
+            b_p = float(getattr(self.last_order_book.bids[0], 'price', 0.0) or 0.0)
+            a_p = float(getattr(self.last_order_book.asks[0], 'price', 0.0) or 0.0)
+            if b_p > 0 and a_p > 0 and a_p >= b_p and ((a_p - b_p) / b_p) <= 0.02:
+                self.cached_price = (b_p + a_p) / 2
+                self.last_price_fetch = now
+                return self.cached_price
 
         # 4. Запасной fallback: последняя свеча из хранилища (только если адаптеры недоступны)
         if self.candles and len(self.candles) > 0:
@@ -2822,10 +3271,9 @@ class BCSBaseBot:
                         return 0.0
                     b_p = _lvl_price(bids[0]) if bids else 0.0
                     a_p = _lvl_price(asks[0]) if asks else 0.0
-                    if b_p > 0 and a_p > 0:
+                    p = 0.0
+                    if b_p > 0 and a_p > 0 and a_p >= b_p and ((a_p - b_p) / b_p) <= 0.02:
                         p = (b_p + a_p) / 2
-                    else:
-                        p = b_p or a_p
                     if p > 0:
                         self.cached_price = p
                         self.last_price_fetch = time_module.time()
@@ -3103,6 +3551,14 @@ class BCSBaseBot:
             if getattr(self, '_last_chase_count', 0) > 0 and 'chases_count' not in m:
                 m['chases_count'] = self._last_chase_count
             self._active_order_meta[client_order_id] = m
+            if not hasattr(self, '_order_meta_history') or self._order_meta_history is None:
+                self._order_meta_history = {}
+            self._order_meta_history[str(client_order_id)] = m
+            if order_id:
+                self._order_meta_history[str(order_id)] = m
+            if len(self._order_meta_history) > 500:
+                oldest_key = next(iter(self._order_meta_history))
+                self._order_meta_history.pop(oldest_key, None)
 
     def _remove_active_order(self, client_order_id: str) -> None:
         with self._active_order_lock:
@@ -3167,10 +3623,15 @@ class BCSBaseBot:
                         def_ord = getattr(self, 'deferred_order', None)
                         if not (meta.get('is_closing') and isinstance(def_ord, dict) and def_ord.get('reason') in ('REVERSE_TO_LONG', 'REVERSE_TO_SHORT')):
                             self.clear_deferred_order()
-                        # Начисляем реализованный P&L и фиксируем сделку ДО того, как sync_positions() обновит позицию
                         exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
-                        already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                        pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
+                        already_applied = max(
+                            float(meta.get('applied_qty', 0.0) or 0.0),
+                            float(pos_tracker.get(oid, 0.0) or 0.0),
+                            float(pos_tracker.get(str(res.order_id or ''), 0.0) or 0.0),
+                            float(pos_tracker.get(str(res.client_order_id or ''), 0.0) or 0.0),
+                        )
                         delta_qty = max(0.0, exec_qty - already_applied)
                         side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                         self._update_realized_pl_from_execution(
@@ -3189,6 +3650,12 @@ class BCSBaseBot:
                         if delta_qty > 0:
                             self._apply_local_execution(side_code, delta_qty, exec_price)
                             meta['applied_qty'] = exec_qty
+                            if hasattr(self, '_order_pos_applied_qty'):
+                                self._order_pos_applied_qty[oid] = exec_qty
+                                if res.order_id:
+                                    self._order_pos_applied_qty[str(res.order_id)] = exec_qty
+                                if res.client_order_id:
+                                    self._order_pos_applied_qty[str(res.client_order_id)] = exec_qty
                         else:
                             # Даже если Execution WS уже учел объем ранее (delta_qty == 0),
                             # обновляем метку времени локальной сделки и гарантируем консистентность позиции
@@ -3275,15 +3742,26 @@ class BCSBaseBot:
                         self._remove_active_order(oid)
                         self.sync_positions()
                     elif res.status == OrderStatus.PARTIALLY_FILLED:
-                        # Немедленно списываем/зачисляем исполненную часть ордера в локальную позицию
                         total_exec = float(res.executed_qty or 0.0)
-                        already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                        pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
+                        already_applied = max(
+                            float(meta.get('applied_qty', 0.0) or 0.0),
+                            float(pos_tracker.get(oid, 0.0) or 0.0),
+                            float(pos_tracker.get(str(res.order_id or ''), 0.0) or 0.0),
+                            float(pos_tracker.get(str(res.client_order_id or ''), 0.0) or 0.0),
+                        )
                         delta_qty = max(0.0, total_exec - already_applied)
                         if delta_qty > 0:
                             exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                             side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                             self._apply_local_execution(side_code, delta_qty, exec_price)
                             meta['applied_qty'] = total_exec
+                            if hasattr(self, '_order_pos_applied_qty'):
+                                self._order_pos_applied_qty[oid] = total_exec
+                                if res.order_id:
+                                    self._order_pos_applied_qty[str(res.order_id)] = total_exec
+                                if res.client_order_id:
+                                    self._order_pos_applied_qty[str(res.client_order_id)] = total_exec
                             logger.info(
                                 f"📊 [Partial Fill] Зафиксировано частичное исполнение по ордеру {oid}: "
                                 f"+{delta_qty:.0f} шт. (всего исполнено {total_exec:.0f} шт., "
@@ -3514,16 +3992,89 @@ class BCSBaseBot:
                     f"Открытие новых коротких позиций заблокировано. Бот переведен в режим закрытия позиций по SELL."
                 )
 
+    def _finalize_inflight_order(self, pre_cid: str, res_order_id: Optional[str], res_client_order_id: Optional[str]) -> str:
+        actual_cid = str(res_client_order_id or res_order_id or pre_cid).strip()
+        actual_oid = str(res_order_id or '').strip()
+        with self._active_order_lock:
+            self._orders_in_flight = max(0, int(getattr(self, '_orders_in_flight', 0) or 0) - 1)
+            meta = self._active_order_meta.get(pre_cid)
+            if isinstance(meta, dict):
+                meta.pop('in_flight', None)
+                if actual_oid:
+                    meta['order_id'] = actual_oid
+                meta['client_order_id'] = actual_cid
+            if actual_oid:
+                self._placed_order_ids.add(actual_oid)
+                if isinstance(meta, dict):
+                    self._order_meta_history[actual_oid] = meta
+            if actual_cid and actual_cid != pre_cid:
+                self._placed_order_ids.add(actual_cid)
+                if pre_cid in self.active_orders:
+                    idx = self.active_orders.index(pre_cid)
+                    self.active_orders[idx] = actual_cid
+                self._active_order_meta.pop(pre_cid, None)
+                if isinstance(meta, dict):
+                    self._active_order_meta[actual_cid] = meta
+                    self._order_meta_history[actual_cid] = meta
+                ts = self._order_creation_time.pop(pre_cid, time_module.time())
+                self._order_creation_time[actual_cid] = ts
+
+            # Если стрим (SubscribeOrders / SubscribeTrades) уже прислал полное исполнение ордера за те 5-10мс,
+            # пока шел синхронный ответ от place_order — сразу убираем его из очереди активных
+            pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
+            target_qty = float((meta or {}).get('quantity') or 0.0)
+            already_filled = max(
+                float((meta or {}).get('applied_qty') or 0.0),
+                float(pos_tracker.get(pre_cid, 0.0) or 0.0),
+                float(pos_tracker.get(actual_cid, 0.0) or 0.0),
+                float(pos_tracker.get(actual_oid, 0.0) or 0.0),
+            )
+            if target_qty > 0 and already_filled >= target_qty - 1e-6:
+                if isinstance(meta, dict):
+                    meta['status'] = OrderStatus.FILLED
+                    meta['applied_qty'] = already_filled
+                self._remove_active_order(actual_cid)
+                if pre_cid != actual_cid:
+                    self._remove_active_order(pre_cid)
+        return actual_cid
+
+    def _rollback_inflight_order(self, pre_cid: str) -> None:
+        with self._active_order_lock:
+            self._orders_in_flight = max(0, int(getattr(self, '_orders_in_flight', 0) or 0) - 1)
+            self._placed_order_ids.discard(pre_cid)
+            if hasattr(self, '_order_meta_history') and isinstance(self._order_meta_history, dict):
+                self._order_meta_history.pop(pre_cid, None)
+        self._remove_active_order(pre_cid)
+
     def place_market_order(self, side: str, quantity: int, is_short: bool = False, is_closing: bool = False) -> Optional[str]:
         if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
-            res = self.adapter.place_market_order(self.ticker, order_side, qty)
+            pre_cid = uuid.uuid4().hex[:16]
+            with self._active_order_lock:
+                self._orders_in_flight = int(getattr(self, '_orders_in_flight', 0) or 0) + 1
+                self._register_active_order(
+                    pre_cid,
+                    meta={
+                        'side': side,
+                        'quantity': qty,
+                        'price': self.cached_price,
+                        'is_short': is_short,
+                        'is_closing': is_closing,
+                        'in_flight': True,
+                    },
+                )
+            try:
+                res = self.adapter.place_market_order(self.ticker, order_side, qty, client_order_id=pre_cid)
+            except TypeError:
+                res = self.adapter.place_market_order(self.ticker, order_side, qty)
+            except Exception as e:
+                self._rollback_inflight_order(pre_cid)
+                raise e
             if res.success:
-                cid = res.client_order_id or res.order_id
-                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': self.cached_price, 'is_short': is_short, 'is_closing': is_closing})
-                return cid
+                return self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
             else:
+                self._rollback_inflight_order(pre_cid)
                 err_text = str(res.error_message or '')
                 self._handle_sync_order_reject(side, qty, self.cached_price, is_short, is_closing, err_text, is_limit=False)
             return None
@@ -3534,12 +4085,31 @@ class BCSBaseBot:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
             p = self.adjust_price_to_step(price, side)
-            res = self.adapter.place_limit_order(self.ticker, order_side, qty, p)
+            pre_cid = uuid.uuid4().hex[:16]
+            with self._active_order_lock:
+                self._orders_in_flight = int(getattr(self, '_orders_in_flight', 0) or 0) + 1
+                self._register_active_order(
+                    pre_cid,
+                    meta={
+                        'side': side,
+                        'quantity': qty,
+                        'price': p,
+                        'is_short': is_short,
+                        'is_closing': is_closing,
+                        'in_flight': True,
+                    },
+                )
+            try:
+                res = self.adapter.place_limit_order(self.ticker, order_side, qty, p, client_order_id=pre_cid)
+            except TypeError:
+                res = self.adapter.place_limit_order(self.ticker, order_side, qty, p)
+            except Exception as e:
+                self._rollback_inflight_order(pre_cid)
+                raise e
             if res.success:
-                cid = res.client_order_id or res.order_id
-                self._register_active_order(cid, order_id=res.order_id, meta={'side': side, 'quantity': qty, 'price': p, 'is_short': is_short, 'is_closing': is_closing})
-                return cid
+                return self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
             else:
+                self._rollback_inflight_order(pre_cid)
                 err_text = str(res.error_message or '')
                 self._handle_sync_order_reject(side, qty, p, is_short, is_closing, err_text, is_limit=True)
             return None
@@ -3592,7 +4162,13 @@ class BCSBaseBot:
                 st = self.adapter.get_order_status(primary_check_id, client_order_id=client_order_id)
                 if st and float(st.executed_qty or 0.0) > 0:
                     total_exec = float(st.executed_qty or 0.0)
-                    already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
+                    pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
+                    already_applied = max(
+                        float(meta.get('applied_qty', 0.0) or 0.0),
+                        float(pos_tracker.get(client_order_id, 0.0) or 0.0),
+                        float(pos_tracker.get(str(alt_oid or ''), 0.0) or 0.0),
+                        float(pos_tracker.get(str(st.order_id or ''), 0.0) or 0.0),
+                    )
                     delta_qty = max(0.0, total_exec - already_applied)
                     exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
                     side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
@@ -3614,6 +4190,12 @@ class BCSBaseBot:
                         self._apply_local_execution(side_code, delta_qty, exec_price)
                         with self._active_order_lock:
                             meta['applied_qty'] = total_exec
+                            if hasattr(self, '_order_pos_applied_qty'):
+                                self._order_pos_applied_qty[client_order_id] = total_exec
+                                if alt_oid:
+                                    self._order_pos_applied_qty[str(alt_oid)] = total_exec
+                                if st.order_id:
+                                    self._order_pos_applied_qty[str(st.order_id)] = total_exec
                         orig_qty = float(meta.get('quantity', 0.0) or 0.0)
                         if orig_qty > total_exec:
                             with self._active_order_lock:

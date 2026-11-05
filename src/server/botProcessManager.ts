@@ -172,7 +172,7 @@ class BotProcessManager {
           this.saveActiveBots();
           userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
 
-          const cfg = item.config;
+          const cfg = this.resolveFullBotConfig(botId, item.config);
           const stats = this.crashStats.get(botId) || { count: 0, lastCrash: 0 };
           stats.count += 1;
           stats.lastCrash = Date.now();
@@ -196,12 +196,12 @@ class BotProcessManager {
           }).catch(() => {});
 
           // Автоперезапуск бота
-          if (cfg) {
+          if (cfg && cfg.id) {
             const broker = cfg.broker || 'bcs';
             const userId = (cfg as any)?.userId;
             const keyId = cfg.keyId;
             const token = this.getAvailableToken(botId, broker, userId, keyId);
-            if (token) {
+            if (token || broker === 'paper') {
               const delay = Math.min(60000, 3000 * Math.pow(2, Math.min(stats.count - 1, 4)));
               setTimeout(() => {
                 this.startBot({
@@ -481,6 +481,17 @@ class BotProcessManager {
   }
 
   /**
+   * Собирает полную конфигурацию бота из всех достоверных источников (state.json, bot_data/<id>/config.json,
+   * userStore и переданного объекта), гарантируя отсутствие сброса настроек в undefined.
+   */
+  public resolveFullBotConfig(botId: string, incomingConfig?: Partial<ActiveBotConfig>): ActiveBotConfig {
+    const userBot = userStore.findBotById(botId) || {};
+    const merged = userStore.mergeBotConfigPreservingDefined(userBot, incomingConfig || {}, botId);
+    if (!merged.id) merged.id = botId;
+    return merged as ActiveBotConfig;
+  }
+
+  /**
    * Восстанавливает связь с уже запущенными фоновыми процессами ботов после перезапуска Node.js/PM2,
    * либо автоматически запускает ботов после полной перезагрузки операционной системы.
    */
@@ -490,38 +501,37 @@ class BotProcessManager {
 
       const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
       const records: ActiveBotRecord[] = JSON.parse(raw);
-      const stillAlive: ActiveBotRecord[] = [];
 
       for (const record of records) {
+        const fullConfig = this.resolveFullBotConfig(record.botId, record.config);
         if (record.pid && this.isPidAlive(record.pid)) {
           // 1. ZERO-DOWNTIME RECOVERY: Процесс Python пережил рестарт Node.js (например, pm2 restart botik)
           this.processes.set(record.botId, {
             pid: record.pid,
             startedAt: new Date(record.startedAt || Date.now()),
-            config: record.config,
+            config: fullConfig,
             desiredState: 'running'
           });
-          stillAlive.push(record);
           this.appendLog(
             record.botId,
             `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
           );
-        } else if (record.desiredState === 'running' && record.config) {
+        } else if (record.desiredState === 'running' && fullConfig && fullConfig.id) {
           // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
-          const broker = record.config.broker || 'bcs';
-          const userId = (record.config as any).userId;
-          const keyId = record.config.keyId;
+          const broker = fullConfig.broker || 'bcs';
+          const userId = (fullConfig as any).userId;
+          const keyId = fullConfig.keyId;
           const token = this.getAvailableToken(record.botId, broker, userId, keyId);
-          if (token) {
+          if (token || broker === 'paper') {
             console.log(`[BotProcessManager] Автозапуск робота ${record.botId} (${broker}) после перезагрузки системы...`);
             setTimeout(() => {
               this.startBot({
-                ...record.config!,
+                ...fullConfig,
                 token
               });
               this.appendLog(
                 record.botId,
-                `🚀 [Автозапуск] Сервер был перезагружен. Робот ${record.name || record.botId} автоматически перезапущен (Auto-recovery on boot).`
+                `🚀 [Автозапуск] Сервер был перезагружен. Робот ${fullConfig.name || record.name || record.botId} автоматически перезапущен (Auto-recovery on boot).`
               );
             }, 1500);
           } else {
@@ -553,11 +563,7 @@ class BotProcessManager {
               const pidStr = fs.readFileSync(pidPath, 'utf-8').trim();
               const p = parseInt(pidStr, 10);
               if (p && this.isPidAlive(p)) {
-                let cfg: any = undefined;
-                const cfgPath = path.join(botDataDir, bId, 'config.json');
-                if (fs.existsSync(cfgPath)) {
-                  try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')); } catch (_) {}
-                }
+                const cfg = this.resolveFullBotConfig(bId);
                 const statePath = path.join(botDataDir, bId, 'state.json');
                 let startedDate = new Date();
                 if (fs.existsSync(statePath)) {
@@ -846,52 +852,13 @@ class BotProcessManager {
       // Изолированный рабочий каталог бота (Идея №4: workdir sandbox)
       const workdir = this.getBotWorkdir(botId);
 
-      // Читаем ранее сохраненную конфигурацию бота, чтобы защитить пользовательские настройки (MACD, стопы, веса) от сброса в дефолты
-      let persistedConfig: Record<string, any> = {};
-      const cfgPath = path.join(workdir, 'config.json');
-      if (fs.existsSync(cfgPath)) {
-        try {
-          persistedConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
-        } catch (_) {}
+      // Безопасно объединяем конфигурацию со всеми сохраненными параметрами (из БД, config.json и state.json),
+      // чтобы ни один параметр (RSI, adverseExitPercent, MACD, MA divergence, веса стратегий) никогда не сбрасывался в дефолты
+      const incomingToken = config.token;
+      config = this.resolveFullBotConfig(botId, config) as ActiveBotConfig & { token?: string };
+      if (incomingToken !== undefined) {
+        config.token = incomingToken;
       }
-      if (!persistedConfig.macdFast || persistedConfig.adverseExitPercent === undefined) {
-        try {
-          const owner = userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId));
-          const userBot = owner?.bots?.find(b => b.id === botId);
-          if (userBot) {
-            persistedConfig = { ...userBot, ...persistedConfig };
-          }
-        } catch (_) {}
-      }
-
-      // Безопасное объединение: сохраняем кастомные параметры индикаторов и лимитов, если они не были явно переопределены
-      config = {
-        ...persistedConfig,
-        ...config,
-        macdFast: config.macdFast !== undefined ? config.macdFast : persistedConfig.macdFast,
-        macdSlow: config.macdSlow !== undefined ? config.macdSlow : persistedConfig.macdSlow,
-        macdSignal: config.macdSignal !== undefined ? config.macdSignal : persistedConfig.macdSignal,
-        adverseExitPercent: config.adverseExitPercent !== undefined ? config.adverseExitPercent : persistedConfig.adverseExitPercent,
-        strategyWeights: config.strategyWeights !== undefined ? config.strategyWeights : persistedConfig.strategyWeights,
-        brokerAccountId: config.brokerAccountId || persistedConfig.brokerAccountId,
-        fastPeriod: config.fastPeriod !== undefined ? config.fastPeriod : persistedConfig.fastPeriod,
-        slowPeriod: config.slowPeriod !== undefined ? config.slowPeriod : persistedConfig.slowPeriod,
-        maxPositionPercent: config.maxPositionPercent !== undefined ? config.maxPositionPercent : persistedConfig.maxPositionPercent,
-        dailyLossLimit: config.dailyLossLimit !== undefined ? config.dailyLossLimit : persistedConfig.dailyLossLimit,
-      };
-
-      // Сохраняем изолированную конфигурацию бота без чувствительных токенов
-      try {
-        const sanitizedConfig = { ...config };
-        delete (sanitizedConfig as any).token;
-        if (!sanitizedConfig.userId && (config as any).userId) sanitizedConfig.userId = (config as any).userId;
-        if (!sanitizedConfig.userEmail && (config as any).userEmail) sanitizedConfig.userEmail = (config as any).userEmail;
-        fs.writeFileSync(
-          path.join(workdir, 'config.json'),
-          JSON.stringify(sanitizedConfig, null, 2),
-          { encoding: 'utf-8', mode: 0o600 }
-        );
-      } catch (_) {}
 
       // Изолированное безопасное сохранение токена в bot_data/<id>/.secrets.json с правами 0600
       let rawEffectiveToken = config.token?.trim() || '';
@@ -912,11 +879,27 @@ class BotProcessManager {
         const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
         if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
           resolvedKeyToken = resolved.decryptedToken.trim();
-          if (!effectiveAccountId && resolved.key.accountId) {
+          if (resolved.key.accountId && resolved.key.accountId.trim()) {
             effectiveAccountId = resolved.key.accountId.trim();
+            config.brokerAccountId = effectiveAccountId;
           }
         }
       }
+
+      // Сохраняем изолированную конфигурацию бота без чувствительных токенов
+      try {
+        const sanitizedConfig = { ...config };
+        delete (sanitizedConfig as any).token;
+        delete (sanitizedConfig as any).refreshToken;
+        delete (sanitizedConfig as any).state;
+        if (!sanitizedConfig.userId && (config as any).userId) sanitizedConfig.userId = (config as any).userId;
+        if (!sanitizedConfig.userEmail && (config as any).userEmail) sanitizedConfig.userEmail = (config as any).userEmail;
+        fs.writeFileSync(
+          path.join(workdir, 'config.json'),
+          JSON.stringify(sanitizedConfig, null, 2),
+          { encoding: 'utf-8', mode: 0o600 }
+        );
+      } catch (_) {}
 
       // ПРИОРИТЕТ 2: Если keyId не задан, берем переданный открытый токен
       let effectiveToken = resolvedKeyToken;
@@ -980,21 +963,21 @@ class BotProcessManager {
           '--timeframe', config.timeframe || 'M5',
           '--strategies', strategiesArg,
           '--signal-combine-mode', config.signalCombineMode || 'any',
-          '--fast-period', String(config.fastPeriod || 9),
-          '--slow-period', String(config.slowPeriod || 21),
+          '--fast-period', String(config.fastPeriod ?? 9),
+          '--slow-period', String(config.slowPeriod ?? 21),
           '--ma-strategy', config.maStrategy || 'cross',
-          '--divergence-percent', String(config.divergencePercent || 0.5),
-          '--divergence-distance', String(config.divergenceEntryDistance !== undefined ? config.divergenceEntryDistance : 0.01),
-          '--macd-fast', String(config.macdFast || 12),
-          '--macd-slow', String(config.macdSlow || 26),
-          '--macd-signal', String(config.macdSignal || 9),
-          '--hist-bars-threshold', String(config.histBarsThreshold || 3),
-          '--rsi-period', String(config.rsiPeriod || 14),
-          '--rsi-overbought', String(config.rsiOverbought || 70),
-          '--rsi-oversold', String(config.rsiOversold || 30),
-          '--max-pos', String(config.maxPositionPercent || 50.0),
-          '--daily-loss', String(config.dailyLossLimit || 0.0),
-          '--adverse-exit-percent', String(config.adverseExitPercent !== undefined ? config.adverseExitPercent : 0.7),
+          '--divergence-percent', String(config.divergencePercent ?? 0.5),
+          '--divergence-distance', String(config.divergenceEntryDistance ?? 0.01),
+          '--macd-fast', String(config.macdFast ?? 12),
+          '--macd-slow', String(config.macdSlow ?? 26),
+          '--macd-signal', String(config.macdSignal ?? 9),
+          '--hist-bars-threshold', String(config.histBarsThreshold ?? 3),
+          '--rsi-period', String(config.rsiPeriod ?? 14),
+          '--rsi-overbought', String(config.rsiOverbought ?? 70),
+          '--rsi-oversold', String(config.rsiOversold ?? 30),
+          '--max-pos', String(config.maxPositionPercent ?? 50.0),
+          '--daily-loss', String(config.dailyLossLimit ?? 0.0),
+          '--adverse-exit-percent', String(config.adverseExitPercent ?? 0.7),
           '--broker', broker,
         ];
 
@@ -1020,15 +1003,22 @@ class BotProcessManager {
           '--bot-id', botId,
           '--ticker', config.ticker || 'SBER',
           '--name', config.name || `Робот ${config.ticker || 'SBER'}`,
-          '--wallet', String(config.E || 50000),
-          '--drop', String(config.P || 1.0),
-          '--tp', String(config.Z || 0.8),
-          '--multiplier', String(config.C || 0.8),
+          '--wallet', String(config.E ?? 50000),
+          '--drop', String(config.P ?? 1.5),
+          '--tp', String(config.Z ?? 0.8),
+          '--multiplier', String(config.C ?? 0.8),
           '--order-type', config.orderType || 'market',
           '--workdir', workdir,
           '--broker', broker,
         ];
 
+        const startAmt = config.startAmountM ?? (config as any).startAmount;
+        if (startAmt !== undefined && Number(startAmt) > 0) {
+          args.push('--start-amount', String(startAmt));
+        }
+        if (config.startLots !== undefined && Number(config.startLots) > 0) {
+          args.push('--start-lots', String(config.startLots));
+        }
         if (activeAccountId) {
           args.push('--account-id', activeAccountId);
         }
@@ -1362,9 +1352,11 @@ class BotProcessManager {
         if (!isRunning && state.pid && this.isPidAlive(state.pid)) {
           isRunning = true;
           pid = state.pid;
+          const resolvedCfg = this.resolveFullBotConfig(botId, item?.config);
           this.processes.set(botId, {
             pid: state.pid,
             startedAt: new Date(state.updated_at || Date.now()),
+            config: resolvedCfg,
             desiredState: 'running'
           });
           this.saveActiveBots();
@@ -1424,9 +1416,11 @@ class BotProcessManager {
           if (p && this.isPidAlive(p)) {
             isRunning = true;
             pid = p;
+            const resolvedCfg = this.resolveFullBotConfig(botId, item?.config);
             this.processes.set(botId, {
               pid: p,
               startedAt: new Date(state?.updated_at || Date.now()),
+              config: resolvedCfg,
               desiredState: 'running'
             });
             this.saveActiveBots();
@@ -1503,6 +1497,114 @@ class BotProcessManager {
           stateRepaired = true;
         }
       }
+
+      // Авто-очистка фантомных сделок из realized_pl_state.json (при историческом replay SubscribeOrders)
+      try {
+        const workdir = this.getBotWorkdir(botId);
+        const plPath = path.join(workdir, 'realized_pl_state.json');
+        if (fs.existsSync(plPath)) {
+          const plData = JSON.parse(fs.readFileSync(plPath, 'utf-8'));
+          const execHist: any[] = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
+          if (execHist.length > 0) {
+            let tradeModeCfg = String(
+              state.trade_mode || userBot?.tradeMode || item?.config?.tradeMode || ''
+            ).trim().toLowerCase();
+            if (!tradeModeCfg) {
+              const cfgPath = path.join(workdir, 'config.json');
+              if (fs.existsSync(cfgPath)) {
+                try {
+                  const cdata = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+                  tradeModeCfg = String(cdata?.tradeMode || cdata?.trade_mode || '').trim().toLowerCase();
+                } catch (_) {}
+              }
+            }
+
+            const corruptedIndices = new Set<number>();
+            const corruptedTs: number[] = [];
+            for (let idx = 0; idx < execHist.length; idx++) {
+              const ex = execHist[idx];
+              if (!ex || typeof ex !== 'object') continue;
+              const side = String(ex.side || '').trim();
+              const ep = Number(ex.entry_price || 0);
+              const xp = Number(ex.price || 0);
+              const qty = Number(ex.quantity || 0);
+              const plVal = Number(ex.pl || 0);
+              const comm = Number(ex.commission || 0);
+              let isPhantom = false;
+              if (tradeModeCfg === 'long' && side === '1') isPhantom = true;
+              else if (tradeModeCfg === 'short' && side === '2') isPhantom = true;
+              else if (ep > 0 && xp > 0 && Math.abs(ep - xp) / xp > 0.30) isPhantom = true;
+              else if (ep > 0 && xp > 0 && qty > 0) {
+                const expectedRaw = qty * (side === '1' ? ep - xp : xp - ep);
+                if (Math.abs(plVal - (expectedRaw - comm)) > Math.max(50, Math.abs(expectedRaw) * 0.25)) {
+                  isPhantom = true;
+                }
+              }
+              if (isPhantom) {
+                corruptedIndices.add(idx);
+                const tms = ex.timestamp ? new Date(ex.timestamp).getTime() : 0;
+                if (tms > 0) corruptedTs.push(tms);
+              }
+            }
+
+            if (corruptedTs.length > 0) {
+              for (let idx = 0; idx < execHist.length; idx++) {
+                if (corruptedIndices.has(idx)) continue;
+                const ex = execHist[idx];
+                const tms = ex?.timestamp ? new Date(ex.timestamp).getTime() : 0;
+                if (tms > 0 && corruptedTs.some((ct) => Math.abs(tms - ct) <= 3000)) {
+                  corruptedIndices.add(idx);
+                }
+              }
+            }
+
+            if (corruptedIndices.size > 0) {
+              let removedPl = 0;
+              let removedCount = 0;
+              const cleanHist: any[] = [];
+              for (let idx = 0; idx < execHist.length; idx++) {
+                if (corruptedIndices.has(idx)) {
+                  removedPl += Number(execHist[idx]?.pl || 0);
+                  removedCount++;
+                } else {
+                  cleanHist.push(execHist[idx]);
+                }
+              }
+              const oldPl = Number(plData.realized_pl || state.realized_pl || state.total_realized_profit || 0);
+              const oldTrades = Number(plData.trades_count || state.trades_count || execHist.length);
+              const newPl = Number((oldPl - removedPl).toFixed(4));
+              const newTrades = Math.max(cleanHist.length, Math.max(0, oldTrades - removedCount));
+
+              plData.execution_history = cleanHist;
+              plData.realized_pl = newPl;
+              plData.trades_count = newTrades;
+              fs.writeFileSync(plPath, JSON.stringify(plData, null, 2), { encoding: 'utf-8', mode: 0o600 });
+
+              const dailyPath = path.join(workdir, 'daily_loss_limit_state.json');
+              if (fs.existsSync(dailyPath)) {
+                try {
+                  const ddata = JSON.parse(fs.readFileSync(dailyPath, 'utf-8'));
+                  const curDaily = Number(ddata?.daily_realized_pl || 0);
+                  if (Math.abs(curDaily - oldPl) < 5000 || curDaily > Math.abs(removedPl) * 0.5) {
+                    ddata.daily_realized_pl = Number((curDaily - removedPl).toFixed(4));
+                    fs.writeFileSync(dailyPath, JSON.stringify(ddata, null, 2), { encoding: 'utf-8', mode: 0o600 });
+                    if (typeof state.daily_realized_pl === 'number') {
+                      state.daily_realized_pl = ddata.daily_realized_pl;
+                    }
+                  }
+                } catch (_) {}
+              }
+
+              state.realized_pl = newPl;
+              if (typeof state.total_realized_profit === 'number') {
+                state.total_realized_profit = newPl;
+              }
+              state.trades_count = newTrades;
+              stateRepaired = true;
+            }
+          }
+        }
+      } catch (_) {}
 
       if (stateRepaired) {
         try {

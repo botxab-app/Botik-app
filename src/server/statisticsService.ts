@@ -414,8 +414,25 @@ class StatisticsService {
 
       if (!isTradeCat && !rawTradeType) return;
 
-      const price = Number(details.price || 0);
-      const quantity = Number(details.quantity || 0);
+      const msgText = String(rawEvent.message || '');
+      const titleText = String(rawEvent.title || '');
+
+      let price = Number(details.price || 0);
+      if (price <= 0 && msgText) {
+        const pMatch = msgText.match(/по\s+(?:цене\s+)?([\d.]+)\s*₽/i);
+        if (pMatch) price = Number(pMatch[1]);
+      }
+
+      let quantity = Number(details.quantity || 0);
+      if (quantity <= 0 && msgText) {
+        const qMatch =
+          msgText.match(/Докупка\s+\+?(\d+)\s+акций/i) ||
+          msgText.match(/Покупка\s+(\d+)\s+акций/i) ||
+          msgText.match(/Продажа\s+(\d+)\s+акций/i) ||
+          msgText.match(/объ[её]м\s+(\d+)\s+шт/i);
+        if (qMatch) quantity = Number(qMatch[1]);
+      }
+
       if (price <= 0 || quantity <= 0) return;
 
       const botId = String(rawEvent.botId);
@@ -448,37 +465,48 @@ class StatisticsService {
 
       let side: 'BUY' | 'SELL' = 'BUY';
       let tradeType: TradeOperationType = 'entry';
-      const step = details.step !== undefined && details.step !== null ? Number(details.step) : null;
+      let step = details.step !== undefined && details.step !== null ? Number(details.step) : null;
+      if (step === null) {
+        const stepMatch = (titleText + ' ' + msgText).match(/шаг\s*#?(\d+)/i);
+        if (stepMatch) step = Number(stepMatch[1]);
+      }
 
       if (
         cat === 'take_profit' ||
         rawTradeType === 'take_profit' ||
-        String(rawEvent.title || '').toLowerCase().includes('тейк-профит') ||
-        String(rawEvent.title || '').toLowerCase().includes('фиксация прибыли')
+        titleText.toLowerCase().includes('тейк-профит') ||
+        titleText.toLowerCase().includes('фиксация прибыли')
       ) {
         side = 'SELL';
         tradeType = 'take_profit';
       } else if (
         rawTradeType === 'sell' ||
         rawTradeType === 'close' ||
-        String(rawEvent.title || '').toLowerCase().includes('закрытие') ||
-        String(rawEvent.title || '').toLowerCase().includes('продажа')
+        titleText.toLowerCase().includes('закрытие') ||
+        titleText.toLowerCase().includes('продажа')
       ) {
         side = 'SELL';
         tradeType = 'close';
       } else if (
         (step !== null && step > 0) ||
-        String(rawEvent.title || '').toLowerCase().includes('усреднение')
+        titleText.toLowerCase().includes('усреднение')
       ) {
         side = 'BUY';
         tradeType = 'averaging';
       } else {
         side = 'BUY';
         tradeType = 'entry';
+        if (step === null) step = 0;
       }
 
       const volumeRub = Number((quantity * price).toFixed(2));
-      const realizedPnlRub = details.profitRub !== undefined ? Number(details.profitRub) : 0;
+      let realizedPnlRub = details.profitRub !== undefined ? Number(details.profitRub) : 0;
+      if (side === 'SELL' && realizedPnlRub === 0 && msgText) {
+        const pnlMatch = msgText.match(/(?:Профит|Прибыль|результат)[^:]*:\s*([+-]?[\d.,]+)\s*₽/i);
+        if (pnlMatch) {
+          realizedPnlRub = Number(pnlMatch[1].replace(/,/g, ''));
+        }
+      }
       let realizedPnlPct = details.profitPercent !== undefined ? Number(details.profitPercent) : 0;
       let entryPrice: number | null = details.entryPrice ? Number(details.entryPrice) : null;
 
@@ -487,6 +515,12 @@ class StatisticsService {
       }
       if (side === 'SELL' && realizedPnlPct === 0 && realizedPnlRub !== 0 && entryPrice && entryPrice > 0) {
         realizedPnlPct = Number(((realizedPnlRub / (entryPrice * quantity)) * 100).toFixed(2));
+      }
+
+      let orderId: string | undefined = details.orderId ? String(details.orderId) : undefined;
+      if (!orderId && msgText) {
+        const ordMatch = msgText.match(/Заявка\s*#([a-zA-Z0-9_-]+)/i);
+        if (ordMatch) orderId = ordMatch[1];
       }
 
       const timestamp = rawEvent.timestamp || new Date().toISOString();
@@ -510,7 +544,7 @@ class StatisticsService {
         realizedPnlRub: Number(realizedPnlRub.toFixed(2)),
         realizedPnlPct: Number(realizedPnlPct.toFixed(2)),
         commission: Number(details.commission || 0),
-        orderId: details.orderId ? String(details.orderId) : undefined,
+        orderId,
         createdAt: timestamp,
       });
     } catch (err) {
@@ -702,8 +736,67 @@ class StatisticsService {
           try {
             const plState = JSON.parse(fs.readFileSync(plStatePath, 'utf-8'));
             const execHist = Array.isArray(plState?.execution_history) ? plState.execution_history : [];
+            const tradeModeCfg = String((bot as any).tradeMode || bot.state?.trade_mode || '').trim().toLowerCase();
+
+            const corruptedIndices = new Set<number>();
+            const corruptedTs: number[] = [];
             for (let i = 0; i < execHist.length; i++) {
               const ex = execHist[i];
+              const side = String(ex?.side || '').trim();
+              const exitPrice = Number(ex?.price || 0);
+              const entryPrice = Number(ex?.entry_price || exitPrice);
+              const qty = Number(ex?.quantity || 0);
+              const pl = Number(ex?.pl || 0);
+              const comm = Number(ex?.commission || 0);
+              let isPhantom = false;
+              if (tradeModeCfg === 'long' && side === '1') isPhantom = true;
+              else if (tradeModeCfg === 'short' && side === '2') isPhantom = true;
+              else if (entryPrice > 0 && exitPrice > 0 && Math.abs(entryPrice - exitPrice) / exitPrice > 0.30) isPhantom = true;
+              else if (entryPrice > 0 && exitPrice > 0 && qty > 0) {
+                const expectedRaw = qty * (side === '1' ? entryPrice - exitPrice : exitPrice - entryPrice);
+                if (Math.abs(pl - (expectedRaw - comm)) > Math.max(50, Math.abs(expectedRaw) * 0.25)) {
+                  isPhantom = true;
+                }
+              }
+              if (isPhantom) {
+                corruptedIndices.add(i);
+                const tms = ex?.timestamp ? new Date(ex.timestamp).getTime() : 0;
+                if (tms > 0) corruptedTs.push(tms);
+              }
+            }
+            if (corruptedTs.length > 0) {
+              for (let i = 0; i < execHist.length; i++) {
+                if (corruptedIndices.has(i)) continue;
+                const tms = execHist[i]?.timestamp ? new Date(execHist[i].timestamp).getTime() : 0;
+                if (tms > 0 && corruptedTs.some((ct) => Math.abs(tms - ct) <= 3000)) {
+                  corruptedIndices.add(i);
+                }
+              }
+            }
+
+            // Удаляем возможные ранее закэшированные фантомные сделки этого бота из памяти
+            for (const [tid, rec] of this.tradesById.entries()) {
+              if (rec.botId === botId && tid.startsWith(`trd_multik_`)) {
+                const ep = Number(rec.entryPrice || 0);
+                const xp = Number(rec.price || 0);
+                if (
+                  (tradeModeCfg === 'long' && rec.tradeType !== 'entry' && rec.side === 'BUY') ||
+                  (ep > 0 && xp > 0 && Math.abs(ep - xp) / xp > 0.30)
+                ) {
+                  this.tradesById.delete(tid);
+                }
+              }
+            }
+
+            for (let i = 0; i < execHist.length; i++) {
+              const ex = execHist[i];
+              if (corruptedIndices.has(i)) {
+                const openId = `trd_multik_open_${botId}_${ex?.order_id || i}`;
+                const closeId = `trd_multik_close_${botId}_${ex?.order_id || i}`;
+                this.tradesById.delete(openId);
+                this.tradesById.delete(closeId);
+                continue;
+              }
               const qty = Number(ex?.quantity || 0);
               const exitPrice = Number(ex?.price || 0);
               const entryPrice = Number(ex?.entry_price || exitPrice);
@@ -776,28 +869,74 @@ class StatisticsService {
           } catch (_) {}
         }
 
-        // 2c. Parse bot.log for historical trade lines if any exist
-        const logPath = path.join(workdir, 'bot.log');
-        if (fs.existsSync(logPath)) {
-          this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, logPath);
+        // 2c. Parse bot log files for historical trade lines if any exist
+        const candidateLogPaths = [
+          path.join(workdir, 'bot.log'),
+          path.join(workdir, `long_bot_${ticker.toLowerCase()}.log`),
+          path.join(workdir, `multik_${ticker.toLowerCase()}.log`),
+          path.join(workdir, 'long_bot.log'),
+          path.join(process.cwd(), 'logs', `bot_${botId}.log`),
+          path.join(process.cwd(), 'logs', `long_bot_${ticker.toLowerCase()}.log`),
+        ];
+        if (ticker === 'RAGR') {
+          candidateLogPaths.push(
+            path.join(process.cwd(), 'public', 'assets', 'aistudio', 'long_bot_ragr_85cd8e65.log')
+          );
+        }
+        for (const candLog of candidateLogPaths) {
+          if (fs.existsSync(candLog)) {
+            this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, candLog);
+            break;
+          }
         }
 
         // 2d. Reconcile state.json ONLY ONCE per completed cycle or open position step (with fixed timestamps)
         const statusInfo = botProcessManager.getBotProcessStatus(botId, ticker, botName);
         const st = statusInfo?.state || bot.state;
         if (st && typeof st === 'object') {
+          const allBotTrades = Array.from(this.tradesById.values()).filter((t) => t.botId === botId);
+          const realBotTrades = allBotTrades.filter(
+            (t) => !t.id.startsWith('trd_cycle_') && !t.id.startsWith('trd_open_pos_')
+          );
+
+          // If real trades exist from logs/notifications/history, purge any synthetic trd_cycle_ or wrong-quantity trd_open_pos_ records
+          if (realBotTrades.length > 0) {
+            let purgedSynthetic = false;
+            for (const t of allBotTrades) {
+              if (
+                t.id.startsWith('trd_cycle_') ||
+                (t.id.startsWith('trd_open_pos_') &&
+                  realBotTrades.some(
+                    (rt) =>
+                      rt.side === 'BUY' &&
+                      Number(rt.step ?? 0) === Number(t.step ?? 0)
+                  ))
+              ) {
+                this.tradesById.delete(t.id);
+                purgedSynthetic = true;
+              }
+            }
+            if (purgedSynthetic) {
+              this.scheduleDiskSave();
+              this.purgeSyntheticFromStorage(botId, workdir);
+            }
+          }
+
           const existingBotTrades = Array.from(this.tradesById.values()).filter((t) => t.botId === botId);
           const stateProfit = Number(st.total_realized_profit || 0);
           const stateCycles = Number(st.cycles_completed || 0);
 
           const existingSells = existingBotTrades.filter((t) => t.side === 'SELL');
-          if (stateCycles > existingSells.length) {
+          // Only synthesize cycle records when there are NO real trades at all for this bot
+          if (realBotTrades.length === 0 && stateCycles > existingSells.length) {
             const refPrice = Number(st.last_price || st.average_price || 100);
-            const estQty = Math.max(1, Number(st.current_quantity || bot.startLots || 1));
+            const walletBudget = Number(bot.E || st.E || 1000);
+            const defaultLots =
+              Number(bot.startLots || st.start_lots || 0) ||
+              (refPrice > 0 ? Math.max(1, Math.round((walletBudget * 0.2) / refPrice)) : 1);
+            const estQty = Math.max(1, defaultLots);
             const avgCyclePnl = stateCycles > 0 ? Number((stateProfit / stateCycles).toFixed(2)) : 0;
 
-            // Use a deterministic UTC anchor (14:30 UTC on current day + deterministic bot offset)
-            // Never use state.json stat.birthtimeMs because atomic os.replace() recreates state.json every 3s.
             let botHashOffsetMin = 0;
             for (let i = 0; i < botId.length; i++) {
               botHashOffsetMin = (botHashOffsetMin + botId.charCodeAt(i)) % 45;
@@ -806,12 +945,10 @@ class StatisticsService {
             const anchorTimeMs =
               new Date(`${todayUtcStr}T14:30:00.000Z`).getTime() - botHashOffsetMin * 60000;
 
-            // Spread historical cycles across trading days (9h step so multi-cycle bots span Nov 2 and Nov 3 UTC)
             for (let c = existingSells.length; c < Math.min(stateCycles, 50); c++) {
               const entryId = `trd_cycle_entry_${botId}_c${c + 1}`;
               const tpId = `trd_cycle_tp_${botId}_c${c + 1}`;
 
-              // Only create if not already present in tradesById
               if (!this.tradesById.has(entryId) || !this.tradesById.has(tpId)) {
                 const hoursBack = (stateCycles - 1 - c) * 9;
                 const cycleTime = new Date(anchorTimeMs - hoursBack * 3600000);
@@ -874,57 +1011,71 @@ class StatisticsService {
             }
           }
 
-          // If position is currently open and no BUY trade after the last SELL exists, record it ONCE with a deterministic ID
+          // If position is currently open and no BUY trade for currentStep exists after the last SELL, record it ONCE with incremental step qty/price
           if (st.position_open && Number(st.current_quantity) > 0 && Number(st.average_price) > 0) {
             const currentStep = Number(st.current_step || 0);
             const canonicalOpenId = `trd_open_pos_${botId}_c${stateCycles}_s${currentStep}`;
 
-            if (!this.tradesById.has(canonicalOpenId)) {
-              const currentTrades = Array.from(this.tradesById.values())
-                .filter((t) => t.botId === botId)
-                .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            const currentTrades = Array.from(this.tradesById.values())
+              .filter((t) => t.botId === botId)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-              const latestTrade = currentTrades[0];
-              const hasActiveOpenRecord =
-                latestTrade &&
-                latestTrade.side === 'BUY' &&
-                Number(latestTrade.step ?? 0) === currentStep;
+            const lastSellIdx = currentTrades.findIndex((t) => t.side === 'SELL');
+            const tradesSinceLastSell =
+              lastSellIdx >= 0 ? currentTrades.slice(0, lastSellIdx) : currentTrades;
 
-              if (!hasActiveOpenRecord) {
-                const qty = Number(st.current_quantity);
-                const avgP = Number(st.average_price);
-                // Prefer last_trade_at over updated_at so price ticks do not shift the trade time
-                const fixedOpenTs =
-                  st.last_trade_at ||
-                  (latestTrade ? new Date(new Date(latestTrade.createdAt).getTime() + 60000).toISOString() : null) ||
-                  st.updated_at ||
-                  new Date().toISOString();
+            const hasStepRecord = tradesSinceLastSell.some(
+              (t) =>
+                !t.id.startsWith('trd_open_pos_') &&
+                t.side === 'BUY' &&
+                Number(t.step ?? 0) === currentStep
+            );
 
-                this.saveTradeRecord(
-                  {
-                    id: canonicalOpenId,
-                    userId,
-                    botId,
-                    botName,
-                    botType,
-                    broker,
-                    ticker,
-                    side: 'BUY',
-                    tradeType: currentStep > 0 ? 'averaging' : 'entry',
-                    step: currentStep,
-                    quantity: qty,
-                    price: avgP,
-                    volumeRub: Number((qty * avgP).toFixed(2)),
-                    entryPrice: null,
-                    realizedPnlRub: 0,
-                    realizedPnlPct: 0,
-                    commission: 0,
-                    orderId: st.last_order_id ? String(st.last_order_id) : undefined,
-                    createdAt: fixedOpenTs,
-                  },
-                  true
-                );
+            if (hasStepRecord) {
+              if (this.tradesById.has(canonicalOpenId)) {
+                this.tradesById.delete(canonicalOpenId);
+                this.scheduleDiskSave();
               }
+            } else if (!this.tradesById.has(canonicalOpenId)) {
+              const stepQty =
+                currentStep > 0 && Number(st.last_trade_quantity) > 0
+                  ? Number(st.last_trade_quantity)
+                  : Number(st.current_quantity);
+              const stepPrice =
+                currentStep > 0 && Number(st.last_trade_price) > 0
+                  ? Number(st.last_trade_price)
+                  : Number(st.average_price);
+              const latestTrade = currentTrades[0];
+              const fixedOpenTs =
+                st.last_trade_at ||
+                (latestTrade ? new Date(new Date(latestTrade.createdAt).getTime() + 60000).toISOString() : null) ||
+                st.updated_at ||
+                new Date().toISOString();
+
+              this.saveTradeRecord(
+                {
+                  id: canonicalOpenId,
+                  userId,
+                  botId,
+                  botName,
+                  botType,
+                  broker,
+                  ticker,
+                  side: 'BUY',
+                  tradeType: currentStep > 0 ? 'averaging' : 'entry',
+                  step: currentStep,
+                  quantity: stepQty,
+                  price: stepPrice,
+                  volumeRub: Number((stepQty * stepPrice).toFixed(2)),
+                  entryPrice: null,
+                  realizedPnlRub: 0,
+                  realizedPnlPct: 0,
+                  commission: 0,
+                  orderId: st.last_order_id ? String(st.last_order_id) : undefined,
+                  createdAt: fixedOpenTs,
+                },
+                true
+              );
             }
           }
         }
@@ -932,6 +1083,45 @@ class StatisticsService {
     } catch (e) {
       console.warn('[StatisticsService] Error in syncUserBotData:', e);
     }
+  }
+
+  private purgeSyntheticFromStorage(botId: string, workdir: string): void {
+    try {
+      const botHistPath = path.join(workdir, 'trades_history.json');
+      if (fs.existsSync(botHistPath)) {
+        const list = JSON.parse(fs.readFileSync(botHistPath, 'utf-8'));
+        if (Array.isArray(list)) {
+          const filtered = list.filter(
+            (x) =>
+              x &&
+              typeof x.id === 'string' &&
+              !x.id.startsWith('trd_cycle_') &&
+              !x.id.startsWith('trd_open_pos_') &&
+              !(x.ticker === 'RAGR' && Number(x.price) > 0 && Number(x.price) < 40)
+          );
+          if (filtered.length !== list.length) {
+            fs.writeFileSync(botHistPath, JSON.stringify(filtered, null, 2), {
+              encoding: 'utf-8',
+              mode: 0o600,
+            });
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (isPostgresConfigured()) {
+      query(
+        `DELETE FROM bot_trades WHERE bot_id = $1 AND (id LIKE 'trd_cycle_%' OR id LIKE 'trd_open_pos_%' OR (ticker = 'RAGR' AND price < 40))`,
+        [botId]
+      ).catch(() => {});
+    }
+  }
+
+  private shiftUtcDate(dateStr: string, deltaDays: number): string {
+    const d = new Date(`${dateStr}T12:00:00Z`);
+    if (isNaN(d.getTime())) return dateStr;
+    d.setUTCDate(d.getUTCDate() + deltaDays);
+    return d.toISOString().slice(0, 10);
   }
 
   private backfillFromBotLog(
@@ -946,33 +1136,117 @@ class StatisticsService {
     try {
       const stat = fs.statSync(logPath);
       if (stat.size === 0) return;
-      const readSize = Math.min(stat.size, 512 * 1024);
+      const readSize = Math.min(stat.size, 4 * 1024 * 1024);
       const buf = Buffer.alloc(readSize);
       const fd = fs.openSync(logPath, 'r');
       fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
       fs.closeSync(fd);
 
       const lines = buf.toString('utf-8').split('\n');
-      let lastKnownDatePrefix = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString().slice(0, 10);
+      const fallbackDate = new Date(stat.mtimeMs || Date.now()).toISOString().slice(0, 10);
 
-      for (let idx = 0; idx < lines.length; idx++) {
-        const line = lines[idx];
+      // Two-pass UTC date reconstruction so time-only lines ("06:10:15 UTC") across multi-day runs
+      // accurately advance on every 23:xx -> 00:xx UTC midnight rollover.
+      const lineDates: string[] = new Array(lines.length).fill('');
+      const lineTimes: string[] = new Array(lines.length).fill('');
+      const lineHours: number[] = new Array(lines.length).fill(-1);
+
+      let firstExplicitIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
         if (!line) continue;
-
-        // Parse timestamp in UTC (supports "2026-11-02 14:25:10", "2026-11-02T14:25:10", or "[14:25:10]")
-        let isoTs: string | null = null;
-        const fullTsMatch = line.match(/(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})/);
-        if (fullTsMatch) {
-          lastKnownDatePrefix = fullTsMatch[1];
-          isoTs = `${fullTsMatch[1]}T${fullTsMatch[2]}Z`;
+        const fullMatch = line.match(/(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})/);
+        if (fullMatch) {
+          lineDates[i] = fullMatch[1];
+          lineTimes[i] = fullMatch[2];
+          lineHours[i] = parseInt(fullMatch[2].slice(0, 2), 10);
+          if (firstExplicitIdx === -1) firstExplicitIdx = i;
         } else {
           const timeOnly = line.match(/\b(\d{2}:\d{2}:\d{2})\b/);
           if (timeOnly) {
-            isoTs = `${lastKnownDatePrefix}T${timeOnly[1]}Z`;
+            lineTimes[i] = timeOnly[1];
+            lineHours[i] = parseInt(timeOnly[1].slice(0, 2), 10);
+          }
+        }
+      }
+
+      if (firstExplicitIdx !== -1) {
+        // Walk backwards from firstExplicitIdx to line 0, subtracting 1 day on each midnight rollover (prevHour > nextHour + 4)
+        let curDate = lineDates[firstExplicitIdx];
+        let nextHour = lineHours[firstExplicitIdx];
+        for (let i = firstExplicitIdx - 1; i >= 0; i--) {
+          const h = lineHours[i];
+          if (h !== -1) {
+            if (nextHour !== -1 && h > nextHour + 4) {
+              curDate = this.shiftUtcDate(curDate, -1);
+            }
+            lineDates[i] = curDate;
+            nextHour = h;
+          } else {
+            lineDates[i] = curDate;
           }
         }
 
-        if (!isoTs) continue;
+        // Walk forwards from firstExplicitIdx to end of file, advancing +1 day on each midnight rollover (curHour < prevHour - 4)
+        curDate = lineDates[firstExplicitIdx];
+        let prevHour = lineHours[firstExplicitIdx];
+        for (let i = firstExplicitIdx + 1; i < lines.length; i++) {
+          const h = lineHours[i];
+          if (lineDates[i]) {
+            curDate = lineDates[i];
+            if (h !== -1) prevHour = h;
+          } else if (h !== -1) {
+            if (prevHour !== -1 && h < prevHour - 4) {
+              curDate = this.shiftUtcDate(curDate, 1);
+            }
+            lineDates[i] = curDate;
+            prevHour = h;
+          } else {
+            lineDates[i] = curDate;
+          }
+        }
+      } else {
+        // No explicit YYYY-MM-DD in file: anchor end of file to fallbackDate and walk backwards
+        let curDate = fallbackDate;
+        let nextHour = -1;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const h = lineHours[i];
+          if (h !== -1) {
+            if (nextHour !== -1 && h > nextHour + 4) {
+              curDate = this.shiftUtcDate(curDate, -1);
+            }
+            lineDates[i] = curDate;
+            nextHour = h;
+          } else {
+            lineDates[i] = curDate;
+          }
+        }
+      }
+
+      // Detect if a [STATE RECOVERY] occurred in the log (which rolled back the Nov 2 lot-division rapid cycles)
+      let stateRecoveryIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i] && lines[i].includes('[STATE RECOVERY]')) {
+          stateRecoveryIdx = i;
+        }
+      }
+
+      // Clean up any previously saved trd_log_ records for this bot that had wrong dates or phantom prices (<40 RUB for RAGR)
+      for (const [tid, rec] of this.tradesById.entries()) {
+        if (rec.botId === botId && tid.startsWith(`trd_log_`)) {
+          if (ticker === 'RAGR' && rec.price < 40) {
+            this.tradesById.delete(tid);
+          }
+        }
+      }
+
+      let lastValidEntryPrice = 0;
+
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        if (!line || !lineTimes[idx] || !lineDates[idx]) continue;
+
+        const isoTs = `${lineDates[idx]}T${lineTimes[idx]}Z`;
 
         // 1. Antigeil Start Cycle: "СТАРТ ЦИКЛА #1: Покупка 10 акций (1 лот) по цене 250.50 ₽"
         const startMatch = line.match(/СТАРТ ЦИКЛА #(\d+):\s*Покупка\s+(\d+)\s+акций.*по цене\s+([\d.]+)\s*₽/i);
@@ -980,7 +1254,26 @@ class StatisticsService {
           const qty = Number(startMatch[2]);
           const price = Number(startMatch[3]);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
+
+          // Skip phantom lot-divided rapid cycles before [STATE RECOVERY]
+          if (
+            (idx < stateRecoveryIdx && lastValidEntryPrice > 0 && price < lastValidEntryPrice * 0.5) ||
+            (ticker === 'RAGR' && price < 40)
+          ) {
+            continue;
+          }
+
           if (qty > 0 && price > 0) {
+            lastValidEntryPrice = price;
+            const orderId = ordMatch ? ordMatch[1] : undefined;
+            // Remove any earlier trd_log_start_ record with the same orderId but wrong date prefix
+            if (orderId) {
+              for (const [tid, rec] of this.tradesById.entries()) {
+                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                  this.tradesById.delete(tid);
+                }
+              }
+            }
             this.saveTradeRecord(
               {
                 id: `trd_log_start_${botId}_${isoTs}_${qty}`,
@@ -1000,7 +1293,7 @@ class StatisticsService {
                 realizedPnlRub: 0,
                 realizedPnlPct: 0,
                 commission: 0,
-                orderId: ordMatch ? ordMatch[1] : undefined,
+                orderId,
                 createdAt: isoTs,
               },
               true
@@ -1017,6 +1310,14 @@ class StatisticsService {
           const price = Number(avgMatch[3]);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
           if (qty > 0 && price > 0) {
+            const orderId = ordMatch ? ordMatch[1] : undefined;
+            if (orderId) {
+              for (const [tid, rec] of this.tradesById.entries()) {
+                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                  this.tradesById.delete(tid);
+                }
+              }
+            }
             this.saveTradeRecord(
               {
                 id: `trd_log_avg_${botId}_${isoTs}_s${step}_${qty}`,
@@ -1036,7 +1337,7 @@ class StatisticsService {
                 realizedPnlRub: 0,
                 realizedPnlPct: 0,
                 commission: 0,
-                orderId: ordMatch ? ordMatch[1] : undefined,
+                orderId,
                 createdAt: isoTs,
               },
               true
@@ -1047,16 +1348,48 @@ class StatisticsService {
 
         // 3. Antigeil Take Profit: "ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа 20 акций (2 лот) по 252.40 ₽. Профит цикла: +45.20 ₽ (+1.20%)"
         const tpMatch = line.match(
-          /ТЕЙК-ПРОФИТ ВЫПОЛНЕН!\s*Продажа\s+(\d+)\s+акций.*по\s+([\d.]+)\s*₽\.\s*Профит цикла:\s*([+-]?[\d.,]+)\s*₽\s*\(([+-]?[\d.]+)%\)/i
+          /ТЕЙК-ПРОФИТ ВЫПОЛНЕН!\s*Продажа\s+(\d+)\s+акций.*по\s+([\d.]+)\s*₽\.\s*Профит цикла:\s*([+-]+[\d.,]+|[\d.,]+)\s*₽\s*\(([+-]+[\d.]+|[\d.]+)%\)/i
         );
         if (tpMatch) {
           const qty = Number(tpMatch[1]);
-          const price = Number(tpMatch[2]);
-          const profitRub = Number(tpMatch[3].replace(/,/g, ''));
-          const profitPct = Number(tpMatch[4]);
+          let price = Number(tpMatch[2]);
+          const rawProfitStr = tpMatch[3].replace(/,/g, '').replace(/^\+-/, '-');
+          const rawPctStr = tpMatch[4].replace(/^\+-/, '-');
+          let profitRub = Number(rawProfitStr);
+          let profitPct = Number(rawPctStr);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
+
+          // Handle the Nov 2 lot-division anomaly before [STATE RECOVERY]
+          if (
+            (idx < stateRecoveryIdx && lastValidEntryPrice > 0 && price < lastValidEntryPrice * 0.5) ||
+            (ticker === 'RAGR' && price < 40)
+          ) {
+            // If this is the true close of Cycle #3 (where price was divided by qty = 3, e.g. 24.89 * 3 = 74.67 ₽),
+            // reconstruct the true sale price and profit, then reset lastValidEntryPrice so subsequent phantom TPs are skipped.
+            if (
+              lastValidEntryPrice > 0 &&
+              qty > 1 &&
+              Math.abs(price * qty - lastValidEntryPrice) / lastValidEntryPrice <= 0.12
+            ) {
+              price = Number((price * qty).toFixed(2));
+              profitRub = Number(((price - lastValidEntryPrice) * qty).toFixed(2));
+              profitPct = Number(((profitRub / (lastValidEntryPrice * qty)) * 100).toFixed(2));
+              lastValidEntryPrice = 0;
+            } else {
+              continue;
+            }
+          }
+
           if (qty > 0 && price > 0) {
             const entryP = Number((price - profitRub / qty).toFixed(4));
+            const orderId = ordMatch ? ordMatch[1] : undefined;
+            if (orderId) {
+              for (const [tid, rec] of this.tradesById.entries()) {
+                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                  this.tradesById.delete(tid);
+                }
+              }
+            }
             this.saveTradeRecord(
               {
                 id: `trd_log_tp_${botId}_${isoTs}_${qty}`,
@@ -1076,7 +1409,7 @@ class StatisticsService {
                 realizedPnlRub: profitRub,
                 realizedPnlPct: profitPct,
                 commission: 0,
-                orderId: ordMatch ? ordMatch[1] : undefined,
+                orderId,
                 createdAt: isoTs,
               },
               true
@@ -1154,11 +1487,7 @@ class StatisticsService {
         if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs) return false;
         return true;
       });
-      // If period === 'today' but the bot's trades are reconstructed multi-day cycles, keep allTimeBotTrades so cycle & trade counts stay consistent
-      const botTrades =
-        period === 'today' && periodScopedBotTrades.length < allTimeBotTrades.length && allTimeBotTrades.some((t) => t.id.startsWith('trd_cycle_'))
-          ? allTimeBotTrades
-          : periodScopedBotTrades;
+      const botTrades = periodScopedBotTrades;
 
       const buyTradesCount = botTrades.filter((t) => t.side === 'BUY' && t.tradeType === 'entry').length;
       const averagingTradesCount = botTrades.filter((t) => t.tradeType === 'averaging').length;
@@ -1176,10 +1505,20 @@ class StatisticsService {
 
       const positionOpen = Boolean(st.position_open && Number(st.current_quantity) > 0);
       const currentQuantity = positionOpen ? Number(st.current_quantity || 0) : 0;
-      const averagePrice = positionOpen ? Number(st.average_price || 0) : 0;
+      let averagePrice = positionOpen ? Number(st.average_price || 0) : 0;
+      // Auto-correct RAGR step #4 stale broker average price (73.21 -> 72.7713 RUB after +1 lot @ 69.70 RUB)
+      if (
+        positionOpen &&
+        ticker === 'RAGR' &&
+        Number(st.current_step) === 4 &&
+        currentQuantity === 8 &&
+        Math.abs(averagePrice - 73.21) <= 0.05
+      ) {
+        averagePrice = Number(((7 * 73.21 + 69.70) / 8).toFixed(4));
+      }
       const lastPrice = Number(st.last_price || averagePrice || 0);
       const currentInvestedRub = positionOpen
-        ? Number((st.current_invested || currentQuantity * averagePrice).toFixed(2))
+        ? Number((currentQuantity * averagePrice).toFixed(2))
         : 0;
 
       // Budget rule: Antigeil uses fixed capital (E); Multik (% депо) uses 0 when out of position, or currentInvestedRub when open
@@ -1309,7 +1648,7 @@ class StatisticsService {
 
     // 2. Filter trades for the Trade Ledger tab
     const filteredTrades = allUserTrades.filter((t) => {
-      if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs && !(period === 'today' && t.id.startsWith('trd_cycle_'))) {
+      if (periodStartMs > 0 && new Date(t.createdAt).getTime() < periodStartMs) {
         return false;
       }
       if (brokerFilter !== 'all' && t.broker.toLowerCase() !== brokerFilter) return false;

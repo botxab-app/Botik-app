@@ -1658,10 +1658,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
             if moex_st in ("T", "A"):
                 return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
-            elif moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
 
-        return True, "Сессия открыта"
+        # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
+        from datetime import time as dt_time, timedelta
+        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
+        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+            return True, "По расписанию сессий MOEX (МСК)"
+
+        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
 

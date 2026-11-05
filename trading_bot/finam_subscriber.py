@@ -488,10 +488,13 @@ class FinamStreamSubscriber:
                             ask_p = _parse_finam_decimal(getattr(q, "ask", None))
                             close_p = _parse_finam_decimal(getattr(q, "close", None))
                             price = last_p or close_p
-                            if price <= 0 and bid_p > 0 and ask_p > 0:
-                                price = (bid_p + ask_p) / 2.0
-                            elif price <= 0:
-                                price = bid_p or ask_p
+                            if price <= 0 and bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
+                                # Используем mid-price стакана только при узком спреде (<= 2%) и наличии эталонной цены
+                                if (ask_p - bid_p) / bid_p <= 0.02:
+                                    mid_p = (bid_p + ask_p) / 2.0
+                                    ref_p = self._last_price or (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                                    if not ref_p or ref_p <= 0 or abs(mid_p - ref_p) / ref_p <= 0.05:
+                                        price = mid_p
                             if price > 0:
                                 self._last_price = price
                                 if self.on_price_update:
@@ -840,7 +843,13 @@ class FinamStreamSubscriber:
                     bid_p = _parse_finam_decimal(q.get("bid"))
                     ask_p = _parse_finam_decimal(q.get("ask"))
                     close_p = _parse_finam_decimal(q.get("close"))
-                    price = last_p or close_p or ((bid_p + ask_p) / 2.0 if (bid_p > 0 and ask_p > 0) else (bid_p or ask_p))
+                    price = last_p or close_p
+                    if price <= 0 and bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
+                        if (ask_p - bid_p) / bid_p <= 0.02:
+                            mid_p = (bid_p + ask_p) / 2.0
+                            ref_p = self._last_price or (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                            if not ref_p or ref_p <= 0 or abs(mid_p - ref_p) / ref_p <= 0.05:
+                                price = mid_p
                     if price > 0:
                         self._last_price = price
                         if self.on_price_update:

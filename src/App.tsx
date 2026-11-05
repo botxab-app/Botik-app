@@ -352,26 +352,14 @@ export default function App() {
       userEmail: currentUser?.email,
       refresh_token: globalRefreshToken,
       bots: (configs || []).map(c => ({
+        ...c,
         id: c.id,
         name: c.name,
         ticker: c.ticker,
         botType: c.botType || 'antigeil',
         broker: c.broker,
         classCode: 'TQBR',
-        E: c.E,
-        P: c.P,
-        Z: c.Z,
-        C: c.C,
-        orderType: c.orderType,
         token: globalRefreshToken,
-        tradeMode: c.tradeMode,
-        timeframe: c.timeframe,
-        strategies: c.strategies,
-        signalCombineMode: c.signalCombineMode,
-        fastPeriod: c.fastPeriod,
-        slowPeriod: c.slowPeriod,
-        maxPositionPercent: c.maxPositionPercent,
-        dailyLossLimit: c.dailyLossLimit,
       }))
     };
     botApiService.syncConfig(payload);
@@ -459,7 +447,10 @@ export default function App() {
                   totalPnlRub: proc.state.total_realized_profit,
                   cyclesCompleted: procCycles,
                   tradesCount: procTrades,
-                  currentPrice: proc.state.last_price || cur.currentPrice,
+                  currentPrice:
+                    proc.state.last_price && proc.state.last_price > 0
+                      ? proc.state.last_price
+                      : cur.currentPrice,
                   currentAction: proc.lastLog || cur.currentAction,
                   lastUpdate: proc.state.updated_at || new Date().toISOString()
                 };
@@ -481,8 +472,9 @@ export default function App() {
             if (cur && live && live.lastPrice && live.lastPrice > 0) {
               const proc = statusMap[cfg.id];
               const isServerRunning = proc?.status === 'running';
-              // If server daemon is not actively executing trades or position is closed, sync live market price
-              if (!isServerRunning || cur.currentQuantity === 0) {
+              const hasValidDaemonPrice = Boolean(proc?.state?.last_price && proc.state.last_price > 0);
+              // If server daemon is not actively executing trades, position is closed, or daemon last_price is 0 (off-hours), sync live market price
+              if (!isServerRunning || cur.currentQuantity === 0 || !hasValidDaemonPrice) {
                 if (Math.abs(cur.currentPrice - live.lastPrice) > 0.001) {
                   updated = true;
                   const newPrice = live.lastPrice;
@@ -793,17 +785,16 @@ export default function App() {
   // Sync config manually
   const handleSyncConfigFile = () => {
     const payload = {
+      userId: currentUser?.id,
+      userEmail: currentUser?.email,
       refresh_token: globalRefreshToken,
       bots: configs.map(c => ({
+        ...c,
         id: c.id,
         name: c.name,
         ticker: c.ticker,
+        botType: c.botType || 'antigeil',
         classCode: 'TQBR',
-        E: c.E,
-        P: c.P,
-        Z: c.Z,
-        C: c.C,
-        orderType: c.orderType,
         token: globalRefreshToken
       }))
     };
