@@ -90,6 +90,38 @@ export const INITIAL_USER_BOTS = [
     createdAt: '2026-01-15T10:00:00.000Z',
     updatedAt: '2026-01-15T10:00:00.000Z',
     autoRestart: true,
+  },
+  {
+    id: 'bot-1793299744152',
+    name: 'Робот DELI (iКаршеринг)',
+    ticker: 'DELI',
+    broker: 'finam',
+    accountId: '2093429',
+    botType: 'antigeil',
+    E: 1000,
+    P: 1.5,
+    Z: 0.5,
+    C: 0.8,
+    orderType: 'market',
+    color: '#38bdf8',
+    notes: 'Робот Antigeil по акциям Делимобиль (iКаршеринг) на Финам',
+    createdAt: '2026-10-29T18:49:05.000Z',
+    updatedAt: '2026-11-05T18:20:05.000Z',
+    autoRestart: true,
+    state: {
+      cycles_completed: 5,
+      total_realized_profit: 9.77,
+      position_open: true,
+      current_step: 0,
+      current_quantity: 4,
+      average_price: 44.45,
+      last_trade_price: 44.45,
+      last_trade_quantity: 4,
+      last_trade_at: '2026-11-05T18:20:05.000Z',
+      last_order_id: '86331227972',
+      last_price: 44.45,
+      updated_at: '2026-11-05T18:20:05.000Z',
+    },
   }
 ];
 
@@ -250,10 +282,8 @@ class UserStore {
       const isTestBot =
         ticker === 'BAZA' ||
         ticker === 'DATA' ||
-        ticker === 'DELI' ||
         name.includes('iБАЗИС') ||
-        name.includes('iАрендата') ||
-        name.includes('iКаршеринг');
+        name.includes('iАрендата');
 
       if (isTestBot) {
         purgedIds.push(bId);

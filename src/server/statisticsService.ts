@@ -883,10 +883,34 @@ class StatisticsService {
             path.join(process.cwd(), 'public', 'assets', 'aistudio', 'long_bot_ragr_85cd8e65.log')
           );
         }
+        if (ticker === 'DELI') {
+          candidateLogPaths.push(
+            path.join(process.cwd(), 'public', 'assets', 'aistudio', 'long_bot_deli_6c81a7a3.log')
+          );
+        }
+        const assetsDir = path.join(process.cwd(), 'public', 'assets', 'aistudio');
+        if (fs.existsSync(assetsDir)) {
+          try {
+            const files = fs.readdirSync(assetsDir);
+            for (const file of files) {
+              if (
+                file.endsWith('.log') &&
+                (file.toLowerCase().includes(ticker.toLowerCase()) || file.includes(botId))
+              ) {
+                candidateLogPaths.push(path.join(assetsDir, file));
+              }
+            }
+          } catch (_) {}
+        }
         for (const candLog of candidateLogPaths) {
           if (fs.existsSync(candLog)) {
-            this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, candLog);
-            break;
+            try {
+              const sz = fs.statSync(candLog).size;
+              if (sz > 0) {
+                this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, candLog);
+                break;
+              }
+            } catch (_) {}
           }
         }
 
@@ -1231,10 +1255,13 @@ class StatisticsService {
         }
       }
 
-      // Clean up any previously saved trd_log_ records for this bot that had wrong dates or phantom prices (<40 RUB for RAGR)
+      // Clean up any previously saved trd_log_ records for this bot that had wrong dates or phantom prices (<40 RUB for RAGR),
+      // and purge any synthetic cycle records since we have real log data
       for (const [tid, rec] of this.tradesById.entries()) {
-        if (rec.botId === botId && tid.startsWith(`trd_log_`)) {
-          if (ticker === 'RAGR' && rec.price < 40) {
+        if (rec.botId === botId) {
+          if (tid.startsWith('trd_cycle_')) {
+            this.tradesById.delete(tid);
+          } else if (tid.startsWith('trd_log_') && ticker === 'RAGR' && rec.price < 40) {
             this.tradesById.delete(tid);
           }
         }
@@ -1435,7 +1462,7 @@ class StatisticsService {
     const brokerFilter = (filters.broker || 'all').toLowerCase();
     const botTypeFilter = (filters.botType || 'all').toLowerCase();
     const botIdFilter = filters.botId || 'all';
-    const tickerFilter = (filters.ticker || 'all').toUpperCase();
+    const tickerFilter = filters.ticker && filters.ticker.toLowerCase() !== 'all' ? filters.ticker.toUpperCase() : 'all';
     const tradeTypeFilter = (filters.tradeType || 'all').toLowerCase();
 
     const now = Date.now();
