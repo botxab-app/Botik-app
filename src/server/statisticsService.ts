@@ -198,6 +198,12 @@ class StatisticsService {
     let changed = false;
 
     for (const [id, rec] of this.tradesById.entries()) {
+      // Purge test logs and stray unowned tickers (VKCO, VTBR, TQBR)
+      if (['VKCO', 'VTBR', 'TQBR'].includes(rec.ticker?.toUpperCase())) {
+        this.tradesById.delete(id);
+        changed = true;
+        continue;
+      }
       // Remove legacy trd_sync_ records that were previously anchored to shifting st.updated_at
       if (id.startsWith('trd_sync_')) {
         this.tradesById.delete(id);
@@ -644,7 +650,10 @@ class StatisticsService {
       } catch (_) {}
     }
 
-    return Array.from(botMap.values());
+    const finalBots = Array.from(botMap.values()).filter(
+      (b) => b && b.id && !['VKCO', 'VTBR', 'TQBR'].includes(String(b.ticker || '').toUpperCase())
+    );
+    return finalBots;
   }
 
   /**
@@ -893,9 +902,12 @@ class StatisticsService {
           try {
             const files = fs.readdirSync(assetsDir);
             for (const file of files) {
+              const fLower = file.toLowerCase();
+              if (fLower.includes('vkco') || fLower.includes('vtbr') || fLower.includes('tqbr')) continue;
               if (
                 file.endsWith('.log') &&
-                (file.toLowerCase().includes(ticker.toLowerCase()) || file.includes(botId))
+                ticker.length >= 3 &&
+                (fLower.includes(ticker.toLowerCase()) || file.includes(botId))
               ) {
                 candidateLogPaths.push(path.join(assetsDir, file));
               }
@@ -1479,17 +1491,21 @@ class StatisticsService {
       periodStartMs = now - 30 * 24 * 3600 * 1000;
     }
 
-    // Collect all trades belonging to this user or their bots
+    // Collect all trades belonging to this user's active/registered bots
     const allUserTrades = Array.from(this.tradesById.values())
-      .filter((t) => t.userId === effectiveUserId || t.userId === userId || userBotIds.has(t.botId))
+      .filter((t) => userBotIds.has(t.botId) && !['VKCO', 'VTBR', 'TQBR'].includes(t.ticker?.toUpperCase()))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     const availableTickersSet = new Set<string>();
     userBots.forEach((b) => {
-      if (b.ticker) availableTickersSet.add(String(b.ticker).toUpperCase());
+      if (b.ticker && !['VKCO', 'VTBR', 'TQBR'].includes(String(b.ticker).toUpperCase())) {
+        availableTickersSet.add(String(b.ticker).toUpperCase());
+      }
     });
     allUserTrades.forEach((t) => {
-      if (t.ticker) availableTickersSet.add(t.ticker.toUpperCase());
+      if (t.ticker && !['VKCO', 'VTBR', 'TQBR'].includes(t.ticker.toUpperCase())) {
+        availableTickersSet.add(t.ticker.toUpperCase());
+      }
     });
 
     // 1. Build detailed stats for each robot

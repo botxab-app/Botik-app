@@ -297,9 +297,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
   // 1. Base bot stats merged with live client-side quotes/states
   const baseBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
-    const rawBots = bundle?.botsStats || [];
+    const rawBots = (bundle?.botsStats || []).filter(
+      (b) => !['VKCO', 'VTBR', 'TQBR'].includes(b.ticker.toUpperCase())
+    );
+    const serverBotIds = new Set(rawBots.map((b) => b.botId));
+
     if (rawBots.length > 0) {
-      return rawBots
+      const serverBotsMapped = rawBots
         .filter((b) => {
           if (brokerFilter !== 'all' && b.broker !== brokerFilter) return false;
           if (botTypeFilter !== 'all' && b.botType !== botTypeFilter) return false;
@@ -383,11 +387,100 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             cyclesCompleted: cycles,
           };
         });
+
+      // Also synthesize any legitimate user config that isn't yet present in the server's rawBots
+      const clientBotsMissingOnServer = configs
+        .filter((cfg) => {
+          if (serverBotIds.has(cfg.id)) return false;
+          if (['VKCO', 'VTBR', 'TQBR'].includes(cfg.ticker.toUpperCase())) return false;
+          if (brokerFilter !== 'all' && (cfg.broker || 'bcs') !== brokerFilter) return false;
+          if (botTypeFilter !== 'all' && (cfg.botType || 'antigeil') !== botTypeFilter) return false;
+          if (selectedTicker !== 'all' && cfg.ticker.toUpperCase() !== selectedTicker) return false;
+          return true;
+        })
+        .map((cfg) => {
+          const st = states[cfg.id];
+          const proc = processStatuses[cfg.id];
+          const brokerKey = (cfg.broker || 'bcs') as BrokerType;
+          const brokerInfo = SUPPORTED_BROKERS[brokerKey] || SUPPORTED_BROKERS.bcs;
+          const posOpen = Boolean(proc?.state?.position_open || (st && st.currentQuantity > 0));
+          const qty = proc?.state?.current_quantity ?? st?.currentQuantity ?? 0;
+          let avg = proc?.state?.average_price ?? st?.averagePrice ?? 0;
+          const rawProcLast = Number(proc?.state?.last_price || 0);
+          const rawStLast = Number(st?.currentPrice || 0);
+          const lastP = rawProcLast > 0 ? rawProcLast : rawStLast > 0 ? rawStLast : avg;
+          const invested =
+            posOpen && qty > 0 && avg > 0
+              ? Number((qty * avg).toFixed(2))
+              : proc?.state?.current_invested ?? st?.currentInvested ?? 0;
+          const isMultik = (cfg.botType || 'antigeil') === 'multik';
+          const budget = isMultik
+            ? posOpen
+              ? Number(invested || proc?.state?.effective_capital || 0)
+              : 0
+            : Number(cfg.E || proc?.state?.effective_capital || invested || 0);
+          const realizedRub = proc?.state?.total_realized_profit ?? st?.totalPnlRub ?? 0;
+          const realizedPct =
+            proc?.state?.total_pnl_pct ??
+            (budget > 0 ? Number(((realizedRub / budget) * 100).toFixed(2)) : 0);
+          const unrlRub =
+            posOpen && qty > 0 && lastP > 0 && avg > 0
+              ? Number(((lastP - avg) * qty).toFixed(2))
+              : 0;
+          const unrlPct = posOpen && invested > 0 ? Number(((unrlRub / invested) * 100).toFixed(2)) : 0;
+          const cycles = proc?.state?.cycles_completed ?? st?.cyclesCompleted ?? 0;
+          const defaultTradesCount = cycles * 2 + (posOpen && qty > 0 ? 1 : 0);
+
+          return {
+            botId: cfg.id,
+            name: cfg.name,
+            ticker: cfg.ticker,
+            botType: cfg.botType || 'antigeil',
+            broker: brokerKey,
+            brokerName: brokerInfo.name,
+            status: proc?.status || (st?.status === 'running' ? 'running' : 'stopped'),
+            uptimeSeconds: proc?.uptimeSeconds || 0,
+            startedAt: proc?.startedAt || null,
+            allocatedBudgetRub: budget,
+            currentInvestedRub: invested,
+            capitalUtilizationPct: budget > 0 ? Math.min(100, Number(((invested / budget) * 100).toFixed(1))) : 0,
+            positionOpen: posOpen,
+            currentQuantity: qty,
+            averagePrice: avg,
+            lastPrice: lastP,
+            unrealizedPnlRub: unrlRub,
+            unrealizedPnlPct: unrlPct,
+            takeProfitPrice: proc?.state?.take_profit_price ?? st?.targetTakeProfitPrice ?? 0,
+            nextDropPrice: proc?.state?.next_drop_price ?? st?.dropThreshold ?? 0,
+            currentStep: proc?.state?.current_step ?? 0,
+            maxStepReached: proc?.state?.current_step ?? 0,
+            realizedPnlRub: realizedRub,
+            realizedPnlPct: realizedPct,
+            cyclesCompleted: cycles,
+            tradesCount: defaultTradesCount,
+            buyTradesCount: cycles + (posOpen && qty > 0 ? 1 : 0),
+            averagingTradesCount: posOpen && (proc?.state?.current_step ?? 0) > 0 ? 1 : 0,
+            sellTradesCount: cycles,
+            winRatePct: realizedRub > 0 || cycles > 0 ? 100 : 0,
+            totalVolumeRub: Number((invested + cycles * (budget > 0 ? budget * 0.25 * 2 : 0)).toFixed(2)),
+            avgCycleProfitRub: cycles > 0 ? Number((realizedRub / cycles).toFixed(2)) : 0,
+            lastTradeAt: null,
+            sparkline: realizedRub !== 0 ? [0, realizedRub * 0.5, realizedRub] : [0, 0],
+            strategySummary:
+              cfg.botType === 'multik'
+                ? `${cfg.timeframe || 'M5'} · ${(cfg.tradeMode || 'both').toUpperCase()}`
+                : `Шаг P: -${cfg.P}% · Профит Z: +${cfg.Z}% · Коэф C: ${cfg.C}`,
+            scale: proc?.state?.scale ?? st?.scale ?? 2,
+          };
+        });
+
+      return [...serverBotsMapped, ...clientBotsMissingOnServer];
     }
 
     // Fallback client-side synthesis if server bundle is not yet populated
     return configs
       .filter((cfg) => {
+        if (['VKCO', 'VTBR', 'TQBR'].includes(cfg.ticker.toUpperCase())) return false;
         if (brokerFilter !== 'all' && (cfg.broker || 'bcs') !== brokerFilter) return false;
         if (botTypeFilter !== 'all' && (cfg.botType || 'antigeil') !== botTypeFilter) return false;
         if (selectedTicker !== 'all' && cfg.ticker.toUpperCase() !== selectedTicker) return false;
