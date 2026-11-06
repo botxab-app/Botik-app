@@ -36,7 +36,7 @@ const CSP_POLICY = [
   "frame-ancestors 'self' https://*.google.com https://*.run.app",
   "object-src 'none'",
   "base-uri 'self'",
-  "form-action 'self'"
+  "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru"
 ].join('; ');
 
 app.use((req, res, next) => {

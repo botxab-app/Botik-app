@@ -985,6 +985,11 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
         isOpen={isChangePlanOpen}
         onClose={() => setIsChangePlanOpen(false)}
         currentUser={currentUser}
+        onPlanUpdated={onUserUpdate}
+        onNavigateToBonusWallet={() => {
+          setIsChangePlanOpen(false);
+          setActiveTab('bonuses');
+        }}
       />
     </div>
   );

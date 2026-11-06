@@ -249,6 +249,20 @@ export async function initPostgresSchema(): Promise<boolean> {
         value JSONB NOT NULL DEFAULT '{}'::jsonb,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS robokassa_orders (
+        inv_id BIGINT PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_email VARCHAR(255) NOT NULL,
+        amount_rub NUMERIC(10, 2) NOT NULL,
+        points_to_credit NUMERIC(10, 2) NOT NULL,
+        status VARCHAR(32) NOT NULL DEFAULT 'pending',
+        is_test BOOLEAN NOT NULL DEFAULT true,
+        description TEXT NOT NULL,
+        target_plan VARCHAR(32),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        paid_at TIMESTAMPTZ
+      );
     `);
 
     // 2. Create indexes
@@ -265,6 +279,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bot_trades_user_id ON bot_trades(user_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_bot_id ON bot_trades(bot_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_created_at ON bot_trades(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_robokassa_orders_user_id ON robokassa_orders(user_id);
     `);
 
     isConnected = true;

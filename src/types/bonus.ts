@@ -102,6 +102,20 @@ export interface BonusTransaction {
   createdAt: string;
 }
 
+export interface RobokassaOrderItem {
+  invId: number;
+  userId: string;
+  amountRub: number;
+  pointsToCredit: number;
+  status: 'pending' | 'paid' | 'failed';
+  isTest: boolean;
+  description: string;
+  targetPlan?: 'plus' | 'pro' | null;
+  paymentUrl?: string;
+  createdAt: string;
+  paidAt?: string;
+}
+
 export interface BonusWalletStatus {
   balance: number;
   maxPossiblePoints: number;
@@ -110,4 +124,13 @@ export interface BonusWalletStatus {
   totalActivitiesCount: number;
   activities: UserBonusActivityItem[];
   transactions: BonusTransaction[];
+  recentOrders?: RobokassaOrderItem[];
+  robokassaConfig?: {
+    configured: boolean;
+    merchantLogin: string;
+    isTest: boolean;
+    hashAlgo: string;
+    tax: string;
+  };
 }
+

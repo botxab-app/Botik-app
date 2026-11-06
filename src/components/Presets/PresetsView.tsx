@@ -1452,6 +1452,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               После подтверждения все скрытые параметры ({confirmBuyItem.botType === 'multik' ? 'индикаторы MA/MACD/RSI, периоды, таймфрейм и защитный стоп' : 'шаг падения P, тейк-профит Z, коэффициент C и тип заявок'}) навсегда появятся в разделе «Мои и купленные» и сразу откроются в Мастере.
             </p>
 
+            {(currentUser?.bonusBalance ?? 0) < confirmBuyItem.priceBonus && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300">
+                Не хватает{' '}
+                <strong>{Math.ceil(confirmBuyItem.priceBonus - (currentUser?.bonusBalance ?? 0))} баллов</strong>.
+                Пополните бонусный кошелек через Робокассу (1 балл = 1 ₽), чтобы разблокировать этот сетап.
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2.5 pt-1">
               <button
                 type="button"
@@ -1460,13 +1468,26 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               >
                 Отмена
               </button>
-              <button
-                type="button"
-                onClick={() => executeBuyMarketplacePreset(confirmBuyItem)}
-                className="px-5 py-2.5 rounded-xl bg-[#16C784] hover:bg-[#13b174] text-slate-950 font-extrabold text-xs transition-all cursor-pointer shadow-md"
-              >
-                Купить за {confirmBuyItem.priceBonus} и скопировать
-              </button>
+              {(currentUser?.bonusBalance ?? 0) < confirmBuyItem.priceBonus && onOpenBonusWallet ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmBuyItem(null);
+                    onOpenBonusWallet();
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs transition-all cursor-pointer shadow-md"
+                >
+                  Пополнить баланс через Робокассу
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => executeBuyMarketplacePreset(confirmBuyItem)}
+                  className="px-5 py-2.5 rounded-xl bg-[#16C784] hover:bg-[#13b174] text-slate-950 font-extrabold text-xs transition-all cursor-pointer shadow-md"
+                >
+                  Купить за {confirmBuyItem.priceBonus} и скопировать
+                </button>
+              )}
             </div>
           </div>
         </div>

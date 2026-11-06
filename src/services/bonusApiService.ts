@@ -1,9 +1,9 @@
-import { BonusWalletStatus } from '../types/bonus';
+import { BonusWalletStatus, RobokassaOrderItem } from '../types/bonus';
 import { User } from '../types/auth';
 
 class BonusApiService {
   /**
-   * Fetches full status of user's bonus wallet, activities and transactions
+   * Fetches full status of user's bonus wallet, activities, transactions and Robokassa orders
    */
   public async getStatus(): Promise<BonusWalletStatus | null> {
     try {
@@ -44,12 +44,20 @@ class BonusApiService {
   }
 
   /**
-   * Redeems bonus points to activate or discount a subscription plan
+   * Redeems bonus points to activate or extend a subscription plan (Plus or PRO)
    */
   public async redeemTariff(
     planId: 'plus' | 'pro',
-    points: number
-  ): Promise<{ success: boolean; message?: string; error?: string; user?: User; walletStatus?: BonusWalletStatus }> {
+    points?: number
+  ): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+    requiredPoints?: number;
+    missingPoints?: number;
+    user?: User;
+    walletStatus?: BonusWalletStatus;
+  }> {
     try {
       const res = await fetch('/api/bonus/redeem-tariff', {
         method: 'POST',
@@ -61,6 +69,64 @@ class BonusApiService {
       return json;
     } catch (e: any) {
       return { success: false, error: e.message || 'Ошибка соединения' };
+    }
+  }
+
+  /**
+   * Creates a Robokassa top-up order with 54-ФЗ Receipt and SHA512 SignatureValue
+   */
+  public async createTopUpOrder(
+    amountRub: number,
+    targetPlan?: 'plus' | 'pro' | null
+  ): Promise<{
+    success: boolean;
+    order?: RobokassaOrderItem;
+    paymentUrl?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/bonus/topup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ amountRub, targetPlan: targetPlan || null })
+      });
+      const json = await res.json();
+      return json;
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка соединения с сервером' };
+    }
+  }
+
+  /**
+   * Verifies the status of a Robokassa order by InvId
+   */
+  public async verifyOrder(
+    invId: number,
+    simulateTestConfirm = false
+  ): Promise<{
+    success: boolean;
+    paid?: boolean;
+    stateCode?: number;
+    order?: RobokassaOrderItem;
+    planActivated?: boolean;
+    activatedPlanName?: string;
+    message?: string;
+    error?: string;
+    user?: User;
+    walletStatus?: BonusWalletStatus;
+  }> {
+    try {
+      const res = await fetch('/api/bonus/verify-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ invId, simulateTestConfirm })
+      });
+      const json = await res.json();
+      return json;
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Ошибка проверки статуса платежа' };
     }
   }
 }

@@ -81,6 +81,10 @@ const VALID_APP_TABS: Set<AppTab> = new Set([
 
 function resolveInitialAppTab(): AppTab {
   if (typeof window === 'undefined') return 'dashboard';
+  const searchParams = new URLSearchParams(window.location.search);
+  if (searchParams.get('tab') === 'bonuses' || searchParams.get('payment')) {
+    return 'profile';
+  }
   const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as AppTab;
   if (pathSeg && VALID_APP_TABS.has(pathSeg)) {
     return pathSeg;
@@ -98,7 +102,15 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<AppTab>(() => resolveInitialAppTab());
   const [statsFocusBotId, setStatsFocusBotId] = useState<string | null>(null);
-  const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>('general');
+  const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('tab') === 'bonuses' || sp.get('payment')) {
+        return 'bonuses';
+      }
+    }
+    return 'general';
+  });
 
   const handleOpenProfileGeneral = () => {
     setProfileSubTab('general');
@@ -1623,6 +1635,11 @@ export default function App() {
           onClose={() => setIsChangePlanModalOpen(false)}
           currentUser={currentUser}
           defaultPlanId="pro"
+          onPlanUpdated={(updated) => setCurrentUser(updated)}
+          onNavigateToBonusWallet={() => {
+            setIsChangePlanModalOpen(false);
+            handleOpenBonusWallet();
+          }}
         />
       )}
 

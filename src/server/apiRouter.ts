@@ -14,6 +14,7 @@ import { dailyDigestService } from './notifications/dailyDigestService';
 import { marketplaceService } from './marketplaceService';
 import { statisticsService } from './statisticsService';
 import { bannerService } from './bannerService';
+import { robokassaService } from './robokassaService';
 
 export const apiRouter = express.Router();
 
@@ -3204,7 +3205,23 @@ apiRouter.get('/bonus/status', async (req: Request, res: Response) => {
     }
 
     const status = await bonusService.getUserBonusStatus(caller.user.id);
-    res.json({ success: true, data: status });
+    const recentOrders = await robokassaService.getUserOrders(caller.user.id, 10);
+    const rkCfg = robokassaService.getRuntimeConfig();
+
+    res.json({
+      success: true,
+      data: {
+        ...status,
+        recentOrders,
+        robokassaConfig: {
+          configured: rkCfg.configured,
+          merchantLogin: rkCfg.merchantLogin,
+          isTest: rkCfg.isTest,
+          hashAlgo: rkCfg.hashAlgo,
+          tax: rkCfg.tax
+        }
+      }
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки бонусного баланса' });
   }
@@ -3246,11 +3263,7 @@ apiRouter.post('/bonus/redeem-tariff', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Бонусами можно оплатить тариф Plus или PRO' });
     }
 
-    const numPoints = Number(points);
-    if (isNaN(numPoints) || numPoints <= 0) {
-      return res.status(400).json({ success: false, error: 'Укажите количество баллов для списания' });
-    }
-
+    const numPoints = points !== undefined ? Number(points) : undefined;
     const result = await bonusService.redeemTariff(caller.user.id, planId, numPoints);
     if (!result.success) {
       return res.status(400).json(result);
@@ -3271,6 +3284,149 @@ apiRouter.post('/bonus/redeem-tariff', async (req: Request, res: Response) => {
     res.status(500).json({ success: false, error: err.message || 'Ошибка списания бонусов' });
   }
 });
+
+// Create a Robokassa top-up order for the user's bonus wallet
+apiRouter.post('/bonus/topup', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация для пополнения баланса' });
+    }
+
+    const { amountRub, targetPlan } = req.body || {};
+    const numAmount = Number(amountRub);
+    if (!Number.isFinite(numAmount) || numAmount < 1) {
+      return res.status(400).json({ success: false, error: 'Укажите корректную сумму пополнения (от 1 ₽)' });
+    }
+
+    const validTargetPlan = targetPlan === 'plus' || targetPlan === 'pro' ? targetPlan : null;
+    const result = await robokassaService.createTopUpOrder({
+      userId: caller.user.id,
+      amountRub: numAmount,
+      targetPlan: validTargetPlan
+    });
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    res.json({
+      success: true,
+      order: result.order,
+      paymentUrl: result.paymentUrl
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка формирования счёта Робокассы' });
+  }
+});
+
+// Verify a Robokassa order status (polls OpStateExt or confirms test order in test mode)
+apiRouter.post('/bonus/verify-order', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
+    const { invId, simulateTestConfirm } = req.body || {};
+    const numInvId = Number(invId);
+    if (!Number.isFinite(numInvId) || numInvId <= 0) {
+      return res.status(400).json({ success: false, error: 'Некорректный номер счёта (InvId)' });
+    }
+
+    const order = await robokassaService.getOrderByInvId(numInvId);
+    if (!order || (order.userId !== caller.user.id && caller.user.role !== 'admin')) {
+      return res.status(404).json({ success: false, error: 'Счёт не найден' });
+    }
+
+    const rkCfg = robokassaService.getRuntimeConfig();
+
+    // First check real status via Robokassa OpStateExt XML WebService
+    const verifyRes = await robokassaService.verifyOrderWithRobokassaApi(numInvId);
+
+    // If in test mode (IsTest=1) and user explicitly clicked test confirmation (useful when ResultURL in Robokassa cabinet points to another host)
+    if (!verifyRes.paid && simulateTestConfirm && rkCfg.isTest && order.isTest) {
+      const fulfilled = await robokassaService.fulfillPaidOrder(order);
+      const updatedUser = userStore.findById(caller.user.id);
+      const status = await bonusService.getUserBonusStatus(caller.user.id);
+      const recentOrders = await robokassaService.getUserOrders(caller.user.id, 10);
+
+      return res.json({
+        success: true,
+        paid: true,
+        order: fulfilled.order,
+        planActivated: fulfilled.planActivated,
+        activatedPlanName: fulfilled.activatedPlanName,
+        message: fulfilled.planActivated
+          ? `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов и подключен тариф «${fulfilled.activatedPlanName}».`
+          : `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов.`,
+        user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
+        walletStatus: { ...status, recentOrders }
+      });
+    }
+
+    const updatedUser = userStore.findById(caller.user.id);
+    const status = await bonusService.getUserBonusStatus(caller.user.id);
+    const recentOrders = await robokassaService.getUserOrders(caller.user.id, 10);
+
+    res.json({
+      success: true,
+      paid: verifyRes.paid,
+      stateCode: verifyRes.stateCode,
+      order: verifyRes.order,
+      planActivated: verifyRes.planActivated,
+      activatedPlanName: verifyRes.activatedPlanName,
+      message: verifyRes.paid
+        ? verifyRes.planActivated
+          ? `Оплата по счёту №${order.invId} получена! Начислено +${order.pointsToCredit} баллов и активирован тариф «${verifyRes.activatedPlanName}».`
+          : `Оплата по счёту №${order.invId} успешно подтверждена! Начислено +${order.pointsToCredit} баллов.`
+        : 'Оплата по данному счёту ещё ожидает подтверждения от Робокассы.',
+      user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
+      walletStatus: { ...status, recentOrders }
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка проверки статуса оплаты' });
+  }
+});
+
+// --- Robokassa ResultURL / SuccessURL / FailURL Endpoints ---
+
+const handleRobokassaResult = async (req: Request, res: Response) => {
+  try {
+    const payload = { ...(req.query as Record<string, any>), ...(req.body as Record<string, any>) };
+    const result = await robokassaService.handleResultUrlWebhook(payload);
+    res.status(result.httpStatus).type('text/plain').send(result.responseBody);
+  } catch (err: any) {
+    console.error('[Robokassa ResultURL Error]:', err?.message || err);
+    res.status(400).type('text/plain').send('Error processing ResultURL');
+  }
+};
+
+apiRouter.post('/robokassa/result', handleRobokassaResult);
+apiRouter.get('/robokassa/result', handleRobokassaResult);
+
+const handleRobokassaSuccessReturn = async (req: Request, res: Response) => {
+  const payload = { ...(req.query as Record<string, any>), ...(req.body as Record<string, any>) };
+  const invId = String(payload.InvId ?? payload.inv_id ?? '').trim();
+  const outSum = String(payload.OutSum ?? payload.out_sum ?? '').trim();
+  const numInvId = parseInt(invId, 10);
+  if (Number.isFinite(numInvId) && numInvId > 0) {
+    await robokassaService.verifyOrderWithRobokassaApi(numInvId).catch(() => {});
+  }
+  res.redirect(`/profile?tab=bonuses&payment=success&invId=${encodeURIComponent(invId)}&outSum=${encodeURIComponent(outSum)}`);
+};
+
+apiRouter.get('/robokassa/success', handleRobokassaSuccessReturn);
+apiRouter.post('/robokassa/success', handleRobokassaSuccessReturn);
+
+const handleRobokassaFailReturn = async (req: Request, res: Response) => {
+  const payload = { ...(req.query as Record<string, any>), ...(req.body as Record<string, any>) };
+  const invId = String(payload.InvId ?? payload.inv_id ?? '').trim();
+  res.redirect(`/profile?tab=bonuses&payment=fail&invId=${encodeURIComponent(invId)}`);
+};
+
+apiRouter.get('/robokassa/fail', handleRobokassaFailReturn);
+apiRouter.post('/robokassa/fail', handleRobokassaFailReturn);
 
 // Internal endpoint: called by autonomous Python bots to dispatch events safely
 apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {

@@ -479,35 +479,65 @@ class BonusService {
   }
 
   /**
-   * Redeems bonus points to activate or discount a subscription plan
+   * Computes required bonus points to activate/extend a tariff plan.
+   * Trader -> Plus has a welcome promo price of 250 points (instead of 500).
+   * Plus renewal is 500 points. PRO is 2490 points.
+   */
+  public getRequiredPointsForTariff(currentRole: string | undefined, targetRole: 'plus' | 'pro'): number {
+    if (targetRole === 'pro') {
+      return 2490;
+    }
+    // targetRole === 'plus'
+    return (!currentRole || currentRole === 'trader') ? 250 : 500;
+  }
+
+  /**
+   * Redeems bonus points to activate or extend a subscription plan (Plus or PRO)
    */
   public async redeemTariff(
     userId: string,
     targetRole: 'plus' | 'pro',
-    pointsToSpend: number
-  ): Promise<{ success: boolean; newRole?: string; planExpiresAt?: string | null; balanceAfter: number; message: string; error?: string }> {
+    pointsToSpend?: number
+  ): Promise<{
+    success: boolean;
+    newRole?: string;
+    planExpiresAt?: string | null;
+    balanceAfter: number;
+    requiredPoints?: number;
+    missingPoints?: number;
+    message: string;
+    error?: string;
+  }> {
     const user = userStore.findById(userId);
     if (!user) {
       return { success: false, balanceAfter: 0, message: '', error: 'Пользователь не найден' };
     }
 
-    const currentBalance = user.bonusBalance || 0;
-    if (currentBalance < pointsToSpend) {
+    const requiredPoints = this.getRequiredPointsForTariff(user.role, targetRole);
+    const effectiveCost = (typeof pointsToSpend === 'number' && pointsToSpend >= requiredPoints)
+      ? pointsToSpend
+      : requiredPoints;
+
+    const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
+    if (currentBalance < effectiveCost) {
+      const missingPoints = Math.ceil(effectiveCost - currentBalance);
       return { 
         success: false, 
         balanceAfter: currentBalance, 
+        requiredPoints: effectiveCost,
+        missingPoints,
         message: '', 
-        error: `Недостаточно бонусов (баланс: ${currentBalance}, требуется: ${pointsToSpend})` 
+        error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${effectiveCost}). Пополните баланс на недостающую сумму: ${missingPoints} ₽.` 
       };
     }
 
     const planName = targetRole === 'pro' ? 'PRO' : 'Plus (Расширенный)';
     const spendRes = await this.spendBonusPoints(
       userId,
-      pointsToSpend,
+      effectiveCost,
       'tariff_redemption',
-      `Активация тарифа «${planName}» бонусами (${pointsToSpend})`,
-      { targetRole, planName }
+      `Активация тарифа «${planName}» на 30 дней за баллы (-${effectiveCost})`,
+      { targetRole, planName, welcomeDiscount: targetRole === 'plus' && effectiveCost === 250 }
     );
 
     if (!spendRes.success) {
@@ -526,9 +556,12 @@ class BonusService {
       newRole: user.role === 'admin' ? 'admin' : targetRole,
       planExpiresAt: updatedExpiresAt,
       balanceAfter: spendRes.balanceAfter,
-      message: `Поздравляем! Тариф «${planName}» успешно активирован на 30 дней. Списано ${pointsToSpend} бонусов.`
+      requiredPoints: effectiveCost,
+      missingPoints: 0,
+      message: `Поздравляем! Тариф «${planName}» успешно подключен на 30 дней. Списано ${effectiveCost} баллов.`
     };
   }
 }
 
 export const bonusService = new BonusService();
+
