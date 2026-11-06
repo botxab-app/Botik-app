@@ -657,8 +657,13 @@ def normalize_bcs_portfolio(data: list) -> Tuple[List[Dict[str, Any]], List[Dict
 class BcsApiClient:
     """Официальный клиент взаимодействия с BCS Trade API REST /v1/orders"""
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+    OPERATIONS_SYNC_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/sync"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
-    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}"
+    CANCEL_SYNC_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/cancel/sync"
+    CANCEL_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/cancel"
+    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+    ORDERS_SEARCH_URL = "https://be.broker.ru/trade-api-bff-order-details/api/v1/orders/search"
+    TRADES_SEARCH_URL = "https://be.broker.ru/trade-api-bff-trade-details/api/v1/trades/search"
     INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
     SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
 
@@ -1004,14 +1009,44 @@ class BcsApiClient:
             except Exception:
                 pass
 
+    @staticmethod
+    def _extract_order_data(data: Any) -> Optional[Dict[str, Any]]:
+        """Извлекает словарь OrderData из ответа OrderResponse, где поле data является массивом [OrderData, ...] или словарем."""
+        if not isinstance(data, dict):
+            return None
+        raw_data = data.get("data")
+        orig_cid = data.get("originalClientOrderId") or data.get("clientOrderId")
+        if isinstance(raw_data, list):
+            dict_items = [x for x in raw_data if isinstance(x, dict)]
+            if not dict_items:
+                return None
+            chosen = dict_items[-1]
+            for item in reversed(dict_items):
+                if str(item.get("orderStatus", "")).strip() in ("2", "4", "5", "8"):
+                    chosen = item
+                    break
+            merged = dict(chosen)
+            if orig_cid and not merged.get("clientOrderId"):
+                merged["clientOrderId"] = str(orig_cid)
+            return merged
+        if isinstance(raw_data, dict):
+            merged = dict(raw_data)
+            if orig_cid and not merged.get("clientOrderId"):
+                merged["clientOrderId"] = str(orig_cid)
+            return merged
+        return None
+
     def get_order_status(self, client_order_id: str) -> Optional[Dict[str, Any]]:
         """
-        Запрашивает фактический статус заявки по clientOrderId из БКС Trade API:
-        GET https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{clientOrderId}
+        Запрашивает фактический статус заявки из БКС Trade API:
+        GET https://be.broker.ru/trade-api-bff-operations/api/v1/orders?orderId=...&orderIdType=1|2
         """
-        if not self.refresh_access_token() or not self.access_token:
+        if not self.refresh_access_token() or not self.access_token or not client_order_id:
             return None
-        url = self.ORDER_STATUS_URL.format(client_order_id)
+        cid_str = str(client_order_id).strip()
+        id_type = "1" if (len(cid_str) == 36 and cid_str.count("-") == 4) else "2"
+        query = urllib.parse.urlencode({"orderId": cid_str, "orderIdType": id_type})
+        url = f"{self.ORDER_STATUS_URL}?{query}"
         try:
             ctx = get_shared_ssl_context()
             req = urllib.request.Request(url, headers={
@@ -1021,7 +1056,7 @@ class BcsApiClient:
             })
             with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
-                order_data = data.get('data') if isinstance(data, dict) else None
+                order_data = self._extract_order_data(data)
                 if not isinstance(order_data, dict):
                     return None
 
@@ -1082,60 +1117,80 @@ class BcsApiClient:
             return None
 
     def cancel_order(self, order_id: str) -> bool:
-        """Отменяет активный ордер в БКС Trade API по его ID"""
+        """
+        Отменяет активный ордер в БКС Trade API по его ID:
+        POST https://be.broker.ru/trade-api-bff-operations/api/v1/orders/cancel/sync
+        """
         if not order_id:
             return False
         if not self.refresh_access_token() or not self.access_token:
             return False
-        url = f"https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{order_id}/cancel"
+        oid_str = str(order_id).strip()
+        id_type = "1" if (len(oid_str) == 36 and oid_str.count("-") == 4) else "2"
         headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "Botik-Bcs/3.0",
         }
-        body = json.dumps({"clientOrderId": str(uuid.uuid4())}).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=10, context=get_shared_ssl_context()) as resp:
-                return resp.status in (200, 403)
-        except urllib.error.HTTPError as e:
-            return e.code in (200, 403)
-        except Exception as e:
-            logger.debug(f"[BCS API] Ошибка отмены заявки {order_id}: {e}")
-            return False
+        payload = {
+            "orderIdType": id_type,
+            "orderId": oid_str,
+            "clientOrderId": str(uuid.uuid4()),
+        }
+        body = json.dumps(payload).encode("utf-8")
+        for url in (self.CANCEL_SYNC_URL, self.CANCEL_URL):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=10, context=get_shared_ssl_context()) as resp:
+                    if resp.status in (200, 403):
+                        return True
+            except urllib.error.HTTPError as e:
+                if e.code in (200, 403):
+                    return True
+            except Exception as e:
+                logger.debug(f"[BCS API] Ошибка отмены заявки {order_id} ({url}): {e}")
+        return False
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Запрашивает список активных ордеров из БКС Trade API:
-        GET https://be.broker.ru/trade-api-bff-operations/api/v1/orders
+        POST https://be.broker.ru/trade-api-bff-order-details/api/v1/orders/search?page=0&size=100
+        (orderStatus=[3] -> Активна)
         """
         if not self.refresh_access_token() or not self.access_token:
             return []
         try:
             ctx = get_shared_ssl_context()
-            req = urllib.request.Request(self.OPERATIONS_URL, headers={
-                'Authorization': f'Bearer {self.access_token}',
-                'Accept': 'application/json',
-                'User-Agent': 'Botik-Martingale/3.0'
-            })
+            clean = (ticker or "").strip().upper()
+            search_body: Dict[str, Any] = {"orderStatus": [3]}
+            if clean:
+                search_body["tickers"] = [clean]
+            url = f"{self.ORDERS_SEARCH_URL}?page=0&size=100"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(search_body).encode("utf-8"),
+                headers={
+                    'Authorization': f'Bearer {self.access_token}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'Botik-Martingale/3.0'
+                },
+                method='POST',
+            )
             with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
-                items = data if isinstance(data, list) else (data.get('orders') or data.get('data') or [])
-                clean = (ticker or "").strip().upper()
+                items = (
+                    data.get('records')
+                    or data.get('orders')
+                    or data.get('data')
+                    or []
+                ) if isinstance(data, dict) else (data if isinstance(data, list) else [])
                 res = []
                 for item in items:
                     if not isinstance(item, dict):
                         continue
                     if clean and str(item.get('ticker') or '').strip().upper() != clean:
-                        continue
-                    status_raw = item.get('status') or item.get('orderStatus')
-                    try:
-                        code = int(status_raw)
-                    except (TypeError, ValueError):
-                        code = 0
-                    # 2 = FILLED, 4 = CANCELLED, 8 = REJECTED
-                    if code in (2, 4, 8):
                         continue
                     res.append(item)
                 return res
@@ -1190,7 +1245,10 @@ class BcsApiClient:
         if not self.refresh_access_token() or not self.access_token:
             return False, client_order_id, "Не удалось получить действующий access_token БКС", None
 
-        client_order_id = client_order_id or str(uuid.uuid4())
+        if not client_order_id or len(str(client_order_id).strip()) != 36 or str(client_order_id).count("-") != 4:
+            client_order_id = str(uuid.uuid4())
+        else:
+            client_order_id = str(client_order_id).strip()
         side_code = "1" if str(side).upper() in ['BUY', '1', 'B', 'LONG', 'ПОКУПКА'] else "2"
         side_name = "ПОКУПКИ" if side_code == "1" else "ПРОДАЖИ"
         # В BCS API: 1 = Market, 2 = Limit
@@ -1233,16 +1291,17 @@ class BcsApiClient:
         try:
             ctx = get_shared_ssl_context()
             body = json.dumps(payload).encode('utf-8')
-            req = urllib.request.Request(self.OPERATIONS_URL, data=body, headers={
+            req = urllib.request.Request(self.OPERATIONS_SYNC_URL, data=body, headers={
                 'Authorization': f'Bearer {self.access_token}',
                 'Content-Type': 'application/json',
                 'User-Agent': 'Botik-Martingale/3.0'
             }, method='POST')
 
-            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
                 res_raw = resp.read().decode('utf-8')
                 res = json.loads(res_raw) if res_raw else {}
-                order_id = res.get('orderId') or res.get('clientOrderId') or client_order_id
+                sync_order_data = self._extract_order_data(res) or {}
+                order_id = sync_order_data.get('orderId') or res.get('orderId') or res.get('clientOrderId') or client_order_id
 
             auction_tag = " [АУКЦИОН MOEX: Лимитная заявка участвует в сборе заявок]" if is_any_auction else ""
             logger.info(

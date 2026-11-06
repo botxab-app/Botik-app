@@ -81,9 +81,15 @@ KNOWN_LOT_SIZES: Dict[str, int] = {
 
 class BcsAdapter(BaseExchangeAdapter):
     AUTH_URL = "https://be.broker.ru/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+    OPERATIONS_SYNC_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/sync"
     OPERATIONS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
-    CANCEL_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}/cancel"
-    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/{}"
+    EDIT_SYNC_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/edit/sync"
+    EDIT_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/edit"
+    CANCEL_SYNC_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/cancel/sync"
+    CANCEL_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders/cancel"
+    ORDER_STATUS_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/orders"
+    ORDERS_SEARCH_URL = "https://be.broker.ru/trade-api-bff-order-details/api/v1/orders/search"
+    TRADES_SEARCH_URL = "https://be.broker.ru/trade-api-bff-trade-details/api/v1/trades/search"
     INSTRUMENTS_URL = "https://be.broker.ru/trade-api-information-service/api/v1/instruments/by-tickers"
     PORTFOLIO_URL = "https://be.broker.ru/trade-api-bff-portfolio/api/v1/portfolio"
     PORTFOLIO_FALLBACK_URL = "https://be.broker.ru/trade-api-bff-operations/api/v1/portfolio"
@@ -91,6 +97,7 @@ class BcsAdapter(BaseExchangeAdapter):
     ORDERBOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/orderbook"
     SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
 
+    # Статусы для сервиса trade-api-bff-operations (OrderData: 0=Новая, 1=Частично исполнена, 2=Исполнена, 4=Отменена, 5=Заменена, 6=Отменяется, 8=Отклонена, 9=Заменяется, 10=Ожидает подтверждения)
     STATUS_MAP = {
         0: OrderStatus.NEW,
         1: OrderStatus.PARTIALLY_FILLED,
@@ -117,6 +124,16 @@ class BcsAdapter(BaseExchangeAdapter):
         "CANCELED": OrderStatus.CANCELLED,
         "REJECTED": OrderStatus.REJECTED,
         "PENDING": OrderStatus.PENDING,
+    }
+
+    # Статусы для сервиса trade-api-bff-order-details (/api/v1/orders/search: 1=Снята, 2=Исполнена, 3=Активна)
+    SEARCH_STATUS_MAP = {
+        1: OrderStatus.CANCELLED,
+        2: OrderStatus.FILLED,
+        3: OrderStatus.NEW,
+        "1": OrderStatus.CANCELLED,
+        "2": OrderStatus.FILLED,
+        "3": OrderStatus.NEW,
     }
 
     # Числовые коды OrdRejReason (стандарт FIX 4.4 / шлюз MOEX / БКС)
@@ -987,6 +1004,95 @@ class BcsAdapter(BaseExchangeAdapter):
             return result[-count:] if len(result) > count else result
         return None
 
+    @staticmethod
+    def _is_uuid(value: Optional[str]) -> bool:
+        """Проверяет, является ли строка валидным UUID (для определения orderIdType='1' или '2')."""
+        if not value:
+            return False
+        s = str(value).strip()
+        if len(s) != 36 or s.count("-") != 4:
+            return False
+        try:
+            uuid.UUID(s)
+            return True
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    @classmethod
+    def _ensure_uuid(cls, value: Optional[str]) -> str:
+        """
+        Гарантирует возврат строго валидного 36-символьного UUID с дефисами для поля clientOrderId БКС.
+        Если передан короткий ключ (например, 16-символьный pre_cid), детерминированно преобразует его в UUIDv5.
+        """
+        if not value:
+            return str(uuid.uuid4())
+        s = str(value).strip()
+        try:
+            return str(uuid.UUID(s))
+        except (ValueError, TypeError, AttributeError):
+            return str(uuid.uuid5(uuid.NAMESPACE_OID, s))
+
+    @classmethod
+    def _extract_order_data_from_response(cls, raw_json: Any) -> Optional[Dict[str, Any]]:
+        """
+        Извлекает актуальный срез OrderData из ответа OrderResponse БКС:
+        В методах /orders/sync, /orders/edit/sync, /orders/cancel/sync и GET /orders
+        поле 'data' является массивом объектов OrderData (история отчетов исполнения по заявке).
+        """
+        if not isinstance(raw_json, dict):
+            return None
+
+        orig_cid = raw_json.get("originalClientOrderId") or raw_json.get("clientOrderId")
+        data_field = raw_json.get("data")
+
+        if isinstance(data_field, list):
+            valid_items = [x for x in data_field if isinstance(x, dict)]
+            if not valid_items:
+                return None
+
+            # Приоритет выбора актуального состояния из массива отчетов OrderData:
+            # терминальные статусы (2=FILLED, 4=CANCELLED, 5=REPLACED, 8=REJECTED) и максимальный executedQuantity
+            def _item_rank(it: Dict[str, Any], idx: int) -> Tuple[int, float, int]:
+                st_raw = str(it.get("orderStatus") if it.get("orderStatus") is not None else it.get("status", "")).strip()
+                if st_raw in ("2", "4", "5", "8"):
+                    st_prio = 4
+                elif st_raw in ("1", "6", "9"):
+                    st_prio = 3
+                elif st_raw == "0":
+                    st_prio = 2
+                elif st_raw == "10":
+                    st_prio = 1
+                else:
+                    st_prio = 0
+                exec_q = cls._to_float(it.get("executedQuantity") or it.get("filledQuantity"))
+                return (st_prio, exec_q, idx)
+
+            best_idx = max(range(len(valid_items)), key=lambda i: _item_rank(valid_items[i], i))
+            merged: Dict[str, Any] = {}
+            for it in valid_items:
+                for k, v in it.items():
+                    if v not in (None, ""):
+                        merged[k] = v
+            merged.update({k: v for k, v in valid_items[best_idx].items() if v is not None})
+            if orig_cid and not merged.get("clientOrderId"):
+                merged["clientOrderId"] = str(orig_cid)
+            if orig_cid and not merged.get("originalClientOrderId"):
+                merged["originalClientOrderId"] = str(orig_cid)
+            return merged
+
+        if isinstance(data_field, dict):
+            merged = dict(data_field)
+            if orig_cid and not merged.get("clientOrderId"):
+                merged["clientOrderId"] = str(orig_cid)
+            if orig_cid and not merged.get("originalClientOrderId"):
+                merged["originalClientOrderId"] = str(orig_cid)
+            return merged
+
+        if raw_json.get("orderStatus") is not None or raw_json.get("status") is not None or raw_json.get("orderId") is not None:
+            return dict(raw_json)
+
+        return None
+
     def place_market_order(
         self,
         ticker: str,
@@ -1015,20 +1121,21 @@ class BcsAdapter(BaseExchangeAdapter):
         price: Optional[float] = None,
         client_order_id: Optional[str] = None
     ) -> OrderResult:
+        cid = self._ensure_uuid(client_order_id)
         if not self.authenticate():
             return OrderResult(
                 success=False,
                 order_id="",
-                client_order_id=client_order_id or "",
+                client_order_id=cid,
                 status=OrderStatus.REJECTED,
                 error_message="Не удалось авторизоваться в БКС Trade API",
                 broker=self._broker_id
             )
 
-        cid = client_order_id or str(uuid.uuid4())
         side_code = "1" if side.is_buy() else "2"
         type_code = "1" if order_type == OrderType.MARKET else "2"
 
+        # Строго по схеме CreateOrderRequest БКС (/http/operations/sync/create-order-sync и /http/operations/create)
         payload: Dict[str, Any] = {
             "clientOrderId": cid,
             "ticker": ticker.strip().upper(),
@@ -1038,10 +1145,6 @@ class BcsAdapter(BaseExchangeAdapter):
             "orderQuantity": int(quantity),
             "timeInForce": "1",
         }
-        if self.account_id:
-            payload["account"] = self.account_id
-            payload["clientCode"] = self.account_id
-            payload["accountId"] = self.account_id
 
         if price is not None:
             t_info = self.get_ticker_info(ticker)
@@ -1063,20 +1166,85 @@ class BcsAdapter(BaseExchangeAdapter):
             headers = {
                 "Authorization": f"Bearer {self.access_token}",
                 "Content-Type": "application/json",
+                "Accept": "application/json",
                 "User-Agent": "Botik-Adapter/3.0"
             }
-            resp = self.session.post(self.OPERATIONS_URL, json=payload, headers=headers, timeout=10)
+            # Используем синхронный метод POST /api/v1/orders/sync, который сразу возвращает OrderResponse с массивом data
+            resp = self.session.post(self.OPERATIONS_SYNC_URL, json=payload, headers=headers, timeout=15)
+            if resp.status_code in (404, 502, 503, 504):
+                # Fallback на асинхронный POST /api/v1/orders с тем же идемпотентным clientOrderId (UUID)
+                resp = self.session.post(self.OPERATIONS_URL, json=payload, headers=headers, timeout=10)
+
             if resp.status_code == 200:
                 res_data = resp.json()
-                oid = str(res_data.get("orderId") or cid)
-                logger.info(f"⚡ [BCS Adapter] Ордер {side.value} {quantity} {ticker} зарегистрирован! [ID: {oid}]")
+                order_data = self._extract_order_data_from_response(res_data) or {}
+                raw_status = order_data.get("orderStatus")
+                if raw_status is None:
+                    raw_status = order_data.get("status")
+
+                st = OrderStatus.NEW
+                if raw_status is not None and str(raw_status).upper() != "OK":
+                    st = self.STATUS_MAP.get(raw_status)
+                    if st is None:
+                        try:
+                            st = self.STATUS_MAP.get(int(raw_status), OrderStatus.NEW)
+                        except (TypeError, ValueError):
+                            st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.NEW)
+
+                oid = str(
+                    order_data.get("orderId")
+                    or order_data.get("orderNumber")
+                    or res_data.get("originalClientOrderId")
+                    or res_data.get("clientOrderId")
+                    or cid
+                )
+                actual_cid = str(
+                    res_data.get("originalClientOrderId")
+                    or order_data.get("clientOrderId")
+                    or cid
+                )
+                executed_qty = self._to_float(order_data.get("executedQuantity") or order_data.get("filledQuantity"))
+                avg_price = self._to_float(order_data.get("averagePrice") or order_data.get("price") or price or 0.0)
+                order_qty = self._to_float(order_data.get("orderQuantity") or quantity)
+                commission = self._to_float(order_data.get("commission"))
+
+                if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PENDING):
+                    st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
+
+                if st in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
+                    raw_r = (
+                        order_data.get("rejectReason")
+                        or order_data.get("rejectMessage")
+                        or order_data.get("message")
+                        or res_data.get("message")
+                    )
+                    human_err = self.explain_reject_reason(raw_r, order_data) if raw_r else f"Статус заявки БКС: {st.value}"
+                    logger.error(f"❌ [BCS Adapter] Заявка {side.value} {quantity} {ticker} отклонена биржей ({st.value}): {human_err}")
+                    return OrderResult(
+                        success=False,
+                        order_id=oid,
+                        client_order_id=actual_cid,
+                        status=st,
+                        executed_qty=executed_qty,
+                        avg_price=avg_price,
+                        commission=commission,
+                        error_message=human_err,
+                        broker=self._broker_id,
+                        raw_data=res_data
+                    )
+
+                logger.info(
+                    f"⚡ [BCS Adapter] Ордер {side.value} {quantity} {ticker} зарегистрирован! "
+                    f"[orderId: {oid}, clientOrderId: {actual_cid}, статус: {st.value}, исполнено: {executed_qty:g}]"
+                )
                 return OrderResult(
                     success=True,
                     order_id=oid,
-                    client_order_id=cid,
-                    status=OrderStatus.NEW,
-                    executed_qty=0.0,
-                    avg_price=price or 0.0,
+                    client_order_id=actual_cid,
+                    status=st,
+                    executed_qty=executed_qty,
+                    avg_price=avg_price,
+                    commission=commission,
                     broker=self._broker_id,
                     raw_data=res_data
                 )
@@ -1117,129 +1285,291 @@ class BcsAdapter(BaseExchangeAdapter):
                 broker=self._broker_id
             )
 
-    def cancel_order(self, order_id: str) -> bool:
-        if not self.authenticate() or not order_id:
-            return False
-        clean_id = str(order_id).strip()
-        headers = {"Authorization": f"Bearer {self.access_token}"}
-        
-        # 1. Если ID уже числовой (orderId БКС), отменяем напрямую
-        if clean_id.isdigit():
-            try:
-                url = self.CANCEL_URL.format(clean_id)
-                resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
-                if resp.status_code in (200, 403):
-                    return True
-            except Exception:
-                pass
+    def update_order(
+        self,
+        order_id: str,
+        quantity: int,
+        price: Optional[float] = None,
+        order_type: OrderType = OrderType.LIMIT,
+        ticker: Optional[str] = None,
+        client_order_id: Optional[str] = None,
+        new_client_order_id: Optional[str] = None
+    ) -> OrderResult:
+        """
+        Изменяет активную заявку через POST /api/v1/orders/edit/sync (с fallback на /api/v1/orders/edit).
+        Поддерживает идентификацию как по UUID (orderIdType='1'), так и по биржевому orderId (orderIdType='2').
+        """
+        new_cid = self._ensure_uuid(new_client_order_id) if new_client_order_id else str(uuid.uuid4())
+        if not self.authenticate() or (not order_id and not client_order_id):
+            return OrderResult(
+                success=False,
+                order_id=str(order_id or ""),
+                client_order_id=new_cid,
+                status=OrderStatus.REJECTED,
+                error_message="Не удалось авторизоваться или не указан ID изменяемой заявки",
+                broker=self._broker_id
+            )
 
-        # 2. Если ID не числовой (UUID clientOrderId) или прямой запрос не удался,
-        # запрашиваем список всех заявок дня для поиска соответствующего биржевого orderId
-        target_oid = clean_id if clean_id.isdigit() else None
-        if not target_oid:
-            try:
-                all_resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=8)
-                if all_resp.status_code == 200:
-                    items = all_resp.json()
-                    order_list = items if isinstance(items, list) else (items.get("orders") or items.get("data") or [])
-                    for it in (order_list if isinstance(order_list, list) else []):
-                        if not isinstance(it, dict):
-                            continue
-                        cid = str(it.get("clientOrderId") or "")
-                        oid = str(it.get("orderId") or "")
-                        if cid == clean_id or oid == clean_id:
-                            target_oid = oid
-                            break
-            except Exception:
-                pass
+        target_id = str(client_order_id or order_id).strip()
+        if not self._is_uuid(target_id) and order_id:
+            target_id = str(order_id).strip()
+        id_type = "1" if self._is_uuid(target_id) else "2"
+        type_code = "1" if order_type == OrderType.MARKET else "2"
 
-        # 3. Отправляем запрос на отмену по найденному биржевому orderId
-        if target_oid:
-            try:
-                url = self.CANCEL_URL.format(target_oid)
-                resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
-                return resp.status_code in (200, 403)
-            except Exception:
-                pass
+        payload: Dict[str, Any] = {
+            "orderIdType": id_type,
+            "orderId": target_id,
+            "clientOrderId": new_cid,
+            "orderType": type_code,
+            "orderQuantity": int(quantity),
+            "timeInForce": "1",
+        }
 
-        # Резервная попытка с исходным ID
+        if price is not None:
+            if ticker:
+                t_info = self.get_ticker_info(ticker)
+                step = float(getattr(t_info, "price_step", 0.01) or 0.01)
+                scale = int(getattr(t_info, "price_scale", 2) or 2)
+                try:
+                    if step > 0:
+                        p_dec = Decimal(str(price))
+                        s_dec = Decimal(str(step))
+                        ticks = (p_dec / s_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                        payload["price"] = round(float(ticks * s_dec), scale)
+                    else:
+                        payload["price"] = round(float(price), scale)
+                except Exception:
+                    payload["price"] = round(float(price), 2)
+            else:
+                payload["price"] = round(float(price), 4)
+
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Botik-Adapter/3.0"
+        }
         try:
-            url = self.CANCEL_URL.format(clean_id)
-            resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers=headers, timeout=10)
-            return resp.status_code in (200, 403)
-        except Exception:
+            resp = self.session.post(self.EDIT_SYNC_URL, json=payload, headers=headers, timeout=15)
+            if resp.status_code in (404, 502, 503, 504):
+                resp = self.session.post(self.EDIT_URL, json=payload, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                res_data = resp.json()
+                order_data = self._extract_order_data_from_response(res_data) or {}
+                raw_status = order_data.get("orderStatus") or order_data.get("status")
+                st = self.STATUS_MAP.get(raw_status, OrderStatus.NEW)
+                oid = str(order_data.get("orderId") or res_data.get("clientOrderId") or new_cid)
+                return OrderResult(
+                    success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
+                    order_id=oid,
+                    client_order_id=new_cid,
+                    status=st,
+                    executed_qty=self._to_float(order_data.get("executedQuantity")),
+                    avg_price=self._to_float(order_data.get("averagePrice") or order_data.get("price") or price or 0.0),
+                    commission=self._to_float(order_data.get("commission")),
+                    broker=self._broker_id,
+                    raw_data=res_data
+                )
+            return OrderResult(
+                success=False,
+                order_id=target_id,
+                client_order_id=new_cid,
+                status=OrderStatus.REJECTED,
+                error_message=f"HTTP {resp.status_code}: {resp.text[:200]}",
+                broker=self._broker_id
+            )
+        except Exception as e:
+            return OrderResult(
+                success=False,
+                order_id=target_id,
+                client_order_id=new_cid,
+                status=OrderStatus.REJECTED,
+                error_message=str(e),
+                broker=self._broker_id
+            )
+
+    def cancel_order(self, order_id: str, client_order_id: Optional[str] = None) -> bool:
+        """
+        Отменяет заявку через официальный метод POST /api/v1/orders/cancel/sync (с fallback на /api/v1/orders/cancel).
+        По схеме CancelOrderRequest:
+        - orderIdType: "1" (clientOrderId исходной заявки в формате UUID) или "2" (биржевой orderId вида ГГММДД-КодКласса-НомерЗаявки)
+        - orderId: идентификатор отменяемой заявки
+        - clientOrderId: новый сгенерированный UUID запроса на отмену
+        """
+        if not self.authenticate() or (not order_id and not client_order_id):
             return False
+
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Botik-Adapter/3.0"
+        }
+
+        candidates: List[Tuple[str, str]] = []
+
+        def _add_candidate(raw_val: Optional[str]) -> None:
+            if not raw_val:
+                return
+            s = str(raw_val).strip()
+            if not s:
+                return
+            if self._is_uuid(s):
+                pair = (s, "1")
+            elif len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s):
+                # Если передан 16-символьный pre_cid, преобразуем в тот же UUIDv5, который отправлялся при создании
+                pair = (self._ensure_uuid(s), "1")
+            else:
+                pair = (s, "2")
+            if pair not in candidates:
+                candidates.append(pair)
+
+        _add_candidate(client_order_id)
+        _add_candidate(order_id)
+
+        for target_id, id_type in candidates:
+            payload = {
+                "orderIdType": id_type,
+                "orderId": target_id,
+                "clientOrderId": str(uuid.uuid4()),
+            }
+            for url in (self.CANCEL_SYNC_URL, self.CANCEL_URL):
+                try:
+                    resp = self.session.post(url, json=payload, headers=headers, timeout=10)
+                    if resp.status_code == 200:
+                        try:
+                            res_json = resp.json()
+                            order_data = self._extract_order_data_from_response(res_json)
+                            if order_data:
+                                raw_st = str(order_data.get("orderStatus") or "")
+                                # Если заявка уже полностью исполнена (2 = FILLED), отмена не применилась
+                                if raw_st == "2":
+                                    return False
+                        except Exception:
+                            pass
+                        return True
+                    if resp.status_code not in (404, 502, 503, 504):
+                        break
+                except Exception as e:
+                    logger.debug(f"[BCS Adapter] Ошибка отмены заявки {target_id} (type={id_type}) через {url}: {e}")
+
+        return False
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
         """
         Проверяет актуальный статус заявки:
-        1. Пробует прямой GET /orders/{orderId}.
-        2. Если order_id не найден (или передан clientOrderId UUID), запрашивает
-           полный список заявок GET /orders (all-order-list) и находит заявку по clientOrderId / orderId.
+        1. Выполняет запрос GET /trade-api-bff-operations/api/v1/orders с query-параметрами
+           orderId и orderIdType ('1' для UUID, '2' для биржевого orderId вида ГГММДД-КодКласса-Номер).
+        2. Корректно разбирает массив data: [OrderData] из OrderResponse.
+        3. Если заявка не найдена в операционном кэше, выполняет поиск через
+           POST /trade-api-bff-order-details/api/v1/orders/search (массив records, где 1=Снята, 2=Исполнена, 3=Активна).
         """
-        if not self.authenticate() or not order_id:
+        if not self.authenticate() or (not order_id and not client_order_id):
             return None
-        headers = {"Authorization": f"Bearer {self.access_token}"}
-        clean_id = str(order_id).strip()
-        data = None
 
-        # 1. Попытка прямого запроса по ID
-        try:
-            url = self.ORDER_STATUS_URL.format(clean_id)
-            resp = self.session.get(url, headers=headers, timeout=5)
-            if resp.status_code == 200:
-                raw_json = resp.json()
-                data = raw_json.get("data") if isinstance(raw_json, dict) and isinstance(raw_json.get("data"), dict) else raw_json
-        except Exception:
-            pass
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "User-Agent": "Botik-Adapter/3.0"
+        }
 
-        # 2. Если прямой запрос не дал данных, опрашиваем список всех заявок
-        if not data or not isinstance(data, dict):
+        candidates: List[Tuple[str, str]] = []
+
+        def _add_candidate(raw_val: Optional[str]) -> None:
+            if not raw_val:
+                return
+            s = str(raw_val).strip()
+            if not s:
+                return
+            if self._is_uuid(s):
+                pair = (s, "1")
+            elif len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s):
+                pair = (self._ensure_uuid(s), "1")
+            else:
+                pair = (s, "2")
+            if pair not in candidates:
+                candidates.append(pair)
+
+        _add_candidate(client_order_id)
+        _add_candidate(order_id)
+
+        data: Optional[Dict[str, Any]] = None
+        from_search_endpoint = False
+
+        # 1. Прямой запрос GET /api/v1/orders?orderId=...&orderIdType=1|2
+        for target_id, id_type in candidates:
             try:
-                resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=8)
+                params = {"orderId": target_id, "orderIdType": id_type}
+                resp = self.session.get(self.ORDER_STATUS_URL, headers=headers, params=params, timeout=6)
                 if resp.status_code == 200:
-                    raw_items = resp.json()
-                    order_list = raw_items if isinstance(raw_items, list) else (raw_items.get("orders") or raw_items.get("data") or [])
-                    c_target = str(client_order_id or clean_id).strip()
-                    for it in (order_list if isinstance(order_list, list) else []):
-                        if not isinstance(it, dict):
-                            continue
-                        it_cid = str(it.get("clientOrderId") or "").strip()
-                        it_oid = str(it.get("orderId") or "").strip()
-                        if it_cid == clean_id or it_oid == clean_id or (c_target and it_cid == c_target):
-                            data = it
-                            break
-            except Exception:
-                pass
+                    raw_json = resp.json()
+                    extracted = self._extract_order_data_from_response(raw_json)
+                    if extracted and isinstance(extracted, dict):
+                        data = extracted
+                        break
+            except Exception as e:
+                logger.debug(f"[BCS Adapter] Ошибка GET /orders (orderId={target_id}, type={id_type}): {e}")
+
+        # 2. Резервный поиск через POST /trade-api-bff-order-details/api/v1/orders/search
+        if not data or not isinstance(data, dict):
+            try:
+                records = self.search_orders(size=100)
+                target_keys = {t[0] for t in candidates if t[0]}
+                if order_id:
+                    target_keys.add(str(order_id).strip())
+                if client_order_id:
+                    target_keys.add(str(client_order_id).strip())
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    rec_oid = str(rec.get("orderId") or "").strip()
+                    rec_num = str(rec.get("orderNum") or "").strip()
+                    rec_cid = str(rec.get("clientOrderId") or "").strip()
+                    if (rec_oid and rec_oid in target_keys) or (rec_num and rec_num in target_keys) or (rec_cid and rec_cid in target_keys):
+                        data = rec
+                        from_search_endpoint = True
+                        break
+            except Exception as e:
+                logger.debug(f"[BCS Adapter] Ошибка резервного поиска заявки в /orders/search: {e}")
 
         if not data or not isinstance(data, dict):
             return None
 
-        raw_status = data.get("status")
+        raw_status = data.get("orderStatus")
         if raw_status is None:
-            raw_status = data.get("orderStatus")
-        
-        # Нормализация статуса
-        st = self.STATUS_MAP.get(raw_status)
-        if st is None and raw_status is not None:
-            try:
-                st = self.STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
-            except (TypeError, ValueError):
-                st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.UNKNOWN)
+            raw_status = data.get("status")
+
+        executed_qty = self._to_float(data.get("executedQuantity") or data.get("filledQuantity"))
+        avg_price = self._to_float(data.get("averagePrice") or data.get("price"))
+        order_qty = self._to_float(data.get("orderQuantity") or data.get("quantity") or executed_qty)
+
+        # Нормализация статуса с учетом разницы кодировок между /orders и /orders/search
+        if from_search_endpoint:
+            st = self.SEARCH_STATUS_MAP.get(raw_status)
+            if st is None and raw_status is not None:
+                try:
+                    st = self.SEARCH_STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
+                except (TypeError, ValueError):
+                    st = OrderStatus.UNKNOWN
+            if st == OrderStatus.NEW and executed_qty > 0:
+                st = OrderStatus.FILLED if (order_qty > 0 and executed_qty >= order_qty) else OrderStatus.PARTIALLY_FILLED
+        else:
+            st = self.STATUS_MAP.get(raw_status)
+            if st is None and raw_status is not None:
+                try:
+                    st = self.STATUS_MAP.get(int(raw_status), OrderStatus.UNKNOWN)
+                except (TypeError, ValueError):
+                    st = self.STATUS_MAP.get(str(raw_status).upper(), OrderStatus.UNKNOWN)
+
         if st is None:
             st = OrderStatus.UNKNOWN
 
-        executed_qty = float(data.get("executedQuantity") or data.get("filledQuantity") or 0.0)
-        avg_price = float(data.get("averagePrice") or data.get("price") or 0.0)
-        order_qty = float(data.get("orderQuantity") or data.get("quantity") or executed_qty)
-
-        # Fallback: если executed_qty >= order_qty, заявка исполнена
         if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PENDING):
-            st = OrderStatus.FILLED if executed_qty >= order_qty else OrderStatus.PARTIALLY_FILLED
+            st = OrderStatus.FILLED if (order_qty > 0 and executed_qty >= order_qty) else OrderStatus.PARTIALLY_FILLED
 
         err_message = None
         if st in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
-            candidates = (
+            candidates_err = (
                 data.get("rejectReason"),
                 data.get("rejectMessage"),
                 data.get("message"),
@@ -1247,18 +1577,27 @@ class BcsAdapter(BaseExchangeAdapter):
                 data.get("error"),
                 data.get("text"),
             )
-            raw_r = next((c for c in candidates if c not in (None, "", 0)), None)
+            raw_r = next((c for c in candidates_err if c not in (None, "", 0)), None)
             if raw_r:
                 err_message = self.explain_reject_reason(raw_r, data)
 
+        clean_ref = str(order_id or client_order_id or "").strip()
+        resolved_oid = str(data.get("orderId") or data.get("orderNum") or data.get("orderNumber") or clean_ref)
+        resolved_cid = str(
+            client_order_id
+            or data.get("originalClientOrderId")
+            or data.get("clientOrderId")
+            or clean_ref
+        )
+
         return OrderResult(
             success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
-            order_id=str(data.get("orderId") or clean_id),
-            client_order_id=client_order_id or str(data.get("clientOrderId") or clean_id),
+            order_id=resolved_oid,
+            client_order_id=resolved_cid,
             status=st,
             executed_qty=executed_qty,
             avg_price=avg_price,
-            commission=float(data.get("commission") or 0.0),
+            commission=self._to_float(data.get("commission")),
             error_message=err_message,
             broker=self._broker_id,
             raw_data=data
@@ -1367,40 +1706,146 @@ class BcsAdapter(BaseExchangeAdapter):
 
         return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
 
-    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
-        """Возвращает список активных неисполненных заявок по тикеру или всему портфелю"""
+    def search_orders(
+        self,
+        ticker: Optional[str] = None,
+        order_status: Optional[List[int]] = None,
+        side: Optional[int] = None,
+        start_date_time: Optional[str] = None,
+        end_date_time: Optional[str] = None,
+        page: int = 0,
+        size: int = 100
+    ) -> List[Dict[str, Any]]:
+        """
+        Запрашивает список собственных заявок клиента по спецификации БКС (/http/operations/all-order-list):
+        POST https://be.broker.ru/trade-api-bff-order-details/api/v1/orders/search
+        Коды orderStatus в фильтре и ответе records: 1 - Снята, 2 - Исполнена, 3 - Активна.
+        """
         if not self.authenticate():
             return []
         try:
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-            resp = self.session.get(self.OPERATIONS_URL, headers=headers, timeout=10)
+            headers = {
+                "Authorization": f"Bearer {self.access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Botik-Adapter/3.0"
+            }
+            body: Dict[str, Any] = {}
+            if ticker:
+                clean = ticker.strip().upper()
+                if clean:
+                    body["tickers"] = [clean]
+                    body["classCodes"] = ["TQBR"]
+            if order_status:
+                body["orderStatus"] = [int(s) for s in order_status]
+            if side in (1, 2):
+                body["side"] = int(side)
+            if start_date_time:
+                body["startDateTime"] = start_date_time
+            if end_date_time:
+                body["endDateTime"] = end_date_time
+
+            params = {"page": max(0, int(page)), "size": max(1, min(500, int(size)))}
+            resp = self.session.post(self.ORDERS_SEARCH_URL, headers=headers, params=params, json=body, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
-                items = data if isinstance(data, list) else (data.get("orders") or data.get("data") or [])
-                clean = (ticker or "").strip().upper()
-                results = []
-                for item in (items if isinstance(items, list) else []):
-                    if not isinstance(item, dict):
-                        continue
-                    t = str(item.get("ticker") or "").strip().upper()
-                    if clean and t != clean:
-                        continue
-                    raw_st = item.get("status") or item.get("orderStatus")
-                    st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
-                    if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
-                        continue
-                    results.append(OrderResult(
-                        success=True,
-                        order_id=str(item.get("orderId") or ""),
-                        client_order_id=str(item.get("clientOrderId") or ""),
-                        status=st,
-                        executed_qty=float(item.get("executedQuantity") or 0.0),
-                        avg_price=float(item.get("price") or item.get("averagePrice") or 0.0),
-                        broker=self._broker_id,
-                        raw_data=item
-                    ))
-                return results
+                if isinstance(data, dict) and isinstance(data.get("records"), list):
+                    return data["records"]
+                if isinstance(data, list):
+                    return data
         except Exception as e:
-            logger.debug(f"[BCS Adapter] Ошибка запроса активных заявок: {e}")
+            logger.debug(f"[BCS Adapter] Ошибка поиска заявок (/orders/search): {e}")
         return []
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        """
+        Возвращает список активных неисполненных заявок по тикеру или всему портфелю
+        через POST /trade-api-bff-order-details/api/v1/orders/search с фильтром orderStatus=[3] (Активна).
+        """
+        records = self.search_orders(ticker=ticker, order_status=[3], size=100)
+        if not records:
+            return []
+        clean = (ticker or "").strip().upper()
+        results: List[OrderResult] = []
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("ticker") or "").strip().upper()
+            if clean and t and t != clean:
+                continue
+            raw_st = item.get("orderStatus") if item.get("orderStatus") is not None else item.get("status")
+            st = self.SEARCH_STATUS_MAP.get(raw_st, OrderStatus.NEW)
+            if st in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                continue
+            exec_qty = self._to_float(item.get("executedQuantity"))
+            ord_qty = self._to_float(item.get("orderQuantity") or exec_qty)
+            if exec_qty > 0:
+                st = OrderStatus.FILLED if (ord_qty > 0 and exec_qty >= ord_qty) else OrderStatus.PARTIALLY_FILLED
+                if st == OrderStatus.FILLED:
+                    continue
+            oid = str(item.get("orderId") or item.get("orderNum") or "")
+            cid = str(item.get("clientOrderId") or oid)
+            results.append(OrderResult(
+                success=True,
+                order_id=oid,
+                client_order_id=cid,
+                status=st,
+                executed_qty=exec_qty,
+                avg_price=self._to_float(item.get("price") or item.get("averagePrice")),
+                broker=self._broker_id,
+                raw_data=item
+            ))
+        return results
+
+    def get_trades(
+        self,
+        ticker: Optional[str] = None,
+        side: Optional[str] = None,
+        trade_nums: Optional[List[int]] = None,
+        start_date_time: Optional[str] = None,
+        end_date_time: Optional[str] = None,
+        page: int = 0,
+        size: int = 100
+    ) -> List[Dict[str, Any]]:
+        """
+        Возвращает список собственных сделок клиента по спецификации БКС (/http/trades/get-trades):
+        POST https://be.broker.ru/trade-api-bff-trade-details/api/v1/trades/search
+        """
+        if not self.authenticate():
+            return []
+        try:
+            headers = {
+                "Authorization": f"Bearer {self.access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Botik-Adapter/3.0"
+            }
+            body: Dict[str, Any] = {}
+            if ticker:
+                clean = ticker.strip().upper()
+                if clean:
+                    body["tickers"] = [clean]
+                    body["classCodes"] = ["TQBR"]
+            if side:
+                s_norm = str(side).strip().lower()
+                body["side"] = "1" if s_norm in ("1", "buy", "long") else "2"
+            if trade_nums:
+                body["tradeNums"] = [int(n) for n in trade_nums]
+            if start_date_time:
+                body["startDateTime"] = start_date_time
+            if end_date_time:
+                body["endDateTime"] = end_date_time
+
+            params = {"page": max(0, int(page)), "size": max(1, min(500, int(size)))}
+            resp = self.session.post(self.TRADES_SEARCH_URL, headers=headers, params=params, json=body, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("records"), list):
+                    return data["records"]
+                if isinstance(data, list):
+                    return data
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка поиска сделок (/trades/search): {e}")
+        return []
+
 

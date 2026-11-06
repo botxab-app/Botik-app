@@ -17,7 +17,7 @@ from requests.adapters import HTTPAdapter
 
 BASE_URL = "https://be.broker.ru"
 AUTH_PATH = "/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
-ORDER_PATH = "/trade-api-bff-operations/api/v1/orders/{}"
+ORDER_PATH = "/trade-api-bff-operations/api/v1/orders"
 
 STATUS_MAP = {
     0: "NEW", 1: "PARTIALLY_FILLED", 2: "FILLED",
@@ -130,8 +130,9 @@ def extract_error(response: requests.Response) -> str:
                 value = data.get(key)
                 if value:
                     return str(value)
-            if isinstance(data.get("data"), dict):
-                nested = data["data"]
+            raw_nested = data.get("data")
+            nested = raw_nested[-1] if (isinstance(raw_nested, list) and raw_nested and isinstance(raw_nested[-1], dict)) else (raw_nested if isinstance(raw_nested, dict) else None)
+            if isinstance(nested, dict):
                 for key in ("message", "error_description", "reason", "rejectReason", "rejectMessage"):
                     value = nested.get(key)
                     if value:
@@ -176,10 +177,12 @@ def get_access_token(session: requests.Session, refresh_token: str) -> Tuple[Opt
 
 
 def get_order_status(session, access_token: str, client_order_id: str) -> Optional[Dict[str, Any]]:
-    url = BASE_URL + ORDER_PATH.format(client_order_id)
+    url = BASE_URL + ORDER_PATH
+    cid_str = str(client_order_id).strip()
+    id_type = "1" if (len(cid_str) == 36 and cid_str.count("-") == 4) else "2"
     headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
     try:
-        response = session.get(url, headers=headers, timeout=10)
+        response = session.get(url, params={"orderId": cid_str, "orderIdType": id_type}, headers=headers, timeout=10)
     except requests.RequestException as exc:
         print(f"[ORDER] Ошибка запроса: {exc}")
         return None
@@ -191,7 +194,18 @@ def get_order_status(session, access_token: str, client_order_id: str) -> Option
     except ValueError:
         print("[ORDER] Сервер вернул некорректный JSON")
         return None
-    order_data = data.get("data")
+    raw_data = data.get("data") if isinstance(data, dict) else None
+    if isinstance(raw_data, list):
+        dict_items = [x for x in raw_data if isinstance(x, dict)]
+        order_data = dict_items[-1] if dict_items else None
+        for item in reversed(dict_items):
+            if str(item.get("orderStatus", "")).strip() in ("2", "4", "5", "8"):
+                order_data = item
+                break
+    elif isinstance(raw_data, dict):
+        order_data = raw_data
+    else:
+        order_data = None
     if not isinstance(order_data, dict):
         print("[ORDER] В ответе отсутствует корректное поле data")
         print(f"[ORDER] Ответ: {data}")

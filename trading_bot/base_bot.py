@@ -1864,7 +1864,13 @@ class BCSBaseBot:
             data = json.loads(message)
             client_order_id = data.get('originalClientOrderId') or data.get('clientOrderId')
             order_data = data.get('data')
-            if not client_order_id or not isinstance(order_data, dict):
+            if isinstance(order_data, list):
+                order_data = order_data[-1] if order_data else None
+            if not isinstance(order_data, dict):
+                return
+            if not client_order_id:
+                client_order_id = order_data.get('originalClientOrderId') or order_data.get('clientOrderId')
+            if not client_order_id:
                 return
 
             # Игнорировать ордера по чужим тикерам
@@ -1907,6 +1913,7 @@ class BCSBaseBot:
                     'orderQuantity': ord_qty,
                 }
             if status_code == 2:
+                should_remove = False
                 with self._active_order_lock:
                     meta = self._active_order_meta.get(client_order_id, {})
                     if meta.get('is_short') and not meta.get('is_closing'):
@@ -1915,7 +1922,18 @@ class BCSBaseBot:
                     def_ord = getattr(self, 'deferred_order', None)
                     if not (meta.get('is_closing') and isinstance(def_ord, dict) and def_ord.get('reason') in ('REVERSE_TO_LONG', 'REVERSE_TO_SHORT')):
                         self.clear_deferred_order()
-                self._remove_active_order(client_order_id)
+                    applied_so_far = float((meta or {}).get('applied_qty', 0.0) or 0.0)
+                    target_q = float((meta or {}).get('quantity', 0.0) or ord_qty or 0.0)
+                    if target_q > 0 and applied_so_far >= target_q - 1e-6:
+                        should_remove = True
+                    else:
+                        # Даем 0.5с потоку Execution WS дослать сделку, иначе reconcile_active_orders сверит её по REST
+                        self._order_creation_time[client_order_id] = min(
+                            self._order_creation_time.get(client_order_id, time_module.time()),
+                            time_module.time() - 1.5,
+                        )
+                if should_remove:
+                    self._remove_active_order(client_order_id)
             elif status_code in (4, 5):
                 with self._active_order_lock:
                     meta = self._active_order_meta.get(client_order_id)
@@ -1933,6 +1951,8 @@ class BCSBaseBot:
         try:
             data = json.loads(message)
             order_data = data.get('data')
+            if isinstance(order_data, list):
+                order_data = order_data[-1] if order_data else None
             if not isinstance(order_data, dict):
                 return
 
@@ -4050,7 +4070,8 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
-            pre_cid = uuid.uuid4().hex[:16]
+            # БКС требует строго 36-символьный UUID v4; Finam ограничивает client_order_id до 20 символов
+            pre_cid = uuid.uuid4().hex[:16] if getattr(self, 'broker_id', 'bcs') == 'finam' else str(uuid.uuid4())
             with self._active_order_lock:
                 self._orders_in_flight = int(getattr(self, '_orders_in_flight', 0) or 0) + 1
                 self._register_active_order(
@@ -4072,7 +4093,12 @@ class BCSBaseBot:
                 self._rollback_inflight_order(pre_cid)
                 raise e
             if res.success:
-                return self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                final_cid = self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                if getattr(res, 'status', None) == OrderStatus.FILLED:
+                    with self._active_order_lock:
+                        if final_cid in self._order_creation_time:
+                            self._order_creation_time[final_cid] = time_module.time() - 2.5
+                return final_cid
             else:
                 self._rollback_inflight_order(pre_cid)
                 err_text = str(res.error_message or '')
@@ -4085,7 +4111,8 @@ class BCSBaseBot:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
             qty = self.adjust_quantity_to_lot(quantity)
             p = self.adjust_price_to_step(price, side)
-            pre_cid = uuid.uuid4().hex[:16]
+            # БКС требует строго 36-символьный UUID v4; Finam ограничивает client_order_id до 20 символов
+            pre_cid = uuid.uuid4().hex[:16] if getattr(self, 'broker_id', 'bcs') == 'finam' else str(uuid.uuid4())
             with self._active_order_lock:
                 self._orders_in_flight = int(getattr(self, '_orders_in_flight', 0) or 0) + 1
                 self._register_active_order(
@@ -4107,7 +4134,12 @@ class BCSBaseBot:
                 self._rollback_inflight_order(pre_cid)
                 raise e
             if res.success:
-                return self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                final_cid = self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                if getattr(res, 'status', None) == OrderStatus.FILLED:
+                    with self._active_order_lock:
+                        if final_cid in self._order_creation_time:
+                            self._order_creation_time[final_cid] = time_module.time() - 2.5
+                return final_cid
             else:
                 self._rollback_inflight_order(pre_cid)
                 err_text = str(res.error_message or '')
@@ -4132,7 +4164,7 @@ class BCSBaseBot:
         if order_type == "2" and price is not None:
             payload["price"] = self.adjust_price_to_step(price, side)
 
-        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders"
+        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders/sync"
         try:
             resp = self.session.post(url, json=payload, headers={"Authorization": f"Bearer {self.access_token}"}, timeout=15)
             if resp.status_code == 200:
@@ -4227,9 +4259,16 @@ class BCSBaseBot:
             return ok
         if not self.ensure_valid_token():
             return False
-        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders/{client_order_id}/cancel"
+        url = f"{self.base_url}/trade-api-bff-operations/api/v1/orders/cancel/sync"
+        cid_str = str(client_order_id).strip()
+        id_type = "1" if (len(cid_str) == 36 and cid_str.count("-") == 4) else "2"
+        cancel_payload = {
+            "orderIdType": id_type,
+            "orderId": cid_str,
+            "clientOrderId": str(uuid.uuid4()),
+        }
         try:
-            resp = self.session.post(url, json={"clientOrderId": str(uuid.uuid4())}, headers={"Authorization": f"Bearer {self.access_token}"}, timeout=10)
+            resp = self.session.post(url, json=cancel_payload, headers={"Authorization": f"Bearer {self.access_token}"}, timeout=10)
             if resp.status_code in (200, 403):
                 self._remove_active_order(client_order_id)
                 return True
