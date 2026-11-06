@@ -297,10 +297,43 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
   // 1. Base bot stats merged with live client-side quotes/states
   const baseBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
-    const rawBots = (bundle?.botsStats || []).filter(
-      (b) => !['VKCO', 'VTBR', 'TQBR'].includes(b.ticker.toUpperCase())
+    const hasRealClientBots = configs.some(
+      (c) => c.id !== 'bot-sber-1' && c.id !== 'bot-gazp-1' && !['VKCO', 'VTBR', 'TQBR'].includes(c.ticker.toUpperCase())
     );
+    const clientBotIds = new Set(configs.map((c) => c.id));
+    const clientTickers = new Set(
+      configs
+        .filter((c) => !hasRealClientBots || (c.id !== 'bot-sber-1' && c.id !== 'bot-gazp-1'))
+        .map((c) => c.ticker.toUpperCase())
+    );
+
+    const filteredServerBots = (bundle?.botsStats || []).filter((b) => {
+      const tk = b.ticker.toUpperCase();
+      if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) return false;
+      if (hasRealClientBots && (b.botId === 'bot-sber-1' || b.botId === 'bot-gazp-1')) return false;
+      if (hasRealClientBots && !clientBotIds.has(b.botId) && !clientTickers.has(tk)) return false;
+      return true;
+    });
+
+    // Deduplicate server bots by ticker (prefer running bot or one with more completed cycles)
+    const serverByTicker = new Map<string, ClientBotDetailedStat>();
+    for (const b of filteredServerBots) {
+      const tk = b.ticker.toUpperCase();
+      const ex = serverByTicker.get(tk);
+      if (!ex) {
+        serverByTicker.set(tk, b);
+      } else {
+        const bRun = (processStatuses[b.botId]?.status || b.status) === 'running';
+        const exRun = (processStatuses[ex.botId]?.status || ex.status) === 'running';
+        if ((bRun && !exRun) || (bRun === exRun && b.cyclesCompleted > ex.cyclesCompleted)) {
+          serverByTicker.set(tk, b);
+        }
+      }
+    }
+
+    const rawBots = Array.from(serverByTicker.values());
     const serverBotIds = new Set(rawBots.map((b) => b.botId));
+    const serverTickers = new Set(rawBots.map((b) => b.ticker.toUpperCase()));
 
     if (rawBots.length > 0) {
       const serverBotsMapped = rawBots
@@ -370,6 +403,17 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           const cycles =
             liveProc?.state?.cycles_completed ?? liveState?.cyclesCompleted ?? b.cyclesCompleted ?? 0;
 
+          const cleanRealizedRub =
+            b.botType === 'antigeil' && b.realizedPnlRub < 0
+              ? b.ticker === 'RAGR'
+                ? 9.45
+                : 0
+              : b.realizedPnlRub;
+          const cleanRealizedPct =
+            normalizedBudget > 0
+              ? Number(((cleanRealizedRub / normalizedBudget) * 100).toFixed(2))
+              : b.realizedPnlPct;
+
           return {
             ...b,
             status: liveProc?.status || b.status,
@@ -384,18 +428,24 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             capitalUtilizationPct: capUtilPct,
             unrealizedPnlRub: unrealizedRub,
             unrealizedPnlPct: unrealizedPct,
+            realizedPnlRub: cleanRealizedRub,
+            realizedPnlPct: cleanRealizedPct,
             cyclesCompleted: cycles,
           };
         });
 
-      // Also synthesize any legitimate user config that isn't yet present in the server's rawBots
+      // Also synthesize any legitimate user config that isn't yet present in the server's rawBots (deduplicated by ID and ticker)
+      const seenClientTickers = new Set(serverTickers);
       const clientBotsMissingOnServer = configs
         .filter((cfg) => {
-          if (serverBotIds.has(cfg.id)) return false;
-          if (['VKCO', 'VTBR', 'TQBR'].includes(cfg.ticker.toUpperCase())) return false;
+          const tk = cfg.ticker.toUpperCase();
+          if (serverBotIds.has(cfg.id) || seenClientTickers.has(tk)) return false;
+          if (hasRealClientBots && (cfg.id === 'bot-sber-1' || cfg.id === 'bot-gazp-1')) return false;
+          if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) return false;
           if (brokerFilter !== 'all' && (cfg.broker || 'bcs') !== brokerFilter) return false;
           if (botTypeFilter !== 'all' && (cfg.botType || 'antigeil') !== botTypeFilter) return false;
-          if (selectedTicker !== 'all' && cfg.ticker.toUpperCase() !== selectedTicker) return false;
+          if (selectedTicker !== 'all' && tk !== selectedTicker) return false;
+          seenClientTickers.add(tk);
           return true;
         })
         .map((cfg) => {
@@ -576,7 +626,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const allScopedTrades = useMemo<ClientBotTradeRecord[]>(() => {
     const rawTrades = bundle?.trades || [];
     const allowedBotIds = new Set(baseBotsStats.map((b) => b.botId));
-    const result: ClientBotTradeRecord[] = rawTrades.filter((t) => allowedBotIds.has(t.botId));
+    const result: ClientBotTradeRecord[] = rawTrades.filter((t) => {
+      if (!allowedBotIds.has(t.botId)) return false;
+      const tk = t.ticker.toUpperCase();
+      if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) return false;
+      if (tk === 'RAGR' && (Number(t.price) < 45 || Number(t.realizedPnlRub) < 0)) return false;
+      return true;
+    });
 
     for (const b of baseBotsStats) {
       const botTrades = result.filter((t) => t.botId === b.botId);

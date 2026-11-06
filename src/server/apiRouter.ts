@@ -530,13 +530,13 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       botProcessManager.getBotProcessStatus(c.id, c.ticker, c.name)
     );
 
-    // Filter statuses to caller's bots unless admin
+    // Filter statuses strictly to caller's own bots (Admin Fleet uses /api/admin/fleet)
     const caller = resolveCallerUser(req);
     let filteredStatuses = statuses;
-    if (caller.user && caller.user.role !== 'admin') {
+    if (caller.user) {
       const allowedIds = new Set(Array.isArray(caller.user.bots) ? caller.user.bots.map((b: any) => b.id) : []);
 
-      // Auto-include any process running in OS that belongs to this user
+      // Auto-include any process actively running in OS that is strictly owned by this user
       for (const st of statuses) {
         if (!allowedIds.has(st.botId) && st.status === 'running') {
           const cfgPath = path.join(process.cwd(), 'bot_data', st.botId, 'config.json');
@@ -553,7 +553,7 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       }
 
       filteredStatuses = statuses.filter((s) => allowedIds.has(s.botId));
-    } else if (!caller.user) {
+    } else {
       filteredStatuses = [];
     }
 

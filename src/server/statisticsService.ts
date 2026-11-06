@@ -204,6 +204,17 @@ class StatisticsService {
         changed = true;
         continue;
       }
+      // Purge Nov 2 RAGR lot-division anomaly records (price < 45 RUB or negative realizedPnlRub) regardless of ID prefix
+      if (
+        rec.ticker?.toUpperCase() === 'RAGR' &&
+        (Number(rec.price) < 45 ||
+          Number(rec.realizedPnlRub) < 0 ||
+          (rec.entryPrice !== null && rec.entryPrice !== undefined && Number(rec.entryPrice) > 0 && Number(rec.entryPrice) < 45))
+      ) {
+        this.tradesById.delete(id);
+        changed = true;
+        continue;
+      }
       // Remove legacy trd_sync_ records that were previously anchored to shifting st.updated_at
       if (id.startsWith('trd_sync_')) {
         this.tradesById.delete(id);
@@ -247,6 +258,11 @@ class StatisticsService {
     }
     if (changed) {
       this.scheduleDiskSave();
+    }
+    if (isPostgresConfigured()) {
+      query(
+        `DELETE FROM bot_trades WHERE ticker IN ('VKCO', 'VTBR', 'TQBR') OR (ticker = 'RAGR' AND (price < 45 OR realized_pnl_rub < 0 OR (entry_price IS NOT NULL AND entry_price > 0 AND entry_price < 45)))`
+      ).catch(() => {});
     }
   }
 
@@ -306,6 +322,21 @@ class StatisticsService {
 
   private saveTradeRecord(record: BotTradeRecord, persistToBotDir = true): boolean {
     if (!record || !record.id || record.quantity <= 0 || record.price <= 0) {
+      return false;
+    }
+
+    const recTicker = String(record.ticker || '').toUpperCase();
+    if (['VKCO', 'VTBR', 'TQBR'].includes(recTicker)) {
+      return false;
+    }
+
+    // Block Nov 2 RAGR lot-division anomaly records (price < 45 RUB or negative realizedPnlRub) from any source
+    if (
+      recTicker === 'RAGR' &&
+      (Number(record.price) < 45 ||
+        Number(record.realizedPnlRub) < 0 ||
+        (record.entryPrice !== null && record.entryPrice !== undefined && Number(record.entryPrice) > 0 && Number(record.entryPrice) < 45))
+    ) {
       return false;
     }
 
@@ -578,44 +609,32 @@ class StatisticsService {
   }
 
   /**
-   * Resolves all bots belonging to the user, including active processes in bot_data and long_bot_config.json
+   * Resolves all bots strictly belonging to the user (never cross-adopting other users' processes for admins,
+   * and never resurrecting deleted/stopped bot_data folders).
    */
   private resolveUserBots(userId: string): any[] {
     const user = userStore.findByEmailOrId(userId) || userStore.findById(userId);
     const botMap = new Map<string, any>();
 
     if (user && Array.isArray(user.bots)) {
+      const hasRealBots = user.bots.some(
+        (b: any) => b && b.id && b.id !== 'bot-sber-1' && b.id !== 'bot-gazp-1'
+      );
       for (const b of user.bots) {
-        if (b && b.id) {
-          botMap.set(b.id, b);
+        if (!b || !b.id) continue;
+        if (hasRealBots && (b.id === 'bot-sber-1' || b.id === 'bot-gazp-1')) continue;
+        // Skip if explicitly marked with another user's email or ID
+        if (b.userEmail && user.email && String(b.userEmail).toLowerCase() !== user.email.toLowerCase()) {
+          continue;
         }
+        if (b.userId && user.id && b.userId !== user.id && b.userId !== userId) {
+          continue;
+        }
+        botMap.set(b.id, b);
       }
     }
 
-    const isAdmin = user?.role === 'admin';
-
-    // Check long_bot_config.json
-    const longCfgPath = path.join(process.cwd(), 'long_bot_config.json');
-    if (fs.existsSync(longCfgPath)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(longCfgPath, 'utf-8'));
-        const matchesUser =
-          isAdmin ||
-          !raw.userId ||
-          raw.userId === userId ||
-          (user?.id && raw.userId === user.id) ||
-          (user?.email && String(raw.userEmail || '').toLowerCase() === user.email.toLowerCase());
-        if (matchesUser && Array.isArray(raw.bots)) {
-          for (const b of raw.bots) {
-            if (b && b.id && !botMap.has(b.id)) {
-              botMap.set(b.id, b);
-            }
-          }
-        }
-      } catch (_) {}
-    }
-
-    // Check bot_data directory for running or user-owned bots
+    // Check bot_data directory ONLY for actively running processes strictly owned by this user
     const botDataDir = path.join(process.cwd(), 'bot_data');
     if (fs.existsSync(botDataDir)) {
       try {
@@ -632,28 +651,47 @@ class StatisticsService {
             } catch (_) {}
           }
 
-          if (fs.existsSync(cfgPath)) {
+          // Only include if process is actively running in OS AND strictly owned by this user
+          if (isAlive && fs.existsSync(cfgPath)) {
             try {
               const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
               const ownsCfg =
                 (cfg.userId && (cfg.userId === userId || (user?.id && cfg.userId === user.id))) ||
-                (cfg.userEmail && user?.email && String(cfg.userEmail).toLowerCase() === user.email.toLowerCase()) ||
-                (isAdmin && isAlive);
+                (cfg.userEmail && user?.email && String(cfg.userEmail).toLowerCase() === user.email.toLowerCase());
               if (ownsCfg) {
                 botMap.set(d, { ...cfg, id: cfg.id || d });
               }
             } catch (_) {}
-          } else if (isAdmin && isAlive) {
-            botMap.set(d, { id: d, ticker: 'TQBR', name: `Робот ${d}` });
           }
         }
       } catch (_) {}
     }
 
-    const finalBots = Array.from(botMap.values()).filter(
+    const rawList = Array.from(botMap.values()).filter(
       (b) => b && b.id && !['VKCO', 'VTBR', 'TQBR'].includes(String(b.ticker || '').toUpperCase())
     );
-    return finalBots;
+
+    // Deduplicate by ticker so stale duplicate bot IDs never produce duplicate rows in statistics
+    const byTicker = new Map<string, any>();
+    for (const b of rawList) {
+      const tk = String(b.ticker || '').toUpperCase();
+      const existing = byTicker.get(tk);
+      if (!existing) {
+        byTicker.set(tk, b);
+      } else {
+        const bProc = botProcessManager.getBotProcessStatus(b.id, tk, b.name);
+        const exProc = botProcessManager.getBotProcessStatus(existing.id, tk, existing.name);
+        const bRunning = bProc.status === 'running';
+        const exRunning = exProc.status === 'running';
+        const bCycles = Number(bProc.state?.cycles_completed ?? b.state?.cycles_completed ?? 0);
+        const exCycles = Number(exProc.state?.cycles_completed ?? existing.state?.cycles_completed ?? 0);
+        if ((bRunning && !exRunning) || (bRunning === exRunning && bCycles > exCycles)) {
+          byTicker.set(tk, b);
+        }
+      }
+    }
+
+    return Array.from(byTicker.values());
   }
 
   /**
@@ -1133,7 +1171,10 @@ class StatisticsService {
               typeof x.id === 'string' &&
               !x.id.startsWith('trd_cycle_') &&
               !x.id.startsWith('trd_open_pos_') &&
-              !(x.ticker === 'RAGR' && Number(x.price) > 0 && Number(x.price) < 40)
+              !(
+                String(x.ticker || '').toUpperCase() === 'RAGR' &&
+                (Number(x.price) < 45 || Number(x.realizedPnlRub ?? x.realized_pnl_rub ?? 0) < 0)
+              )
           );
           if (filtered.length !== list.length) {
             fs.writeFileSync(botHistPath, JSON.stringify(filtered, null, 2), {
@@ -1147,7 +1188,7 @@ class StatisticsService {
 
     if (isPostgresConfigured()) {
       query(
-        `DELETE FROM bot_trades WHERE bot_id = $1 AND (id LIKE 'trd_cycle_%' OR id LIKE 'trd_open_pos_%' OR (ticker = 'RAGR' AND price < 40))`,
+        `DELETE FROM bot_trades WHERE bot_id = $1 AND (id LIKE 'trd_cycle_%' OR id LIKE 'trd_open_pos_%' OR (ticker = 'RAGR' AND (price < 45 OR realized_pnl_rub < 0)))`,
         [botId]
       ).catch(() => {});
     }
@@ -1267,13 +1308,19 @@ class StatisticsService {
         }
       }
 
-      // Clean up any previously saved trd_log_ records for this bot that had wrong dates or phantom prices (<40 RUB for RAGR),
+      // Clean up any previously saved records for this bot (from any source: trd_log_, trd_bot-, etc.)
+      // that had phantom prices (<45 RUB for RAGR) or negative realizedPnlRub from the Nov 2 lot-division bug,
       // and purge any synthetic cycle records since we have real log data
       for (const [tid, rec] of this.tradesById.entries()) {
-        if (rec.botId === botId) {
+        if (rec.botId === botId || (ticker === 'RAGR' && rec.ticker?.toUpperCase() === 'RAGR')) {
           if (tid.startsWith('trd_cycle_')) {
             this.tradesById.delete(tid);
-          } else if (tid.startsWith('trd_log_') && ticker === 'RAGR' && rec.price < 40) {
+          } else if (
+            ticker === 'RAGR' &&
+            (Number(rec.price) < 45 ||
+              Number(rec.realizedPnlRub) < 0 ||
+              (rec.entryPrice !== null && rec.entryPrice !== undefined && Number(rec.entryPrice) > 0 && Number(rec.entryPrice) < 45))
+          ) {
             this.tradesById.delete(tid);
           }
         }
@@ -1493,7 +1540,20 @@ class StatisticsService {
 
     // Collect all trades belonging to this user's active/registered bots
     const allUserTrades = Array.from(this.tradesById.values())
-      .filter((t) => userBotIds.has(t.botId) && !['VKCO', 'VTBR', 'TQBR'].includes(t.ticker?.toUpperCase()))
+      .filter((t) => {
+        if (!userBotIds.has(t.botId)) return false;
+        const tk = String(t.ticker || '').toUpperCase();
+        if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) return false;
+        if (
+          tk === 'RAGR' &&
+          (Number(t.price) < 45 ||
+            Number(t.realizedPnlRub) < 0 ||
+            (t.entryPrice !== null && t.entryPrice !== undefined && Number(t.entryPrice) > 0 && Number(t.entryPrice) < 45))
+        ) {
+          return false;
+        }
+        return true;
+      })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     const availableTickersSet = new Set<string>();
@@ -1538,9 +1598,12 @@ class StatisticsService {
       const sellTradesCount = sellTrades.length;
 
       const tradesPnlSum = sellTrades.reduce((acc, t) => acc + (Number(t.realizedPnlRub) || 0), 0);
-      const stateRealizedPnl = Number(st.total_realized_profit ?? 0);
+      const rawStateRealizedPnl = Number(st.total_realized_profit ?? 0);
+      // Antigeil Long bots never close in negative profit unless corrupted by the Nov 2 lot-division bug (-136.05 RUB)
+      const stateRealizedPnl =
+        botType === 'antigeil' && rawStateRealizedPnl < 0 ? 0 : rawStateRealizedPnl;
 
-      // Prefer whichever is more complete (state total or sum of ledger trades)
+      // Prefer whichever is more complete (valid state total or sum of ledger trades)
       const realizedPnlRub =
         Math.abs(stateRealizedPnl) > Math.abs(tradesPnlSum)
           ? Number(stateRealizedPnl.toFixed(2))

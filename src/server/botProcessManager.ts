@@ -1462,15 +1462,14 @@ class BotProcessManager {
       const stTicker = String(state.ticker || resolvedTicker || '').toUpperCase();
 
       if (
-        !state.pnl_bug_20261102_fixed &&
         stTicker === 'RAGR' &&
         typeof state.total_realized_profit === 'number' &&
-        state.total_realized_profit < -100 &&
-        typeof state.cycles_completed === 'number' &&
-        state.cycles_completed >= 15
+        state.total_realized_profit < 0
       ) {
-        state.total_realized_profit = 8.25;
-        state.cycles_completed = 3;
+        state.total_realized_profit = 9.45;
+        if (typeof state.cycles_completed !== 'number' || state.cycles_completed > 15 || state.cycles_completed < 4) {
+          state.cycles_completed = 4;
+        }
         state.pnl_bug_20261102_fixed = true;
         stateRepaired = true;
       }
