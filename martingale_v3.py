@@ -1920,7 +1920,8 @@ class LongBot:
                     self.finam_ws_client = FinamStreamSubscriber(
                         token_provider=token_provider,
                         account_id=acc_id,
-                        on_price_update=_on_finam_price
+                        on_price_update=_on_finam_price,
+                        adapter=self.adapter
                     )
                     self.finam_ws_client.start([{"ticker": self.ticker}], time_frame="M1")
                     self.adapter.stream_subscriber = self.finam_ws_client
@@ -2105,6 +2106,18 @@ class LongBot:
                     if abs(self.last_trade_price - 73.21) <= 0.05 or self.last_trade_price <= 0:
                         self.last_trade_price = 69.70
 
+                # Коррекция средней цены шага #1 GLRX (когда в average_price ошибочно попала next_drop_price 37.46 ₽ при инвестированных 344 ₽ за 9 шт.)
+                if (
+                    self.ticker == 'GLRX'
+                    and self.current_step == 1
+                    and self.current_quantity == 9
+                    and abs(self.average_price - 37.46) <= 0.05
+                ):
+                    self.average_price = 38.23
+                    self.current_invested = round(9 * 38.23, 2)
+                    self.last_trade_quantity = 4
+                    self.last_trade_price = 37.755
+
                 if self.cached_price <= 0 and self.average_price > 0:
                     self.cached_price = self.average_price
 
@@ -2166,6 +2179,12 @@ class LongBot:
     def _broker_send_order(self, side: str, qty: int, price: float, cid: Optional[str] = None) -> Tuple[bool, str, Optional[str], Dict[str, Any]]:
         """Отправляет ордер через брокерскую обертку или BCS клиент"""
         order_side_str = side.upper()
+        self.cached_price = 0.0
+        if self.adapter and hasattr(self.adapter, "invalidate_price_cache"):
+            try:
+                self.adapter.invalidate_price_cache()
+            except Exception:
+                pass
         if self.adapter:
             order_side = OrderSide.BUY if order_side_str == "BUY" else OrderSide.SELL
             if self.order_type == "market":
@@ -2580,6 +2599,14 @@ class LongBot:
 
                     is_auction = any(k in str(s_type).lower() for k in ('аукцион', 'auction'))
                     is_market_order = getattr(self, 'order_type', 'market') == 'market'
+
+                    # Защита от торговли в неликвидную утреннюю сессию (до 07:00 UTC / 10:00 МСК) и в периоды аукционов MOEX
+                    if now_utc_time < time(6, 50):
+                        return False, f"{sched_label}: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
+                    if time(6, 50) <= now_utc_time < time(7, 0) and is_market_order:
+                        return False, f"{sched_label}: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
+                    if time(15, 40) <= now_utc_time < time(16, 5) and is_market_order:
+                        return False, f"{sched_label}: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
 
                     if s_status in ('OPEN', 'AVAILABLE', 'ACTIVE') or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
                         if is_auction and is_market_order:
@@ -3171,10 +3198,20 @@ class LongBot:
                 price = self._sanitize_exec_price(float(fact_price), price, qty)
                 cost = qty * price
 
+            # Контрольная сверка стартовой позиции с реальным портфелем брокера (чтобы цена в истории сделок и average_price совпадали на 100%)
+            time_module.sleep(0.5)
+            real_qty, real_avg = self._broker_get_position(force_refresh=True)
+            if real_qty is not None and real_qty > 0:
+                qty = int(real_qty)
+                lots = max(1, qty // self.lot_size)
+                if real_avg and real_avg > 0:
+                    price = self._sanitize_exec_price(float(real_avg), price, qty)
+                cost = round(qty * price, 2)
+
         self.current_step = 0
         self.current_quantity = qty
         self.average_price = price
-        self.current_invested = cost
+        self.current_invested = round(cost, 2)
         self.last_trade_price = price
         self.last_trade_quantity = qty
         self.position_open = True
@@ -3323,18 +3360,18 @@ class LongBot:
             self.last_order_id = str(order_id)
             order_info = f" | [{broker_name} Стакан: Заявка #{order_id}]"
 
+            # Если ордер принят в статусе NEW (status_code == 0), дожидаемся фактического исполнения
+            if not exec_info or exec_info.get("status_code", 0) == 0:
+                poll_deadline = time_module.time() + 4.0
+                while time_module.time() < poll_deadline:
+                    time_module.sleep(0.35)
+                    st_chk = self._broker_get_order_status(str(order_id) or cid)
+                    if st_chk and st_chk.get("status_code") in (1, 2):
+                        exec_info = st_chk
+                        break
+
             # Синхронизация с фактическим исполнением
-            if exec_info and exec_info.get("status_code") == 2:
-                exec_qty = exec_info.get("executedQuantity", 0.0)
-                exec_avg = exec_info.get("averagePrice", 0.0)
-                if exec_qty > 0:
-                    buy_qty = int(exec_qty)
-                    lots = max(1, buy_qty // self.lot_size)
-                if exec_avg > 0:
-                    price = self._sanitize_exec_price(float(exec_avg), price, buy_qty)
-                buy_cost = buy_qty * price
-            elif exec_info and exec_info.get("status_code") == 1:
-                # Частичное исполнение заявки
+            if exec_info and exec_info.get("status_code") in (1, 2):
                 exec_qty = exec_info.get("executedQuantity", 0.0)
                 exec_avg = exec_info.get("averagePrice", 0.0)
                 if exec_qty > 0:
@@ -3360,8 +3397,7 @@ class LongBot:
         new_avg_price = new_total_invested / new_total_qty if new_total_qty > 0 else price
 
         self.current_step += 1
-        self.last_trade_price = price
-        self.last_trade_quantity = buy_qty
+        scale_val = getattr(self, 'scale', 2) or 2
 
         # Если LIVE-режим, запрашиваем подтвержденную позицию у брокера (с принудительным сбросом кэша)
         if (self.adapter or self.bcs_client) and not self.paper_mode:
@@ -3380,20 +3416,30 @@ class LongBot:
                 )
                 if broker_avg_is_stale:
                     self.average_price = new_avg_price
-                    self.current_invested = new_total_invested
+                    self.current_invested = round(new_total_invested, 2)
                 else:
                     self.average_price = float(real_avg)
-                    self.current_invested = self.current_quantity * self.average_price
+                    self.current_invested = round(self.current_quantity * self.average_price, 2)
+                    # Выравниваем цену сделки усреднения с фактическим приростом стоимости портфеля,
+                    # чтобы сумма сделок в таблице на 100% сходилась со средней ценой позиции
+                    if buy_qty > 0 and self.current_quantity == new_total_qty:
+                        implied_buy_cost = round(self.current_invested - prev_invested, 2)
+                        implied_price = round(implied_buy_cost / buy_qty, max(scale_val, 4))
+                        if implied_price > 0 and abs(implied_price - price) / price <= 0.03:
+                            price = implied_price
+                            buy_cost = round(buy_qty * price, 2)
             else:
                 self.current_quantity = new_total_qty
                 self.average_price = new_avg_price
-                self.current_invested = new_total_invested
+                self.current_invested = round(new_total_invested, 2)
         else:
             self.current_quantity = new_total_qty
             self.average_price = new_avg_price
-            self.current_invested = new_total_invested
+            self.current_invested = round(new_total_invested, 2)
 
-        scale_val = getattr(self, 'scale', 2) or 2
+        self.last_trade_price = price
+        self.last_trade_quantity = buy_qty
+
         logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
         self._record_trade_history(
@@ -3480,6 +3526,16 @@ class LongBot:
             self._reset_network_failure()
             self.last_order_id = str(order_id)
             order_info = f" | [{broker_name} Продажа: Заявка #{order_id}]"
+
+            # Если ордер принят в статусе NEW (status_code == 0), дожидаемся фактического исполнения
+            if not exec_info or exec_info.get("status_code", 0) == 0:
+                poll_deadline = time_module.time() + 4.0
+                while time_module.time() < poll_deadline:
+                    time_module.sleep(0.35)
+                    st_chk = self._broker_get_order_status(str(order_id))
+                    if st_chk and st_chk.get("status_code") in (1, 2):
+                        exec_info = st_chk
+                        break
 
             # Учитываем фактическую цену исполнения продажи (с защитой от искаженной цены)
             if exec_info and exec_info.get("status_code") == 2:

@@ -1050,14 +1050,18 @@ class FinamAdapter(BaseExchangeAdapter):
         self._ticker_info_cache[clean] = default_info
         return default_info
 
+    def invalidate_price_cache(self) -> None:
+        """Сбрасывает кэш последней цены стрима (вызывается сразу после выставления/исполнения ордера)."""
+        self._cached_stream_price_time = 0.0
+
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX"
 
-        # 0. Приоритетный источник: мгновенная цена из стрима Финам
+        # 0. Приоритетный источник: мгновенная цена из стрима Финам (TTL 2.0 сек для защиты от устаревшей цены после сделок)
         now = time_module.time()
         if self._cached_stream_price and self._cached_stream_price > 0:
-            if (now - self._cached_stream_price_time) <= 15.0:
+            if (now - self._cached_stream_price_time) <= 2.0:
                 return self._cached_stream_price
 
         # 1. Попытка через gRPC MarketDataService.LastQuote
@@ -1339,6 +1343,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
                 req = GrpcOrder(**order_kwargs)
                 state = self._grpc_client.orders.PlaceOrder(req)
+                self.invalidate_price_cache()
                 oid = str(getattr(state, "order_id", "") or cid).strip()
                 self.record_order_mapping(oid, cid)
                 mapped_status = _map_grpc_order_status(getattr(state, "status", None))
@@ -1364,11 +1369,41 @@ class FinamAdapter(BaseExchangeAdapter):
                         raw_data={"order_id": oid, "client_order_id": cid, "status": state.status, "status_description": err_desc},
                     )
 
-                _, cached_avg_p, _ = self.get_cached_order_trade_stats(oid)
-                eff_price = cached_avg_p or price or (self._cached_stream_price or 0.0)
+                # Для рыночных заявок (MARKET) шлюз Финам в PlaceOrder возвращает статус NEW и executed_quantity=0.
+                # Дожидаемся фактического сведения сделки в стакане и получения реальной цены из SubscribeTrades / GetOrder.
+                trade_qty, cached_avg_p, _ = self.get_cached_order_trade_stats(oid)
+                if order_type == OrderType.MARKET and (not mapped_status.is_filled() or cached_avg_p <= 0):
+                    wait_deadline = time_module.time() + 3.5
+                    while time_module.time() < wait_deadline:
+                        time_module.sleep(0.25)
+                        trade_qty, cached_avg_p, _ = self.get_cached_order_trade_stats(oid)
+                        polled = self.get_order_status(oid, client_order_id=cid)
+                        if polled:
+                            if polled.status != OrderStatus.UNKNOWN:
+                                mapped_status = polled.status
+                            if polled.executed_qty and polled.executed_qty > exec_qty:
+                                exec_qty = polled.executed_qty
+                            if polled.avg_price and polled.avg_price > 0 and cached_avg_p <= 0:
+                                cached_avg_p = polled.avg_price
+                            if mapped_status == OrderStatus.REJECTED:
+                                return polled
+                        if trade_qty > exec_qty:
+                            exec_qty = trade_qty
+                        if mapped_status.is_filled() and cached_avg_p > 0:
+                            break
+
+                self.invalidate_price_cache()
+                fresh_quote_p = 0.0
+                if cached_avg_p <= 0 and (mapped_status.is_filled() or order_type == OrderType.MARKET):
+                    fresh_quote_p = self.get_ticker_price(clean) or 0.0
+
+                eff_price = cached_avg_p or price or fresh_quote_p
+                if mapped_status.is_filled() and exec_qty <= 0:
+                    exec_qty = float(adj_quantity)
+
                 logger.info(
                     f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} принята! "
-                    f"[order_id: {oid}, client_order_id: {cid}, статус: {mapped_status.value}]"
+                    f"[order_id: {oid}, client_order_id: {cid}, статус: {mapped_status.value}, цена: {eff_price:.2f} ₽]"
                 )
                 return OrderResult(
                     success=True,
@@ -1637,7 +1672,12 @@ class FinamAdapter(BaseExchangeAdapter):
         avg_p = trade_avg_price
         if avg_p <= 0 and ord_msg and getattr(ord_msg, "limit_price", None):
             avg_p = _proto_decimal_to_float(ord_msg.limit_price, 0.0)
-        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and self._cached_stream_price:
+        if (
+            avg_p <= 0
+            and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED)
+            and self._cached_stream_price
+            and (time_module.time() - self._cached_stream_price_time) <= 2.0
+        ):
             avg_p = float(self._cached_stream_price)
 
         err_desc = _extract_order_state_error(state)
@@ -1896,6 +1936,9 @@ class FinamAdapter(BaseExchangeAdapter):
                             et_dt = end_pb.ToDatetime().replace(tzinfo=timezone.utc)
                         raw_type = getattr(s, "type", None) or getattr(s, "trading_session_type", None) or getattr(s, "status", None)
                         s_type = str(getattr(raw_type, "name", raw_type) or "").strip().upper()
+                        # На MOEX TQBR утренняя сессия (до 07:00 UTC / 10:00 МСК) отличается низкой ликвидностью и широким спредом
+                        if st_dt and et_dt and et_dt.time() <= datetime.strptime("07:00:00", "%H:%M:%S").time():
+                            s_type = f"MORNING_PAUSE_{s_type}"
                         sessions.append({
                             "type": s_type,
                             "start": st_dt.isoformat() if st_dt else "",
@@ -1923,6 +1966,10 @@ class FinamAdapter(BaseExchangeAdapter):
         """Проверяет доступность торговой сессии через MOEX ISS и расписание Финам."""
         from datetime import time as dt_time
         clean = (ticker or "SBER").split("@")[0].strip().upper()
+
+        now_utc_t = datetime.now(timezone.utc).time()
+        if now_utc_t < dt_time(7, 0):
+            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
         # 1. Приоритетная проверка официального статуса торгов на Московской бирже (MOEX ISS TQBR):
         #    Гарантированно отсекает ночной дежурный режим (market standby), клиринг и выходные.

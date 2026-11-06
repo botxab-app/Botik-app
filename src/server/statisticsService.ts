@@ -340,8 +340,25 @@ class StatisticsService {
       return false;
     }
 
-    // Never overwrite an existing record with the same ID — its createdAt timestamp is immutable
+    // Never overwrite an existing record's immutable timestamp, but enrich missing orderId / entryPrice
     if (this.tradesById.has(record.id)) {
+      const existingSameId = this.tradesById.get(record.id)!;
+      let enriched = false;
+      if (!existingSameId.orderId && record.orderId) {
+        existingSameId.orderId = record.orderId;
+        enriched = true;
+      }
+      if (
+        (existingSameId.entryPrice === null || existingSameId.entryPrice === undefined) &&
+        record.entryPrice !== null &&
+        record.entryPrice !== undefined
+      ) {
+        existingSameId.entryPrice = record.entryPrice;
+        enriched = true;
+      }
+      if (enriched) {
+        this.scheduleDiskSave();
+      }
       return false;
     }
 
@@ -355,6 +372,14 @@ class StatisticsService {
         existing.side === record.side &&
         Math.abs(existing.quantity - record.quantity) < 0.001
       ) {
+        if (
+          (existing.entryPrice === null || existing.entryPrice === undefined) &&
+          record.entryPrice !== null &&
+          record.entryPrice !== undefined
+        ) {
+          existing.entryPrice = record.entryPrice;
+          this.scheduleDiskSave();
+        }
         return false;
       }
       // Prevent duplicate event ingestion within 2.5 seconds for identical bot/side/qty/price
@@ -366,6 +391,22 @@ class StatisticsService {
         Math.abs(existing.price - record.price) < 0.0001 &&
         Math.abs(new Date(existing.createdAt).getTime() - new Date(record.createdAt).getTime()) < 2500
       ) {
+        let enriched = false;
+        if (!existing.orderId && record.orderId) {
+          existing.orderId = record.orderId;
+          enriched = true;
+        }
+        if (
+          (existing.entryPrice === null || existing.entryPrice === undefined) &&
+          record.entryPrice !== null &&
+          record.entryPrice !== undefined
+        ) {
+          existing.entryPrice = record.entryPrice;
+          enriched = true;
+        }
+        if (enriched) {
+          this.scheduleDiskSave();
+        }
         return false;
       }
     }
@@ -932,6 +973,7 @@ class StatisticsService {
         }
         if (ticker === 'DELI') {
           candidateLogPaths.push(
+            path.join(process.cwd(), 'public', 'assets', 'aistudio', 'long_bot_deli_232a4bcb.log'),
             path.join(process.cwd(), 'public', 'assets', 'aistudio', 'long_bot_deli_6c81a7a3.log')
           );
         }
@@ -952,16 +994,28 @@ class StatisticsService {
             }
           } catch (_) {}
         }
+        const uniqueValidLogs: { path: string; mtimeMs: number; size: number }[] = [];
+        const seenLogPaths = new Set<string>();
         for (const candLog of candidateLogPaths) {
-          if (fs.existsSync(candLog)) {
+          const resolvedPath = path.resolve(candLog);
+          if (seenLogPaths.has(resolvedPath)) continue;
+          seenLogPaths.add(resolvedPath);
+          if (fs.existsSync(resolvedPath)) {
             try {
-              const sz = fs.statSync(candLog).size;
-              if (sz > 0) {
-                this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, candLog);
-                break;
+              const stLog = fs.statSync(resolvedPath);
+              if (stLog.size > 0) {
+                uniqueValidLogs.push({
+                  path: resolvedPath,
+                  mtimeMs: stLog.mtimeMs,
+                  size: stLog.size,
+                });
               }
             } catch (_) {}
           }
+        }
+        uniqueValidLogs.sort((a, b) => b.mtimeMs - a.mtimeMs || b.size - a.size);
+        for (const logItem of uniqueValidLogs) {
+          this.backfillFromBotLog(userId, botId, botName, botType, broker, ticker, logItem.path);
         }
 
         // 2d. Reconcile state.json ONLY ONCE per completed cycle or open position step (with fixed timestamps)
@@ -1395,6 +1449,8 @@ class StatisticsService {
           const qty = Number(avgMatch[2]);
           const price = Number(avgMatch[3]);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
+          const newAvgMatch = line.match(/Новая средняя:\s*([\d.]+)\s*₽/i);
+          const newAvgPrice = newAvgMatch ? Number(newAvgMatch[1]) : null;
           if (qty > 0 && price > 0) {
             const orderId = ordMatch ? ordMatch[1] : undefined;
             if (orderId) {
@@ -1419,7 +1475,7 @@ class StatisticsService {
                 quantity: qty,
                 price,
                 volumeRub: Number((qty * price).toFixed(2)),
-                entryPrice: null,
+                entryPrice: newAvgPrice && newAvgPrice > 0 ? newAvgPrice : null,
                 realizedPnlRub: 0,
                 realizedPnlPct: 0,
                 commission: 0,
@@ -1621,6 +1677,16 @@ class StatisticsService {
         Math.abs(averagePrice - 73.21) <= 0.05
       ) {
         averagePrice = Number(((7 * 73.21 + 69.70) / 8).toFixed(4));
+      }
+      // Auto-correct GLRX step #1 stale average price (37.46 -> 38.23 RUB for 9 shares)
+      if (
+        positionOpen &&
+        ticker === 'GLRX' &&
+        Number(st.current_step) === 1 &&
+        currentQuantity === 9 &&
+        Math.abs(averagePrice - 37.46) <= 0.05
+      ) {
+        averagePrice = 38.23;
       }
       const lastPrice = Number(st.last_price || averagePrice || 0);
       const currentInvestedRub = positionOpen
