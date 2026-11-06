@@ -654,6 +654,22 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
     for (const b of baseBotsStats) {
       const botTrades = result.filter((t) => t.botId === b.botId);
+      const hasRealTrades = botTrades.some(
+        (t) => !t.id.startsWith('trd_cycle_') && !t.id.startsWith('trd_open_pos_') && !t.id.startsWith('synth_')
+      );
+      if (hasRealTrades) {
+        for (let i = result.length - 1; i >= 0; i--) {
+          const item = result[i];
+          if (
+            item.botId === b.botId &&
+            (item.id.startsWith('trd_cycle_') || item.id.startsWith('trd_open_pos_') || item.id.startsWith('synth_'))
+          ) {
+            result.splice(i, 1);
+          }
+        }
+        continue;
+      }
+
       const botSells = botTrades.filter(
         (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
       );
@@ -2136,7 +2152,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                       <th className="py-3 px-3 text-right">Кол-во</th>
                       <th className="py-3 px-3 text-right">Цена исполнения</th>
                       <th className="py-3 px-3 text-right">Сумма сделки</th>
-                      <th className="py-3 px-3 text-right">Цена входа</th>
+                      <th className="py-3 px-3 text-right">Средняя цена</th>
                       <th className="py-3 px-4 text-right">Результат (P&L)</th>
                     </tr>
                   </thead>
@@ -2232,8 +2248,11 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
                           {/* 8. Entry Average Price */}
                           <td className="py-3 px-3 text-right font-mono tabular-nums text-gray-500 dark:text-slate-400 whitespace-nowrap">
-                            {trade.entryPrice
-                              ? `${trade.entryPrice.toLocaleString('ru-RU', {
+                            {trade.entryPrice || (trade.side === 'BUY' && trade.tradeType === 'entry' ? trade.price : null)
+                              ? `${(
+                                  trade.entryPrice ||
+                                  (trade.side === 'BUY' && trade.tradeType === 'entry' ? trade.price : 0)
+                                ).toLocaleString('ru-RU', {
                                   minimumFractionDigits: 2,
                                   maximumFractionDigits: 4,
                                 })} ₽`

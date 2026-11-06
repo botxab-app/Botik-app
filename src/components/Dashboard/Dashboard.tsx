@@ -286,7 +286,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="min-w-0 flex-1">
             <span className="text-[11px] sm:text-xs text-gray-500 dark:text-slate-400 font-medium block leading-tight">В позициях сейчас:</span>
             <span className="text-base sm:text-lg xl:text-xl font-bold text-gray-900 dark:text-white font-mono whitespace-nowrap block mt-0.5">
-              {totalInvested.toLocaleString('ru-RU')} ₽
+              {Math.round(totalInvested).toLocaleString('ru-RU')} ₽
             </span>
           </div>
         </div>

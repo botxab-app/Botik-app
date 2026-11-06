@@ -228,7 +228,38 @@ class StatisticsService {
       }
     }
 
+    const botsWithRealTrades = new Set<string>();
+    const botsWithLogTrades = new Set<string>();
+    for (const [id, rec] of this.tradesById.entries()) {
+      if (!id.startsWith('trd_cycle_') && !id.startsWith('trd_open_pos_') && !id.startsWith('synth_')) {
+        botsWithRealTrades.add(rec.botId);
+      }
+      if (id.startsWith('trd_log_')) {
+        botsWithLogTrades.add(rec.botId);
+      }
+    }
+
+    for (const [id, rec] of this.tradesById.entries()) {
+      if (
+        botsWithRealTrades.has(rec.botId) &&
+        (id.startsWith('trd_cycle_') || id.startsWith('trd_open_pos_') || id.startsWith('synth_'))
+      ) {
+        this.tradesById.delete(id);
+        changed = true;
+      } else if (botsWithLogTrades.has(rec.botId) && id.startsWith('trd_bcs_glrx_')) {
+        this.tradesById.delete(id);
+        changed = true;
+      }
+    }
+
     for (const [botId, records] of openPosByBot.entries()) {
+      if (botsWithRealTrades.has(botId)) {
+        for (const r of records) {
+          this.tradesById.delete(r.id);
+        }
+        changed = true;
+        continue;
+      }
       // Remove any client-side synth_ records if they ever leaked
       for (const r of records) {
         if (r.id.startsWith('synth_')) {
@@ -261,7 +292,7 @@ class StatisticsService {
     }
     if (isPostgresConfigured()) {
       query(
-        `DELETE FROM bot_trades WHERE ticker IN ('VKCO', 'VTBR', 'TQBR') OR (ticker = 'RAGR' AND (price < 45 OR realized_pnl_rub < 0 OR (entry_price IS NOT NULL AND entry_price > 0 AND entry_price < 45)))`
+        `DELETE FROM bot_trades WHERE ticker IN ('VKCO', 'VTBR', 'TQBR') OR id LIKE 'trd_cycle_%' OR id LIKE 'trd_open_pos_%' OR id LIKE 'synth_%' OR (ticker = 'RAGR' AND (price < 45 OR realized_pnl_rub < 0 OR (entry_price IS NOT NULL AND entry_price > 0 AND entry_price < 45)))`
       ).catch(() => {});
     }
   }
@@ -1023,22 +1054,30 @@ class StatisticsService {
         const st = statusInfo?.state || bot.state;
         if (st && typeof st === 'object') {
           const allBotTrades = Array.from(this.tradesById.values()).filter((t) => t.botId === botId);
-          const realBotTrades = allBotTrades.filter(
-            (t) => !t.id.startsWith('trd_cycle_') && !t.id.startsWith('trd_open_pos_')
+          const hasLogTrades = allBotTrades.some((t) => t.id.startsWith('trd_log_'));
+          if (hasLogTrades) {
+            for (const t of allBotTrades) {
+              if (t.id.startsWith('trd_bcs_glrx_')) {
+                this.tradesById.delete(t.id);
+              }
+            }
+          }
+          const realBotTrades = Array.from(this.tradesById.values()).filter(
+            (t) =>
+              t.botId === botId &&
+              !t.id.startsWith('trd_cycle_') &&
+              !t.id.startsWith('trd_open_pos_') &&
+              !t.id.startsWith('synth_')
           );
 
-          // If real trades exist from logs/notifications/history, purge any synthetic trd_cycle_ or wrong-quantity trd_open_pos_ records
+          // If real trades exist from logs/notifications/history, purge any synthetic trd_cycle_ or trd_open_pos_ records
           if (realBotTrades.length > 0) {
             let purgedSynthetic = false;
             for (const t of allBotTrades) {
               if (
                 t.id.startsWith('trd_cycle_') ||
-                (t.id.startsWith('trd_open_pos_') &&
-                  realBotTrades.some(
-                    (rt) =>
-                      rt.side === 'BUY' &&
-                      Number(rt.step ?? 0) === Number(t.step ?? 0)
-                  ))
+                t.id.startsWith('trd_open_pos_') ||
+                t.id.startsWith('synth_')
               ) {
                 this.tradesById.delete(t.id);
                 purgedSynthetic = true;
@@ -1139,8 +1178,13 @@ class StatisticsService {
             }
           }
 
-          // If position is currently open and no BUY trade for currentStep exists after the last SELL, record it ONCE with incremental step qty/price
-          if (st.position_open && Number(st.current_quantity) > 0 && Number(st.average_price) > 0) {
+          // Only synthesize open position fallback record if there are NO real trades at all for this bot
+          if (
+            realBotTrades.length === 0 &&
+            st.position_open &&
+            Number(st.current_quantity) > 0 &&
+            Number(st.average_price) > 0
+          ) {
             const currentStep = Number(st.current_step || 0);
             const canonicalOpenId = `trd_open_pos_${botId}_c${stateCycles}_s${currentStep}`;
 
@@ -1367,7 +1411,12 @@ class StatisticsService {
       // and purge any synthetic cycle records since we have real log data
       for (const [tid, rec] of this.tradesById.entries()) {
         if (rec.botId === botId || (ticker === 'RAGR' && rec.ticker?.toUpperCase() === 'RAGR')) {
-          if (tid.startsWith('trd_cycle_')) {
+          if (
+            tid.startsWith('trd_cycle_') ||
+            tid.startsWith('trd_open_pos_') ||
+            tid.startsWith('synth_') ||
+            tid.startsWith('trd_bcs_glrx_')
+          ) {
             this.tradesById.delete(tid);
           } else if (
             ticker === 'RAGR' &&
@@ -1429,7 +1478,7 @@ class StatisticsService {
                 quantity: qty,
                 price,
                 volumeRub: Number((qty * price).toFixed(2)),
-                entryPrice: null,
+                entryPrice: price,
                 realizedPnlRub: 0,
                 realizedPnlPct: 0,
                 commission: 0,
