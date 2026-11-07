@@ -9,6 +9,7 @@ try {
 }
 
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/apiRouter.js';
@@ -110,16 +111,19 @@ if (typeof subscriptionInterval.unref === 'function') {
 }
 
 async function startServer() {
-  if (!isProd) {
+  const distPath = path.join(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const useStaticDist = isProd || (hasBuiltDist && process.env.DISABLE_HMR !== 'true');
+
+  if (!useStaticDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     // Serve static frontend files from dist/
-    const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
 
     // SPA fallback to index.html

@@ -914,14 +914,13 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   <th className="py-3 px-3">RAM</th>
                   <th className="py-3 px-3">Параметры</th>
                   <th className="py-3 px-3">Аптайм</th>
-                  <th className="py-3 px-3">Последний лог</th>
                   <th className="py-3 px-3 text-right">Управление</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 dark:divide-slate-800/50">
                 {filteredFleet.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="py-8 text-center text-gray-400">
+                    <td colSpan={9} className="py-8 text-center text-gray-400">
                       Роботы по заданному фильтру не найдены
                     </td>
                   </tr>
@@ -1020,10 +1019,6 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
                       <td className="py-3 px-3 whitespace-nowrap text-gray-500">
                         {bot.isRunning && bot.uptimeSeconds ? `${Math.floor(bot.uptimeSeconds / 60)} мин` : '—'}
-                      </td>
-
-                      <td className="py-3 px-3 max-w-xs truncate text-[11px] text-gray-500 dark:text-slate-400" title={bot.lastLog}>
-                        {bot.lastLog || 'Логи отсутствуют'}
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap text-right space-x-1.5">
