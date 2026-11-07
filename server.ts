@@ -25,15 +25,17 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
+const isProd = process.env.NODE_ENV === 'production';
+
 // Security headers and Content Security Policy according to OWASP guidelines
 const CSP_POLICY = [
   "default-src 'self'",
-  "script-src 'self'",
+  isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob: https://images.unsplash.com",
   "connect-src 'self' https://iss.moex.com ws: wss:",
-  "frame-ancestors 'self' https://*.google.com https://*.run.app",
+  isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru"
@@ -54,31 +56,6 @@ app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // API Routes
 app.use('/api', apiRouter);
-
-// Serve static frontend files from dist/
-const distPath = path.join(__dirname, 'dist');
-app.use(express.static(distPath));
-
-// SPA fallback to index.html
-app.get('*', (req, res) => {
-  try {
-    const rawIp =
-      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-      (req.headers['x-real-ip'] as string) ||
-      req.socket.remoteAddress ||
-      '';
-    const userAgent = req.headers['user-agent'] || '';
-    const referrer = (req.headers['referer'] as string) || '';
-    analyticsStore.recordHit({
-      ip: rawIp,
-      userAgent,
-      path: req.path,
-      referrer
-    });
-  } catch (_) {}
-
-  res.sendFile(path.join(distPath, 'index.html'));
-});
 
 // Pre-flight security check: Validate cryptographic master key before opening HTTP socket
 try {
@@ -132,6 +109,45 @@ if (typeof subscriptionInterval.unref === 'function') {
   subscriptionInterval.unref();
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);
-});
+async function startServer() {
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    // Serve static frontend files from dist/
+    const distPath = path.join(__dirname, 'dist');
+    app.use(express.static(distPath));
+
+    // SPA fallback to index.html
+    app.get('*', (req, res) => {
+      try {
+        const rawIp =
+          (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+          (req.headers['x-real-ip'] as string) ||
+          req.socket.remoteAddress ||
+          '';
+        const userAgent = req.headers['user-agent'] || '';
+        const referrer = (req.headers['referer'] as string) || '';
+        analyticsStore.recordHit({
+          ip: rawIp,
+          userAgent,
+          path: req.path,
+          referrer
+        });
+      } catch (_) {}
+
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
+

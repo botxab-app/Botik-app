@@ -287,29 +287,51 @@ class TinkoffStreamSubscriber:
         self.trades_stream_connected = False
         self.last_price: float = 0.0
         self.last_update_time: float = 0.0
+        self.last_reconnect_ts: float = 0.0
         self.transport_mode: str = "grpc" if self._use_grpc else "ws"
 
     def _probe_grpc_ready(self) -> bool:
         """
         Бесшовная проверка доступности ведущего gRPC-канала Т-Банка во время работы на резервном WebSocket.
-        Не закрывает активный WebSocket, пока gRPC реально не ответит.
+        Не сбрасывает активный gRPC-канал, если основной поток MarketDataStream уже работает по gRPC,
+        чтобы не вызывать обрыв 'Stream removed (Channel closed!)' у соседних потоков.
         """
         if not GRPC_AVAILABLE or not self.token:
             return False
         try:
-            if self.adapter and hasattr(self.adapter, "probe_or_restore_grpc"):
-                if self.adapter.probe_or_restore_grpc(force=True):
-                    self._grpc_client = self.adapter.get_grpc_client() or self._grpc_client
-                    self._use_grpc = True
-                    return True
-            if self._grpc_client is None:
-                self._grpc_client = TinkoffGrpcClient(api_token=self.token)
-            else:
-                self._grpc_client.reset_channel(switch_target=True)
-            data = self._grpc_client.get_accounts(timeout=5.0)
-            if isinstance(data, dict) and "accounts" in data:
+            # Если ведущий поток MarketDataStream уже активно работает по gRPC — канал жив,
+            # ни в коем случае не вызываем reset_channel!
+            if self.is_connected and self.transport_mode == "grpc" and self._grpc_client is not None:
                 self._use_grpc = True
                 return True
+
+            if self._grpc_client is None:
+                self._grpc_client = (
+                    self.adapter.get_grpc_client()
+                    if (self.adapter and hasattr(self.adapter, "get_grpc_client") and self.adapter.get_grpc_client())
+                    else TinkoffGrpcClient(api_token=self.token)
+                )
+
+            # Сначала пробуем легкий унарный вызов на текущем канале без принудительного закрытия
+            try:
+                data = self._grpc_client.get_accounts(timeout=5.0)
+                if isinstance(data, dict) and "accounts" in data:
+                    self._use_grpc = True
+                    if self.adapter and hasattr(self.adapter, "_use_grpc"):
+                        self.adapter._use_grpc = True
+                    return True
+            except Exception:
+                pass
+
+            # Пересоздаем канал только если ни один gRPC-стрим сейчас не активен
+            if not self.is_connected and not self.orders_stream_connected and not self.trades_stream_connected:
+                self._grpc_client.reset_channel(switch_target=True)
+                data = self._grpc_client.get_accounts(timeout=5.0)
+                if isinstance(data, dict) and "accounts" in data:
+                    self._use_grpc = True
+                    if self.adapter and hasattr(self.adapter, "_use_grpc"):
+                        self.adapter._use_grpc = True
+                    return True
         except Exception as e:
             logger.debug(f"[T-Bank gRPC Probe] Ведущий gRPC пока недоступен: {e}")
         return False
@@ -691,6 +713,7 @@ class TinkoffStreamSubscriber:
             self._grpc_stream = response_stream
             self.is_connected = True
             self.transport_mode = "grpc"
+            self.last_reconnect_ts = time.time()
             logger.info("✅ [T-Bank gRPC Stream] Успешное подключение к ведущему gRPC MarketDataStream Т-Банка!")
 
             for event_dict in response_stream:
@@ -702,7 +725,9 @@ class TinkoffStreamSubscriber:
         except Exception as grpc_err:
             if self._is_running:
                 logger.warning(f"⚠️ [T-Bank gRPC Stream] Разрыв или ошибка gRPC потока ({grpc_err}), переподключение...")
-                self._grpc_client.reset_channel(switch_target=True)
+                # Сбрасываем общий канал только если другие потоки на нем сейчас не активны
+                if not self.orders_stream_connected and not self.trades_stream_connected:
+                    self._grpc_client.reset_channel(switch_target=True)
             return False
         finally:
             self.is_connected = False
@@ -781,6 +806,7 @@ class TinkoffStreamSubscriber:
                 self._ws = ws
                 self.is_connected = True
                 self.transport_mode = "ws"
+                self.last_reconnect_ts = time.time()
                 logger.info("✅ [T-Bank Stream WS] Резервный WebSocket подключен (активен мониторинг возврата на ведущий gRPC)!")
 
                 for msg in sub_messages:
@@ -897,8 +923,7 @@ class TinkoffStreamSubscriber:
                     self.on_candle_update(candle)
                 except Exception as e:
                     logger.debug(f"[T-Bank Stream] Ошибка candle callback: {e}")
-
-            if self.on_price_update and c > 0:
+            elif self.on_price_update and c > 0:
                 try:
                     self.on_price_update(c)
                 except Exception as e:

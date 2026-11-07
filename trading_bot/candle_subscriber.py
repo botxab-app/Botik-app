@@ -107,6 +107,7 @@ class LastCandleSubscriber:
         self._is_running = False
         self.reconnect_attempts = 0
         self.reconnect_delay = 5
+        self.last_reconnect_ts: float = 0.0
 
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -236,6 +237,7 @@ class LastCandleSubscriber:
                 async with websockets.connect(self.ws_url, **connect_kwargs) as websocket:
                     self.websocket = websocket
                     self.reconnect_attempts = 0
+                    self.last_reconnect_ts = time.time()
                     logger.info('[CANDLE][WS] Соединение с Market Data WS успешно установлено')
 
                     # 1. Подписка на формирующиеся свечи в реальном времени
@@ -418,6 +420,7 @@ class LastCandleSubscriber:
             headers = {'Authorization': f'Bearer {token}'}
 
             def on_open(ws):
+                self.last_reconnect_ts = time.time()
                 logger.info('[CANDLE][WS] Соединение с Market Data WS установлено (WebSocketApp)')
                 sub_c = {'subscribeType': 0, 'dataType': 1, 'timeFrame': time_frame, 'instruments': instruments}
                 ws.send(json.dumps(sub_c))

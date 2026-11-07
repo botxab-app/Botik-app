@@ -183,6 +183,33 @@ class CandleStore:
 
         return loaded
 
+    def replace_with_history(self, candles: List[Dict], preserve_last: Optional[Dict] = None) -> int:
+        """
+        Атомарная замена хранилища эталонной историей свечей брокера.
+        Удаляет любые фантомные/промежуточные бары, накопившиеся на стыках сессий или при реконнектах.
+        """
+        if not candles:
+            return 0
+        new_map: Dict[str, Dict] = {}
+        for c in candles:
+            k = candle_key(c)
+            if k:
+                new_map[k] = dict(c)
+        if preserve_last is not None:
+            pk = candle_key(preserve_last)
+            if pk:
+                new_map[pk] = dict(preserve_last)
+        if not new_map:
+            return 0
+        with self._lock:
+            if len(new_map) > self._max:
+                keys = sorted(new_map.keys())
+                excess = len(keys) - self._max
+                for k in keys[:excess]:
+                    new_map.pop(k, None)
+            self._by_time = new_map
+            return len(self._by_time)
+
     def all_candles(self) -> List[Dict]:
         """Все свечи в хранилище (включая нефильтрованные), отсортированные по времени."""
         with self._lock:

@@ -162,6 +162,18 @@ class MABot(BCSBaseBot):
         self._last_adverse_block_log: Dict[str, float] = {'long': 0.0, 'short': 0.0}
         self.pending_signal = None
         self._latched_macd_signal: Optional[str] = None
+        self._latched_ma_signal: Optional[str] = None
+        self._last_bcs_candles_sync_ts: float = time_module.time()
+        self._last_seen_ws_reconnect_ts: float = 0.0
+        self._whipsaw_pending_signal: Optional[str] = None
+        self._whipsaw_pending_ts: float = 0.0
+        self._last_indicator_close_side: Optional[str] = None
+        self._last_indicator_close_ts: float = 0.0
+        self._last_entry_trade_ts: float = 0.0
+        self._close_confirm_signal: Optional[str] = None
+        self._close_confirm_started_ts: float = 0.0
+        self._last_confirmed_macd_side: Optional[str] = None
+        self._prev_loop_market_open: Optional[bool] = None
         self._state_lock = threading.Lock()
 
         if self.ticker:
@@ -202,6 +214,8 @@ class MABot(BCSBaseBot):
         self._load_saved_deferred_order()
         self._load_historical_candles()
         self.update_indicators()
+        self._latched_macd_signal = None
+        self._latched_ma_signal = None
         self.save_state()
 
     def _load_saved_deferred_order(self) -> None:
@@ -354,6 +368,34 @@ class MABot(BCSBaseBot):
         except Exception as e:
             logger.debug(f"Save state error: {e}")
 
+    def _uses_native_stream_candles(self) -> bool:
+        """
+        Возвращает True для брокеров с полноценным потоком live-свечей (БКС, Т-Банк),
+        где живая свеча формируется напрямую биржевым потоком (CandleStick WS / MarketDataStream),
+        и модификация баров через среднюю цену стакана (_update_live_candle) не требуется.
+        """
+        return bool(
+            getattr(self, "use_candle_subscription", True)
+            and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank")
+        )
+
+    def _get_macd_step_deadband(self) -> float:
+        """
+        Вычисляет порог микро-шума гистограммы MACD, соответствующий ~1.5 минимальным шагам цены (price_step).
+        Защищает от ложных пересечений при бид-аск дребезге в 1 копейку/шаг цены, когда линии MACD и Signal слились.
+        """
+        step = float(getattr(self, "price_step", 0.01) or 0.01)
+        if step <= 0:
+            step = 0.01
+        fast_p = max(1, int(getattr(self, "macd_fast", 12) or 12))
+        slow_p = max(fast_p + 1, int(getattr(self, "macd_slow", 26) or 26))
+        sig_p = max(1, int(getattr(self, "macd_signal", 9) or 9))
+        k_f = 2.0 / (fast_p + 1.0)
+        k_s = 2.0 / (slow_p + 1.0)
+        k_sig = 2.0 / (sig_p + 1.0)
+        one_step_hist = step * abs(k_f - k_s) * (1.0 - k_sig)
+        return max(one_step_hist * 1.5, 1e-6)
+
     def _load_historical_candles(self) -> bool:
         # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
         # запрашиваем оптимальный объем (250-350 свечей), чтобы гарантированно
@@ -373,14 +415,135 @@ class MABot(BCSBaseBot):
                     f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}, "
                     f"стартовая цена C={self.cached_price}"
                 )
-                try:
-                    cur_p = self.get_current_price(force_update=True)
-                    if cur_p and cur_p > 0:
-                        self._update_live_candle(cur_p)
-                except Exception:
-                    pass
+                # Для БКС и Т-Банка не используем среднюю цену стакана (mid_price) для модификации свечи:
+                # опираемся строго на реальные биржевые бары и тики из свечного потока брокера
+                if not self._uses_native_stream_candles():
+                    try:
+                        cur_p = self.get_current_price(force_update=True)
+                        if cur_p and cur_p > 0:
+                            self._update_live_candle(cur_p)
+                    except Exception:
+                        pass
+                self._last_bcs_candles_sync_ts = time_module.time()
             return bool(self.candles)
         return False
+
+    def _sync_bcs_historical_candles(self, reason: str = "periodic_15m") -> bool:
+        """
+        Периодическая (раз в 15 минут, при открытии сессии и после переподключения потока)
+        синхронизация исторических свечей для всех боевых брокеров (БКС, Т-Банк, Алор, Финам).
+        Устраняет накопленное отклонение EMA/MACD/RSI без перезапуска робота и атомарно очищает
+        возможные фантомные бары на стыках сессий / клирингах.
+        """
+        if getattr(self, "broker_id", "bcs") == "paper":
+            return False
+        broker_label = getattr(self, "broker_name", None) or (
+            "Т-Банк" if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") else "БКС"
+        )
+        try:
+            slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
+            required_candles = max(200, min(350, slow_ref * 10))
+            candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
+            if not candles_data:
+                return False
+
+            temp_store = CandleStore(max_candles=max(1000, self.slow_period * 10))
+            temp_store.bulk_load(candles_data)
+            new_valid = temp_store.valid_candles()
+            if not new_valid or len(new_valid) < max(self.slow_period, 10):
+                return False
+
+            # Если по текущему открытому бару в локальном хранилище уже пришел более свежий WS-тик
+            # (с большим объемом торгов за тот же таймфрейм-ключ), сохраняем его поверх снимка REST
+            prev_last = self.store.last_candle()
+            rest_last = new_valid[-1]
+            preserve_live = False
+            if prev_last is not None and rest_last is not None:
+                if candle_key(prev_last) == candle_key(rest_last):
+                    prev_vol = int(prev_last.get('volume', 0) or 0)
+                    rest_vol = int(rest_last.get('volume', 0) or 0)
+                    if prev_vol > rest_vol > 0:
+                        preserve_live = True
+
+            # Атомарная замена истории с удалением любых промежуточных фантомных баров
+            self.store.replace_with_history(
+                new_valid,
+                preserve_last=(prev_last if preserve_live else None)
+            )
+
+            self.candles = self.store.valid_candles()
+            if not self.candles:
+                return False
+
+            self.cached_price = float(self.candles[-1].get('close', 0.0) or self.cached_price or 0.0)
+            self._last_bcs_candles_sync_ts = time_module.time()
+
+            # Запоминаем знак спреда линий до синхронизации, чтобы плановая калибровка цифр не вызывала
+            # ложного сигнала пересечения, но если на реальном графике за время рассинхрона произошло
+            # фактическое пересечение — фиксируем его
+            was_macd_bullish = (
+                self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line
+            )
+            was_macd_bearish = (
+                self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line
+            )
+            was_ma_bullish = (
+                self.fast_ma is not None and self.slow_ma is not None and self.fast_ma > self.slow_ma
+            )
+            was_ma_bearish = (
+                self.fast_ma is not None and self.slow_ma is not None and self.fast_ma < self.slow_ma
+            )
+
+            self.update_indicators()
+
+            now_macd_bullish = (
+                self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line
+            )
+            now_macd_bearish = (
+                self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line
+            )
+            now_ma_bullish = (
+                self.fast_ma is not None and self.slow_ma is not None and self.fast_ma > self.slow_ma
+            )
+            now_ma_bearish = (
+                self.fast_ma is not None and self.slow_ma is not None and self.fast_ma < self.slow_ma
+            )
+
+            # Выравниваем prev_* по актуализированному ряду, чтобы следующий тик сравнивался с чистой базой
+            self.prev_fast_ma = self.fast_ma
+            self.prev_slow_ma = self.slow_ma
+            self.prev_macd_line = self.macd_line
+            self.prev_signal_line = self.signal_line
+            self.prev_rsi_value = self.rsi_value
+
+            if self.macd_line is not None and self.signal_line is not None:
+                diff_macd = self.macd_line - self.signal_line
+                if diff_macd > self._get_macd_step_deadband():
+                    self._last_confirmed_macd_side = 'BULL'
+                elif diff_macd < -self._get_macd_step_deadband():
+                    self._last_confirmed_macd_side = 'BEAR'
+
+            # Если калибровка истории показала, что линии уже пересеклись на бирже (сменили взаимное положение),
+            # сохраняем сигнал, иначе гасим ложное срабатывание от микрокоррекции цифр
+            if not ((was_macd_bearish and now_macd_bullish) or (was_macd_bullish and now_macd_bearish)):
+                self._latched_macd_signal = None
+            if not ((was_ma_bearish and now_ma_bullish) or (was_ma_bullish and now_ma_bearish)):
+                self._latched_ma_signal = None
+
+            logger.info(
+                f"🔄 [Multik {broker_label}] Фоновая синхронизация свечей ({reason}, {self.candle_timeframe}): "
+                f"обновлено {len(self.candles)} баров до {self.candles[-1].get('time')}, C={self.cached_price}"
+                + (
+                    f" | MACD={self.macd_line:.4f}, Signal={self.signal_line:.4f}, Hist={self.histogram:+.4f}"
+                    if (self.macd_line is not None and self.signal_line is not None and self.histogram is not None)
+                    else ""
+                )
+            )
+            self.save_state()
+            return True
+        except Exception as e:
+            logger.debug(f"[Multik {broker_label}] Ошибка фоновой синхронизации исторических свечей: {e}")
+            return False
 
     def _get_current_bucket_time(self) -> str:
         """Определяет округленное начало текущего интервала таймфрейма в UTC ISO формате."""
@@ -504,7 +667,7 @@ class MABot(BCSBaseBot):
         self.candles = self.store.valid_candles()
 
     def _on_candle_received(self, candle) -> None:
-        """Callback для обновления свечей в реальном времени из WebSocket."""
+        """Callback для обновления свечей в реальном времени из WebSocket / gRPC."""
         try:
             c_dict = candle.to_dict() if hasattr(candle, 'to_dict') else (candle if isinstance(candle, dict) else {})
             c_close = float(c_dict.get('close') or getattr(candle, 'close', 0.0) or 0.0)
@@ -517,6 +680,14 @@ class MABot(BCSBaseBot):
             c_low = float(c_dict.get('low') or getattr(candle, 'low', min(c_open, c_close)) or min(c_open, c_close))
             c_vol = int(c_dict.get('volume') or getattr(candle, 'volume', 0) or 0)
             c_time_str = str(c_time or '')
+
+            # Для Т-Банка во внеторговое время (ночная пауза MOEX) отсекаем дилерские OTC-свечи,
+            # чтобы они не перезаписывали биржевой ряд и не вызывали ночных ложных пересечений
+            if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and not self.is_market_open():
+                logger.debug(
+                    f"[Multik] Пропуск внебиржевой свечи Т-Банка во внеторговое время ({c_time_str}, C={c_close})"
+                )
+                return
 
             # Потокобезопасный upsert с дедупликацией по ключу времени
             changed = self.store.upsert({
@@ -546,9 +717,11 @@ class MABot(BCSBaseBot):
             if price and price > 0:
                 old_p = self.cached_price
                 self.cached_price = price
-                # Обновляем формирующуюся свечу последней котировкой сделки
-                self._update_live_candle(price)
-                self.update_indicators()
+                # Для БКС и Т-Банка живая свеча обновляется напрямую из свечного потока в _on_candle_received,
+                # поэтому не вызываем повторно _update_live_candle и update_indicators (чтобы не затирать prev_*)
+                if not self._uses_native_stream_candles():
+                    self._update_live_candle(price)
+                    self.update_indicators()
                 if old_p != price:
                     self.save_state()
         except Exception as e:
@@ -579,8 +752,15 @@ class MABot(BCSBaseBot):
 
         try:
             if getattr(self, 'use_ma', True):
-                self.fast_ma = self.calculate_sma(valid, self.fast_period)
-                self.slow_ma = self.calculate_sma(valid, self.slow_period)
+                new_fast_ma = self.calculate_sma(valid, self.fast_period)
+                new_slow_ma = self.calculate_sma(valid, self.slow_period)
+                if self.fast_ma is not None and self.slow_ma is not None and new_fast_ma is not None and new_slow_ma is not None:
+                    if self.fast_ma <= self.slow_ma and new_fast_ma > new_slow_ma:
+                        self._latched_ma_signal = 'BUY'
+                    elif self.fast_ma >= self.slow_ma and new_fast_ma < new_slow_ma:
+                        self._latched_ma_signal = 'SELL'
+                self.fast_ma = new_fast_ma
+                self.slow_ma = new_slow_ma
             else:
                 self.fast_ma = None
                 self.slow_ma = None
@@ -589,12 +769,38 @@ class MABot(BCSBaseBot):
                 macd_data = self.calculate_macd_optimized(valid, self.macd_fast, self.macd_slow, self.macd_signal)
                 new_macd = macd_data['macd_line']
                 new_sig = macd_data['signal_line']
-                # Фиксация момента пересечения (latch), чтобы тики в фоновом потоке не затерли сигнал до опроса основным циклом
-                if self.macd_line is not None and self.signal_line is not None and new_macd is not None and new_sig is not None:
-                    if self.macd_line <= self.signal_line and new_macd > new_sig:
-                        self._latched_macd_signal = 'BUY'
-                    elif self.macd_line >= self.signal_line and new_macd < new_sig:
-                        self._latched_macd_signal = 'SELL'
+                step_deadband = self._get_macd_step_deadband()
+                # Фиксация момента пересечения (latch) с защитой от 1-копеечного дребезга (step_deadband):
+                # пересечение фиксируется только при выходе спреда (MACD - Signal) за пределы 1.5 шага цены
+                if new_macd is not None and new_sig is not None:
+                    new_diff = new_macd - new_sig
+                    confirmed_side = getattr(self, '_last_confirmed_macd_side', None)
+                    if confirmed_side is None and self.macd_line is not None and self.signal_line is not None:
+                        prev_diff = self.macd_line - self.signal_line
+                        if prev_diff > step_deadband:
+                            confirmed_side = 'BULL'
+                        elif prev_diff < -step_deadband:
+                            confirmed_side = 'BEAR'
+
+                    if new_diff > step_deadband:
+                        if confirmed_side == 'BEAR' or (
+                            confirmed_side is None
+                            and self.macd_line is not None
+                            and self.signal_line is not None
+                            and self.macd_line <= self.signal_line
+                        ):
+                            self._latched_macd_signal = 'BUY'
+                        self._last_confirmed_macd_side = 'BULL'
+                    elif new_diff < -step_deadband:
+                        if confirmed_side == 'BULL' or (
+                            confirmed_side is None
+                            and self.macd_line is not None
+                            and self.signal_line is not None
+                            and self.macd_line >= self.signal_line
+                        ):
+                            self._latched_macd_signal = 'SELL'
+                        self._last_confirmed_macd_side = 'BEAR'
+
                 self.macd_line = new_macd
                 self.signal_line = new_sig
                 self.histogram = macd_data['histogram']
@@ -625,6 +831,10 @@ class MABot(BCSBaseBot):
         return self.fast_ma - self.slow_ma
 
     def check_signal_ma_cross(self) -> Optional[str]:
+        if getattr(self, '_latched_ma_signal', None):
+            sig = self._latched_ma_signal
+            self._latched_ma_signal = None
+            return sig
         if self.prev_fast_ma is None or self.prev_slow_ma is None or self.fast_ma is None or self.slow_ma is None:
             return None
         if self.prev_fast_ma <= self.prev_slow_ma and self.fast_ma > self.slow_ma:
@@ -647,9 +857,13 @@ class MABot(BCSBaseBot):
             return sig
         if self.prev_macd_line is None or self.prev_signal_line is None or self.macd_line is None or self.signal_line is None:
             return None
-        if self.prev_macd_line <= self.prev_signal_line and self.macd_line > self.signal_line:
+        step_deadband = self._get_macd_step_deadband()
+        curr_diff = self.macd_line - self.signal_line
+        if abs(curr_diff) <= step_deadband:
+            return None
+        if self.prev_macd_line <= self.prev_signal_line and curr_diff > step_deadband:
             return 'BUY'
-        if self.prev_macd_line >= self.prev_signal_line and self.macd_line < self.signal_line:
+        if self.prev_macd_line >= self.prev_signal_line and curr_diff < -step_deadband:
             return 'SELL'
         return None
 
@@ -743,9 +957,11 @@ class MABot(BCSBaseBot):
                     st_sig = 'SELL' if self.fast_ma > self.slow_ma else 'BUY'
             elif strategy == 'macd':
                 if self.macd_line is not None and self.signal_line is not None:
-                    if self.macd_line > self.signal_line:
+                    diff = self.macd_line - self.signal_line
+                    step_deadband = self._get_macd_step_deadband()
+                    if diff > step_deadband:
                         st_sig = 'BUY'
-                    elif self.macd_line < self.signal_line:
+                    elif diff < -step_deadband:
                         st_sig = 'SELL'
             elif strategy == 'macd_hist':
                 # Для гистограммы MACD тренд на SELL сохраняется, пока гистограмма отрицательна (< 0),
@@ -769,6 +985,29 @@ class MABot(BCSBaseBot):
             if st_sig:
                 state_signals[strategy] = st_sig
         return self.signal_combiner.combine(state_signals)
+
+    def _is_micro_reversal_on_close(self, close_signal: str) -> bool:
+        """
+        Определяет, вызван ли противоположный сигнал на закрытие позиции микроскопическим касанием линий
+        (дребезгом в 1-2 шага цены в точке пересечения):
+        1. Позиция была открыта менее 120 секунд назад (линии еще не успели разойтись от точки входа), ИЛИ
+        2. В стратегии MACD величина гистограммы (спред между MACD и Signal) находится в зоне микро-шума
+           (меньше max(0.005, 3 шагов цены MACD) либо меньше 25% от средней амплитуды гистограммы за последние 20 баров).
+        """
+        now = time_module.time()
+        since_entry = now - getattr(self, '_last_entry_trade_ts', 0.0)
+        if 0.0 < since_entry < 120.0:
+            return True
+
+        if self.use_macd and self.histogram is not None:
+            abs_hist = abs(float(self.histogram))
+            recent_h = [abs(float(x)) for x in (getattr(self, 'hist_history', None) or [])[-20:] if x is not None]
+            avg_amp = (sum(recent_h) / len(recent_h)) if recent_h else 0.0
+            deadband = max(0.005, self._get_macd_step_deadband() * 2.0, avg_amp * 0.25)
+            if abs_hist <= deadband:
+                return True
+
+        return False
 
     def is_deferred_signal_still_valid(self, deferred: Dict[str, Any], curr_p: float) -> Tuple[bool, str]:
         """
@@ -1008,12 +1247,16 @@ class MABot(BCSBaseBot):
                 if getattr(self, "broker_id", "bcs") == "bcs":
                     connection_ready = self._check_and_handle_connection()
 
-                # Котировка, формирование live-бара и индикаторы обновляются ВСЕГДА
+                # Котировка, формирование live-бара и индикаторы:
+                # Для БКС и Т-Банка живая свеча формируется строго по существующим тикам/свечам из потока брокера,
+                # средняя цена стакана (mid_price) при отсутствии тиков НЕ используется для модификации свечи.
                 curr_p = self.get_current_price(force_update=False) or self._get_price_safe(max_age=5)
-                if curr_p:
-                    self._update_live_candle(curr_p)
-
-                self.update_indicators()
+                if not self._uses_native_stream_candles():
+                    if curr_p:
+                        self._update_live_candle(curr_p)
+                    self.update_indicators()
+                elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                    self.update_indicators()
 
                 # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
                 self.reconcile_active_orders()
@@ -1021,9 +1264,31 @@ class MABot(BCSBaseBot):
                 # Автоматический сброс суточного лимита потерь при наступлении новой сессии (03:45 UTC)
                 self.check_daily_loss_limit()
 
+                now_loop = time_module.time()
+                market_open = self.is_market_open()
+                was_market_open = getattr(self, '_prev_loop_market_open', None)
+                self._prev_loop_market_open = market_open
+
+                # Для всех боевых брокеров (БКС, Т-Банк, Алор, Финам): повторная синхронизация исторических свечей
+                # раз в 15 минут (900 сек), при открытии торговой сессии и после переподключения потока рыночных данных
+                if getattr(self, "broker_id", "bcs") != "paper" and connection_ready:
+                    sub_obj = getattr(self, 'candle_subscriber', None) or getattr(getattr(self, 'adapter', None), 'stream_subscriber', None)
+                    ws_recon_ts = float(getattr(sub_obj, 'last_reconnect_ts', 0.0) or 0.0)
+                    if ws_recon_ts > 0.0:
+                        if self._last_seen_ws_reconnect_ts == 0.0:
+                            self._last_seen_ws_reconnect_ts = ws_recon_ts
+                        elif ws_recon_ts > self._last_seen_ws_reconnect_ts:
+                            self._last_seen_ws_reconnect_ts = ws_recon_ts
+                            if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
+                                self._sync_bcs_historical_candles(reason="ws_reconnect")
+                    if was_market_open is False and market_open is True:
+                        if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
+                            self._sync_bcs_historical_candles(reason="session_open")
+                    if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 900.0:
+                        self._sync_bcs_historical_candles(reason="periodic_15m")
+
                 # Периодическая сверка открытой позиции и баланса с портфелем брокера (раз в 30 сек),
                 # чтобы робот всегда видел фактическую позицию (T365) даже при тихом режиме WS или ручных сделках
-                now_loop = time_module.time()
                 if connection_ready and not self.has_pending_orders() and (now_loop - getattr(self, '_last_periodic_portfolio_sync', 0.0) >= 30.0):
                     self._last_periodic_portfolio_sync = now_loop
                     try:
@@ -1033,7 +1298,6 @@ class MABot(BCSBaseBot):
                         logger.debug(f"[Multik] Ошибка периодической сверки портфеля: {sync_err}")
 
                 # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
-                market_open = self.is_market_open()
                 adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
                 if curr_p and connection_ready and market_open:
                     # Проверка адекватности котировки относительно последней свечи (защита от неликвидного стакана)
@@ -1128,6 +1392,61 @@ class MABot(BCSBaseBot):
                                 continue
 
                 signal = self.check_signal()
+
+                # Пункт 4: Защита от закрытия позиции на микро-дребезге (15-секундное подтверждение обратного пересечения,
+                # если позиция только что открыта или спред между MACD и Signal микроскопический).
+                # Защитные выходы ADVERSE-EXIT и BREAKDOWN-CROSS работают независимо и без задержки.
+                now_confirm = time_module.time()
+                close_confirmed = False
+                pending_close_sig = getattr(self, '_close_confirm_signal', None)
+                if pending_close_sig:
+                    still_holding_pos = (
+                        (pending_close_sig == 'SELL' and self.position_open)
+                        or (pending_close_sig == 'BUY' and self.short_position_open)
+                    )
+                    if not still_holding_pos:
+                        self._close_confirm_signal = None
+                        self._close_confirm_started_ts = 0.0
+                    else:
+                        trend_now = self.get_trend_state_signal()
+                        elapsed_confirm = now_confirm - getattr(self, '_close_confirm_started_ts', 0.0)
+                        if trend_now is not None and trend_now != pending_close_sig:
+                            logger.info(
+                                f"🧹 [Анти-Дребезг Закрытия] Микро-касание {pending_close_sig} не подтвердилось за {elapsed_confirm:.1f}с "
+                                f"(линии вернулись в {trend_now}, Hist={self.histogram}) — сохраняем открытую позицию!"
+                            )
+                            self._close_confirm_signal = None
+                            self._close_confirm_started_ts = 0.0
+                            if signal == trend_now:
+                                signal = None
+                        elif trend_now == pending_close_sig and elapsed_confirm >= 15.0:
+                            logger.info(
+                                f"✅ [Анти-Дребезг Закрытия] Разворот линий ({pending_close_sig}) удерживается {elapsed_confirm:.1f}с "
+                                f"(Hist={self.histogram}) — подтверждаем закрытие позиции!"
+                            )
+                            signal = pending_close_sig
+                            close_confirmed = True
+                            self._close_confirm_signal = None
+                            self._close_confirm_started_ts = 0.0
+
+                is_closing_signal = (
+                    (signal == 'SELL' and self.position_open)
+                    or (signal == 'BUY' and self.short_position_open)
+                )
+                if is_closing_signal and not close_confirmed and market_open:
+                    if getattr(self, '_close_confirm_signal', None) == signal:
+                        # Таймер подтверждения уже запущен, ждем истечения 15 секунд
+                        signal = None
+                    elif self._is_micro_reversal_on_close(signal):
+                        self._close_confirm_signal = signal
+                        self._close_confirm_started_ts = now_confirm
+                        since_entry = now_confirm - getattr(self, '_last_entry_trade_ts', 0.0)
+                        entry_info = f"{since_entry:.1f}с после входа" if getattr(self, '_last_entry_trade_ts', 0.0) > 0 else "микро-спред"
+                        logger.info(
+                            f"⏳ [Анти-Дребезг Закрытия] Обнаружено обратное касание линий ({signal}, {entry_info}, "
+                            f"Hist={self.histogram}). Ожидаем 15с подтверждения разворота, чтобы исключить ложное закрытие на 1 тике..."
+                        )
+                        signal = None
 
                 # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта
                 if getattr(self, 'deferred_order', None):
@@ -1281,20 +1600,124 @@ class MABot(BCSBaseBot):
                         self.clear_deferred_order(def_info)
                         self._last_chase_count = 0
 
+                since_last_sig_trade = time_module.time() - getattr(self, '_last_signal_trade_ts', 0.0)
+                whipsaw_cooldown = min(180.0, max(30.0, float(getattr(self, 'interval_minutes', 15) or 15) * 2.0))
+
                 if signal and curr_p and market_open:
                     # Анти-дребезг (Anti-Whipsaw Guard): не допускаем мгновенного разворота по индикаторному шуму
-                    # в первые 30 секунд после предыдущей сделки (защитный ADVERSE-EXIT и BREAKDOWN-CROSS работают выше без задержки)
-                    since_last_sig_trade = time_module.time() - getattr(self, '_last_signal_trade_ts', 0.0)
+                    # в течение whipsaw_cooldown (30-180с в зависимости от таймфрейма) после предыдущей сделки
+                    # (защитный ADVERSE-EXIT и BREAKDOWN-CROSS работают выше без задержки).
+                    # При этом НЕ теряем сигнал бесследно: сохраняем его в _whipsaw_pending_signal, чтобы по окончании
+                    # cooldown проверить, остались ли линии уверенно разошедшимися, и сформировать сигнал вдогонку.
                     if (
                         not is_deferred_execution
-                        and since_last_sig_trade < 30.0
+                        and since_last_sig_trade < whipsaw_cooldown
                         and getattr(self, 'last_signal', None)
                         and signal != getattr(self, 'last_signal', None)
                     ):
-                        logger.debug(
-                            f"🛡️ [Anti-Whipsaw] Игнорируем встречный сигнал {signal} через {since_last_sig_trade:.1f}с после сделки {self.last_signal}."
+                        self._whipsaw_pending_signal = signal
+                        self._whipsaw_pending_ts = time_module.time()
+                        logger.info(
+                            f"🛡️ [Anti-Whipsaw] Встречный сигнал {signal} получен через {since_last_sig_trade:.1f}с после сделки {self.last_signal}. "
+                            f"Ожидаем окончания {whipsaw_cooldown:.0f}с защиты от пилы для проверки расхождения линий."
                         )
                         signal = None
+
+                # Если робот вышел из cooldown от пилы, а линии уже уверенно разошлись в сторону сигнала
+                # (было пересечение во время cooldown или после закрытия предыдущей позиции по индикатору),
+                # формируем соответствующий сигнал вдогонку на основе уже разошедшихся линий.
+                if (
+                    not signal
+                    and not is_deferred_execution
+                    and market_open
+                    and connection_ready
+                    and curr_p
+                    and since_last_sig_trade >= whipsaw_cooldown
+                    and not self.has_pending_orders()
+                    and time_module.time() >= getattr(self, '_order_retry_cooldown_until', 0.0)
+                ):
+                    now_ws = time_module.time()
+                    pending_ws_sig = getattr(self, '_whipsaw_pending_signal', None)
+                    pending_ws_age = now_ws - getattr(self, '_whipsaw_pending_ts', 0.0)
+                    if pending_ws_sig and pending_ws_age > 1800.0:
+                        self._whipsaw_pending_signal = None
+                        pending_ws_sig = None
+
+                    ind_close_side = getattr(self, '_last_indicator_close_side', None)
+                    ind_close_age = now_ws - getattr(self, '_last_indicator_close_ts', 0.0)
+                    if ind_close_side and ind_close_age > 1800.0:
+                        self._last_indicator_close_side = None
+                        ind_close_side = None
+
+                    trend_state = self.get_trend_state_signal()
+                    catchup_candidate = None
+
+                    # Для MACD сигнал вдогонку после пилы допускается только если гистограмма вышла
+                    # за пределы удвоенного порога 1-шагового шума (не менее ~3 шагов цены)
+                    macd_spread_ok = True
+                    if self.use_macd and self.histogram is not None:
+                        if abs(float(self.histogram)) <= self._get_macd_step_deadband() * 2.0:
+                            macd_spread_ok = False
+
+                    if pending_ws_sig:
+                        if trend_state == pending_ws_sig and macd_spread_ok:
+                            catchup_candidate = pending_ws_sig
+                        elif trend_state is not None and trend_state != pending_ws_sig:
+                            logger.info(
+                                f"🧹 [Anti-Whipsaw] Отложенный сигнал {pending_ws_sig} отменен: "
+                                f"после cooldown линии вернулись в {trend_state}."
+                            )
+                            self._whipsaw_pending_signal = None
+                    elif (
+                        ind_close_side
+                        and not self.position_open
+                        and not self.short_position_open
+                        and trend_state
+                        and trend_state != ind_close_side
+                        and macd_spread_ok
+                    ):
+                        # После закрытия позиции по сигналу индикатора линии уверенно разошлись в обратную сторону,
+                        # но робот оставался вне рынка (например, из-за cooldown или синхронизации свечей)
+                        catchup_candidate = trend_state
+
+                    if catchup_candidate == 'BUY':
+                        can_catchup_buy = (
+                            self.short_position_open
+                            or (not self.position_open and self.trade_mode in ('long', 'both'))
+                        )
+                        if can_catchup_buy:
+                            signal = 'BUY'
+                            is_deferred_execution = True
+                            self._whipsaw_pending_signal = None
+                            self._last_indicator_close_side = None
+                            logger.info(
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, линии индикатора уже разошлись в направлении BUY "
+                                f"(MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал BUY вдогонку!"
+                            )
+                        else:
+                            self._whipsaw_pending_signal = None
+                            self._last_indicator_close_side = None
+                    elif catchup_candidate == 'SELL':
+                        can_catchup_sell = (
+                            self.position_open
+                            or (
+                                not self.short_position_open
+                                and self.trade_mode in ('short', 'both')
+                                and not getattr(self, '_short_disabled', False)
+                            )
+                        )
+                        if can_catchup_sell:
+                            signal = 'SELL'
+                            is_deferred_execution = True
+                            self._whipsaw_pending_signal = None
+                            self._last_indicator_close_side = None
+                            logger.info(
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, линии индикатора уже разошлись в направлении SELL "
+                                f"(MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал SELL вдогонку!"
+                            )
+                        else:
+                            self._whipsaw_pending_signal = None
+                            self._last_indicator_close_side = None
 
                 if signal and curr_p and market_open:
                     if not connection_ready:
@@ -1312,6 +1735,10 @@ class MABot(BCSBaseBot):
                                 if self.close_short():
                                     self.last_signal = 'BUY'
                                     self._last_signal_trade_ts = time_module.time()
+                                    self._whipsaw_pending_signal = None
+                                    self._close_confirm_signal = None
+                                    self._last_indicator_close_side = 'BUY'
+                                    self._last_indicator_close_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
@@ -1358,8 +1785,13 @@ class MABot(BCSBaseBot):
                                     logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=False):
                                     if self.open_long(self.max_position_percent):
+                                        now_open = time_module.time()
                                         self.last_signal = 'BUY'
-                                        self._last_signal_trade_ts = time_module.time()
+                                        self._last_signal_trade_ts = now_open
+                                        self._last_entry_trade_ts = now_open
+                                        self._whipsaw_pending_signal = None
+                                        self._close_confirm_signal = None
+                                        self._last_indicator_close_side = None
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'buy':
                                             self.deferred_order = None
                                         emit_trading_event(
@@ -1391,6 +1823,10 @@ class MABot(BCSBaseBot):
                                 if self.close_long():
                                     self.last_signal = 'SELL'
                                     self._last_signal_trade_ts = time_module.time()
+                                    self._whipsaw_pending_signal = None
+                                    self._close_confirm_signal = None
+                                    self._last_indicator_close_side = 'SELL'
+                                    self._last_indicator_close_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие LONG выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT
@@ -1445,8 +1881,13 @@ class MABot(BCSBaseBot):
                                     logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=True):
                                     if self.open_short(self.max_position_percent):
+                                        now_open = time_module.time()
                                         self.last_signal = 'SELL'
-                                        self._last_signal_trade_ts = time_module.time()
+                                        self._last_signal_trade_ts = now_open
+                                        self._last_entry_trade_ts = now_open
+                                        self._whipsaw_pending_signal = None
+                                        self._close_confirm_signal = None
+                                        self._last_indicator_close_side = None
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'sell':
                                             self.deferred_order = None
                                         emit_trading_event(

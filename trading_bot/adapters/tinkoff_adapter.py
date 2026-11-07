@@ -222,12 +222,28 @@ class TinkoffAdapter(BaseExchangeAdapter):
         Проверяет или восстанавливает ведущий gRPC-канал T-Invest API (Failback).
         Если ранее адаптер временно переключился на REST-шлюз из-за сетевого сбоя,
         пересоздает/сбрасывает канал TinkoffGrpcClient и возвращает режим _use_grpc = True.
+        Не сбрасывает канал, если по нему уже активно работает gRPC-стрим котировок/заявок.
         """
         if not GRPC_AVAILABLE or not self.api_token:
             return False
 
         now = time_module.time()
         if self._use_grpc and self._grpc_client is not None and not force:
+            return True
+
+        # Если подписка уже активно получает данные по gRPC на этом клиенте — канал жив, не закрываем его
+        sub = getattr(self, "stream_subscriber", None)
+        stream_active_on_grpc = bool(
+            sub is not None
+            and (
+                (getattr(sub, "is_connected", False) and getattr(sub, "transport_mode", "") == "grpc")
+                or getattr(sub, "orders_stream_connected", False)
+                or getattr(sub, "trades_stream_connected", False)
+            )
+        )
+        if stream_active_on_grpc and self._grpc_client is not None:
+            self._use_grpc = True
+            self._broker_name = "Т-Банк (T-Invest gRPC API)"
             return True
 
         if not force and (now - self._last_grpc_attempt_time < self.GRPC_FAILBACK_INTERVAL):
@@ -243,6 +259,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     sandbox=self.sandbox,
                 )
             else:
+                # Сначала пробуем текущий канал без принудительного сброса
+                try:
+                    data = self._grpc_client.get_accounts(timeout=5.0)
+                    if data.get("accounts") is not None:
+                        self._use_grpc = True
+                        self._auth_verified = True
+                        self._broker_name = "Т-Банк (T-Invest gRPC API)"
+                        return True
+                except Exception:
+                    pass
                 self._grpc_client.reset_channel(switch_target=force)
 
             data = self._grpc_client.get_accounts(timeout=6.0)
