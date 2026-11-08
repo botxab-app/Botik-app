@@ -190,8 +190,8 @@ def is_market_open(
     """
     from datetime import datetime, time as dt_time, timezone, timedelta
 
-    # 1. Если передан адаптер брокера, используем его специализированную проверку
-    if adapter is not None and hasattr(adapter, "is_trading_available"):
+    # 1. Если проверяется текущий момент (real-time) и передан адаптер брокера — используем его проверку
+    if target_dt is None and adapter is not None and hasattr(adapter, "is_trading_available"):
         try:
             avail, _ = adapter.is_trading_available(ticker)
             return bool(avail)

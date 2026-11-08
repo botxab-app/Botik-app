@@ -322,6 +322,7 @@ class MABot(BCSBaseBot):
                     "divergence_percent": getattr(self, "divergence_percent", 0.5),
                     "divergence_entry_distance": getattr(self, "divergence_entry_distance", 0.01),
                     "position_side": "long" if self.position_open else ("short" if self.short_position_open else "flat"),
+                    "own_position_confirmed": bool(getattr(self, "_own_position_confirmed", False) and (self.position_open or self.short_position_open)),
                     "strategies": self.strategies,
                     "timeframe": self.candle_timeframe,
                     "fast_period": self.fast_period,
@@ -681,13 +682,30 @@ class MABot(BCSBaseBot):
             c_vol = int(c_dict.get('volume') or getattr(candle, 'volume', 0) or 0)
             c_time_str = str(c_time or '')
 
-            # Для Т-Банка во внеторговое время (ночная пауза MOEX) отсекаем дилерские OTC-свечи,
-            # чтобы они не перезаписывали биржевой ряд и не вызывали ночных ложных пересечений
-            if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and not self.is_market_open():
+            # Во внеторговое время (ночная пауза MOEX / дилерский режим) отсекаем внебиржевые OTC-свечи,
+            # чтобы они не перезаписывали биржевой ряд и не вызывали ложных ночных пересечений
+            if not self.is_market_open():
                 logger.debug(
-                    f"[Multik] Пропуск внебиржевой свечи Т-Банка во внеторговое время ({c_time_str}, C={c_close})"
+                    f"[Multik] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
                 )
                 return
+
+            if self.interval_minutes < 1440 and c_time_str:
+                try:
+                    c_dt = datetime.fromisoformat(c_time_str.replace("Z", "+00:00"))
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        c_dt = c_dt.astimezone(timezone.utc)
+                    c_hm = (c_dt.hour, c_dt.minute)
+                    # Отсекаем ночной интервал 21:00 - 03:50 UTC (00:00 - 06:50 МСК)
+                    if c_hm >= (21, 0) or c_hm < (3, 50):
+                        logger.debug(
+                            f"[Multik] Пропуск ночной/внебиржевой свечи по метке времени ({c_time_str}, C={c_close})"
+                        )
+                        return
+                except Exception:
+                    pass
 
             # Потокобезопасный upsert с дедупликацией по ключу времени
             changed = self.store.upsert({
@@ -1279,12 +1297,12 @@ class MABot(BCSBaseBot):
                             self._last_seen_ws_reconnect_ts = ws_recon_ts
                         elif ws_recon_ts > self._last_seen_ws_reconnect_ts:
                             self._last_seen_ws_reconnect_ts = ws_recon_ts
-                            if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
+                            if (market_open or not self.candles) and (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
                                 self._sync_bcs_historical_candles(reason="ws_reconnect")
                     if was_market_open is False and market_open is True:
                         if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
                             self._sync_bcs_historical_candles(reason="session_open")
-                    if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 900.0:
+                    if market_open and (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 900.0:
                         self._sync_bcs_historical_candles(reason="periodic_15m")
 
                 # Периодическая сверка открытой позиции и баланса с портфелем брокера (раз в 30 сек),

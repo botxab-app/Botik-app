@@ -557,6 +557,8 @@ class TinkoffStreamSubscriber:
                     except Exception as err:
                         if self._is_running:
                             logger.debug(f"[T-Bank OrdersStream] Сбой gRPC OrderStateStream (попытка {attempt + 1}): {err}")
+                            if self._grpc_client and hasattr(self._grpc_client, "reset_stream_channel"):
+                                self._grpc_client.reset_stream_channel("order_state")
                     finally:
                         self.orders_stream_connected = False
                         self._order_state_stream = None
@@ -616,6 +618,8 @@ class TinkoffStreamSubscriber:
                     except Exception as err:
                         if self._is_running:
                             logger.debug(f"[T-Bank TradesStream] Сбой gRPC TradesStream (попытка {attempt + 1}): {err}")
+                            if self._grpc_client and hasattr(self._grpc_client, "reset_stream_channel"):
+                                self._grpc_client.reset_stream_channel("trades")
                     finally:
                         self.trades_stream_connected = False
                         self._trades_stream = None
@@ -661,6 +665,7 @@ class TinkoffStreamSubscriber:
                     "subscriptionAction": "SUBSCRIPTION_ACTION_SUBSCRIBE",
                     "instruments": [{"instrumentId": iid, "interval": interval_code} for iid in instrument_ids],
                     "waitingClose": False,
+                    "candleSourceType": "CANDLE_SOURCE_EXCHANGE",
                 }
             },
             {
@@ -725,9 +730,9 @@ class TinkoffStreamSubscriber:
         except Exception as grpc_err:
             if self._is_running:
                 logger.warning(f"⚠️ [T-Bank gRPC Stream] Разрыв или ошибка gRPC потока ({grpc_err}), переподключение...")
-                # Сбрасываем общий канал только если другие потоки на нем сейчас не активны
-                if not self.orders_stream_connected and not self.trades_stream_connected:
-                    self._grpc_client.reset_channel(switch_target=True)
+                # Сбрасываем только изолированный канал MarketDataStream, не затрагивая OrderStateStream и TradesStream
+                if self._grpc_client and hasattr(self._grpc_client, "reset_stream_channel"):
+                    self._grpc_client.reset_stream_channel("market_data", switch_target=True)
             return False
         finally:
             self.is_connected = False
@@ -878,6 +883,9 @@ class TinkoffStreamSubscriber:
         # 1. Свеча (Candle)
         if "candle" in data:
             c_data = data["candle"]
+            src_type = c_data.get("candleSourceType")
+            if src_type in (2, "CANDLE_SOURCE_DEALER_WEEKEND", "2"):
+                return
             uid = str(c_data.get("instrumentUid") or "")
             figi = str(c_data.get("figi") or "")
             raw_ticker = str(c_data.get("ticker") or "").strip().upper()

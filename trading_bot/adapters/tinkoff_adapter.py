@@ -709,6 +709,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                                 "from": from_iso,
                                 "to": to_iso,
                                 "interval": tf,
+                                "candleSourceType": "CANDLE_SOURCE_EXCHANGE",
                             }
                             if figi:
                                 payload["figi"] = figi
@@ -716,19 +717,33 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             chunk = data.get("candles", []) if sc == 200 else []
 
                         for c in chunk:
+                            src_type = c.get("candleSourceType")
+                            if src_type in (2, "CANDLE_SOURCE_DEALER_WEEKEND", "2"):
+                                continue
                             t = c.get("time")
-                            if t and t not in seen_times:
-                                seen_times.add(t)
-                                all_candles.append(
-                                    {
-                                        "time": t,
-                                        "open": quotation_to_float(c.get("open")),
-                                        "high": quotation_to_float(c.get("high")),
-                                        "low": quotation_to_float(c.get("low")),
-                                        "close": quotation_to_float(c.get("close")),
-                                        "volume": int(c.get("volume", 0)),
-                                    }
-                                )
+                            if not t or t in seen_times:
+                                continue
+                            # Дополнительная защита для внутридневных таймфреймов (< D1):
+                            # отсекаем ночные внебиржевые часы (21:00–03:50 UTC / 00:00–06:50 МСК)
+                            if interval_minutes < 1440:
+                                try:
+                                    c_dt = datetime.fromisoformat(str(t).replace("Z", "+00:00")).astimezone(timezone.utc)
+                                    utc_mins = c_dt.hour * 60 + c_dt.minute
+                                    if utc_mins >= 21 * 60 or utc_mins < 3 * 60 + 50:
+                                        continue
+                                except Exception:
+                                    pass
+                            seen_times.add(t)
+                            all_candles.append(
+                                {
+                                    "time": t,
+                                    "open": quotation_to_float(c.get("open")),
+                                    "high": quotation_to_float(c.get("high")),
+                                    "low": quotation_to_float(c.get("low")),
+                                    "close": quotation_to_float(c.get("close")),
+                                    "volume": int(c.get("volume", 0)),
+                                }
+                            )
                     except Exception as chunk_err:
                         logger.debug(f"[Т-Банк Adapter] Ошибка чанка свечей: {chunk_err}")
                     current_to = current_from
@@ -1581,27 +1596,22 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 }
 
             if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
-                # Внебиржевая/дилерская сессия Т-Банка ночью (00:00–06:50 МСК / 21:00–03:50 UTC)
-                # выставляет отложенные заявки REX... и блокирует средства без реального стакана MOEX
-                now_utc = datetime.now(timezone.utc)
-                utc_minutes = now_utc.hour * 60 + now_utc.minute
-                is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
-                if is_moex_night or not market_avail:
-                    return {
-                        "isWorkDay": True,
-                        "dailySchedule": [
-                            {
-                                "tradingSessionType": f"Ночная пауза MOEX ({st})",
-                                "tradingSessionStatus": "CLOSED",
-                                "startDate": "00:00:00",
-                                "endDate": "23:59:59",
-                            }
-                        ],
-                    }
+                # Внебиржевая дилерская торговля Т-Банка (ночью и в выходные вне биржевой сессии MOEX) —
+                # блокируем торговлю и генерацию внебиржевых свечей
+                return {
+                    "isWorkDay": False,
+                    "dailySchedule": [
+                        {
+                            "tradingSessionType": f"Внебиржевой дилерский режим ({st}) — биржа закрыта",
+                            "tradingSessionStatus": "CLOSED",
+                            "startDate": "00:00:00",
+                            "endDate": "23:59:59",
+                        }
+                    ],
+                }
 
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_SESSION_OPEN",
             ) and api_avail and not market_avail:
                 return {
@@ -1620,9 +1630,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Проверяет доступность торговой сессии через T-Bank MarketDataService/GetTradingStatus.
-        Определяет статус выходных торгов и сессий в реальном времени.
-        Блокирует ночной внебиржевой дилерский режим (00:00–06:50 МСК), чтобы не создавать зависшие заявки REX.
+        Проверяет доступность биржевой торговой сессии через T-Bank MarketDataService/GetTradingStatus.
+        Полностью блокирует внебиржевой дилерский режим (DEALER_NORMAL_TRADING) и ночное время (00:00–06:50 МСК).
         """
         clean = (ticker or "SBER").strip().upper()
         now_utc = datetime.now(timezone.utc)
@@ -1637,15 +1646,15 @@ class TinkoffAdapter(BaseExchangeAdapter):
             market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
 
             if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
-                if is_moex_night or not (limit_avail and market_avail):
-                    return False, f"Т-Банк API: {st} (ночная пауза MOEX — биржевой стакан закрыт)"
+                return False, f"Т-Банк API: {st} (внебиржевой дилерский режим — биржевые торги закрыты)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_SESSION_OPEN",
             ) and api_avail and (limit_avail or market_avail):
-                return True, f"Т-Банк API: {st} (торги активны)"
+                if is_moex_night:
+                    return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
+                return True, f"Т-Банк API: {st} (биржевые торги активны)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",

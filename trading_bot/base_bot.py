@@ -258,6 +258,12 @@ class BCSBaseBot:
         self.short_position_open: bool = False
         self._short_reject_count: int = 0
         self._short_disabled: bool = False
+        self._own_position_confirmed: bool = False
+        self._own_position_side: str = "flat"
+        self._own_position_qty: float = 0.0
+        self._own_average_price: float = 0.0
+        self._open_position_commission: float = 0.0
+        self._last_ignored_external_qty: float = 0.0
         self._order_retry_cooldown_until: float = 0.0
         self.deferred_order: Optional[Dict[str, Any]] = None
         self._last_chase_count: int = 0
@@ -1051,9 +1057,30 @@ class BCSBaseBot:
                         if order_id:
                             self._order_pos_applied_qty[order_id] = exec_qty
 
+                # Извлекаем комиссию брокера из события OrderStateStream, метаданных PostOrder или GetOrderState
+                exec_comm = 0.0
+                for comm_key in ("executedCommission", "initialCommission", "serviceCommission"):
+                    c_dict = order_state.get(comm_key)
+                    if isinstance(c_dict, dict):
+                        c_val = float(int(c_dict.get("units", 0) or 0)) + float(int(c_dict.get("nano", 0) or 0)) / 1e9
+                        if c_val > 0:
+                            exec_comm += c_val
+                if exec_comm <= 0 and meta is not None:
+                    exec_comm = float(meta.get("commission") or 0.0)
+                if exec_comm <= 0 and hasattr(self, "adapter") and self.adapter and (order_id or req_id):
+                    try:
+                        st_res = self.adapter.get_order_status(order_id or req_id, client_order_id=req_id or order_id)
+                        if st_res and float(getattr(st_res, "commission", 0.0) or 0.0) > 0:
+                            exec_comm = float(st_res.commission)
+                            if meta is not None:
+                                meta["commission"] = exec_comm
+                    except Exception:
+                        pass
+
                 logger.info(
                     f"⚡ [T-Bank OrdersStream] Ордер {order_id} (req={req_id}) ИСПОЛНЕН (FILL): "
                     f"{exec_qty:.0f} шт. по {avg_price:.4f} ₽"
+                    + (f" (комиссия: {exec_comm:.2f} ₽)" if exec_comm > 0 else "")
                 )
                 if exec_qty > 0 and avg_price > 0:
                     self._update_realized_pl_from_execution(
@@ -1064,7 +1091,7 @@ class BCSBaseBot:
                             "side": side_code,
                             "executedQuantity": exec_qty,
                             "price": avg_price,
-                            "commission": 0.0,
+                            "commission": exec_comm,
                         },
                         _already_deduped=True,
                         meta=meta,
@@ -2131,6 +2158,11 @@ class BCSBaseBot:
                 self.short_position_open = False
                 self.short_average_price = 0.0
                 self.short_invested = 0.0
+                self._own_position_confirmed = False
+                self._own_position_side = "flat"
+                self._own_position_qty = 0.0
+                self._own_average_price = 0.0
+                self._open_position_commission = 0.0
             elif new_signed > 0:
                 if signed_curr > 0 and is_buy:
                     # Докупка в LONG — пересчитываем средневзвешенную цену входа
@@ -2153,6 +2185,10 @@ class BCSBaseBot:
                 self.short_position_open = False
                 self.short_average_price = 0.0
                 self.short_invested = 0.0
+                self._own_position_confirmed = True
+                self._own_position_side = "long"
+                self._own_position_qty = self.current_quantity
+                self._own_average_price = self.average_price
             else:
                 abs_short = abs(new_signed)
                 if signed_curr < 0 and not is_buy:
@@ -2176,6 +2212,12 @@ class BCSBaseBot:
                 self.position_open = False
                 self.average_price = 0.0
                 self.current_invested = 0.0
+                self._own_position_confirmed = True
+                self._own_position_side = "short"
+                self._own_position_qty = self.short_quantity
+                self._own_average_price = self.short_average_price
+
+        self._save_realized_pl_state()
 
     def sync_position_reliable(self, force_rest: bool = False) -> bool:
         recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
@@ -2187,15 +2229,16 @@ class BCSBaseBot:
         if hasattr(self, 'adapter') and self.adapter:
             qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
             remote_signed = float(qty or 0.0)
-            # Защита от задержки клиринга T365 в REST /portfolio (1–4 сек после сделки):
+            # Защита от задержки клиринга и пересчета averagePositionPrice в REST /portfolio (1–15 сек после сделки):
             # в течение 15 секунд после любого подтвержденного исполнения (_last_local_fill_ts)
-            # не перезаписываем локальную позицию устаревшим ответом REST /portfolio
-            if recent_fill_age < 15.0 and abs(remote_signed - local_signed) > 1e-6:
-                logger.debug(
-                    f"🛡️ [Position Guard] Игнорируем устаревший срез REST /portfolio по {self.ticker} "
-                    f"({remote_signed} шт.) в течение {recent_fill_age:.1f}с после сделки: "
-                    f"сохраняем актуальную локальную позицию ({local_signed} шт.)."
-                )
+            # не позволяем REST /portfolio менять локальную позицию или затирать цену входа нулем
+            if recent_fill_age < 15.0:
+                if abs(remote_signed - local_signed) > 1e-6:
+                    logger.debug(
+                        f"🛡️ [Position Guard] Игнорируем устаревший срез REST /portfolio по {self.ticker} "
+                        f"({remote_signed} шт.) в течение {recent_fill_age:.1f}с после сделки: "
+                        f"сохраняем актуальную локальную позицию ({local_signed} шт.)."
+                    )
                 self._connection_state['position_frozen'] = False
                 return True
             self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
@@ -2204,7 +2247,7 @@ class BCSBaseBot:
         real_qty, real_avg = self._get_reliable_position(force_rest)
         if real_qty is None:
             return False
-        if recent_fill_age < 15.0 and abs(float(real_qty or 0.0) - local_signed) > 1e-6:
+        if recent_fill_age < 15.0:
             self._connection_state['position_frozen'] = False
             return True
         self._sync_position_from_ws(real_qty, real_avg, term=self._get_position_settle_code())
@@ -2228,60 +2271,110 @@ class BCSBaseBot:
         qty = float(ws_qty or 0.0)
         avg = float(ws_avg_price or 0.0)
 
-        # Защита от перезаписи локальной позиции запоздавшим пакетом из фонового Portfolio WS
-        # в течение 15 секунд после подтвержденного исполнения сделки (_last_local_fill_ts)
+        # 1. Защита от перезаписи локальной позиции или цены входа в течение 15 секунд после сделки (_last_local_fill_ts)
         recent_fill_age = time_module.time() - getattr(self, '_last_local_fill_ts', 0.0)
-        local_signed = (
-            float(self.current_quantity)
-            if self.position_open
-            else (-float(self.short_quantity) if self.short_position_open else 0.0)
-        )
-        if recent_fill_age < 15.0 and abs(qty - local_signed) > 1e-6:
-            logger.debug(
-                f"🛡️ [Position Guard WS] Игнорируем устаревший пакет портфеля ({term or settle_code}) по {self.ticker} "
-                f"({qty} шт.) в течение {recent_fill_age:.1f}с после сделки: "
-                f"сохраняем актуальную локальную позицию ({local_signed} шт.)."
-            )
+        if recent_fill_age < 15.0:
+            with self._position_lock:
+                if self.position_open and self.average_price <= 0 and avg > 0:
+                    self.average_price = avg
+                    self._own_average_price = avg
+                    self.current_invested = self.current_quantity * self.average_price
+                elif self.short_position_open and self.short_average_price <= 0 and avg > 0:
+                    self.short_average_price = avg
+                    self._own_average_price = avg
+                    self.short_invested = self.short_quantity * self.short_average_price
             return
 
         with self._position_lock:
-            if qty > 0:
-                self.current_quantity = qty
-                self.position_open = True
-                self.average_price = avg if avg > 0 else (self.cached_price or 0.0)
-                self.current_invested = self.current_quantity * self.average_price
-                self.short_quantity = 0.0
-                self.short_position_open = False
-                self.short_average_price = 0.0
-                self.short_invested = 0.0
-            elif qty < 0:
-                self.short_quantity = abs(qty)
-                self.short_position_open = True
-                self.short_average_price = avg if avg > 0 else (self.cached_price or 0.0)
-                self.short_invested = self.short_quantity * self.short_average_price
-                self.current_quantity = 0.0
-                self.position_open = False
-                self.average_price = 0.0
-                self.current_invested = 0.0
-            else:
-                # На брокере 0 акций: проверяем, действительно ли еще висят активные ордера
-                if self.has_pending_orders():
-                    self.reconcile_active_orders(force=True)
-                if not self.has_pending_orders():
-                    self.current_quantity = 0.0
-                    self.position_open = False
-                    self.average_price = 0.0
-                    self.current_invested = 0.0
-                    self.short_quantity = 0.0
-                    self.short_position_open = False
-                    self.short_average_price = 0.0
-                    self.short_invested = 0.0
-                    # Очищаем кэшированные записи брокера, чтобы нулевая позиция не всплывала повторно
-                    if self.ticker in self.ws_positions:
-                        self.ws_positions.pop(self.ticker, None)
-                    if settle_code:
-                        self._ws_positions_by_term.pop(f'{self.ticker}_{settle_code}', None)
-                        self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
+            # 2. ИЗОЛЯЦИЯ СОБСТВЕННОЙ ПОЗИЦИИ РОБОТА:
+            # Если робот находится вне рынка (flat) и сам не покупал/не шортил бумагу,
+            # внешние (ручные или чужие) позиции на счете брокера ИГНОРИРУЮТСЯ и не присваиваются роботу.
+            if not self.position_open and not self.short_position_open and not getattr(self, '_own_position_confirmed', False):
+                if abs(qty) > 1e-6:
+                    last_ign = float(getattr(self, '_last_ignored_external_qty', 0.0) or 0.0)
+                    if abs(qty - last_ign) > 1e-6:
+                        self._last_ignored_external_qty = qty
+                        logger.info(
+                            f"ℹ️ [Position Isolation] На счете обнаружена внешняя позиция по {self.ticker} "
+                            f"({qty:+.0f} шт.), открытая вне этого робота — игнорируем."
+                        )
+                else:
+                    self._last_ignored_external_qty = 0.0
+                return
+
+            # 3. Если робот удерживает собственную позицию LONG:
+            if self.position_open and self.current_quantity > 0:
+                if qty <= 1e-6:
+                    # На брокере 0 акций (позиция закрыта извне вручную): проверяем активные ордера и сбрасываем в flat
+                    if self.has_pending_orders():
+                        self.reconcile_active_orders(force=True)
+                    if not self.has_pending_orders():
+                        logger.info(
+                            f"ℹ️ [Position Sync] Открытая роботом позиция LONG по {self.ticker} ({self.current_quantity:.0f} шт.) "
+                            f"больше не числится на счете брокера (закрыта извне) — сбрасываем локальную позицию."
+                        )
+                        self.current_quantity = 0.0
+                        self.position_open = False
+                        self.average_price = 0.0
+                        self.current_invested = 0.0
+                        self._own_position_confirmed = False
+                        self._own_position_side = "flat"
+                        self._own_position_qty = 0.0
+                        self._own_average_price = 0.0
+                        self._open_position_commission = 0.0
+                        if self.ticker in self.ws_positions:
+                            self.ws_positions.pop(self.ticker, None)
+                        if settle_code:
+                            self._ws_positions_by_term.pop(f'{self.ticker}_{settle_code}', None)
+                            self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
+                        self._save_realized_pl_state()
+                else:
+                    # Не увеличиваем позицию бота от ручных докупок извне; уменьшаем только если часть продана извне
+                    if qty < self.current_quantity:
+                        self.current_quantity = qty
+                        self._own_position_qty = qty
+                    # НИКОГДА не затираем известную цену входа бота (self.average_price > 0) нулем или cached_price!
+                    if self.average_price <= 0 and avg > 0:
+                        self.average_price = avg
+                        self._own_average_price = avg
+                    self.current_invested = self.current_quantity * self.average_price
+                return
+
+            # 4. Если робот удерживает собственную позицию SHORT:
+            if self.short_position_open and self.short_quantity > 0:
+                if qty >= -1e-6:
+                    if self.has_pending_orders():
+                        self.reconcile_active_orders(force=True)
+                    if not self.has_pending_orders():
+                        logger.info(
+                            f"ℹ️ [Position Sync] Открытая роботом позиция SHORT по {self.ticker} (-{self.short_quantity:.0f} шт.) "
+                            f"больше не числится на счете брокера (закрыта извне) — сбрасываем локальную позицию."
+                        )
+                        self.short_quantity = 0.0
+                        self.short_position_open = False
+                        self.short_average_price = 0.0
+                        self.short_invested = 0.0
+                        self._own_position_confirmed = False
+                        self._own_position_side = "flat"
+                        self._own_position_qty = 0.0
+                        self._own_average_price = 0.0
+                        self._open_position_commission = 0.0
+                        if self.ticker in self.ws_positions:
+                            self.ws_positions.pop(self.ticker, None)
+                        if settle_code:
+                            self._ws_positions_by_term.pop(f'{self.ticker}_{settle_code}', None)
+                            self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
+                        self._save_realized_pl_state()
+                else:
+                    abs_q = abs(qty)
+                    if abs_q < self.short_quantity:
+                        self.short_quantity = abs_q
+                        self._own_position_qty = abs_q
+                    if self.short_average_price <= 0 and avg > 0:
+                        self.short_average_price = avg
+                        self._own_average_price = avg
+                    self.short_invested = self.short_quantity * self.short_average_price
+                return
 
     def get_available_cash(self, force_refresh: bool = False) -> float:
         now = time_module.time()
@@ -2409,6 +2502,25 @@ class BCSBaseBot:
                                 e_qty
                             )
 
+                # Восстанавливаем подтвержденную собственную позицию робота (если она была открыта ордером этого бота)
+                self._open_position_commission = float(data.get('open_position_commission', 0.0) or 0.0)
+                if 'own_position_confirmed' in data:
+                    self._own_position_confirmed = bool(data.get('own_position_confirmed', False))
+                    self._own_position_side = str(data.get('own_position_side') or 'flat').lower()
+                    self._own_position_qty = float(data.get('own_position_qty', 0.0) or 0.0)
+                    self._own_average_price = float(data.get('own_average_price', 0.0) or 0.0)
+                    if self._own_position_confirmed and self._own_position_qty > 0:
+                        if self._own_position_side == 'short':
+                            self.short_position_open = True
+                            self.short_quantity = self._own_position_qty
+                            self.short_average_price = self._own_average_price
+                            self.short_invested = self.short_quantity * self.short_average_price
+                        else:
+                            self.position_open = True
+                            self.current_quantity = self._own_position_qty
+                            self.average_price = self._own_average_price
+                            self.current_invested = self.current_quantity * self.average_price
+
                 self._sanitize_corrupted_pl_history()
 
             # Дополнительно синхронизируемся с state.json, если в нем сохранены накопленные показатели
@@ -2420,6 +2532,33 @@ class BCSBaseBot:
                     self.realized_pl = float(sdata.get('total_realized_profit') or 0.0)
                 if self.trades_count == 0 and sdata.get('cycles_completed'):
                     self.trades_count = int(sdata.get('cycles_completed') or 0)
+                # Миграция при первом запуске после обновления: восстанавливаем позицию из state.json ТОЛЬКО если
+                # последний сигнал самого робота соответствовал открытию этой позиции (а не внешнему захвату из портфеля)
+                if not self._own_position_confirmed and sdata.get('position_open') and float(sdata.get('current_quantity') or 0.0) > 0:
+                    m_state = sdata.get('multik_state') or {}
+                    pos_side = str(m_state.get('position_side') or 'long').lower()
+                    last_sig = str(m_state.get('last_signal') or '').upper()
+                    is_genuine_bot_pos = (
+                        (pos_side == 'long' and last_sig == 'BUY')
+                        or (pos_side == 'short' and last_sig == 'SELL')
+                    )
+                    if is_genuine_bot_pos:
+                        q_val = float(sdata.get('current_quantity') or 0.0)
+                        avg_val = float(sdata.get('average_price') or 0.0)
+                        self._own_position_confirmed = True
+                        self._own_position_side = pos_side
+                        self._own_position_qty = q_val
+                        self._own_average_price = avg_val
+                        if pos_side == 'short':
+                            self.short_position_open = True
+                            self.short_quantity = q_val
+                            self.short_average_price = avg_val
+                            self.short_invested = q_val * avg_val
+                        else:
+                            self.position_open = True
+                            self.current_quantity = q_val
+                            self.average_price = avg_val
+                            self.current_invested = q_val * avg_val
         except Exception:
             self.realized_pl = getattr(self, 'realized_pl', 0.0) or 0.0
             self.trades_count = getattr(self, 'trades_count', 0) or 0
@@ -2578,6 +2717,11 @@ class BCSBaseBot:
                     'order_pl_applied_comm': pl_comm_map,
                     'order_pos_applied_qty': pos_qty_map,
                     'processed_execution_ids': exec_ids_list,
+                    'own_position_confirmed': bool(getattr(self, '_own_position_confirmed', False)),
+                    'own_position_side': str(getattr(self, '_own_position_side', 'flat') or 'flat'),
+                    'own_position_qty': float(getattr(self, '_own_position_qty', 0.0) or 0.0),
+                    'own_average_price': float(getattr(self, '_own_average_price', 0.0) or 0.0),
+                    'open_position_commission': round(float(getattr(self, '_open_position_commission', 0.0) or 0.0), 4),
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -4012,7 +4156,13 @@ class BCSBaseBot:
                     f"Открытие новых коротких позиций заблокировано. Бот переведен в режим закрытия позиций по SELL."
                 )
 
-    def _finalize_inflight_order(self, pre_cid: str, res_order_id: Optional[str], res_client_order_id: Optional[str]) -> str:
+    def _finalize_inflight_order(
+        self,
+        pre_cid: str,
+        res_order_id: Optional[str],
+        res_client_order_id: Optional[str],
+        commission: float = 0.0,
+    ) -> str:
         actual_cid = str(res_client_order_id or res_order_id or pre_cid).strip()
         actual_oid = str(res_order_id or '').strip()
         with self._active_order_lock:
@@ -4023,6 +4173,8 @@ class BCSBaseBot:
                 if actual_oid:
                     meta['order_id'] = actual_oid
                 meta['client_order_id'] = actual_cid
+                if commission and float(commission) > 0:
+                    meta['commission'] = float(commission)
             if actual_oid:
                 self._placed_order_ids.add(actual_oid)
                 if isinstance(meta, dict):
@@ -4093,7 +4245,12 @@ class BCSBaseBot:
                 self._rollback_inflight_order(pre_cid)
                 raise e
             if res.success:
-                final_cid = self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                final_cid = self._finalize_inflight_order(
+                    pre_cid,
+                    res.order_id,
+                    res.client_order_id,
+                    commission=float(getattr(res, 'commission', 0.0) or 0.0),
+                )
                 if getattr(res, 'status', None) == OrderStatus.FILLED:
                     with self._active_order_lock:
                         if final_cid in self._order_creation_time:
@@ -4134,7 +4291,12 @@ class BCSBaseBot:
                 self._rollback_inflight_order(pre_cid)
                 raise e
             if res.success:
-                final_cid = self._finalize_inflight_order(pre_cid, res.order_id, res.client_order_id)
+                final_cid = self._finalize_inflight_order(
+                    pre_cid,
+                    res.order_id,
+                    res.client_order_id,
+                    commission=float(getattr(res, 'commission', 0.0) or 0.0),
+                )
                 if getattr(res, 'status', None) == OrderStatus.FILLED:
                     with self._active_order_lock:
                         if final_cid in self._order_creation_time:

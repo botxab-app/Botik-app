@@ -693,18 +693,27 @@ def decode_get_last_prices_resp(buf: bytes) -> Dict[str, Any]:
     return {"lastPrices": last_prices}
 
 
-def encode_get_candles_req(instrument_id: str, from_dt: Any, to_dt: Any, interval: Any) -> bytes:
+def encode_get_candles_req(
+    instrument_id: str,
+    from_dt: Any,
+    to_dt: Any,
+    interval: Any,
+    candle_source_type: int = 1,  # 1 = CANDLE_SOURCE_EXCHANGE (только биржевые свечи MOEX, без внебиржевых дилерских)
+) -> bytes:
     if isinstance(interval, str):
         interval_val = CANDLE_INTERVAL_ENUM_MAP.get(interval, 2)
     else:
         interval_val = int(interval)
-    return (
+    out = (
         _encode_string_field(1, instrument_id)
         + _encode_bytes_field(2, encode_timestamp(from_dt))
         + _encode_bytes_field(3, encode_timestamp(to_dt))
         + _encode_varint_field(4, interval_val)
         + _encode_string_field(5, instrument_id)
     )
+    if candle_source_type > 0:
+        out += _encode_varint_field(7, int(candle_source_type))
+    return out
 
 
 def decode_get_candles_resp(buf: bytes) -> Dict[str, Any]:
@@ -712,6 +721,10 @@ def decode_get_candles_resp(buf: bytes) -> Dict[str, Any]:
     candles = []
     for c_buf in _get_bytes_list(f, 1):
         cf = _parse_proto_fields(c_buf)
+        # Поле 9: candle_source_type (1 = EXCHANGE, 2 = DEALER_WEEKEND). Отсекаем дилерские OTC-свечи
+        src_type = _get_int32(cf, 9, 0)
+        if src_type == 2:
+            continue
         candles.append({
             "open": decode_quotation(_get_bytes(cf, 1)),
             "high": decode_quotation(_get_bytes(cf, 2)),
@@ -720,6 +733,7 @@ def decode_get_candles_resp(buf: bytes) -> Dict[str, Any]:
             "volume": _get_int64(cf, 5, 0),
             "time": decode_timestamp_iso(_get_bytes(cf, 6)),
             "isComplete": _get_bool(cf, 7, True),
+            "candleSourceType": src_type,
         })
     return {"candles": candles}
 
@@ -1147,6 +1161,8 @@ def encode_market_data_stream_req(req_dict: Dict[str, Any]) -> bytes:
             inner += _encode_bytes_field(2, c_inst)
         if sub.get("waitingClose"):
             inner += _encode_bool_field(3, True)
+        # Поле 4: candle_source_type = CANDLE_SOURCE_EXCHANGE (1) — подписка только на биржевые свечи
+        inner += _encode_varint_field(4, 1)
         return _encode_bytes_field(1, inner)
 
     if "subscribeOrderBookRequest" in req_dict:
@@ -1186,20 +1202,24 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
     c_buf = _get_bytes(f, 5)
     if c_buf is not None:
         cf = _parse_proto_fields(c_buf)
-        out["candle"] = {
-            "figi": _get_str(cf, 1),
-            "interval": _get_int32(cf, 2, 0),
-            "open": decode_quotation(_get_bytes(cf, 3)),
-            "high": decode_quotation(_get_bytes(cf, 4)),
-            "low": decode_quotation(_get_bytes(cf, 5)),
-            "close": decode_quotation(_get_bytes(cf, 6)),
-            "volume": _get_int64(cf, 7, 0),
-            "time": decode_timestamp_iso(_get_bytes(cf, 8)),
-            "lastTradeTs": decode_timestamp_iso(_get_bytes(cf, 9)),
-            "instrumentUid": _get_str(cf, 10),
-            "ticker": _get_str(cf, 11),
-            "classCode": _get_str(cf, 12),
-        }
+        src_type = _get_int32(cf, 19, 0)
+        # Отсекаем внебиржевые дилерские свечи выходного дня (CANDLE_SOURCE_DEALER_WEEKEND = 2)
+        if src_type != 2:
+            out["candle"] = {
+                "figi": _get_str(cf, 1),
+                "interval": _get_int32(cf, 2, 0),
+                "open": decode_quotation(_get_bytes(cf, 3)),
+                "high": decode_quotation(_get_bytes(cf, 4)),
+                "low": decode_quotation(_get_bytes(cf, 5)),
+                "close": decode_quotation(_get_bytes(cf, 6)),
+                "volume": _get_int64(cf, 7, 0),
+                "time": decode_timestamp_iso(_get_bytes(cf, 8)),
+                "lastTradeTs": decode_timestamp_iso(_get_bytes(cf, 9)),
+                "instrumentUid": _get_str(cf, 10),
+                "ticker": _get_str(cf, 11),
+                "classCode": _get_str(cf, 12),
+                "candleSourceType": src_type,
+            }
 
     # 7: OrderBook
     ob_buf = _get_bytes(f, 7)
@@ -1252,6 +1272,9 @@ class TinkoffGrpcClient:
         self._targets = [target] if target else ([SANDBOX_GRPC_TARGET] if sandbox else list(PROD_GRPC_TARGETS))
         self._target_idx = 0
         self._channel: Optional[Any] = None
+        # Изолированные HTTP/2 каналы для каждого стрима (market_data, order_state, trades),
+        # чтобы сбой или переподключение одного потока никогда не вызывало 'Channel closed!' у других
+        self._stream_channels: Dict[str, Any] = {}
         self._lock = threading.RLock()
 
         # Диагностика последнего вызова gRPC
@@ -1274,31 +1297,55 @@ class TinkoffGrpcClient:
             ("x-app-name", self.app_name),
         ]
 
-    def _get_channel(self) -> Any:
+    def _create_new_channel(self) -> Any:
         if not GRPC_AVAILABLE:
             raise RuntimeError("Пакет grpcio не установлен")
+        root_certs: Optional[bytes] = None
+        ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
+        if ca_path and os.path.exists(ca_path):
+            try:
+                with open(ca_path, "rb") as f:
+                    root_certs = f.read()
+            except Exception:
+                root_certs = None
+        creds = grpc.ssl_channel_credentials(root_certificates=root_certs)
+        options = [
+            ("grpc.keepalive_time_ms", 30000),
+            ("grpc.keepalive_timeout_ms", 10000),
+            ("grpc.keepalive_permit_without_calls", 1),
+            ("grpc.http2.max_pings_without_data", 0),
+            ("grpc.max_receive_message_length", 16 * 1024 * 1024),
+        ]
+        return grpc.secure_channel(self.current_target, creds, options=options)
+
+    def _get_channel(self) -> Any:
         with self._lock:
             if self._channel is None:
-                root_certs: Optional[bytes] = None
-                ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
-                if ca_path and os.path.exists(ca_path):
-                    try:
-                        with open(ca_path, "rb") as f:
-                            root_certs = f.read()
-                    except Exception:
-                        root_certs = None
-                creds = grpc.ssl_channel_credentials(root_certificates=root_certs)
-                options = [
-                    ("grpc.keepalive_time_ms", 30000),
-                    ("grpc.keepalive_timeout_ms", 10000),
-                    ("grpc.keepalive_permit_without_calls", 1),
-                    ("grpc.http2.max_pings_without_data", 0),
-                    ("grpc.max_receive_message_length", 16 * 1024 * 1024),
-                ]
-                self._channel = grpc.secure_channel(self.current_target, creds, options=options)
+                self._channel = self._create_new_channel()
             return self._channel
 
-    def reset_channel(self, switch_target: bool = False):
+    def _get_stream_channel(self, stream_key: str) -> Any:
+        with self._lock:
+            ch = self._stream_channels.get(stream_key)
+            if ch is None:
+                ch = self._create_new_channel()
+                self._stream_channels[stream_key] = ch
+            return ch
+
+    def reset_stream_channel(self, stream_key: str, switch_target: bool = False):
+        """Сбрасывает только изолированный канал конкретного стрима, не затрагивая соседние потоки."""
+        with self._lock:
+            ch = self._stream_channels.pop(stream_key, None)
+            if ch is not None:
+                try:
+                    ch.close()
+                except Exception:
+                    pass
+            if switch_target and len(self._targets) > 1:
+                self._target_idx = (self._target_idx + 1) % len(self._targets)
+
+    def reset_channel(self, switch_target: bool = False, close_streams: bool = False):
+        """Сбрасывает унарный канал. Каналы активных стримов не закрываются, если не передан close_streams=True."""
         with self._lock:
             if self._channel is not None:
                 try:
@@ -1306,6 +1353,13 @@ class TinkoffGrpcClient:
                 except Exception:
                     pass
                 self._channel = None
+            if close_streams:
+                for k, ch in list(self._stream_channels.items()):
+                    try:
+                        ch.close()
+                    except Exception:
+                        pass
+                self._stream_channels.clear()
             if switch_target and len(self._targets) > 1:
                 self._target_idx = (self._target_idx + 1) % len(self._targets)
 
@@ -1572,11 +1626,11 @@ class TinkoffGrpcClient:
 
     def order_state_stream(self, accounts: List[str], ping_delay_millis: int = 60000) -> Iterator[Dict[str, Any]]:
         """
-        Серверный gRPC-поток OrdersStreamService/OrderStateStream.
+        Серверный gRPC-поток OrdersStreamService/OrderStateStream на собственном изолированном HTTP/2 канале.
         Возвращает итератор декодированных событий OrderStateStreamResponse в реальном времени.
         """
         full_method = f"/{PACKAGE}.OrdersStreamService/OrderStateStream"
-        ch = self._get_channel()
+        ch = self._get_stream_channel("order_state")
         stream_rpc = ch.unary_stream(
             full_method,
             request_serializer=lambda x: x,
@@ -1587,11 +1641,11 @@ class TinkoffGrpcClient:
 
     def trades_stream(self, accounts: List[str], ping_delay_ms: int = 60000) -> Iterator[Dict[str, Any]]:
         """
-        Серверный gRPC-поток OrdersStreamService/TradesStream.
+        Серверный gRPC-поток OrdersStreamService/TradesStream на собственном изолированном HTTP/2 канале.
         Возвращает итератор декодированных сделок пользователя (TradesStreamResponse) в реальном времени.
         """
         full_method = f"/{PACKAGE}.OrdersStreamService/TradesStream"
-        ch = self._get_channel()
+        ch = self._get_stream_channel("trades")
         stream_rpc = ch.unary_stream(
             full_method,
             request_serializer=lambda x: x,
@@ -1602,11 +1656,11 @@ class TinkoffGrpcClient:
 
     def market_data_stream(self, request_iterator: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
         """
-        Двунаправленный gRPC-поток MarketDataStreamService/MarketDataStream.
+        Двунаправленный gRPC-поток MarketDataStreamService/MarketDataStream на собственном изолированном HTTP/2 канале.
         Принимает итератор словарей подписок, возвращает итератор декодированных событий MarketDataResponse.
         """
         full_method = f"/{PACKAGE}.MarketDataStreamService/MarketDataStream"
-        ch = self._get_channel()
+        ch = self._get_stream_channel("market_data")
         stream_rpc = ch.stream_stream(
             full_method,
             request_serializer=encode_market_data_stream_req,
