@@ -250,6 +250,17 @@ class LastCandleSubscriber:
                     await websocket.send(json.dumps(sub_candles))
                     logger.info(f'[CANDLE][WS] Подписка на свечи отправлена ({time_frame})')
 
+                    # 1b. Для старших таймфреймов (M5..D) дополнительно подписываемся на M1,
+                    # чтобы получать реальную цену каждой биржевой сделки в реальном времени
+                    if str(time_frame).strip().upper() != 'M1':
+                        sub_m1 = {
+                            'subscribeType': 0,
+                            'dataType': 1,
+                            'timeFrame': 'M1',
+                            'instruments': instruments,
+                        }
+                        await websocket.send(json.dumps(sub_m1))
+
                     # 2. Подписка на стакан (OrderBook Level 1/20) для мгновенной фиксации котировок без задержки
                     sub_orderbook = {
                         'subscribeType': 0,
@@ -323,24 +334,27 @@ class LastCandleSubscriber:
                     logger.warning('[CANDLE][DROP] Не удалось распарсить CandleStick')
                     return
 
-                key = f'{candle.ticker}_{candle.class_code}'
+                msg_tf = str(data.get('timeFrame') or self._timeframe).strip().upper()
+                target_tf = str(self._timeframe).strip().upper()
+                key = f'{candle.ticker}_{candle.class_code}_{msg_tf}'
                 previous = self.last_candles.get(key)
                 changed = previous is None or self._has_changed(previous, candle)
                 self.last_candles[key] = candle
 
                 if changed:
-                    logger.info(
-                        f'[CANDLE][RECV] ticker={candle.ticker} '
-                        f'classCode={candle.class_code} tf={self._timeframe} '
-                        f'time={candle.datetime_start.isoformat()} '
-                        f'O={candle.open:.4f} H={candle.high:.4f} '
-                        f'L={candle.low:.4f} C={candle.close:.4f} V={candle.volume}'
-                    )
-                    if self.on_candle_update:
-                        try:
-                            self.on_candle_update(candle)
-                        except Exception as exc:
-                            logger.exception(f'[CANDLE][CALLBACK][ERROR] {exc}')
+                    if msg_tf == target_tf:
+                        logger.info(
+                            f'[CANDLE][RECV] ticker={candle.ticker} '
+                            f'classCode={candle.class_code} tf={msg_tf} '
+                            f'time={candle.datetime_start.isoformat()} '
+                            f'O={candle.open:.4f} H={candle.high:.4f} '
+                            f'L={candle.low:.4f} C={candle.close:.4f} V={candle.volume}'
+                        )
+                        if self.on_candle_update:
+                            try:
+                                self.on_candle_update(candle)
+                            except Exception as exc:
+                                logger.exception(f'[CANDLE][CALLBACK][ERROR] {exc}')
                     if self.on_price_update and candle.close > 0:
                         try:
                             self.on_price_update(candle.close)
@@ -424,6 +438,9 @@ class LastCandleSubscriber:
                 logger.info('[CANDLE][WS] Соединение с Market Data WS установлено (WebSocketApp)')
                 sub_c = {'subscribeType': 0, 'dataType': 1, 'timeFrame': time_frame, 'instruments': instruments}
                 ws.send(json.dumps(sub_c))
+                if str(time_frame).strip().upper() != 'M1':
+                    sub_m1 = {'subscribeType': 0, 'dataType': 1, 'timeFrame': 'M1', 'instruments': instruments}
+                    ws.send(json.dumps(sub_m1))
                 sub_ob = {'subscribeType': 0, 'dataType': 0, 'depth': 20, 'instruments': instruments}
                 ws.send(json.dumps(sub_ob))
                 logger.info('[CANDLE][WS] Подписка на стакан (depth=20) и свечи отправлена')
@@ -443,12 +460,14 @@ class LastCandleSubscriber:
                     elif resp_type == 'CandleStick':
                         candle = self._parse_candle(data)
                         if candle:
-                            key = f'{candle.ticker}_{candle.class_code}'
+                            msg_tf = str(data.get('timeFrame') or time_frame).strip().upper()
+                            target_tf = str(time_frame).strip().upper()
+                            key = f'{candle.ticker}_{candle.class_code}_{msg_tf}'
                             prev = self.last_candles.get(key)
                             changed = prev is None or self._has_changed(prev, candle)
                             self.last_candles[key] = candle
                             if changed:
-                                if self.on_candle_update:
+                                if msg_tf == target_tf and self.on_candle_update:
                                     try:
                                         self.on_candle_update(candle)
                                     except Exception as exc:

@@ -98,6 +98,14 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
             c = safe_float(candle.get("close"))
             if min(o, h, l, c) <= 0.0:
                 continue
+            vol = safe_float(candle.get("volume", 0))
+            if (
+                abs(o - h) < 1e-8
+                and abs(o - l) < 1e-8
+                and abs(o - c) < 1e-8
+                and vol <= 0.0
+            ):
+                continue
 
             filtered.append(candle)
         except Exception:
@@ -264,6 +272,33 @@ def calculate_sma_series(candles: List[Dict], period: int) -> List[Optional[floa
     return result
 
 
+def _extract_macd_closes(candles: List[Dict]) -> List[float]:
+    """
+    Извлекает ряд цен закрытия для расчёта EMA/MACD.
+    Исключает вырожденные плоские дублирующие бары выходного дня (O=H=L=C == prev_close),
+    которые в дневных (D) данных искусственно гасят импульс EMA/MACD относительно терминала.
+    """
+    closes: List[float] = []
+    msk_tz = timezone(timedelta(hours=3))
+    for c in candles:
+        val = float(c["close"])
+        if closes and abs(val - closes[-1]) < 1e-8:
+            o = safe_float(c.get("open"), val)
+            h = safe_float(c.get("high"), val)
+            l = safe_float(c.get("low"), val)
+            if abs(o - h) < 1e-8 and abs(o - l) < 1e-8 and abs(o - val) < 1e-8:
+                k = candle_key(c)
+                if k:
+                    try:
+                        dt = datetime.fromisoformat(k.replace("Z", "+00:00")).astimezone(msk_tz)
+                        if dt.weekday() >= 5:
+                            continue
+                    except Exception:
+                        pass
+        closes.append(val)
+    return closes
+
+
 def calculate_macd_indicator(
     candles: List[Dict],
     fast: int = 12,
@@ -274,7 +309,7 @@ def calculate_macd_indicator(
     MACD: EMA(fast) - EMA(slow), signal = EMA(MACD), hist = MACD - signal.
     Соответствует формуле pandas.Series.ewm(adjust=False) и терминалам брокеров.
     """
-    closes = [float(c["close"]) for c in candles]
+    closes = _extract_macd_closes(candles)
     if len(closes) < slow:
         return {"macd_line": None, "signal_line": None, "histogram": None}
 

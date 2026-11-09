@@ -551,7 +551,22 @@ class MABot(BCSBaseBot):
         now = datetime.now(timezone.utc)
         mins = max(1, self.interval_minutes)
         if mins >= 1440:
-            bucket = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            msk_tz = timezone(timedelta(hours=3))
+            now_msk = now.astimezone(msk_tz)
+            last_c = self.store.last_candle() if hasattr(self, "store") else None
+            if last_c is not None:
+                last_k = candle_key(last_c)
+                if last_k:
+                    try:
+                        last_dt = datetime.fromisoformat(last_k.replace("Z", "+00:00"))
+                        if last_dt.astimezone(msk_tz).date() == now_msk.date():
+                            return last_k
+                        if last_dt.hour == 0 and last_dt.minute == 0:
+                            return now_msk.strftime("%Y-%m-%dT00:00:00Z")
+                    except Exception:
+                        pass
+            bucket_msk = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
+            return bucket_msk.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         elif mins >= 60:
             bucket_hours = mins // 60
             h = (now.hour // bucket_hours) * bucket_hours
@@ -571,13 +586,14 @@ class MABot(BCSBaseBot):
             return bool(avail)
         return is_market_open(target_dt, ticker=self.ticker, adapter=getattr(self, "adapter", None))
 
-    def _update_live_candle(self, curr_p: float) -> None:
+    def _update_live_candle(self, curr_p: float) -> bool:
         """
         Обновляет текущую формирующуюся свечу либо открывает новую при переходе границы интервала.
         Гарантирует строгое совпадение индикаторов с графиком брокера в реальном времени.
+        Возвращает True, если свеча в хранилище была изменена или создана.
         """
         if not curr_p or curr_p <= 0:
-            return
+            return False
 
         last_c = self.store.last_candle()
         if last_c is not None:
@@ -587,18 +603,18 @@ class MABot(BCSBaseBot):
                     f"⚠️ [Multik] Отфильтрован аномальный тик {curr_p:.4f} ₽ по {self.ticker} "
                     f"(отклонение >15% от последней свечи {ref_close:.4f} ₽)"
                 )
-                return
+                return False
 
         self.cached_price = curr_p
 
         # Если торговая сессия закрыта (ночь, клиринг, нерабочий день), не генерируем искусственные бары в будущее!
         if not self.is_market_open():
             self.candles = self.store.valid_candles()
-            self.update_indicators()
-            return
+            return False
 
         bucket_time = self._get_current_bucket_time()
         bucket_key = candle_key({'time': bucket_time})
+        changed = False
 
         if last_c is not None:
             last_key = candle_key(last_c)
@@ -609,7 +625,7 @@ class MABot(BCSBaseBot):
                 c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
                 vol = int(c_dict.get('volume', 0) or 0)
                 c_dict['volume'] = max(1, vol)
-                self.store.upsert(c_dict)
+                changed = self.store.upsert(c_dict)
             elif last_key < bucket_key:
                 # Наступил новый период — закрываем предыдущий(ие) и открываем новый бар.
                 try:
@@ -647,13 +663,15 @@ class MABot(BCSBaseBot):
                     'close': curr_p,
                     'volume': 1
                 }
-                self.store.upsert(new_c)
+                changed = self.store.upsert(new_c)
             else:
                 c_dict = dict(last_c)
                 c_dict['close'] = curr_p
+                c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
+                c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
                 vol = int(c_dict.get('volume', 0) or 0)
                 c_dict['volume'] = max(1, vol)
-                self.store.upsert(c_dict)
+                changed = self.store.upsert(c_dict)
         else:
             new_c = {
                 'time': bucket_time,
@@ -663,9 +681,10 @@ class MABot(BCSBaseBot):
                 'close': curr_p,
                 'volume': 1
             }
-            self.store.upsert(new_c)
+            changed = self.store.upsert(new_c)
 
         self.candles = self.store.valid_candles()
+        return changed
 
     def _on_candle_received(self, candle) -> None:
         """Callback для обновления свечей в реальном времени из WebSocket / gRPC."""
@@ -741,11 +760,11 @@ class MABot(BCSBaseBot):
             if price and price > 0:
                 old_p = self.cached_price
                 self.cached_price = price
-                # Для БКС и Т-Банка живая свеча обновляется напрямую из свечного потока в _on_candle_received,
-                # поэтому не вызываем повторно _update_live_candle и update_indicators (чтобы не затирать prev_*)
-                if not self._uses_native_stream_candles():
-                    self._update_live_candle(price)
-                    self.update_indicators()
+                # Для старших таймфреймов (M5..D) и брокеров без нативного свечного стрима
+                # синхронизируем текущую формирующуюся свечу по реальным сделкам без ожидания закрытия бара
+                if not self._uses_native_stream_candles() or self.interval_minutes > 1:
+                    if self._update_live_candle(price):
+                        self.update_indicators()
                 if old_p != price:
                     self.save_state()
         except Exception as e:
@@ -1276,9 +1295,10 @@ class MABot(BCSBaseBot):
                 # средняя цена стакана (mid_price) при отсутствии тиков НЕ используется для модификации свечи.
                 curr_p = self.get_current_price(force_update=False) or self._get_price_safe(max_age=5)
                 if not self._uses_native_stream_candles():
-                    if curr_p:
-                        self._update_live_candle(curr_p)
-                    self.update_indicators()
+                    if curr_p and self._update_live_candle(curr_p):
+                        self.update_indicators()
+                    elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                        self.update_indicators()
                 elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
                     self.update_indicators()
 
