@@ -665,7 +665,6 @@ class TinkoffStreamSubscriber:
                     "subscriptionAction": "SUBSCRIPTION_ACTION_SUBSCRIBE",
                     "instruments": [{"instrumentId": iid, "interval": interval_code} for iid in instrument_ids],
                     "waitingClose": False,
-                    "candleSourceType": "CANDLE_SOURCE_EXCHANGE",
                 }
             },
             {
@@ -883,9 +882,6 @@ class TinkoffStreamSubscriber:
         # 1. Свеча (Candle)
         if "candle" in data:
             c_data = data["candle"]
-            src_type = c_data.get("candleSourceType")
-            if src_type in (2, "CANDLE_SOURCE_DEALER_WEEKEND", "2"):
-                return
             uid = str(c_data.get("instrumentUid") or "")
             figi = str(c_data.get("figi") or "")
             raw_ticker = str(c_data.get("ticker") or "").strip().upper()

@@ -402,7 +402,7 @@ class MABot(BCSBaseBot):
         # запрашиваем оптимальный объем (250-350 свечей), чтобы гарантированно
         # охватывать актуальную сессию и не упираться в лимиты пагинации API (500)
         slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
-        required_candles = max(200, min(350, slow_ref * 10))
+        required_candles = max(300, min(500, slow_ref * 12))
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -443,7 +443,7 @@ class MABot(BCSBaseBot):
         )
         try:
             slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
-            required_candles = max(200, min(350, slow_ref * 10))
+            required_candles = max(300, min(500, slow_ref * 12))
             candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
             if not candles_data:
                 return False
@@ -682,30 +682,36 @@ class MABot(BCSBaseBot):
             c_vol = int(c_dict.get('volume') or getattr(candle, 'volume', 0) or 0)
             c_time_str = str(c_time or '')
 
-            # Во внеторговое время (ночная пауза MOEX / дилерский режим) отсекаем внебиржевые OTC-свечи,
-            # чтобы они не перезаписывали биржевой ряд и не вызывали ложных ночных пересечений
-            if not self.is_market_open():
-                logger.debug(
-                    f"[Multik] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
-                )
-                return
+            is_tbank = getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank")
 
-            if self.interval_minutes < 1440 and c_time_str:
-                try:
-                    c_dt = datetime.fromisoformat(c_time_str.replace("Z", "+00:00"))
-                    if c_dt.tzinfo is None:
-                        c_dt = c_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        c_dt = c_dt.astimezone(timezone.utc)
-                    c_hm = (c_dt.hour, c_dt.minute)
-                    # Отсекаем ночной интервал 21:00 - 03:50 UTC (00:00 - 06:50 МСК)
-                    if c_hm >= (21, 0) or c_hm < (3, 50):
-                        logger.debug(
-                            f"[Multik] Пропуск ночной/внебиржевой свечи по метке времени ({c_time_str}, C={c_close})"
-                        )
-                        return
-                except Exception:
-                    pass
+            # Для Т-Банка принимаем все свечи из нативного MarketDataStream (включая сессии выходного дня и утренние бары),
+            # чтобы индикаторы 1-в-1 совпадали с графиком терминала Т-Инвестиций.
+            # Выставление реальных заявок во внебиржевое время по-прежнему контролируется через market_open в основном цикле.
+            if not is_tbank:
+                if not self.is_market_open():
+                    logger.debug(
+                        f"[Multik] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
+                    )
+                    return
+
+                if self.interval_minutes < 1440 and c_time_str:
+                    try:
+                        c_dt = datetime.fromisoformat(c_time_str.replace("Z", "+00:00"))
+                        if c_dt.tzinfo is None:
+                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        else:
+                            c_dt = c_dt.astimezone(timezone.utc)
+                        # Проверяем конец интервала свечи (например, часовая свеча 03:00Z покрывает 03:00-04:00Z и включает старт торгов в 03:50Z)
+                        c_end_dt = c_dt + timedelta(minutes=max(1, self.interval_minutes))
+                        start_mins = c_dt.hour * 60 + c_dt.minute
+                        end_mins = c_end_dt.hour * 60 + c_end_dt.minute
+                        if start_mins >= 21 * 60 or (start_mins < 3 * 60 + 50 and end_mins <= 3 * 60 + 50):
+                            logger.debug(
+                                f"[Multik] Пропуск ночной/внебиржевой свечи по метке времени ({c_time_str}, C={c_close})"
+                            )
+                            return
+                    except Exception:
+                        pass
 
             # Потокобезопасный upsert с дедупликацией по ключу времени
             changed = self.store.upsert({

@@ -698,7 +698,7 @@ def encode_get_candles_req(
     from_dt: Any,
     to_dt: Any,
     interval: Any,
-    candle_source_type: int = 1,  # 1 = CANDLE_SOURCE_EXCHANGE (только биржевые свечи MOEX, без внебиржевых дилерских)
+    candle_source_type: int = 0,  # 0 = CANDLE_SOURCE_UNSPECIFIED (все свечи графика Т-Банка, включая выходные)
 ) -> bytes:
     if isinstance(interval, str):
         interval_val = CANDLE_INTERVAL_ENUM_MAP.get(interval, 2)
@@ -721,10 +721,7 @@ def decode_get_candles_resp(buf: bytes) -> Dict[str, Any]:
     candles = []
     for c_buf in _get_bytes_list(f, 1):
         cf = _parse_proto_fields(c_buf)
-        # Поле 9: candle_source_type (1 = EXCHANGE, 2 = DEALER_WEEKEND). Отсекаем дилерские OTC-свечи
         src_type = _get_int32(cf, 9, 0)
-        if src_type == 2:
-            continue
         candles.append({
             "open": decode_quotation(_get_bytes(cf, 1)),
             "high": decode_quotation(_get_bytes(cf, 2)),
@@ -1161,8 +1158,10 @@ def encode_market_data_stream_req(req_dict: Dict[str, Any]) -> bytes:
             inner += _encode_bytes_field(2, c_inst)
         if sub.get("waitingClose"):
             inner += _encode_bool_field(3, True)
-        # Поле 4: candle_source_type = CANDLE_SOURCE_EXCHANGE (1) — подписка только на биржевые свечи
-        inner += _encode_varint_field(4, 1)
+        # Поле 4: candle_source_type (0 = UNSPECIFIED — все свечи графика Т-Банка, включая выходные)
+        src_raw = sub.get("candleSourceType")
+        if src_raw in (1, "CANDLE_SOURCE_EXCHANGE", "1"):
+            inner += _encode_varint_field(4, 1)
         return _encode_bytes_field(1, inner)
 
     if "subscribeOrderBookRequest" in req_dict:
@@ -1203,23 +1202,21 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
     if c_buf is not None:
         cf = _parse_proto_fields(c_buf)
         src_type = _get_int32(cf, 19, 0)
-        # Отсекаем внебиржевые дилерские свечи выходного дня (CANDLE_SOURCE_DEALER_WEEKEND = 2)
-        if src_type != 2:
-            out["candle"] = {
-                "figi": _get_str(cf, 1),
-                "interval": _get_int32(cf, 2, 0),
-                "open": decode_quotation(_get_bytes(cf, 3)),
-                "high": decode_quotation(_get_bytes(cf, 4)),
-                "low": decode_quotation(_get_bytes(cf, 5)),
-                "close": decode_quotation(_get_bytes(cf, 6)),
-                "volume": _get_int64(cf, 7, 0),
-                "time": decode_timestamp_iso(_get_bytes(cf, 8)),
-                "lastTradeTs": decode_timestamp_iso(_get_bytes(cf, 9)),
-                "instrumentUid": _get_str(cf, 10),
-                "ticker": _get_str(cf, 11),
-                "classCode": _get_str(cf, 12),
-                "candleSourceType": src_type,
-            }
+        out["candle"] = {
+            "figi": _get_str(cf, 1),
+            "interval": _get_int32(cf, 2, 0),
+            "open": decode_quotation(_get_bytes(cf, 3)),
+            "high": decode_quotation(_get_bytes(cf, 4)),
+            "low": decode_quotation(_get_bytes(cf, 5)),
+            "close": decode_quotation(_get_bytes(cf, 6)),
+            "volume": _get_int64(cf, 7, 0),
+            "time": decode_timestamp_iso(_get_bytes(cf, 8)),
+            "lastTradeTs": decode_timestamp_iso(_get_bytes(cf, 9)),
+            "instrumentUid": _get_str(cf, 10),
+            "ticker": _get_str(cf, 11),
+            "classCode": _get_str(cf, 12),
+            "candleSourceType": src_type,
+        }
 
     # 7: OrderBook
     ob_buf = _get_bytes(f, 7)

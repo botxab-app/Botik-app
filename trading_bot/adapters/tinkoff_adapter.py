@@ -709,7 +709,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                                 "from": from_iso,
                                 "to": to_iso,
                                 "interval": tf,
-                                "candleSourceType": "CANDLE_SOURCE_EXCHANGE",
+                                "candleSourceType": "CANDLE_SOURCE_UNSPECIFIED",
                             }
                             if figi:
                                 payload["figi"] = figi
@@ -717,22 +717,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             chunk = data.get("candles", []) if sc == 200 else []
 
                         for c in chunk:
-                            src_type = c.get("candleSourceType")
-                            if src_type in (2, "CANDLE_SOURCE_DEALER_WEEKEND", "2"):
-                                continue
                             t = c.get("time")
                             if not t or t in seen_times:
                                 continue
-                            # Дополнительная защита для внутридневных таймфреймов (< D1):
-                            # отсекаем ночные внебиржевые часы (21:00–03:50 UTC / 00:00–06:50 МСК)
-                            if interval_minutes < 1440:
-                                try:
-                                    c_dt = datetime.fromisoformat(str(t).replace("Z", "+00:00")).astimezone(timezone.utc)
-                                    utc_mins = c_dt.hour * 60 + c_dt.minute
-                                    if utc_mins >= 21 * 60 or utc_mins < 3 * 60 + 50:
-                                        continue
-                                except Exception:
-                                    pass
                             seen_times.add(t)
                             all_candles.append(
                                 {
