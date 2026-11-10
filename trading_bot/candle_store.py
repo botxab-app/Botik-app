@@ -193,23 +193,49 @@ class CandleStore:
 
     def replace_with_history(self, candles: List[Dict], preserve_last: Optional[Dict] = None) -> int:
         """
-        Атомарная замена хранилища эталонной историей свечей брокера.
-        Удаляет любые фантомные/промежуточные бары, накопившиеся на стыках сессий или при реконнектах.
+        Атомарная синхронизация хранилища с эталонной историей свечей брокера.
+        Сохраняет свечи выходного дня и текущую формирующуюся живую свечу.
         """
         if not candles:
             return 0
         new_map: Dict[str, Dict] = {}
-        for c in candles:
-            k = candle_key(c)
-            if k:
-                new_map[k] = dict(c)
-        if preserve_last is not None:
-            pk = candle_key(preserve_last)
-            if pk:
-                new_map[pk] = dict(preserve_last)
-        if not new_map:
-            return 0
+        msk_tz = timezone(timedelta(hours=3))
+
         with self._lock:
+            # Сохраняем уже накопленные свечи выходного дня, чтобы они никогда не затирались
+            for existing_k, existing_c in self._by_time.items():
+                try:
+                    dt_msk = datetime.fromisoformat(existing_k.replace("Z", "+00:00")).astimezone(msk_tz)
+                    if dt_msk.weekday() >= 5:
+                        new_map[existing_k] = dict(existing_c)
+                except Exception:
+                    pass
+
+            for c in candles:
+                k = candle_key(c)
+                if k:
+                    new_map[k] = dict(c)
+
+            if preserve_last is not None:
+                pk = candle_key(preserve_last)
+                if pk:
+                    if pk in new_map:
+                        merged = dict(new_map[pk])
+                        p_close = safe_float(preserve_last.get("close"), 0.0)
+                        if p_close > 0:
+                            merged["close"] = p_close
+                            merged["high"] = max(safe_float(merged.get("high"), p_close), safe_float(preserve_last.get("high"), p_close), p_close)
+                            merged_low = safe_float(merged.get("low"), p_close)
+                            p_low = safe_float(preserve_last.get("low"), p_close)
+                            merged["low"] = min(merged_low if merged_low > 0 else p_close, p_low if p_low > 0 else p_close, p_close)
+                        merged["volume"] = max(int(safe_float(merged.get("volume"), 0)), int(safe_float(preserve_last.get("volume"), 0)))
+                        new_map[pk] = merged
+                    else:
+                        new_map[pk] = dict(preserve_last)
+
+            if not new_map:
+                return 0
+
             if len(new_map) > self._max:
                 keys = sorted(new_map.keys())
                 excess = len(keys) - self._max
@@ -275,28 +301,10 @@ def calculate_sma_series(candles: List[Dict], period: int) -> List[Optional[floa
 def _extract_macd_closes(candles: List[Dict]) -> List[float]:
     """
     Извлекает ряд цен закрытия для расчёта EMA/MACD.
-    Исключает вырожденные плоские дублирующие бары выходного дня (O=H=L=C == prev_close),
-    которые в дневных (D) данных искусственно гасят импульс EMA/MACD относительно терминала.
+    Не затирает и не отбрасывает свечи выходного дня, обеспечивая полное
+    совпадение расчёта с графиком терминала брокера.
     """
-    closes: List[float] = []
-    msk_tz = timezone(timedelta(hours=3))
-    for c in candles:
-        val = float(c["close"])
-        if closes and abs(val - closes[-1]) < 1e-8:
-            o = safe_float(c.get("open"), val)
-            h = safe_float(c.get("high"), val)
-            l = safe_float(c.get("low"), val)
-            if abs(o - h) < 1e-8 and abs(o - l) < 1e-8 and abs(o - val) < 1e-8:
-                k = candle_key(c)
-                if k:
-                    try:
-                        dt = datetime.fromisoformat(k.replace("Z", "+00:00")).astimezone(msk_tz)
-                        if dt.weekday() >= 5:
-                            continue
-                    except Exception:
-                        pass
-        closes.append(val)
-    return closes
+    return [float(c["close"]) for c in candles if c.get("close") is not None]
 
 
 def calculate_macd_indicator(

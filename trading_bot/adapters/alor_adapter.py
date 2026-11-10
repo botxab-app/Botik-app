@@ -295,32 +295,6 @@ class AlorAdapter(BaseExchangeAdapter):
             except Exception as e:
                 logger.debug(f"[Алор Adapter] Ошибка загрузки из Alor History API: {e}")
 
-        # 2. Резервный источник: MOEX ISS
-        try:
-            interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
-            end_date = datetime.now(timezone.utc)
-            start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
-            from_str = start_date.strftime("%Y-%m-%d")
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            resp = requests.get(url, params={"interval": interval_code, "from": from_str}, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                cd = data.get("candles", {}).get("data", [])
-                cols = data.get("candles", {}).get("columns", [])
-                if cd and cols:
-                    moex_bars = [{
-                        "time": dict(zip(cols, row)).get("begin"),
-                        "open": float(dict(zip(cols, row)).get("open", 0)),
-                        "high": float(dict(zip(cols, row)).get("high", 0)),
-                        "low": float(dict(zip(cols, row)).get("low", 0)),
-                        "close": float(dict(zip(cols, row)).get("close", 0)),
-                        "volume": int(dict(zip(cols, row)).get("volume", 0))
-                    } for row in cd]
-                    if moex_bars:
-                        moex_bars.sort(key=lambda b: str(b.get("time") or ""))
-                        return moex_bars[-count:] if len(moex_bars) > count else moex_bars
-        except Exception:
-            pass
         return None
 
     def place_market_order(

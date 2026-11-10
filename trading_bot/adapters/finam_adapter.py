@@ -1122,7 +1122,40 @@ class FinamAdapter(BaseExchangeAdapter):
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX"
 
-        # 1. Попытка через gRPC MarketDataService.Bars
+        end_date = datetime.now(timezone.utc)
+        if interval_minutes <= 1:
+            needed_calendar_days = max(2, min(7, int(count / (14 * 60) * 1.6) + 2))
+            max_chunk_days = 7
+        elif interval_minutes <= 5:
+            needed_calendar_days = max(4, min(14, int(count * 5 / (14 * 60) * 1.6) + 3))
+            max_chunk_days = 14
+        elif interval_minutes <= 15:
+            needed_calendar_days = max(7, min(25, int(count * 15 / (14 * 60) * 1.6) + 4))
+            max_chunk_days = 25
+        elif interval_minutes <= 30:
+            needed_calendar_days = max(12, min(30, int(count * 30 / (14 * 60) * 1.6) + 5))
+            max_chunk_days = 30
+        elif interval_minutes <= 60:
+            needed_calendar_days = max(20, min(45, int(count * 60 / (14 * 60) * 1.6) + 7))
+            max_chunk_days = 30
+        elif interval_minutes <= 240:
+            needed_calendar_days = max(45, min(120, int(count * 240 / (14 * 60) * 1.6) + 10))
+            max_chunk_days = 60
+        else:
+            needed_calendar_days = max(90, int(count * 1.6) + 20)
+            max_chunk_days = 365
+
+        start_date = end_date - timedelta(days=needed_calendar_days)
+
+        # Формируем список временных окон (чанков), чтобы не превышать лимиты глубины одного запроса Finam API
+        windows: List[Tuple[datetime, datetime]] = []
+        cur_s = start_date
+        while cur_s < end_date:
+            cur_e = min(end_date, cur_s + timedelta(days=max_chunk_days))
+            windows.append((cur_s, cur_e))
+            cur_s = cur_e
+
+        # 1. Основной источник: gRPC MarketDataService.Bars (с обязательным interval: start_time / end_time)
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
             try:
                 tf_map = {
@@ -1135,124 +1168,91 @@ class FinamAdapter(BaseExchangeAdapter):
                     1440: GrpcTimeFrame.TIME_FRAME_D,
                 }
                 grpc_tf = tf_map.get(interval_minutes, GrpcTimeFrame.TIME_FRAME_M5)
-                bars_resp = self._grpc_client.market_data.Bars(BarsRequest(symbol=symbol, timeframe=grpc_tf))
-                if bars_resp and bars_resp.bars:
-                    result_bars = []
-                    for b in bars_resp.bars:
-                        dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
-                        result_bars.append({
-                            "time": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "open": _proto_decimal_to_float(b.open),
-                            "high": _proto_decimal_to_float(b.high),
-                            "low": _proto_decimal_to_float(b.low),
-                            "close": _proto_decimal_to_float(b.close),
-                            "volume": int(_proto_decimal_to_float(b.volume, 0))
-                        })
-                    if result_bars:
-                        result_bars.sort(key=lambda x: str(x.get("time") or ""))
-                        return result_bars[-count:] if len(result_bars) > count else result_bars
+                by_time: Dict[str, Dict[str, Any]] = {}
+
+                for w_start, w_end in windows:
+                    req = BarsRequest(symbol=symbol, timeframe=grpc_tf)
+                    if hasattr(req, "interval"):
+                        req.interval.start_time.FromDatetime(w_start)
+                        req.interval.end_time.FromDatetime(w_end)
+                    bars_resp = self._grpc_client.market_data.Bars(req)
+                    if bars_resp and bars_resp.bars:
+                        for b in bars_resp.bars:
+                            dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
+                            t_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                            by_time[t_iso] = {
+                                "time": t_iso,
+                                "open": _proto_decimal_to_float(b.open),
+                                "high": _proto_decimal_to_float(b.high),
+                                "low": _proto_decimal_to_float(b.low),
+                                "close": _proto_decimal_to_float(b.close),
+                                "volume": int(_proto_decimal_to_float(b.volume, 0))
+                            }
+
+                if by_time:
+                    result_bars = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
+                    return result_bars[-count:] if len(result_bars) > count else result_bars
             except Exception as e:
-                logger.debug(f"[Финам gRPC] Bars query fallback to MOEX: {e}")
+                logger.debug(f"[Финам gRPC] Ошибка запроса Bars ({symbol}): {e}")
 
-        # 2. Резерв через MOEX ISS с точной внутридневной агрегацией
-        needs_resampling = interval_minutes in (2, 3, 5, 15, 30) or (interval_minutes > 1 and interval_minutes not in (10, 60, 1440))
-        target_interval = interval_minutes
+        # 2. Резервный источник внутри самого Финам: REST Trade API v1 (/v1/instruments/{symbol}/bars)
+        if self.authenticate():
+            try:
+                rest_tf_map = {
+                    1: "TIME_FRAME_M1",
+                    5: "TIME_FRAME_M5",
+                    15: "TIME_FRAME_M15",
+                    30: "TIME_FRAME_M30",
+                    60: "TIME_FRAME_H1",
+                    240: "TIME_FRAME_H4",
+                    1440: "TIME_FRAME_D",
+                }
+                rest_tf = rest_tf_map.get(interval_minutes, "TIME_FRAME_M5")
+                by_time_rest: Dict[str, Dict[str, Any]] = {}
 
-        if needs_resampling or interval_minutes <= 1:
-            moex_interval = 1
-            needed_raw = min(count * target_interval if needs_resampling else count, 3500)
-        elif interval_minutes == 10:
-            moex_interval = 10
-            needed_raw = min(count, 1000)
-        elif interval_minutes == 60:
-            moex_interval = 60
-            needed_raw = min(count, 1000)
-        else:
-            moex_interval = 24
-            needed_raw = min(count, 500)
+                for w_start, w_end in windows:
+                    params = {
+                        "timeframe": rest_tf,
+                        "interval.start_time": w_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "interval.end_time": w_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                    resp = self._request_api("GET", f"instruments/{symbol}/bars", params=params, timeout=10)
+                    if resp and resp.status_code == 200:
+                        data = resp.json()
+                        bars_list = data.get("bars", []) if isinstance(data, dict) else []
+                        for b in bars_list:
+                            if not isinstance(b, dict):
+                                continue
+                            raw_t = str(b.get("timestamp") or b.get("time") or "").strip()
+                            if not raw_t:
+                                continue
+                            try:
+                                dt = datetime.fromisoformat(raw_t.replace("Z", "+00:00")).astimezone(timezone.utc)
+                                t_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                            except Exception:
+                                t_iso = raw_t[:19] + "Z" if not raw_t.endswith("Z") else raw_t
+                            o_val = float(_to_decimal(b.get("open")))
+                            h_val = float(_to_decimal(b.get("high")))
+                            l_val = float(_to_decimal(b.get("low")))
+                            c_val = float(_to_decimal(b.get("close")))
+                            v_val = int(float(_to_decimal(b.get("volume", 0))))
+                            if min(o_val, h_val, l_val, c_val) > 0:
+                                by_time_rest[t_iso] = {
+                                    "time": t_iso,
+                                    "open": o_val,
+                                    "high": h_val,
+                                    "low": l_val,
+                                    "close": c_val,
+                                    "volume": v_val,
+                                }
 
-        try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            all_raw_bars: List[Dict[str, Any]] = []
-            start_offset = 0
+                if by_time_rest:
+                    result_bars = sorted(by_time_rest.values(), key=lambda x: str(x.get("time") or ""))
+                    return result_bars[-count:] if len(result_bars) > count else result_bars
+            except Exception as e:
+                logger.debug(f"[Финам REST] Ошибка запроса свечей ({symbol}): {e}")
 
-            while len(all_raw_bars) < needed_raw:
-                params = {"interval": moex_interval, "iss.reverse": "true", "start": start_offset}
-                resp = requests.get(url, params=params, timeout=10)
-                if not resp or resp.status_code != 200:
-                    break
-                data = resp.json()
-                cd = data.get("candles", {}).get("data", [])
-                cols = data.get("candles", {}).get("columns", [])
-                if not cd or not cols:
-                    break
-                for row in cd:
-                    d_row = dict(zip(cols, row))
-                    t_val = d_row.get("begin")
-                    iso_time = ""
-                    if t_val:
-                        try:
-                            dt_msk = datetime.strptime(str(t_val)[:19], "%Y-%m-%d %H:%M:%S")
-                            dt_utc = dt_msk - timedelta(hours=3)
-                            iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-                        except Exception:
-                            iso_time = str(t_val)
-
-                    all_raw_bars.append({
-                        "time": iso_time,
-                        "open": float(d_row.get("open", 0) or 0),
-                        "high": float(d_row.get("high", 0) or 0),
-                        "low": float(d_row.get("low", 0) or 0),
-                        "close": float(d_row.get("close", 0) or 0),
-                        "volume": int(d_row.get("volume", 0) or 0)
-                    })
-                if len(cd) < 500:
-                    break
-                start_offset += len(cd)
-
-            if not all_raw_bars:
-                return None
-
-            all_raw_bars.sort(key=lambda b: str(b.get("time") or ""))
-
-            if needs_resampling:
-                buckets: Dict[str, Dict[str, Any]] = {}
-                for c in all_raw_bars:
-                    t_str = c.get("time")
-                    if not t_str:
-                        continue
-                    try:
-                        clean_t = str(t_str).replace("Z", "").replace("T", " ")
-                        dt = datetime.strptime(clean_t[:19], "%Y-%m-%d %H:%M:%S")
-                        m = (dt.minute // target_interval) * target_interval
-                        b_dt = dt.replace(minute=m, second=0)
-                        b_key = b_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-                        o = c["open"]
-                        h = c["high"]
-                        l = c["low"]
-                        cl = c["close"]
-                        v = c["volume"]
-
-                        if b_key not in buckets:
-                            buckets[b_key] = {"time": b_key, "open": o, "high": h, "low": l, "close": cl, "volume": v}
-                        else:
-                            b = buckets[b_key]
-                            b["high"] = max(b["high"], h)
-                            b["low"] = min(b["low"], l)
-                            b["close"] = cl
-                            b["volume"] += v
-                    except Exception:
-                        continue
-
-                final_bars = list(buckets.values())
-                final_bars.sort(key=lambda b: str(b.get("time") or ""))
-                return final_bars[-count:] if len(final_bars) > count else final_bars
-            else:
-                return all_raw_bars[-count:] if len(all_raw_bars) > count else all_raw_bars
-        except Exception as e:
-            logger.debug(f"[Финам Adapter] Ошибка загрузки свечей MOEX: {e}")
-            return None
+        return None
 
     def place_market_order(
         self,

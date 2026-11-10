@@ -839,48 +839,6 @@ class BcsAdapter(BaseExchangeAdapter):
         res.sort(key=lambda x: str(x.get("time") or ""))
         return res
 
-    def _fetch_moex_recent_candles(self, ticker: str, interval_minutes: int, count: int = 100) -> List[Dict[str, Any]]:
-        """Загружает самые свежие свечи с MOEX ISS (включая вечернюю сессию) с ресемплингом при необходимости."""
-        clean = ticker.strip().upper()
-        needs_resample = interval_minutes in (2, 3, 5, 15, 30) or (interval_minutes > 1 and interval_minutes not in (10, 60, 1440))
-        interval_code = 1 if (needs_resample or interval_minutes <= 1) else (10 if interval_minutes == 10 else (24 if interval_minutes >= 1440 else 60))
-        try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            params = {"interval": interval_code, "iss.reverse": "true"}
-            resp = requests.get(url, params=params, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                cd = data.get("candles", {}).get("data", [])
-                cols = data.get("candles", {}).get("columns", [])
-                if cd and cols:
-                    raw_bars = []
-                    for row in cd:
-                        r_dict = dict(zip(cols, row))
-                        begin_str = r_dict.get("begin")
-                        time_iso = begin_str
-                        if begin_str:
-                            try:
-                                dt_msk = datetime.strptime(str(begin_str)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=3)))
-                                time_iso = dt_msk.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                            except Exception:
-                                time_iso = begin_str
-                        raw_bars.append({
-                            "time": time_iso,
-                            "open": float(r_dict.get("open", 0)),
-                            "high": float(r_dict.get("high", 0)),
-                            "low": float(r_dict.get("low", 0)),
-                            "close": float(r_dict.get("close", 0)),
-                            "volume": int(r_dict.get("volume", 0))
-                        })
-                    if raw_bars:
-                        raw_bars.sort(key=lambda b: str(b.get("time") or ""))
-                        if needs_resample:
-                            return self._resample_candles(raw_bars, interval_minutes)
-                        return raw_bars
-        except Exception as e:
-            logger.debug(f"[BCS Adapter] Ошибка запроса MOEX свечей: {e}")
-        return []
-
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
@@ -967,38 +925,6 @@ class BcsAdapter(BaseExchangeAdapter):
                     result = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")
-
-        # Проверяем, есть ли разрыв между последней свечой из БКС и текущим временем.
-        # Например, если вечерняя сессия (19:05 - 23:50 МСК) еще не выгрузилась в candles-chart,
-        # догружаем самые свежие свечи с MOEX ISS и объединяем выборки.
-        gap_exists = False
-        if result:
-            try:
-                last_time_str = str(result[-1].get("time") or "").replace("Z", "+00:00")
-                dt_last_c = datetime.fromisoformat(last_time_str)
-                if dt_last_c.tzinfo is None:
-                    dt_last_c = dt_last_c.replace(tzinfo=timezone.utc)
-                else:
-                    dt_last_c = dt_last_c.astimezone(timezone.utc)
-                if (end_date - dt_last_c) > timedelta(minutes=max(30, interval_minutes * 2)):
-                    gap_exists = True
-            except Exception:
-                gap_exists = True
-        else:
-            gap_exists = True
-
-        if gap_exists:
-            moex_bars = self._fetch_moex_recent_candles(clean, interval_minutes, count=count)
-            if moex_bars:
-                if result:
-                    merged_dict = {b["time"]: b for b in result}
-                    for mb in moex_bars:
-                        t = mb.get("time")
-                        if t:
-                            merged_dict[t] = mb
-                    result = sorted(merged_dict.values(), key=lambda x: str(x.get("time") or ""))
-                else:
-                    result = moex_bars
 
         if result:
             return result[-count:] if len(result) > count else result

@@ -371,13 +371,13 @@ class MABot(BCSBaseBot):
 
     def _uses_native_stream_candles(self) -> bool:
         """
-        Возвращает True для брокеров с полноценным потоком live-свечей (БКС, Т-Банк),
-        где живая свеча формируется напрямую биржевым потоком (CandleStick WS / MarketDataStream),
+        Возвращает True для брокеров с полноценным потоком live-свечей (БКС, Т-Банк, Финам),
+        где живая свеча формируется напрямую биржевым потоком (CandleStick WS / MarketDataStream / SubscribeBars),
         и модификация баров через среднюю цену стакана (_update_live_candle) не требуется.
         """
         return bool(
             getattr(self, "use_candle_subscription", True)
-            and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank")
+            and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "finam")
         )
 
     def _get_macd_step_deadband(self) -> float:
@@ -438,8 +438,10 @@ class MABot(BCSBaseBot):
         """
         if getattr(self, "broker_id", "bcs") == "paper":
             return False
+        broker_id_val = getattr(self, "broker_id", "bcs")
         broker_label = getattr(self, "broker_name", None) or (
-            "Т-Банк" if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") else "БКС"
+            "Т-Банк" if broker_id_val in ("tinkoff", "tbank")
+            else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else "БКС"))
         )
         try:
             slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
@@ -454,19 +456,19 @@ class MABot(BCSBaseBot):
             if not new_valid or len(new_valid) < max(self.slow_period, 10):
                 return False
 
-            # Если по текущему открытому бару в локальном хранилище уже пришел более свежий WS-тик
-            # (с большим объемом торгов за тот же таймфрейм-ключ), сохраняем его поверх снимка REST
+            # Сохраняем текущую формирующуюся живую свечу:
+            # 1) если её ключ новее последней закрытой свечи из истории (например, идет час 07:00Z, а история до 06:00Z);
+            # 2) если ключ совпадает с последней свечой истории — сливаем актуальный live close/high/low/volume.
             prev_last = self.store.last_candle()
             rest_last = new_valid[-1]
             preserve_live = False
             if prev_last is not None and rest_last is not None:
-                if candle_key(prev_last) == candle_key(rest_last):
-                    prev_vol = int(prev_last.get('volume', 0) or 0)
-                    rest_vol = int(rest_last.get('volume', 0) or 0)
-                    if prev_vol > rest_vol > 0:
-                        preserve_live = True
+                prev_k = candle_key(prev_last)
+                rest_k = candle_key(rest_last)
+                if prev_k and rest_k and prev_k >= rest_k:
+                    preserve_live = True
 
-            # Атомарная замена истории с удалением любых промежуточных фантомных баров
+            # Атомарная синхронизация истории с сохранением свечей выходного дня и текущего живого бара
             self.store.replace_with_history(
                 new_valid,
                 preserve_last=(prev_last if preserve_live else None)
@@ -701,36 +703,17 @@ class MABot(BCSBaseBot):
             c_vol = int(c_dict.get('volume') or getattr(candle, 'volume', 0) or 0)
             c_time_str = str(c_time or '')
 
-            is_tbank = getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank")
+            is_native_broker = getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank", "finam", "bcs", "alor")
 
-            # Для Т-Банка принимаем все свечи из нативного MarketDataStream (включая сессии выходного дня и утренние бары),
-            # чтобы индикаторы 1-в-1 совпадали с графиком терминала Т-Инвестиций.
+            # Принимаем все свечи из нативного свечного потока брокера (включая сессии выходного дня и утренние бары),
+            # чтобы индикаторы 1-в-1 совпадали с графиком терминала брокера.
             # Выставление реальных заявок во внебиржевое время по-прежнему контролируется через market_open в основном цикле.
-            if not is_tbank:
+            if not is_native_broker:
                 if not self.is_market_open():
                     logger.debug(
                         f"[Multik] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
                     )
                     return
-
-                if self.interval_minutes < 1440 and c_time_str:
-                    try:
-                        c_dt = datetime.fromisoformat(c_time_str.replace("Z", "+00:00"))
-                        if c_dt.tzinfo is None:
-                            c_dt = c_dt.replace(tzinfo=timezone.utc)
-                        else:
-                            c_dt = c_dt.astimezone(timezone.utc)
-                        # Проверяем конец интервала свечи (например, часовая свеча 03:00Z покрывает 03:00-04:00Z и включает старт торгов в 03:50Z)
-                        c_end_dt = c_dt + timedelta(minutes=max(1, self.interval_minutes))
-                        start_mins = c_dt.hour * 60 + c_dt.minute
-                        end_mins = c_end_dt.hour * 60 + c_end_dt.minute
-                        if start_mins >= 21 * 60 or (start_mins < 3 * 60 + 50 and end_mins <= 3 * 60 + 50):
-                            logger.debug(
-                                f"[Multik] Пропуск ночной/внебиржевой свечи по метке времени ({c_time_str}, C={c_close})"
-                            )
-                            return
-                    except Exception:
-                        pass
 
             # Потокобезопасный upsert с дедупликацией по ключу времени
             changed = self.store.upsert({
