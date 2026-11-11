@@ -131,7 +131,7 @@ class MABot(BCSBaseBot):
         self.rsi_overbought = rsi_overbought
         self.rsi_oversold = rsi_oversold
 
-        self.store = CandleStore(max_candles=max(1000, self.slow_period * 10))
+        self.store = CandleStore(max_candles=300)
         self.candles: List[Dict] = []
         self.fast_ma: Optional[float] = None
         self.slow_ma: Optional[float] = None
@@ -401,8 +401,7 @@ class MABot(BCSBaseBot):
         # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
         # запрашиваем оптимальный объем (250-350 свечей), чтобы гарантированно
         # охватывать актуальную сессию и не упираться в лимиты пагинации API (500)
-        slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
-        required_candles = max(300, min(500, slow_ref * 12))
+        required_candles = 300
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -444,13 +443,12 @@ class MABot(BCSBaseBot):
             else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else "БКС"))
         )
         try:
-            slow_ref = max(self.slow_period, getattr(self, 'macd_slow', 26))
-            required_candles = max(300, min(500, slow_ref * 12))
+            required_candles = 300
             candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
             if not candles_data:
                 return False
 
-            temp_store = CandleStore(max_candles=max(1000, self.slow_period * 10))
+            temp_store = CandleStore(max_candles=300)
             temp_store.bulk_load(candles_data)
             new_valid = temp_store.valid_candles()
             if not new_valid or len(new_valid) < max(self.slow_period, 10):
@@ -629,34 +627,8 @@ class MABot(BCSBaseBot):
                 c_dict['volume'] = max(1, vol)
                 changed = self.store.upsert(c_dict)
             elif last_key < bucket_key:
-                # Наступил новый период — закрываем предыдущий(ие) и открываем новый бар.
-                try:
-                    last_dt = datetime.fromisoformat(last_key.replace("Z", "+00:00"))
-                    bucket_dt = datetime.fromisoformat(bucket_key.replace("Z", "+00:00"))
-                    step = timedelta(minutes=max(1, self.interval_minutes))
-                    curr_dt = last_dt + step
-                    last_close = float(last_c.get('close', curr_p))
-                    prev_c = last_close
-                    # Мостим только короткий пропуск (до 2 интервалов), чтобы не генерировать
-                    # длинные фиктивные цепочки плоских баров, искажающие индикаторы
-                    gap_bars_count = int((bucket_dt - last_dt) / step)
-                    if gap_bars_count <= 2:
-                        while curr_dt < bucket_dt:
-                            if self.is_market_open(curr_dt):
-                                inter_time = curr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                                self.store.upsert({
-                                    'time': inter_time,
-                                    'open': prev_c,
-                                    'high': max(prev_c, curr_p),
-                                    'low': min(prev_c, curr_p),
-                                    'close': curr_p,
-                                    'volume': 1
-                                })
-                                prev_c = curr_p
-                            curr_dt += step
-                except Exception as e:
-                    logger.debug(f"[Multik] Ошибка заполнения пропущенных баров: {e}")
-
+                # Наступил новый период и пришла реальная сделка — открываем новый бар
+                # (без генерации искусственных промежуточных баров с фиктивным объемом).
                 new_c = {
                     'time': bucket_time,
                     'open': curr_p,

@@ -3477,7 +3477,7 @@ class BCSBaseBot:
                     'time': b.get('time'), 'open': float(b.get('open', 0)),
                     'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
                     'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
-                } for b in bars if not is_empty_candle(b)]
+                } for b in bars if not is_empty_candle(b) and int(b.get('volume', 0) or 0) > 0]
                 if res:
                     res.sort(key=lambda x: str(x.get("time") or ""))
                     return res[-count:] if len(res) > count else res

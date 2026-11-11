@@ -720,15 +720,22 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             t = c.get("time")
                             if not t or t in seen_times:
                                 continue
+                            o_val = quotation_to_float(c.get("open"))
+                            h_val = quotation_to_float(c.get("high"))
+                            l_val = quotation_to_float(c.get("low"))
+                            c_val = quotation_to_float(c.get("close"))
+                            v_val = int(c.get("volume", 0) or 0)
+                            if min(o_val, h_val, l_val, c_val) <= 0 or v_val <= 0:
+                                continue
                             seen_times.add(t)
                             all_candles.append(
                                 {
                                     "time": t,
-                                    "open": quotation_to_float(c.get("open")),
-                                    "high": quotation_to_float(c.get("high")),
-                                    "low": quotation_to_float(c.get("low")),
-                                    "close": quotation_to_float(c.get("close")),
-                                    "volume": int(c.get("volume", 0)),
+                                    "open": o_val,
+                                    "high": h_val,
+                                    "low": l_val,
+                                    "close": c_val,
+                                    "volume": v_val,
                                 }
                             )
                     except Exception as chunk_err:

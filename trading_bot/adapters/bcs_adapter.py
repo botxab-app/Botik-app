@@ -914,14 +914,20 @@ class BcsAdapter(BaseExchangeAdapter):
                     for b in all_bars:
                         t = b.get("time")
                         if t and b.get("open") is not None:
-                            by_time[t] = {
-                                "time": t,
-                                "open": float(b.get("open", 0)),
-                                "high": float(b.get("high", 0)),
-                                "low": float(b.get("low", 0)),
-                                "close": float(b.get("close", 0)),
-                                "volume": int(b.get("volume", 0))
-                            }
+                            o_val = float(b.get("open", 0) or 0)
+                            h_val = float(b.get("high", 0) or 0)
+                            l_val = float(b.get("low", 0) or 0)
+                            c_val = float(b.get("close", 0) or 0)
+                            v_val = int(b.get("volume", 0) or 0)
+                            if min(o_val, h_val, l_val, c_val) > 0 and v_val > 0:
+                                by_time[t] = {
+                                    "time": t,
+                                    "open": o_val,
+                                    "high": h_val,
+                                    "low": l_val,
+                                    "close": c_val,
+                                    "volume": v_val
+                                }
                     result = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")

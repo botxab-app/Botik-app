@@ -278,7 +278,8 @@ class AlorAdapter(BaseExchangeAdapter):
                             else:
                                 dt_str = str(t)
                             c = float(item.get("close") or item.get("c") or 0.0)
-                            if c <= 0:
+                            v_val = int(item.get("volume") or item.get("v") or 0)
+                            if c <= 0 or v_val <= 0:
                                 continue
                             candles.append({
                                 "time": dt_str,
@@ -286,7 +287,7 @@ class AlorAdapter(BaseExchangeAdapter):
                                 "high": float(item.get("high") or item.get("h") or c),
                                 "low": float(item.get("low") or item.get("l") or c),
                                 "close": c,
-                                "volume": int(item.get("volume") or item.get("v") or 0)
+                                "volume": v_val
                             })
                         if candles:
                             candles.sort(key=lambda b: str(b.get("time") or ""))

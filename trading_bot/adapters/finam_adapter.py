@@ -1180,14 +1180,20 @@ class FinamAdapter(BaseExchangeAdapter):
                         for b in bars_resp.bars:
                             dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
                             t_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                            by_time[t_iso] = {
-                                "time": t_iso,
-                                "open": _proto_decimal_to_float(b.open),
-                                "high": _proto_decimal_to_float(b.high),
-                                "low": _proto_decimal_to_float(b.low),
-                                "close": _proto_decimal_to_float(b.close),
-                                "volume": int(_proto_decimal_to_float(b.volume, 0))
-                            }
+                            o_g = _proto_decimal_to_float(b.open)
+                            h_g = _proto_decimal_to_float(b.high)
+                            l_g = _proto_decimal_to_float(b.low)
+                            c_g = _proto_decimal_to_float(b.close)
+                            v_g = int(_proto_decimal_to_float(b.volume, 0))
+                            if min(o_g, h_g, l_g, c_g) > 0 and v_g > 0:
+                                by_time[t_iso] = {
+                                    "time": t_iso,
+                                    "open": o_g,
+                                    "high": h_g,
+                                    "low": l_g,
+                                    "close": c_g,
+                                    "volume": v_g
+                                }
 
                 if by_time:
                     result_bars = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
@@ -1236,7 +1242,7 @@ class FinamAdapter(BaseExchangeAdapter):
                             l_val = float(_to_decimal(b.get("low")))
                             c_val = float(_to_decimal(b.get("close")))
                             v_val = int(float(_to_decimal(b.get("volume", 0))))
-                            if min(o_val, h_val, l_val, c_val) > 0:
+                            if min(o_val, h_val, l_val, c_val) > 0 and v_val > 0:
                                 by_time_rest[t_iso] = {
                                     "time": t_iso,
                                     "open": o_val,
