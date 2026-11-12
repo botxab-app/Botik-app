@@ -68,6 +68,7 @@ class MABot(BCSBaseBot):
                  macd_fast: int = 12, macd_slow: int = 26, macd_signal: int = 9,
                  hist_bars_threshold: int = 3,
                  adverse_exit_percent: float = 0.7,
+                 use_bias: bool = False,
                  use_rsi: bool = False,
                  rsi_period: int = 14,
                  rsi_overbought: int = 70, rsi_oversold: int = 30,
@@ -100,6 +101,10 @@ class MABot(BCSBaseBot):
         self.max_position_percent = max_position_percent
         self.trade_mode = trade_mode.lower()
         self.should_open_test_position = open_test_position
+        self.use_bias = bool(use_bias)
+        self.bias_entry_used = False
+        self._last_bias_reason = ""
+        self._last_bias_log_ts = 0.0
 
         self.strategies = strategies or ['ma_cross']
         self.signal_combine_mode = signal_combine_mode
@@ -211,6 +216,8 @@ class MABot(BCSBaseBot):
         except Exception as e:
             logger.debug(f"[Multik] Ошибка первичной синхронизации портфеля: {e}")
 
+        if self.position_open or self.short_position_open:
+            self.bias_entry_used = True
         self._load_saved_deferred_order()
         self._load_historical_candles()
         self.update_indicators()
@@ -219,7 +226,7 @@ class MABot(BCSBaseBot):
         self.save_state()
 
     def _load_saved_deferred_order(self) -> None:
-        """Восстанавливает отложенную заявку вдогонку из state.json после перезапуска процесса."""
+        """Восстанавливает отложенную заявку вдогонку и статус первой сделки Bias из state.json после перезапуска процесса."""
         workdir_state = os.path.join(self.workdir, "state.json")
         if not os.path.exists(workdir_state):
             return
@@ -227,6 +234,13 @@ class MABot(BCSBaseBot):
             with open(workdir_state, "r", encoding="utf-8") as f:
                 data = json.load(f)
             m_state = data.get("multik_state") or {}
+            saved_trades = max(
+                int(data.get("trades_count") or 0),
+                int(data.get("cycles_completed") or 0),
+                int(m_state.get("trades_count") or 0)
+            )
+            if bool(m_state.get("bias_entry_used")) or saved_trades > 0:
+                self.bias_entry_used = True
             saved_def = m_state.get("deferred_order")
             if isinstance(saved_def, dict) and saved_def.get("side"):
                 created_at = float(saved_def.get("created_at") or 0.0)
@@ -235,6 +249,7 @@ class MABot(BCSBaseBot):
                 if created_at > 0 and (now - created_at) <= 64800.0:
                     self.deferred_order = saved_def
                     self._last_chase_count = int(saved_def.get("chases_count") or 0)
+                    self.bias_entry_used = True
                     logger.info(
                         f"📌 [Multik] Восстановлена отложенная заявка вдогонку из state.json: "
                         f"{saved_def.get('side', '').upper()} (причина: {saved_def.get('reason')}, "
@@ -277,6 +292,8 @@ class MABot(BCSBaseBot):
                     eff_scale = 4
 
             trades_cnt = max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history))
+            if self.position_open or self.short_position_open or trades_cnt > 0:
+                self.bias_entry_used = True
             realized_pnl_pct = self.get_realized_pnl_pct() if hasattr(self, "get_realized_pnl_pct") else 0.0
             eff_capital = self.get_effective_capital() if hasattr(self, "get_effective_capital") else round(invested, 2)
             state_data = {
@@ -352,6 +369,8 @@ class MABot(BCSBaseBot):
                     "daily_loss_limit": self.daily_loss_limit,
                     "daily_loss_exceeded": bool(self.daily_loss_exceeded),
                     "adverse_exit_percent": round(self.adverse_exit_percent, 2),
+                    "use_bias": bool(getattr(self, "use_bias", False)),
+                    "bias_entry_used": bool(getattr(self, "bias_entry_used", False)),
                     "deferred_order": getattr(self, "deferred_order", None)
                 }
             }
@@ -984,6 +1003,94 @@ class MABot(BCSBaseBot):
                 state_signals[strategy] = st_sig
         return self.signal_combiner.combine(state_signals)
 
+    def check_initial_bias_signal(self) -> Optional[str]:
+        """
+        Формирует сигнал входа по текущему направлению тренда (Bias) ТОЛЬКО для первой сделки:
+        - Если включены и MA, и MACD вместе: оба должны показывать бычий тренд (BUY) или оба медвежий тренд (SELL).
+        - Если у пользователя настроен только один трендовый параметр (MA или MACD, либо единственный RSI):
+          дает сигнал на соответствующий тренд (Bullish -> BUY, Bearish -> SELL).
+        """
+        if not getattr(self, 'use_bias', False) or getattr(self, 'bias_entry_used', False):
+            return None
+        if self.position_open or self.short_position_open or self.has_pending_orders() or getattr(self, 'deferred_order', None):
+            return None
+
+        ma_active = bool(getattr(self, 'use_ma', False) or any(s.startswith('ma_') for s in (self.strategies or [])))
+        macd_active = bool(
+            getattr(self, 'use_macd', False)
+            or getattr(self, 'use_macd_hist', False)
+            or any('macd' in s for s in (self.strategies or []))
+        )
+
+        ma_dir: Optional[str] = None
+        if ma_active:
+            if self.fast_ma is None or self.slow_ma is None:
+                return None
+            is_div = getattr(self, 'ma_strategy', 'cross') in ('divergence_v2_price', 'divergence') or any(
+                s.startswith('ma_divergence') for s in (self.strategies or [])
+            )
+            if is_div:
+                if self.fast_ma > self.slow_ma:
+                    ma_dir = 'SELL'
+                elif self.fast_ma < self.slow_ma:
+                    ma_dir = 'BUY'
+            else:
+                if self.fast_ma > self.slow_ma:
+                    ma_dir = 'BUY'
+                elif self.fast_ma < self.slow_ma:
+                    ma_dir = 'SELL'
+
+        macd_dir: Optional[str] = None
+        if macd_active:
+            if self.macd_line is None or self.signal_line is None:
+                return None
+            diff = self.macd_line - self.signal_line
+            step_deadband = self._get_macd_step_deadband()
+            if diff > step_deadband:
+                macd_dir = 'BUY'
+            elif diff < -step_deadband:
+                macd_dir = 'SELL'
+
+        bias_sig: Optional[str] = None
+        bias_reason = ""
+
+        if ma_active and macd_active:
+            # Оба трендовых индикатора (MA и MACD) должны показывать один и тот же тренд
+            if ma_dir is not None and ma_dir == macd_dir:
+                bias_sig = ma_dir
+                bias_reason = (
+                    f"MA ({self.fast_ma:.4f} vs {self.slow_ma:.4f}) и "
+                    f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
+                )
+        elif ma_active and not macd_active:
+            if ma_dir is not None:
+                bias_sig = ma_dir
+                bias_reason = f"MA ({self.fast_ma:.4f} vs {self.slow_ma:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
+        elif macd_active and not ma_active:
+            if macd_dir is not None:
+                bias_sig = macd_dir
+                bias_reason = f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
+        elif getattr(self, 'use_rsi', False) and self.rsi_value is not None:
+            # Если настроен только один параметр RSI
+            if self.rsi_value <= self.rsi_oversold:
+                bias_sig = 'BUY'
+                bias_reason = f"RSI ({self.rsi_value:.1f} <= {self.rsi_oversold}) -> BULLISH"
+            elif self.rsi_value >= self.rsi_overbought:
+                bias_sig = 'SELL'
+                bias_reason = f"RSI ({self.rsi_value:.1f} >= {self.rsi_overbought}) -> BEARISH"
+
+        if not bias_sig:
+            return None
+
+        # Проверка совместимости с выбранным направлением торговли (trade_mode)
+        if bias_sig == 'BUY' and self.trade_mode not in ('long', 'both'):
+            return None
+        if bias_sig == 'SELL' and (self.trade_mode not in ('short', 'both') or getattr(self, '_short_disabled', False)):
+            return None
+
+        self._last_bias_reason = bias_reason
+        return bias_sig
+
     def _is_micro_reversal_on_close(self, close_signal: str) -> bool:
         """
         Определяет, вызван ли противоположный сигнал на закрытие позиции микроскопическим касанием линий
@@ -1230,7 +1337,10 @@ class MABot(BCSBaseBot):
 
     def run(self):
         logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
-        logger.info(f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}")
+        logger.info(
+            f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}"
+            + (f", Bias (1-я сделка): ВКЛ" if getattr(self, 'use_bias', False) else "")
+        )
         if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "alor", "finam"):
             self.start_candle_subscription(
                 [{"ticker": self.ticker, "classCode": self.class_code}], 
@@ -1391,6 +1501,18 @@ class MABot(BCSBaseBot):
                                 continue
 
                 signal = self.check_signal()
+                is_bias_signal = False
+                if not signal and getattr(self, 'use_bias', False) and not getattr(self, 'bias_entry_used', False):
+                    bias_sig = self.check_initial_bias_signal()
+                    if bias_sig:
+                        signal = bias_sig
+                        is_bias_signal = True
+                        if time_module.time() - getattr(self, '_last_bias_log_ts', 0.0) >= 15.0:
+                            self._last_bias_log_ts = time_module.time()
+                            logger.info(
+                                f"🧭 [Bias 1-я сделка] Активен тренд {bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — "
+                                f"формируем сигнал {bias_sig} на первую сделку!"
+                            )
 
                 # Пункт 4: Защита от закрытия позиции на микро-дребезге (15-секундное подтверждение обратного пересечения,
                 # если позиция только что открыта или спред между MACD и Signal микроскопический).
@@ -1553,6 +1675,8 @@ class MABot(BCSBaseBot):
                                 },
                                 reason="SIGNAL_OUTSIDE_SESSION"
                             )
+                            if is_bias_signal:
+                                self.bias_entry_used = True
                         if time_module.time() - getattr(self, '_last_closed_market_warn', 0.0) > 300.0:
                             logger.info(
                                 f"⏸️ [Multik] Торговая сессия закрыта. Сигнал {signal} по {self.ticker} сохранен в очередь "
@@ -1785,6 +1909,7 @@ class MABot(BCSBaseBot):
                                 elif self.can_open_new_position(is_short=False):
                                     if self.open_long(self.max_position_percent):
                                         now_open = time_module.time()
+                                        self.bias_entry_used = True
                                         self.last_signal = 'BUY'
                                         self._last_signal_trade_ts = now_open
                                         self._last_entry_trade_ts = now_open
@@ -1881,6 +2006,7 @@ class MABot(BCSBaseBot):
                                 elif self.can_open_new_position(is_short=True):
                                     if self.open_short(self.max_position_percent):
                                         now_open = time_module.time()
+                                        self.bias_entry_used = True
                                         self.last_signal = 'SELL'
                                         self._last_signal_trade_ts = now_open
                                         self._last_entry_trade_ts = now_open

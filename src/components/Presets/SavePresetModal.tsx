@@ -273,6 +273,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         rsiPeriod: effectiveBot.rsiPeriod,
         rsiOverbought: effectiveBot.rsiOverbought,
         rsiOversold: effectiveBot.rsiOversold,
+        useBias: effectiveBot.useBias,
         openTestPosition: effectiveBot.openTestPosition,
       } : {})
     };

@@ -70,6 +70,8 @@ interface MultikStepProps {
   setDailyLossLimit: (v: number) => void;
   adverseExitPercent?: number;
   setAdverseExitPercent?: (v: number) => void;
+  useBias?: boolean;
+  setUseBias?: (v: boolean) => void;
   openTestPosition: boolean;
   setOpenTestPosition: (v: boolean) => void;
 }
@@ -648,7 +650,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
 
 export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
-  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' | 'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
   strategies = [],
   strategyWeights = {},
   setStrategyWeights,
@@ -660,6 +662,8 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setDailyLossLimit,
   adverseExitPercent = 0.7,
   setAdverseExitPercent,
+  useBias = false,
+  setUseBias,
   openTestPosition,
   setOpenTestPosition,
 }) => {
@@ -925,6 +929,35 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
             Стоп-выход при развороте (0.7% для LKOH, SBER и волатильных акций).
           </p>
+        </div>
+      </div>
+
+      {/* First-Trade Bias Entry */}
+      <div className={`p-4 rounded-2xl border transition-all ${
+        useBias
+          ? 'bg-purple-50/70 dark:bg-purple-950/40 border-purple-400 dark:border-purple-700 shadow-2xs'
+          : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700'
+      }`}>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-sm text-gray-900 dark:text-white">
+                Вход по текущему тренду (Bias) для первой сделки
+              </span>
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-purple-100 dark:bg-purple-900/70 text-purple-700 dark:text-purple-300">
+                1-я сделка
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed">
+              Не ждать нового пересечения линий при запуске: если активные индикаторы MA и MACD вместе показывают бычий тренд (Bullish) — сразу дать сигнал <strong>BUY</strong>, если медвежий (Bearish) — сигнал <strong>SELL</strong>. Если настроен только один параметр, вход выполняется по его текущему тренду. Действует строго на первую сделку.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(useBias)}
+            onChange={(e) => setUseBias?.(e.target.checked)}
+            className="w-5 h-5 mt-0.5 accent-purple-600 rounded cursor-pointer shrink-0"
+          />
         </div>
       </div>
 

@@ -188,6 +188,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [adverseExitPercent, setAdverseExitPercent] = useState<number>(
     initialConfig?.adverseExitPercent ?? liveMultikState?.adverse_exit_percent ?? 0.7
   );
+  const [useBias, setUseBias] = useState<boolean>(
+    initialConfig?.useBias ?? liveMultikState?.use_bias ?? false
+  );
   const [openTestPosition, setOpenTestPosition] = useState<boolean>(
     initialConfig?.openTestPosition ?? false
   );
@@ -678,6 +681,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         maxPositionPercent,
         dailyLossLimit,
         adverseExitPercent,
+        useBias,
         openTestPosition
       } : {})
     };
@@ -1456,6 +1460,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setDailyLossLimit={setDailyLossLimit}
             adverseExitPercent={adverseExitPercent}
             setAdverseExitPercent={setAdverseExitPercent}
+            useBias={useBias}
+            setUseBias={setUseBias}
             openTestPosition={openTestPosition}
             setOpenTestPosition={setOpenTestPosition}
           />
@@ -1992,12 +1998,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     <strong className="text-emerald-600 dark:text-emerald-400 text-sm">{maxPositionPercent}%</strong>
                   </div>
                 </div>
-                <div className="mt-2 pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center justify-between text-[11px]">
+                <div className="mt-2 pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center justify-between text-[11px] flex-wrap gap-2">
                   <span className="text-gray-500 dark:text-slate-400">
                     Режим объединения сигналов: <strong className="text-purple-700 dark:text-purple-300 uppercase">{signalCombineMode}</strong>
                     {signalCombineMode === 'weighted' && (
                       <span className="text-gray-400 dark:text-slate-400 ml-1.5 font-mono">
                         ({strategies.map(s => `${s}: ${strategyWeights[s] || 1}`).join(', ')})
+                      </span>
+                    )}
+                    {useBias && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-semibold text-[10px]">
+                        Bias (1-я сделка)
                       </span>
                     )}
                   </span>

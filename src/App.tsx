@@ -1069,6 +1069,7 @@ export default function App() {
       rsiPeriod: preset.rsiPeriod ?? 14,
       rsiOverbought: preset.rsiOverbought ?? 70,
       rsiOversold: preset.rsiOversold ?? 30,
+      useBias: preset.useBias ?? false,
       openTestPosition: preset.openTestPosition ?? false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),

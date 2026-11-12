@@ -1808,6 +1808,7 @@ class UserStore {
       if (multikStateFallback.max_position_percent !== undefined) stateRecovered.maxPositionPercent = multikStateFallback.max_position_percent;
       if (multikStateFallback.daily_loss_limit !== undefined) stateRecovered.dailyLossLimit = multikStateFallback.daily_loss_limit;
       if (multikStateFallback.adverse_exit_percent !== undefined) stateRecovered.adverseExitPercent = multikStateFallback.adverse_exit_percent;
+      if (multikStateFallback.use_bias !== undefined) stateRecovered.useBias = Boolean(multikStateFallback.use_bias);
     }
 
     const merged: Record<string, any> = {

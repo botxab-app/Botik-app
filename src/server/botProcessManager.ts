@@ -89,6 +89,7 @@ export interface ActiveBotConfig {
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number;
+  useBias?: boolean;
   openTestPosition?: boolean;
   [key: string]: any;
 }
@@ -995,6 +996,7 @@ class BotProcessManager {
         if (config.strategyWeights && Object.keys(config.strategyWeights).length > 0) {
           args.push('--strategy-weights', JSON.stringify(config.strategyWeights));
         }
+        if (config.useBias) args.push('--use-bias');
         if (config.openTestPosition) args.push('--open-test-position');
       } else {
         // Antigeil (default)

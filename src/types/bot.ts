@@ -124,6 +124,7 @@ export interface BotConfig {
   rsiPeriod?: number;
   rsiOverbought?: number;
   rsiOversold?: number;
+  useBias?: boolean;
   openTestPosition?: boolean;
 }
 
@@ -230,6 +231,7 @@ export interface PresetConfig {
   rsiPeriod?: number;
   rsiOverbought?: number;
   rsiOversold?: number;
+  useBias?: boolean;
   openTestPosition?: boolean;
   // Marketplace fields
   isMarketplace?: boolean;

@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
     parser.add_argument("--adverse-exit-percent", type=float, default=0.7, help="Порог защитного выхода против тренда в процентах")
+    parser.add_argument("--use-bias", action="store_true", help="Вход по текущему направлению тренда (Bias) только для первой сделки")
     parser.add_argument("--open-test-position", action="store_true")
     parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
     parser.add_argument("--account-id", default="", help="Идентификатор счета или портфеля")
@@ -161,6 +162,7 @@ def main():
         macd_signal=args.macd_signal,
         hist_bars_threshold=args.hist_bars_threshold,
         adverse_exit_percent=args.adverse_exit_percent,
+        use_bias=args.use_bias,
         use_rsi=args.use_rsi or any("rsi" in s for s in strategy_list),
         rsi_period=args.rsi_period,
         rsi_overbought=args.rsi_overbought,

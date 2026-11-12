@@ -77,6 +77,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     config.strategies?.some(s => s.toLowerCase().includes('rsi')) ||
     rsiValue !== null
   );
+  const useBias = Boolean(config.useBias ?? multikState.use_bias);
 
   const hasLiveIndicatorData = fastMa !== null || slowMa !== null || macdLine !== null || rsiValue !== null;
 
@@ -137,9 +138,16 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               <Activity className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
               <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
             </div>
-            <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
-              {config.signalCombineMode?.toUpperCase() || 'ANY'}
-            </span>
+            <div className="flex items-center gap-1">
+              {useBias && (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300" title="Вход по текущему тренду (Bias) для первой сделки">
+                  BIAS
+                </span>
+              )}
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+                {config.signalCombineMode?.toUpperCase() || 'ANY'}
+              </span>
+            </div>
           </div>
 
           {!hasLiveIndicatorData && !isServerProcessRunning ? (
@@ -355,9 +363,16 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             <Zap className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 fill-current" />
             <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
           </div>
-          <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
-            {config.signalCombineMode?.toUpperCase() || 'ANY'}
-          </span>
+          <div className="flex items-center gap-1">
+            {useBias && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300" title="Вход по текущему тренду (Bias) для первой сделки">
+                BIAS
+              </span>
+            )}
+            <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+              {config.signalCombineMode?.toUpperCase() || 'ANY'}
+            </span>
+          </div>
         </div>
 
         {/* 3 Live Indicator Status Chips */}
