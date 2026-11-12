@@ -44,9 +44,9 @@ logger = logging.getLogger("BCSAdapter")
 
 KNOWN_LOT_SIZES: Dict[str, int] = {
     "SNGS": 100,
-    "SNGSP": 100,
+    "SNGSP": 10,
     "GAZP": 10,
-    "VTBR": 10000,
+    "VTBR": 1,
     "MOEX": 10,
     "ALRS": 10,
     "NLMK": 10,
@@ -65,7 +65,7 @@ KNOWN_LOT_SIZES: Dict[str, int] = {
     "SBERP": 1,
     "ROSN": 1,
     "LKOH": 1,
-    "GMKN": 1,
+    "GMKN": 10,
     "YDEX": 1,
     "YNDX": 1,
     "NVTK": 1,
@@ -693,19 +693,19 @@ class BcsAdapter(BaseExchangeAdapter):
                         step = float(raw_step or 0.0)
                         raw_scale = item.get("scale")
                         scale = int(raw_scale) if raw_scale is not None else -1
-                        lot = int(item.get("lotSize") or 1)
+                        lot = int(item.get("lotSize") or 0)
                         settle_code = self._normalize_settle_code(item.get("settleCode") or "T1")
                         display_name = str(item.get("displayName") or item.get("shortName") or item.get("name") or clean)
                         # Сохраняем информационный флаг isCanShort, но НЕ используем его как блокировку шортов
                         is_can_short_raw = item.get("isCanShort") if item.get("isCanShort") is not None else item.get("canShort")
                         can_short_flag = bool(is_can_short_raw) if is_can_short_raw is not None else True
 
-                        if clean in KNOWN_LOT_SIZES and lot < KNOWN_LOT_SIZES[clean]:
-                            logger.warning(
-                                f"⚠️ [BCS Adapter] Лот для {clean} из ответа БКС равен {lot}, но на MOEX TQBR должен быть {KNOWN_LOT_SIZES[clean]}. "
-                                f"Устанавливаем эталонный размер лота {KNOWN_LOT_SIZES[clean]} шт."
-                            )
-                            lot = KNOWN_LOT_SIZES[clean]
+                        if lot <= 0:
+                            moex_meta = self._fetch_moex_instrument_info(clean)
+                            if moex_meta and int(moex_meta.get("lot_size") or 0) > 0:
+                                lot = int(moex_meta["lot_size"])
+                            else:
+                                lot = KNOWN_LOT_SIZES.get(clean, 1)
 
                         if step <= 0:
                             step = 0.01
@@ -738,9 +738,9 @@ class BcsAdapter(BaseExchangeAdapter):
             moex_meta = self._fetch_moex_instrument_info(clean)
             if moex_meta:
                 moex_step = float(moex_meta.get("min_step") or 0.0)
-                moex_lot = int(moex_meta.get("lot_size") or 1)
-                if clean in KNOWN_LOT_SIZES:
-                    moex_lot = max(moex_lot, KNOWN_LOT_SIZES[clean])
+                moex_lot = int(moex_meta.get("lot_size") or 0)
+                if moex_lot <= 0:
+                    moex_lot = KNOWN_LOT_SIZES.get(clean, 1)
                 if moex_step > 0:
                     info = TickerInfo(
                         ticker=clean,
