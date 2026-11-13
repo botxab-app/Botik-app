@@ -52,7 +52,7 @@ interface AdminControlPanelProps {
   onOpenLogsForBot?: (botId: string, ticker: string) => void;
 }
 
-type AdminTab = 'overview' | 'fleet' | 'users' | 'banners' | 'broadcast' | 'analytics' | 'system';
+type AdminTab = 'overview' | 'fleet' | 'users' | 'banners' | 'broadcast' | 'analytics';
 
 export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   currentUser,
@@ -440,26 +440,26 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
       <div className="flex items-center gap-2 border-b border-gray-200 dark:border-transparent pb-2 overflow-x-auto no-scrollbar">
         <button
           onClick={() => setActiveTab('overview')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'overview'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
           }`}
         >
           <Activity className="w-4 h-4" />
-          <span>Сводка & Метрики</span>
+          <span>Сводка</span>
         </button>
 
         <button
           onClick={() => setActiveTab('fleet')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'fleet'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
           }`}
         >
           <Bot className="w-4 h-4" />
-          <span>Пул роботов (Fleet)</span>
+          <span>Пул роботов</span>
           {overview && (
             <span className="px-1.5 py-0.2 text-xs font-bold rounded-full bg-rose-200 dark:bg-rose-900 text-rose-800 dark:text-rose-200">
               {overview.bots.activeProcesses} / {overview.bots.totalConfigured}
@@ -469,7 +469,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
         <button
           onClick={() => setActiveTab('users')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'users'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
@@ -486,7 +486,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
         <button
           onClick={() => setActiveTab('banners')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'banners'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
@@ -498,41 +498,29 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
 
         <button
           onClick={() => setActiveTab('broadcast')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'broadcast'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
           }`}
         >
           <Mail className="w-4 h-4" />
-          <span>Email рассылка</span>
+          <span>Рассылка</span>
         </button>
 
         <button
           onClick={() => setActiveTab('analytics')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
             activeTab === 'analytics'
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
               : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
           }`}
         >
           <TrendingUp className="w-4 h-4" />
-          <span>Аналитика посещений</span>
+          <span>Аналитика</span>
           <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent">
             Live
           </span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('system')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
-            activeTab === 'system'
-              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-transparent shadow-2xs'
-              : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800/60'
-          }`}
-        >
-          <Cpu className="w-4 h-4" />
-          <span>Система и Хост</span>
         </button>
       </div>
 
@@ -797,7 +785,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
             <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
               <h3 className="text-sm font-bold text-gray-900 dark:text-white">Спецификация окружения</h3>
               
-              <div className="space-y-3 text-xs">
+              <div className="space-y-2.5 text-xs">
                 <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
                   <span className="text-gray-500 shrink-0">ОС платформы:</span>
                   <span className="font-medium text-gray-800 dark:text-slate-200 text-right truncate max-w-[60%] sm:max-w-[70%]" title={`${overview.system.platform} (${overview.system.osType})`}>
@@ -809,26 +797,50 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                   <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.cpuCount} Core</span>
                 </div>
                 <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
-                  <span className="text-gray-500 shrink-0">Node.js:</span>
-                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.nodeVersion}</span>
+                  <span className="text-gray-500 shrink-0">Load Average (1/5/15м):</span>
+                  <span className="font-mono font-medium text-gray-800 dark:text-slate-200">
+                    {overview.system.loadAvg.map(n => n.toFixed(2)).join(' / ')}
+                  </span>
                 </div>
                 <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
-                  <span className="text-gray-500 shrink-0">Аптайм сервера:</span>
-                  <span className="font-medium text-gray-800 dark:text-slate-200">{Math.floor(overview.system.uptimeSeconds / 60)} мин</span>
+                  <span className="text-gray-500 shrink-0">Свободная RAM хоста:</span>
+                  <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">{overview.system.freeMemMb} МБ</span>
                 </div>
                 <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
                   <span className="text-gray-500 shrink-0">Память Node RSS:</span>
-                  <span className="font-medium text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ</span>
+                  <span className="font-mono font-medium text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ</span>
+                </div>
+                <div className="flex justify-between items-center py-1 border-b border-gray-100 dark:border-transparent gap-2">
+                  <span className="text-gray-500 shrink-0">Node.js:</span>
+                  <span className="font-mono font-medium text-gray-800 dark:text-slate-200">{overview.system.nodeVersion}</span>
+                </div>
+                <div className="flex justify-between items-center py-1 gap-2">
+                  <span className="text-gray-500 shrink-0">Аптайм сервера:</span>
+                  <span className="font-medium text-gray-800 dark:text-slate-200">
+                    {Math.floor(overview.system.uptimeSeconds / 3600)} ч {Math.floor((overview.system.uptimeSeconds % 3600) / 60)} мин
+                  </span>
                 </div>
               </div>
 
-              <div className="pt-2">
-                <button
-                  onClick={() => setActiveTab('system')}
-                  className="w-full py-2 bg-gray-50 dark:bg-slate-800/70 hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-700 dark:text-slate-300 rounded-xl text-xs font-medium transition-colors cursor-pointer"
-                >
-                  Подробная телеметрия
-                </button>
+              <div className="pt-2 border-t border-gray-100 dark:border-slate-800/80 space-y-2">
+                <div className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Рабочие каталоги диска</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/70 dark:border-transparent">
+                    <div className="text-[10px] text-gray-400 font-mono">/bot_data</div>
+                    <div className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400 mt-0.5">{overview.storage.botDataMb} МБ</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/70 dark:border-transparent">
+                    <div className="text-[10px] text-gray-400 font-mono">/logs</div>
+                    <div className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400 mt-0.5">{overview.storage.logsMb} МБ</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/70 dark:border-transparent">
+                    <div className="text-[10px] text-gray-400 font-mono">/state</div>
+                    <div className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{overview.storage.stateMb} МБ</div>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1279,87 +1291,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         </div>
       )}
 
-      {/* TAB 4: SYSTEM & HOST TELEMETRY */}
-      {activeTab === 'system' && overview && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            
-            {/* Detailed Hardware Stats */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
-              <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                <Cpu className="w-4 h-4 text-rose-600" />
-                <span>Нагрузка и Вычислительные мощности</span>
-              </h3>
 
-              <div className="space-y-3 text-xs">
-                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Процессор хоста:</span>
-                  <span className="font-semibold text-gray-800 dark:text-slate-200">{overview.system.cpuCount} ядер CPU</span>
-                </div>
-                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Средняя нагрузка (1м / 5м / 15м):</span>
-                  <span className="font-mono text-gray-800 dark:text-slate-200">
-                    {overview.system.loadAvg.map(n => n.toFixed(2)).join(' , ')}
-                  </span>
-                </div>
-                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Оперативная память всего:</span>
-                  <span className="font-mono text-gray-800 dark:text-slate-200">{overview.system.totalMemMb} МБ</span>
-                </div>
-                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Свободная память хоста:</span>
-                  <span className="font-mono text-emerald-600 font-semibold">{overview.system.freeMemMb} МБ</span>
-                </div>
-                <div className="flex justify-between py-1.5 border-b border-gray-100 dark:border-transparent">
-                  <span className="text-gray-500">Занято процессом Node.js:</span>
-                  <span className="font-mono text-gray-800 dark:text-slate-200">{overview.system.processRssMb} МБ (RSS)</span>
-                </div>
-                <div className="flex justify-between py-1.5">
-                  <span className="text-gray-500">Время непрерывной работы процесса:</span>
-                  <span className="font-mono text-gray-800 dark:text-slate-200">
-                    {Math.floor(overview.system.uptimeSeconds / 3600)} ч {Math.floor((overview.system.uptimeSeconds % 3600) / 60)} мин
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Storage Directories Breakdown */}
-            <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs space-y-4">
-              <h3 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                <Database className="w-4 h-4 text-amber-600" />
-                <span>Дисковое пространство рабочих каталогов</span>
-              </h3>
-
-              <div className="space-y-3 text-xs">
-                <div className="p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent flex justify-between items-center">
-                  <div>
-                    <div className="font-bold text-gray-900 dark:text-white">Папка данных ботов (/bot_data)</div>
-                    <div className="text-[11px] text-gray-400">Изолированные рабочие директории с python-конфигами</div>
-                  </div>
-                  <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{overview.storage.botDataMb} МБ</div>
-                </div>
-
-                <div className="p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent flex justify-between items-center">
-                  <div>
-                    <div className="font-bold text-gray-900 dark:text-white">Журналы выполнения (/logs)</div>
-                    <div className="text-[11px] text-gray-400">Файлы stdout и stderr процессов торговли</div>
-                  </div>
-                  <div className="font-mono font-bold text-amber-600">{overview.storage.logsMb} МБ</div>
-                </div>
-
-                <div className="p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-transparent flex justify-between items-center">
-                  <div>
-                    <div className="font-bold text-gray-900 dark:text-white">Персистентное состояние (/state)</div>
-                    <div className="text-[11px] text-gray-400">users.json, active_bots.json, verification_codes.json</div>
-                  </div>
-                  <div className="font-mono font-bold text-emerald-600">{overview.storage.stateMb} МБ</div>
-                </div>
-              </div>
-            </div>
-
-          </div>
-        </div>
-      )}
 
       {/* TAB: PROMO BANNERS CAROUSEL */}
       {activeTab === 'banners' && currentUser && (
