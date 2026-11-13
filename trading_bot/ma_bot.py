@@ -239,8 +239,10 @@ class MABot(BCSBaseBot):
                 int(data.get("cycles_completed") or 0),
                 int(m_state.get("trades_count") or 0)
             )
-            if bool(m_state.get("bias_entry_used")) or saved_trades > 0:
+            if saved_trades > 0 or self.position_open or self.short_position_open:
                 self.bias_entry_used = True
+            else:
+                self.bias_entry_used = False
             saved_def = m_state.get("deferred_order")
             if isinstance(saved_def, dict) and saved_def.get("side"):
                 created_at = float(saved_def.get("created_at") or 0.0)
@@ -249,7 +251,6 @@ class MABot(BCSBaseBot):
                 if created_at > 0 and (now - created_at) <= 64800.0:
                     self.deferred_order = saved_def
                     self._last_chase_count = int(saved_def.get("chases_count") or 0)
-                    self.bias_entry_used = True
                     logger.info(
                         f"📌 [Multik] Восстановлена отложенная заявка вдогонку из state.json: "
                         f"{saved_def.get('side', '').upper()} (причина: {saved_def.get('reason')}, "
@@ -294,6 +295,8 @@ class MABot(BCSBaseBot):
             trades_cnt = max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history))
             if self.position_open or self.short_position_open or trades_cnt > 0:
                 self.bias_entry_used = True
+            elif not self.has_pending_orders() and not getattr(self, "deferred_order", None):
+                self.bias_entry_used = False
             realized_pnl_pct = self.get_realized_pnl_pct() if hasattr(self, "get_realized_pnl_pct") else 0.0
             eff_capital = self.get_effective_capital() if hasattr(self, "get_effective_capital") else round(invested, 2)
             state_data = {
@@ -962,16 +965,12 @@ class MABot(BCSBaseBot):
         state_signals: Dict[str, Optional[str]] = {}
         for strategy in self.strategies:
             st_sig = None
-            if strategy == 'ma_cross':
+            if strategy in ('ma_cross', 'ma_divergence_v2_price', 'ma_divergence'):
                 if self.fast_ma is not None and self.slow_ma is not None:
                     if self.fast_ma > self.slow_ma:
                         st_sig = 'BUY'
                     elif self.fast_ma < self.slow_ma:
                         st_sig = 'SELL'
-            elif strategy in ('ma_divergence_v2_price', 'ma_divergence'):
-                if self.fast_ma is not None and self.slow_ma is not None:
-                    # Для конвергенции: если быстрая выше медленной и сходится — ожидание SELL, иначе BUY
-                    st_sig = 'SELL' if self.fast_ma > self.slow_ma else 'BUY'
             elif strategy == 'macd':
                 if self.macd_line is not None and self.signal_line is not None:
                     diff = self.macd_line - self.signal_line
@@ -1026,19 +1025,10 @@ class MABot(BCSBaseBot):
         if ma_active:
             if self.fast_ma is None or self.slow_ma is None:
                 return None
-            is_div = getattr(self, 'ma_strategy', 'cross') in ('divergence_v2_price', 'divergence') or any(
-                s.startswith('ma_divergence') for s in (self.strategies or [])
-            )
-            if is_div:
-                if self.fast_ma > self.slow_ma:
-                    ma_dir = 'SELL'
-                elif self.fast_ma < self.slow_ma:
-                    ma_dir = 'BUY'
-            else:
-                if self.fast_ma > self.slow_ma:
-                    ma_dir = 'BUY'
-                elif self.fast_ma < self.slow_ma:
-                    ma_dir = 'SELL'
+            if self.fast_ma > self.slow_ma:
+                ma_dir = 'BUY'
+            elif self.fast_ma < self.slow_ma:
+                ma_dir = 'SELL'
 
         macd_dir: Optional[str] = None
         if macd_active:
@@ -1675,8 +1665,6 @@ class MABot(BCSBaseBot):
                                 },
                                 reason="SIGNAL_OUTSIDE_SESSION"
                             )
-                            if is_bias_signal:
-                                self.bias_entry_used = True
                         if time_module.time() - getattr(self, '_last_closed_market_warn', 0.0) > 300.0:
                             logger.info(
                                 f"⏸️ [Multik] Торговая сессия закрыта. Сигнал {signal} по {self.ticker} сохранен в очередь "

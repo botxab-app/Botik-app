@@ -2045,14 +2045,46 @@ class BCSBaseBot:
                     or meta_hist.get(order_id)
                 )
             self._update_realized_pl_from_execution(order_data, _already_deduped=True, meta=meta_for_exec)
-            exec_q = float(order_data.get('lastQuantity') or order_data.get('executedQuantity') or order_data.get('filledQuantity') or 0.0)
+            raw_last_q = order_data.get('lastQuantity')
+            raw_cum_q = order_data.get('executedQuantity') or order_data.get('filledQuantity')
             exec_p = float(order_data.get('price') or order_data.get('averagePrice') or self.cached_price or 0.0)
             raw_s = str(order_data.get('side') or (meta_for_exec or {}).get('side') or '').strip().lower()
-            if exec_q > 0 and raw_s:
+            if raw_s and (raw_last_q is not None or raw_cum_q is not None):
+                delta_pos_qty = 0.0
                 with self._active_order_lock:
-                    if meta_for_exec is not None:
-                        meta_for_exec['applied_qty'] = float(meta_for_exec.get('applied_qty', 0.0) or 0.0) + exec_q
-                self._apply_local_execution(raw_s, exec_q, exec_p)
+                    already_applied = max(
+                        float((meta_for_exec or {}).get('applied_qty', 0.0) or 0.0),
+                        float(self._order_pos_applied_qty.get(client_order_id, 0.0) if client_order_id else 0.0),
+                        float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
+                    )
+                    order_cap_qty = float(
+                        order_data.get('orderQuantity')
+                        or order_data.get('quantity')
+                        or (meta_for_exec or {}).get('qty')
+                        or 0.0
+                    )
+                    if raw_last_q is not None and float(raw_last_q or 0.0) > 0:
+                        inc_q = float(raw_last_q)
+                        if order_cap_qty > 0:
+                            rem_cap = max(0.0, order_cap_qty - already_applied)
+                            delta_pos_qty = min(inc_q, rem_cap)
+                        else:
+                            delta_pos_qty = inc_q
+                    elif raw_cum_q is not None and float(raw_cum_q or 0.0) > 0:
+                        cum_q = float(raw_cum_q)
+                        if order_cap_qty > 0:
+                            cum_q = min(cum_q, order_cap_qty)
+                        delta_pos_qty = max(0.0, cum_q - already_applied)
+                    if delta_pos_qty > 0:
+                        new_applied = already_applied + delta_pos_qty
+                        if meta_for_exec is not None:
+                            meta_for_exec['applied_qty'] = new_applied
+                        if client_order_id:
+                            self._order_pos_applied_qty[client_order_id] = new_applied
+                        if order_id:
+                            self._order_pos_applied_qty[order_id] = new_applied
+                if delta_pos_qty > 0:
+                    self._apply_local_execution(raw_s, delta_pos_qty, exec_p)
             self.update_balance()
             self.sync_positions(force_rest=True)
         except Exception:
