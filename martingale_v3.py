@@ -3180,14 +3180,54 @@ class LongBot:
             )
             broker_name = self.adapter.broker_name if self.adapter else "БКС"
             if not ok:
-                is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                err_str = re.sub(r"\s*\[tracking_id=[^\]]+\]", "", str(err or '').strip(), flags=re.IGNORECASE)
+                err_str = re.sub(r"^(?:Ошибка\s+(?:Финам\s+gRPC|gRPC|REST\s+\d+)\s*:\s*)+", "", err_str, flags=re.IGNORECASE).strip()
+                err_str = re.sub(r"^(?:gRPC\s+[A-Z_]+\s*:\s*)+", "", err_str, flags=re.IGNORECASE).strip()
+                if err_str in ("30079", "[30079]"):
+                    err_str = "[30079] Инструмент недоступен для неквалифицированных инвесторов / требуется тестирование"
+                elif err_str in ("30081", "[30081]"):
+                    err_str = "[30081] Для совершения сделки необходимо пройти тестирование у брокера"
+                err_lower = err_str.lower()
+                is_timeout = err_str and any(t in err_lower for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                is_qual_err = err_str and any(
+                    t in err_lower
+                    for t in (
+                        'квалификац', 'qualification', 'тестирован', '[257]', 'требующие тестирования',
+                        'qualified investor', 'неквалифицирован', 'unqualified', '30079', '30081',
+                        'недоступен для', 'пройти тестирование', 'нет прав на торговлю', 'нет прав',
+                        'код 10', 'code 10', 'not authorized'
+                    )
+                )
                 if is_timeout:
-                    self._handle_network_failure(str(err), operation="старт цикла")
+                    self._handle_network_failure(err_str, operation="старт цикла")
+                elif is_qual_err:
+                    self.pending_start_client_order_id = None
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 1800.0  # Защитная пауза 30 мин при отсутствии тестирования/квалификации
+                    logger.warning(
+                        f"⛔ [{self.name}] Старт отложен на 30 мин: {broker_name} отклонил заявку из-за ограничений квалификации/тестирования ({err_str})."
+                    )
+                    if now - getattr(self, '_last_qual_notif', 0.0) > 1800.0:
+                        self._last_qual_notif = now
+                        emit_trading_event(
+                            bot_id=self.bot_id,
+                            category="risk_alerts",
+                            severity="error",
+                            title=f"⛔ {self.name}: Требуется тестирование / квалификация",
+                            message=(
+                                f"Брокер {broker_name} отклонил стартовую заявку по {self.ticker}: {err_str}. "
+                                f"Подтвердите квалификационный уровень или пройдите тестирование в приложении брокера. Повтор через 30 мин."
+                            ),
+                            ticker=self.ticker,
+                            bot_name=self.name,
+                            broker=broker_name,
+                            details={"errorCode": err_str[:200]}
+                        )
                 else:
                     self.pending_start_client_order_id = None
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 45.0  # Пауза перед повторной попыткой 45 сек
-                    logger.warning(f"⏳ [{self.name}] Старт отложен: {broker_name} отклонил заявку ({err}). Повторная попытка через 45 сек...")
+                    logger.warning(f"⏳ [{self.name}] Старт отложен: {broker_name} отклонил заявку ({err_str}). Повторная попытка через 45 сек...")
                     if now - getattr(self, '_last_reject_notif', 0.0) > 600.0:
                         self._last_reject_notif = now
                         emit_trading_event(
@@ -3195,11 +3235,11 @@ class LongBot:
                             category="risk_alerts",
                             severity="warn",
                             title=f"⚠️ {self.name}: Заявка отклонена брокером",
-                            message=f"Шлюз {broker_name} отклонил стартовую заявку ({err}). Повторная попытка через 45 сек...",
+                            message=f"Шлюз {broker_name} отклонил стартовую заявку ({err_str}). Повторная попытка через 45 сек...",
                             ticker=self.ticker,
                             bot_name=self.name,
                             broker=broker_name,
-                            details={"errorCode": str(err)[:120]}
+                            details={"errorCode": err_str[:200]}
                         )
                 self.save_state()
                 return
@@ -3403,14 +3443,65 @@ class LongBot:
             )
             broker_name = self.adapter.broker_name if self.adapter else "БКС"
             if not ok:
-                is_timeout = err and any(t in str(err).lower() for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                err_str = re.sub(r"\s*\[tracking_id=[^\]]+\]", "", str(err or '').strip(), flags=re.IGNORECASE)
+                err_str = re.sub(r"^(?:Ошибка\s+(?:Финам\s+gRPC|gRPC|REST\s+\d+)\s*:\s*)+", "", err_str, flags=re.IGNORECASE).strip()
+                err_str = re.sub(r"^(?:gRPC\s+[A-Z_]+\s*:\s*)+", "", err_str, flags=re.IGNORECASE).strip()
+                if err_str in ("30079", "[30079]"):
+                    err_str = "[30079] Инструмент недоступен для неквалифицированных инвесторов / требуется тестирование"
+                elif err_str in ("30081", "[30081]"):
+                    err_str = "[30081] Для совершения сделки необходимо пройти тестирование у брокера"
+                err_lower = err_str.lower()
+                is_timeout = err_str and any(t in err_lower for t in ('timed out', 'timeout', 'connection', 'reset', 'urlopen error'))
+                is_qual_err = err_str and any(
+                    t in err_lower
+                    for t in (
+                        'квалификац', 'qualification', 'тестирован', '[257]', 'требующие тестирования',
+                        'qualified investor', 'неквалифицирован', 'unqualified', '30079', '30081',
+                        'недоступен для', 'пройти тестирование', 'нет прав на торговлю', 'нет прав',
+                        'код 10', 'code 10', 'not authorized'
+                    )
+                )
                 if is_timeout:
-                    self._handle_network_failure(str(err), operation="усреднение")
+                    self._handle_network_failure(err_str, operation="усреднение")
+                elif is_qual_err:
+                    self.pending_averaging_client_order_id = None
+                    self._reset_network_failure()
+                    self.next_order_retry_time = now + 1800.0
+                    logger.warning(f"⛔ [{self.name}] Усреднение отложено на 30 мин: {broker_name} отклонил заявку ({err_str}).")
+                    if now - getattr(self, '_last_qual_notif', 0.0) > 1800.0:
+                        self._last_qual_notif = now
+                        emit_trading_event(
+                            bot_id=self.bot_id,
+                            category="risk_alerts",
+                            severity="error",
+                            title=f"⛔ {self.name}: Требуется тестирование / квалификация",
+                            message=(
+                                f"Брокер {broker_name} отклонил заявку усреднения по {self.ticker}: {err_str}. "
+                                f"Подтвердите квалификационный уровень или пройдите тестирование в приложении брокера."
+                            ),
+                            ticker=self.ticker,
+                            bot_name=self.name,
+                            broker=broker_name,
+                            details={"errorCode": err_str[:200]}
+                        )
                 else:
                     self.pending_averaging_client_order_id = None
                     self._reset_network_failure()
                     self.next_order_retry_time = now + 45.0
-                    logger.warning(f"⏳ [{self.name}] Усреднение отложено: {broker_name} отклонил заявку ({err}).")
+                    logger.warning(f"⏳ [{self.name}] Усреднение отложено: {broker_name} отклонил заявку ({err_str}).")
+                    if now - getattr(self, '_last_reject_notif', 0.0) > 600.0:
+                        self._last_reject_notif = now
+                        emit_trading_event(
+                            bot_id=self.bot_id,
+                            category="risk_alerts",
+                            severity="warn",
+                            title=f"⚠️ {self.name}: Заявка усреднения отклонена",
+                            message=f"Шлюз {broker_name} отклонил заявку усреднения ({err_str}). Повторная попытка через 45 сек...",
+                            ticker=self.ticker,
+                            bot_name=self.name,
+                            broker=broker_name,
+                            details={"errorCode": err_str[:200]}
+                        )
                 self.save_state()
                 return
 

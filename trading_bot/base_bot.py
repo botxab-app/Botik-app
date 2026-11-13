@@ -1127,21 +1127,37 @@ class BCSBaseBot:
                     self._apply_local_execution(side_code, delta_qty, avg_price)
 
             elif raw_st in ("EXECUTION_REPORT_STATUS_CANCELLED", "EXECUTION_REPORT_STATUS_REJECTED"):
+                is_rejected = raw_st == "EXECUTION_REPORT_STATUS_REJECTED"
+                reject_meta_copy = None
+                err_reason = str(
+                    order_state.get("message")
+                    or order_state.get("rejectReason")
+                    or order_state.get("statusInfo")
+                    or ("REJECTED" if is_rejected else "")
+                ).strip()
                 with self._active_order_lock:
                     if meta is not None:
-                        meta["status"] = (
-                            OrderStatus.CANCELLED
-                            if raw_st == "EXECUTION_REPORT_STATUS_CANCELLED"
-                            else OrderStatus.REJECTED
-                        )
-                        if (
-                            raw_st == "EXECUTION_REPORT_STATUS_CANCELLED"
-                            and not meta.get("cancelled_by_bot")
-                        ):
+                        meta["status"] = OrderStatus.REJECTED if is_rejected else OrderStatus.CANCELLED
+                        if not is_rejected and not meta.get("cancelled_by_bot"):
                             logger.info(
                                 f"🔄 [T-Bank OrdersStream] Заявка {order_id} снята биржей. Регистрация заявки вдогонку..."
                             )
                             self._register_deferred_order(meta, reason="SESSION_END_CANCELLED")
+                        elif is_rejected:
+                            if self._is_session_or_clearing_error(err_reason):
+                                self._register_deferred_order(meta, reason="SESSION_CLOSED")
+                            else:
+                                reject_meta_copy = dict(meta)
+                if reject_meta_copy is not None:
+                    self._handle_sync_order_reject(
+                        side=str(reject_meta_copy.get("side") or ("buy" if side_code == "1" else "sell")),
+                        qty=int(reject_meta_copy.get("quantity") or (lots_req * lot_sz) or 1),
+                        price=reject_meta_copy.get("price") or avg_price or self.cached_price,
+                        is_short=bool(reject_meta_copy.get("is_short", False)),
+                        is_closing=bool(reject_meta_copy.get("is_closing", False)),
+                        err_text=err_reason or "Заявка отклонена биржей (T-Bank OrderStateStream REJECTED)",
+                        is_limit=(getattr(self, "order_type", "limit") == "limit"),
+                    )
                 if tracked_key:
                     self._remove_active_order(tracked_key)
                 elif req_id:
@@ -1449,6 +1465,7 @@ class BCSBaseBot:
                             logger.debug(f"⏳ [Финам OrdersStream] Ордер {order_id} в процессе отмены ({raw_st})...")
 
             elif is_cancelled or is_rejected:
+                reject_meta_copy = None
                 with self._active_order_lock:
                     if meta is not None:
                         meta["status"] = OrderStatus.CANCELLED if is_cancelled else OrderStatus.REJECTED
@@ -1458,6 +1475,8 @@ class BCSBaseBot:
                                 f"Сохранена отложенная заявка вдогонку."
                             )
                             self._register_deferred_order(meta, reason="SESSION_CLOSED")
+                        elif is_rejected:
+                            reject_meta_copy = dict(meta)
                         elif is_cancelled and not meta.get("cancelled_by_bot"):
                             logger.info(
                                 f"🔄 [Финам OrdersStream] Заявка {order_id} снята биржей ({raw_st}). Регистрация заявки вдогонку..."
@@ -1466,6 +1485,16 @@ class BCSBaseBot:
                 for rm_key in (tracked_key, cid, order_id):
                     if rm_key:
                         self._remove_active_order(rm_key)
+                if reject_meta_copy is not None:
+                    self._handle_sync_order_reject(
+                        str(reject_meta_copy.get("side") or ("buy" if side_code == "1" else "sell")),
+                        int(reject_meta_copy.get("quantity") or 0),
+                        reject_meta_copy.get("price"),
+                        bool(reject_meta_copy.get("is_short", False)),
+                        bool(reject_meta_copy.get("is_closing", False)),
+                        status_desc or raw_st,
+                        is_limit=(self.order_type == "limit"),
+                    )
         except Exception as e:
             logger.debug(f"[Финам OrdersStream] Ошибка обработки состояния ордера: {e}")
 
@@ -1961,7 +1990,7 @@ class BCSBaseBot:
                         )
                 if should_remove:
                     self._remove_active_order(client_order_id)
-            elif status_code in (4, 5):
+            elif status_code == 4:
                 with self._active_order_lock:
                     meta = self._active_order_meta.get(client_order_id)
                     if meta and not meta.get('cancelled_by_bot') and (ord_qty <= 0 or exec_qty < ord_qty):
@@ -1970,6 +1999,39 @@ class BCSBaseBot:
                             f"Регистрация отложенной заявки вдогонку..."
                         )
                         self._register_deferred_order(meta, reason="SESSION_END_CANCELLED")
+                self._remove_active_order(client_order_id)
+            elif status_code in (5, 8):
+                raw_reason = (
+                    order_data.get('rejectReason')
+                    or order_data.get('message')
+                    or order_data.get('error')
+                    or order_data.get('comment')
+                    or data.get('rejectReason')
+                    or data.get('message')
+                )
+                if hasattr(self, 'adapter') and self.adapter and hasattr(self.adapter, 'explain_reject_reason'):
+                    err_reason = self.adapter.explain_reject_reason(raw_reason, order_data)
+                else:
+                    err_reason = str(raw_reason or "Заявка отклонена брокером (Orders WS REJECTED)").strip()
+                reject_meta_copy = None
+                with self._active_order_lock:
+                    meta = self._active_order_meta.get(client_order_id)
+                    if meta is not None:
+                        meta['status'] = OrderStatus.REJECTED
+                        if self._is_session_or_clearing_error(err_reason):
+                            self._register_deferred_order(meta, reason="SESSION_CLOSED")
+                        else:
+                            reject_meta_copy = dict(meta)
+                if reject_meta_copy is not None:
+                    self._handle_sync_order_reject(
+                        side=str(reject_meta_copy.get('side') or 'buy'),
+                        qty=int(reject_meta_copy.get('quantity') or ord_qty or 1),
+                        price=reject_meta_copy.get('price') or self.cached_price,
+                        is_short=bool(reject_meta_copy.get('is_short', False)),
+                        is_closing=bool(reject_meta_copy.get('is_closing', False)),
+                        err_text=err_reason,
+                        is_limit=(getattr(self, 'order_type', 'limit') == 'limit'),
+                    )
                 self._remove_active_order(client_order_id)
         except Exception:
             pass
@@ -3858,28 +3920,15 @@ class BCSBaseBot:
                                 meta['quantity'] = max(0, int(orig_qty - exec_qty_before_cancel))
 
                         if res.status == OrderStatus.REJECTED:
-                            self._order_retry_cooldown_until = max(
-                                getattr(self, '_order_retry_cooldown_until', 0.0),
-                                now + (30.0 if is_session_err else 15.0)
+                            self._handle_sync_order_reject(
+                                str(meta.get('side') or 'buy'),
+                                int(meta.get('quantity') or 0),
+                                meta.get('price'),
+                                bool(meta.get('is_short', False)),
+                                bool(meta.get('is_closing', False)),
+                                str(res.error_message or ''),
+                                is_limit=(self.order_type == "limit"),
                             )
-                            if is_session_err:
-                                logger.info(
-                                    f"⏸️ [Reconciliation] Отказ по ордеру {oid} вызван закрытием сессии/аукционом MOEX. "
-                                    f"Circuit Breaker НЕ активируется; заявка переведена в режим ожидания сессии."
-                                )
-                                self._register_deferred_order(meta, reason="SESSION_CLOSED")
-                            elif meta.get('is_short') and not meta.get('is_closing'):
-                                self._short_reject_count += 1
-                                logger.warning(
-                                    f"⚠️ [Short Risk] Отказ брокера при попытке открыть SHORT ({self._short_reject_count}/3): "
-                                    f"{res.error_message or 'REJECTED'}"
-                                )
-                                if self._short_reject_count >= 3:
-                                    self._short_disabled = True
-                                    logger.warning(
-                                        f"⛔ [Circuit Breaker] Получено 3 отказа (REJECTED) при попытке шорта для {self.ticker}. "
-                                        f"Открытие новых коротких позиций заблокировано. Бот переведен в режим закрытия позиций по SELL."
-                                    )
                         elif res.status == OrderStatus.CANCELLED:
                             if not meta.get('cancelled_by_bot'):
                                 logger.info(
@@ -4097,42 +4146,148 @@ class BCSBaseBot:
             return eq
         return None
 
+    @staticmethod
+    def _clean_broker_error_text(err_text: Optional[str]) -> str:
+        """Очищает текст ошибки брокера от технического gRPC-дампа, tracking_id и управляющих символов (\\x0c)."""
+        raw = str(err_text or "").strip()
+        if not raw:
+            return ""
+        import re as _re
+        m_det = _re.search(r'details\s*=\s*"(.*)"\s*(?:\n\s*debug_error_string|\n\s*>|$)', raw, flags=_re.DOTALL)
+        if m_det:
+            raw = m_det.group(1).strip()
+        raw = _re.sub(r"\s*\[tracking_id=[^\]]+\]", "", raw, flags=_re.IGNORECASE).strip()
+        raw = _re.sub(r"^(?:Ошибка\s+(?:Финам\s+gRPC|gRPC|REST\s+\d+)\s*:\s*)+", "", raw, flags=_re.IGNORECASE).strip()
+        raw = _re.sub(r"^(?:gRPC\s+[A-Z_]+\s*:\s*)+", "", raw, flags=_re.IGNORECASE).strip()
+        raw = _re.sub(r"^(?:INVALID_ARGUMENT|FAILED_PRECONDITION|PERMISSION_DENIED|INTERNAL|UNKNOWN)\s*:\s*", "", raw, flags=_re.IGNORECASE).strip()
+        raw = _re.sub(r"^(?:INVALID_ARGUMENT|FAILED_PRECONDITION|PERMISSION_DENIED|INTERNAL|UNKNOWN)\s*:\s*", "", raw, flags=_re.IGNORECASE).strip()
+        code_match = _re.match(r"^(\[\d+\]|\{-?\d+\})", raw)
+        code_prefix = code_match.group(1) if code_match else ""
+        if "\x0c" in raw:
+            parts = [p.strip() for p in raw.split("\x0c") if p.strip()]
+            if len(parts) >= 2:
+                ru_part = parts[-1].strip()
+                raw = f"{code_prefix} {ru_part}".strip() if (code_prefix and not ru_part.startswith(code_prefix)) else ru_part
+            elif parts:
+                raw = parts[0]
+        raw = raw.replace('""', '').strip()
+        raw = _re.sub(r"\s{2,}", " ", raw)
+        if raw in ("30079", "[30079]"):
+            raw = "[30079] Инструмент недоступен для неквалифицированных инвесторов / требуется тестирование"
+        elif raw in ("30081", "[30081]"):
+            raw = "[30081] Для совершения сделки необходимо пройти тестирование у брокера"
+        return raw
+
+    @staticmethod
+    def _is_qualification_or_testing_error(err_text: Optional[str]) -> bool:
+        """Проверяет, вызван ли отказ брокера отсутствием тестирования или статуса квалифицированного инвестора (Финам, Т-Банк, БКС)."""
+        if not err_text:
+            return False
+        lower = str(err_text).lower()
+        qual_markers = (
+            'квалификац',
+            'qualification',
+            'тестирован',
+            '[257]',
+            'требующие тестирования',
+            'qualified investor',
+            'неквалифицирован',
+            'unqualified',
+            '30079',
+            '30081',
+            'недоступен для',
+            'пройти тестирование',
+            'нет прав на торговлю',
+            'нет прав',
+            'код 10',
+            'code 10',
+            'not authorized',
+        )
+        return any(m in lower for m in qual_markers)
+
     def _handle_sync_order_reject(self, side: str, qty: int, price: Optional[float], is_short: bool, is_closing: bool, err_text: str, is_limit: bool) -> None:
         now_ts = time_module.time()
-        is_funds_err = any(t in err_text.lower() for t in ('недостаточно средств', 'insufficient funds', 'превышен лимит', 'limit exceeded', '12'))
-        is_session_err = self._is_session_or_clearing_error(err_text)
+        clean_err = self._clean_broker_error_text(err_text) or str(err_text or "").strip()
+        lower_err = clean_err.lower()
+
+        is_funds_err = any(
+            t in lower_err
+            for t in (
+                'недостаточно средств',
+                'insufficient funds',
+                'превышен лимит',
+                'limit exceeded',
+                '[12]',
+                '{12}',
+                'код 12',
+                'code 12',
+            )
+        )
+        is_qual_err = self._is_qualification_or_testing_error(clean_err)
+        is_session_err = self._is_session_or_clearing_error(clean_err)
+
+        # Для ошибки квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с), чтобы не спамить API брокера
+        cooldown_sec = 1800.0 if is_qual_err else (30.0 if is_session_err else 15.0)
         self._order_retry_cooldown_until = max(
             getattr(self, '_order_retry_cooldown_until', 0.0),
-            now_ts + (30.0 if is_session_err else 15.0)
+            now_ts + cooldown_sec
         )
+
+        bot_id_val = getattr(self, 'bot_id', self.ticker)
+        bot_name_val = getattr(self, 'name', self.ticker)
+        broker_val = getattr(self, 'broker_name', 'БКС')
+        order_kind = "лимитную" if is_limit else "рыночную"
+
         if is_session_err:
             logger.info(
-                f"⏸️ [Order Gate] Брокер отклонил заявку из-за закрытой сессии/аукциона ({err_text}). "
+                f"⏸️ [Order Gate] Брокер отклонил заявку из-за закрытой сессии/аукциона ({clean_err}). "
                 f"Сохранена отложенная заявка вдогонку до открытия торгов."
             )
             self._register_deferred_order(
                 {'side': side, 'quantity': qty, 'price': price or self.cached_price, 'is_short': is_short, 'is_closing': is_closing},
                 reason="SESSION_CLOSED"
             )
-        elif is_funds_err and (now_ts - getattr(self, '_last_order_funds_err_notif', 0.0) > 1800.0):
-            self._last_order_funds_err_notif = now_ts
-            order_kind = "лимитную" if is_limit else "рыночную"
-            emit_trading_event(
-                bot_id=getattr(self, 'bot_id', self.ticker),
-                category="risk_alerts",
-                severity="warn",
-                title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
-                message=f"Брокер {getattr(self, 'broker_name', 'БКС')} отклонил {order_kind} заявку: {err_text or 'Недостаточно средств на счёте'}. Вход отложен.",
-                ticker=self.ticker,
-                bot_name=getattr(self, 'name', self.ticker),
-                broker=getattr(self, 'broker_name', 'БКС'),
-                details={"errorCode": err_text[:120]}
+        elif is_qual_err:
+            logger.warning(
+                f"⛔ [Order Gate] Брокер {broker_val} отклонил заявку ({self.ticker}) из-за ограничений квалификации/тестирования: "
+                f"{clean_err}. Повторные попытки входа приостановлены на 30 минут."
             )
-        elif is_short and not is_closing and not is_funds_err:
+            if now_ts - getattr(self, '_last_order_qual_err_notif', 0.0) > 1800.0:
+                self._last_order_qual_err_notif = now_ts
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    category="risk_alerts",
+                    severity="error",
+                    title=f"⛔ {bot_name_val}: Требуется тестирование / квалификация",
+                    message=(
+                        f"Брокер {broker_val} отклонил {order_kind} заявку по инструменту {self.ticker}: {clean_err}. "
+                        f"Пройдите соответствующее тестирование или подтвердите квалификацию в личном кабинете брокера. "
+                        f"Повторные попытки отложены на 30 мин."
+                    ),
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": clean_err[:200], "quantity": qty, "price": price}
+                )
+        elif is_funds_err:
+            if now_ts - getattr(self, '_last_order_funds_err_notif', 0.0) > 1800.0:
+                self._last_order_funds_err_notif = now_ts
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {bot_name_val}: Недостаточно средств",
+                    message=f"Брокер {broker_val} отклонил {order_kind} заявку: {clean_err or 'Недостаточно средств на счёте'}. Вход отложен.",
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": clean_err[:200]}
+                )
+        elif is_short and not is_closing:
             self._short_reject_count += 1
             logger.warning(
                 f"⚠️ [Short Risk] Отказ брокера при попытке открыть SHORT ({self._short_reject_count}/3): "
-                f"{err_text or 'REJECTED'}"
+                f"{clean_err or 'REJECTED'}"
             )
             if self._short_reject_count >= 3:
                 self._short_disabled = True
@@ -4140,6 +4295,52 @@ class BCSBaseBot:
                     f"⛔ [Circuit Breaker] Получено 3 отказа (REJECTED) при попытке шорта для {self.ticker}. "
                     f"Открытие новых коротких позиций заблокировано. Бот переведен в режим закрытия позиций по SELL."
                 )
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⛔ {bot_name_val}: Открытие SHORT заблокировано брокером",
+                    message=(
+                        f"Получено 3 отказа подряд от брокера {broker_val} при попытке открыть короткую позицию (SHORT) по {self.ticker}: "
+                        f"{clean_err or 'REJECTED'}. Открытие новых шортов отключено, робот работает только на закрытие."
+                    ),
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": (clean_err or 'REJECTED')[:200]}
+                )
+            elif now_ts - getattr(self, '_last_order_reject_notif', 0.0) > 600.0:
+                self._last_order_reject_notif = now_ts
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {bot_name_val}: Заявка SHORT отклонена брокером",
+                    message=f"Брокер {broker_val} отклонил {order_kind} заявку SHORT ({qty} шт. {self.ticker}): {clean_err or 'REJECTED'}.",
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": (clean_err or 'REJECTED')[:200], "quantity": qty, "price": price}
+                )
+        else:
+            logger.warning(
+                f"⚠️ [Order Reject] Брокер {broker_val} отклонил {order_kind} заявку ({side.upper()} {qty} шт. {self.ticker}): "
+                f"{clean_err or 'REJECTED'}"
+            )
+            if now_ts - getattr(self, '_last_order_reject_notif', 0.0) > 600.0:
+                self._last_order_reject_notif = now_ts
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"⚠️ {bot_name_val}: Заявка отклонена брокером",
+                    message=f"Брокер {broker_val} отклонил {order_kind} заявку ({side.upper()} {qty} шт. {self.ticker}): {clean_err or 'REJECTED'}.",
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": (clean_err or 'REJECTED')[:200], "quantity": qty, "price": price}
+                )
+
 
     def _finalize_inflight_order(
         self,

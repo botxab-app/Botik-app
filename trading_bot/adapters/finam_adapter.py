@@ -12,6 +12,7 @@ Finam Trade API Adapter
 import base64
 import json
 import logging
+import re
 import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -267,6 +268,53 @@ def _extract_order_state_error(state: Any) -> str:
     if hasattr(desc, "value"):
         return str(desc.value or "").strip()
     return str(desc or "").strip()
+
+
+def _extract_clean_grpc_error(err: Any) -> str:
+    """
+    Извлекает человекочитаемое сообщение об ошибке из gRPC исключения (_InactiveRpcError) Финам,
+    убирая технический дамп debug_error_string и управляющий символ \\x0c (form feed).
+    При наличии двуязычного текста (EN + \\x0c + RU) сохраняет код ошибки (например [257]) и русскую часть.
+    """
+    raw = ""
+    try:
+        if hasattr(err, "details") and callable(err.details):
+            raw = str(err.details() or "").strip()
+    except Exception:
+        raw = ""
+
+    if not raw:
+        err_str = str(err or "").strip()
+        m_det = re.search(r'details\s*=\s*"(.*)"\s*(?:\n\s*debug_error_string|\n\s*>|$)', err_str, flags=re.DOTALL)
+        if m_det:
+            raw = m_det.group(1).strip()
+        else:
+            raw = err_str
+
+    # Убираем дублирующиеся префиксы вида INVALID_ARGUMENT:
+    raw = re.sub(r"^(?:INVALID_ARGUMENT|FAILED_PRECONDITION|PERMISSION_DENIED|INTERNAL|UNKNOWN)\s*:\s*", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"^(?:INVALID_ARGUMENT|FAILED_PRECONDITION|PERMISSION_DENIED|INTERNAL|UNKNOWN)\s*:\s*", "", raw, flags=re.IGNORECASE).strip()
+
+    # Сохраняем код ошибки в начале строки, например [257] или {-2007}
+    code_match = re.match(r"^(\[\d+\]|\{-?\d+\})", raw)
+    code_prefix = code_match.group(1) if code_match else ""
+
+    if "\x0c" in raw:
+        parts = [p.strip() for p in raw.split("\x0c") if p.strip()]
+        if len(parts) >= 2:
+            ru_part = parts[-1].strip()
+            if code_prefix and not ru_part.startswith(code_prefix):
+                raw = f"{code_prefix} {ru_part}"
+            else:
+                raw = ru_part
+        elif parts:
+            raw = parts[0]
+
+    # Очищаем пустые двойные кавычки "" и лишние пробелы
+    raw = raw.replace('""', '').strip()
+    raw = re.sub(r"\s{2,}", " ", raw)
+    return raw
+
 
 
 class FinamAdapter(BaseExchangeAdapter):
@@ -1422,9 +1470,10 @@ class FinamAdapter(BaseExchangeAdapter):
                     raw_data={"order_id": oid, "client_order_id": cid, "status": state.status, "status_description": err_desc}
                 )
             except Exception as e:
-                err_msg = str(e)
-                logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {err_msg}")
-                if ("NOT_FOUND" in err_msg or "not found" in err_msg.lower()) and self._handle_account_not_found(self.client_id):
+                raw_err_msg = str(e)
+                clean_err = _extract_clean_grpc_error(e)
+                logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {clean_err}")
+                if ("NOT_FOUND" in raw_err_msg or "not found" in raw_err_msg.lower()) and self._handle_account_not_found(self.client_id):
                     logger.warning(f"🔄 [Финам gRPC] Повтор отправки заявки со скорректированным счетом {self.client_id}...")
                     order_kwargs["account_id"] = self.client_id
                     try:
@@ -1460,11 +1509,12 @@ class FinamAdapter(BaseExchangeAdapter):
                             raw_data={"order_id": oid, "client_order_id": cid, "status": state.status}
                         )
                     except Exception as retry_err:
-                        err_msg = str(retry_err)
-                        logger.error(f"❌ [Финам gRPC] Повторная ошибка PlaceOrder: {err_msg}")
+                        raw_err_msg = str(retry_err)
+                        clean_err = _extract_clean_grpc_error(retry_err)
+                        logger.error(f"❌ [Финам gRPC] Повторная ошибка PlaceOrder: {clean_err}")
 
                 # Если ошибка сетевая/gRPC недоступен — пробуем REST fallback
-                if "UNAVAILABLE" in err_msg or "DeadlineExceeded" in err_msg:
+                if "UNAVAILABLE" in raw_err_msg or "DeadlineExceeded" in raw_err_msg or "DEADLINE_EXCEEDED" in raw_err_msg:
                     logger.warning("[Финам Adapter] Повтор отправки через резервный REST...")
                 else:
                     return OrderResult(
@@ -1472,7 +1522,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         order_id="",
                         client_order_id=cid,
                         status=OrderStatus.REJECTED,
-                        error_message=f"Ошибка Финам gRPC: {err_msg}",
+                        error_message=f"Ошибка Финам gRPC: {clean_err}",
                         broker=self._broker_id
                     )
 

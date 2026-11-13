@@ -1418,11 +1418,16 @@ class TinkoffGrpcClient:
             try:
                 for k, v in (rpc_err.trailing_metadata() or []):
                     if str(k).lower() == "message" and v:
-                        meta_msg = str(v)
+                        meta_msg = str(v).strip()
                         break
             except Exception:
                 pass
-            err_text = f"gRPC {code.name if code else 'ERROR'}: {meta_msg or details}"
+            details_str = str(details or "").strip()
+            if meta_msg and details_str and details_str not in meta_msg:
+                combined_msg = f"[{details_str}] {meta_msg}"
+            else:
+                combined_msg = meta_msg or details_str
+            err_text = f"gRPC {code.name if code else 'ERROR'}: {combined_msg}"
             if self.last_tracking_id:
                 err_text += f" [tracking_id={self.last_tracking_id}]"
             self.last_grpc_error = err_text
