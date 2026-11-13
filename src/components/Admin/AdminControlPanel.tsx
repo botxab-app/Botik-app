@@ -25,6 +25,7 @@ import {
   Edit2,
   ExternalLink,
   ChevronRight,
+  ChevronDown,
   Mail,
   Send,
   History,
@@ -60,6 +61,7 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
   onOpenLogsForBot,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [mobileNavOpen, setMobileNavOpen] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -369,48 +371,58 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       
       {/* TOP HEADER / BAR */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 rounded-xl flex items-center justify-center border border-rose-200 dark:border-transparent shadow-2xs">
-            <ShieldCheck className="w-6 h-6" />
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3.5 sm:gap-4 bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-gray-200 dark:border-transparent shadow-xs">
+        <div className="flex items-start sm:items-center gap-3">
+          <div className="w-10 h-10 sm:w-11 sm:h-11 bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 rounded-xl flex items-center justify-center border border-rose-200 dark:border-transparent shadow-2xs shrink-0">
+            <ShieldCheck className="w-5 h-5 sm:w-6 sm:h-6" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl font-bold text-gray-900 dark:text-white">Панель управления платформой</h1>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-transparent">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between sm:justify-start gap-2">
+              <h1 className="text-base sm:text-xl font-bold text-gray-900 dark:text-white leading-tight">
+                Панель управления платформой
+              </h1>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-transparent shrink-0">
                 /cp
               </span>
             </div>
-            <p className="text-xs text-gray-500 dark:text-slate-400">
+            <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 leading-snug">
               Мониторинг пула торговых процессов, аккаунтов и состояния хост-системы
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2 w-full sm:w-auto pt-1 sm:pt-0 border-t border-gray-100 dark:border-slate-800/80 sm:border-t-0">
           <button
             onClick={() => loadData()}
             disabled={loading}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-700 dark:text-slate-300 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
+            className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium text-gray-700 dark:text-slate-300 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
             title="Обновить метрики"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loading ? 'animate-spin' : ''}`} />
             <span>Обновить</span>
           </button>
 
           <button
             onClick={() => setShowEmergencyStopModal(true)}
             disabled={actionLoading === 'emergency-stop' || overview?.bots.activeProcesses === 0}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 active:scale-95 rounded-xl transition-all shadow-xs disabled:opacity-50 cursor-pointer"
+            className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 active:scale-95 rounded-xl transition-all shadow-xs disabled:opacity-50 whitespace-nowrap cursor-pointer"
             title="Принудительно остановить все запущенные боты на сервере"
           >
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>{actionLoading === 'emergency-stop' ? 'Остановка...' : 'Kill All (Стоп всех)'}</span>
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            {actionLoading === 'emergency-stop' ? (
+              <span>Остановка...</span>
+            ) : (
+              <>
+                <span className="sm:hidden">Kill All</span>
+                <span className="hidden sm:inline">Kill All (Стоп всех)</span>
+              </>
+            )}
           </button>
 
           <button
             onClick={onNavigateToDashboard}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+            className="flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium text-gray-600 dark:text-slate-400 bg-gray-100 sm:bg-transparent dark:bg-slate-800 sm:dark:bg-transparent hover:text-indigo-600 dark:hover:text-indigo-400 rounded-xl transition-colors shrink-0 cursor-pointer"
+            title="Вернуться в терминал"
           >
             <ArrowLeft className="w-4 h-4" />
             <span className="hidden sm:inline">В терминал</span>
@@ -436,8 +448,171 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
         </div>
       )}
 
-      {/* ADMIN TABS NAVIGATION */}
-      <div className="flex items-center gap-2 border-b border-gray-200 dark:border-transparent pb-2 overflow-x-auto no-scrollbar">
+      {/* ADMIN TABS NAVIGATION: MOBILE DROPDOWN (sm:hidden) */}
+      <div className="sm:hidden relative">
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen((prev) => !prev)}
+          className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 shadow-xs text-sm font-semibold text-gray-900 dark:text-white cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 shrink-0">
+              {activeTab === 'overview' && <Activity className="w-4 h-4" />}
+              {activeTab === 'fleet' && <Bot className="w-4 h-4" />}
+              {activeTab === 'users' && <Users className="w-4 h-4" />}
+              {activeTab === 'banners' && <Sparkles className="w-4 h-4 text-purple-500" />}
+              {activeTab === 'broadcast' && <Mail className="w-4 h-4" />}
+              {activeTab === 'analytics' && <TrendingUp className="w-4 h-4" />}
+            </span>
+            <span className="truncate">
+              {activeTab === 'overview' && 'Сводка'}
+              {activeTab === 'fleet' && 'Пул роботов'}
+              {activeTab === 'users' && 'Пользователи'}
+              {activeTab === 'banners' && 'Баннеры'}
+              {activeTab === 'broadcast' && 'Рассылка'}
+              {activeTab === 'analytics' && 'Аналитика'}
+            </span>
+            {activeTab === 'fleet' && overview && (
+              <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-rose-100 dark:bg-rose-900/80 text-rose-800 dark:text-rose-200">
+                {overview.bots.activeProcesses} / {overview.bots.totalConfigured}
+              </span>
+            )}
+            {activeTab === 'users' && users.length > 0 && (
+              <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300">
+                {users.length}
+              </span>
+            )}
+            {activeTab === 'analytics' && (
+              <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
+                Live
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 text-xs font-medium text-gray-400 dark:text-slate-400 shrink-0">
+            <span>Раздел</span>
+            <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${mobileNavOpen ? 'rotate-180 text-rose-500' : ''}`} />
+          </div>
+        </button>
+
+        {mobileNavOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-20"
+              onClick={() => setMobileNavOpen(false)}
+            />
+            <div className="absolute left-0 right-0 mt-2 z-30 bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-xl p-1.5 space-y-1">
+              <button
+                type="button"
+                onClick={() => { setActiveTab('overview'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'overview'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Activity className="w-4 h-4" />
+                  <span>Сводка</span>
+                </span>
+                {activeTab === 'overview' && <span className="w-2 h-2 rounded-full bg-rose-500" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setActiveTab('fleet'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'fleet'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Bot className="w-4 h-4" />
+                  <span>Пул роботов</span>
+                </span>
+                {overview && (
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-rose-100 dark:bg-rose-900/80 text-rose-800 dark:text-rose-200">
+                    {overview.bots.activeProcesses} / {overview.bots.totalConfigured}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setActiveTab('users'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'users'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Users className="w-4 h-4" />
+                  <span>Пользователи</span>
+                </span>
+                {users.length > 0 && (
+                  <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300">
+                    {users.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setActiveTab('banners'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'banners'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Sparkles className="w-4 h-4 text-purple-500" />
+                  <span>Баннеры</span>
+                </span>
+                {activeTab === 'banners' && <span className="w-2 h-2 rounded-full bg-rose-500" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setActiveTab('broadcast'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'broadcast'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Mail className="w-4 h-4" />
+                  <span>Рассылка</span>
+                </span>
+                {activeTab === 'broadcast' && <span className="w-2 h-2 rounded-full bg-rose-500" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setActiveTab('analytics'); setMobileNavOpen(false); }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === 'analytics'
+                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <TrendingUp className="w-4 h-4" />
+                  <span>Аналитика</span>
+                </span>
+                <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
+                  Live
+                </span>
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* ADMIN TABS NAVIGATION: DESKTOP (hidden sm:flex) */}
+      <div className="hidden sm:flex items-center gap-2 border-b border-gray-200 dark:border-transparent pb-2 overflow-x-auto no-scrollbar">
         <button
           onClick={() => setActiveTab('overview')}
           className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
