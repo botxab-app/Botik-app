@@ -350,6 +350,14 @@ class FinamAdapter(BaseExchangeAdapter):
         self._order_to_client_id: Dict[str, str] = {}
         self._order_trades_cache: Dict[str, Dict[str, Any]] = {}
 
+        # Кэш состояния счёта и позиций из gRPC стрима SubscribeAccount + защита от отключения Transaq (-2007)
+        self._account_cache_lock = threading.Lock()
+        self._cached_account_balance: Optional[AccountBalance] = None
+        self._cached_account_positions: Optional[List[Position]] = None
+        self._cached_account_update_ts: float = 0.0
+        self._transaq_disconnected_until: float = 0.0
+        self._last_transaq_warn_ts: float = 0.0
+
         self.session = requests.Session()
         retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
@@ -357,6 +365,62 @@ class FinamAdapter(BaseExchangeAdapter):
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
+
+    def mark_transaq_disconnected(self, reason: str = "") -> None:
+        """
+        Фиксирует временный разрыв связи шлюза Финам с сервером Transaq (ошибка {-2007} No connection to Transaq server
+        или DEADLINE_EXCEEDED на GetAccount). На время разрыва блокирует ложный фоллбэк на пустой REST-ответ,
+        чтобы робот не обнулял и не забывал свои открытые позиции.
+        """
+        now = time_module.time()
+        self._transaq_disconnected_until = max(self._transaq_disconnected_until, now + 45.0)
+        if now - self._last_transaq_warn_ts >= 30.0:
+            self._last_transaq_warn_ts = now
+            logger.warning(
+                f"🛡️ [Финам Защита Позиции] Обнаружена недоступность сервера Transaq ({reason}). "
+                f"Состояние открытых позиций заморожено на 45с (блокировка ложного обнуления через REST)."
+            )
+
+    def update_account_from_stream(
+        self,
+        available_rub: float,
+        equity_rub: float,
+        positions_data: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """
+        Обновляет кэш баланса и открытых позиций из потоковой подписки gRPC SubscribeAccount.
+        """
+        now = time_module.time()
+        with self._account_cache_lock:
+            self._transaq_disconnected_until = 0.0
+            if available_rub > 0 or equity_rub > 0:
+                self._cached_account_balance = AccountBalance(
+                    currency="RUB",
+                    available=float(available_rub),
+                    blocked=max(0.0, float(equity_rub) - float(available_rub)),
+                    total=float(equity_rub),
+                    settle_terms={"T1": float(available_rub)},
+                    broker=self._broker_id,
+                )
+            if positions_data is not None:
+                pos_list: List[Position] = []
+                for p in positions_data:
+                    ticker = str(p.get("ticker") or "").strip().upper()
+                    if not ticker:
+                        continue
+                    pos_list.append(
+                        Position(
+                            ticker=ticker,
+                            quantity=float(p.get("quantity") or 0.0),
+                            average_price=float(p.get("average_price") or 0.0),
+                            current_price=float(p.get("current_price") or 0.0),
+                            unrealized_pnl=float(p.get("unrealized_pnl") or 0.0),
+                            currency="RUB",
+                            broker=self._broker_id,
+                        )
+                    )
+                self._cached_account_positions = pos_list
+            self._cached_account_update_ts = now
 
     def record_order_mapping(self, order_id: Optional[str], client_order_id: Optional[str]) -> None:
         """Сохраняет двустороннюю связь между биржевым order_id и клиентским client_order_id."""
@@ -858,13 +922,42 @@ class FinamAdapter(BaseExchangeAdapter):
                 return None
         return None
 
+    def _is_transaq_error(self, err_str: str) -> bool:
+        """Определяет, связана ли ошибка gRPC с отключением/недоступностью сервера Transaq."""
+        s = (err_str or "").upper()
+        return any(
+            token in s
+            for token in (
+                "-2007",
+                "TRANSAQ",
+                "NO CONNECTION TO TRANSAQ",
+                "DEADLINE_EXCEEDED",
+                "UNAVAILABLE",
+                "INTERNAL",
+            )
+        )
+
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
-        """Запрашивает актуальный портфель и доступные средства через gRPC AccountsService или REST."""
+        """Запрашивает актуальный портфель и доступные средства через стрим SubscribeAccount, gRPC GetAccount или REST."""
         if not self.authenticate():
             return None
         if not self.client_id:
             logger.warning("⚠️ [Финам Adapter] Не указан account_id для запроса баланса")
             return None
+
+        now = time_module.time()
+        sub_obj = getattr(self, "stream_subscriber", None)
+        acc_stream_active = bool(sub_obj and getattr(sub_obj, "account_stream_connected", False))
+        cache_ttl = 15.0 if force_refresh else 60.0
+
+        with self._account_cache_lock:
+            if (
+                self._cached_account_balance is not None
+                and (now - self._cached_account_update_ts) <= (60.0 if acc_stream_active else cache_ttl)
+            ):
+                return self._cached_account_balance
+            if now < self._transaq_disconnected_until and self._cached_account_balance is not None:
+                return self._cached_account_balance
 
         # 1. Попытка через gRPC AccountsService.GetAccount
         if self._use_grpc and self._grpc_client:
@@ -889,7 +982,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     if equity == 0.0 and rub_val > 0:
                         equity = rub_val
 
-                    return AccountBalance(
+                    bal = AccountBalance(
                         currency="RUB",
                         available=rub_val,
                         blocked=max(0.0, equity - rub_val),
@@ -897,13 +990,44 @@ class FinamAdapter(BaseExchangeAdapter):
                         settle_terms={"T1": rub_val},
                         broker=self._broker_id
                     )
+                    # Одновременно обновляем кэш позиций и баланса из успешного ответа GetAccount
+                    parsed_pos: List[Dict[str, Any]] = []
+                    for pos in getattr(acc_resp, "positions", []) or []:
+                        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+                        tkr = sym.split("@")[0]
+                        if tkr:
+                            q_val = _proto_decimal_to_float(getattr(pos, "quantity", 0))
+                            ap_val = _proto_decimal_to_float(getattr(pos, "average_price", 0))
+                            cp_val = _proto_decimal_to_float(getattr(pos, "current_price", 0)) or ap_val
+                            pnl_val = _proto_decimal_to_float(getattr(pos, "unrealized_pnl", 0))
+                            parsed_pos.append({
+                                "ticker": tkr,
+                                "quantity": q_val,
+                                "average_price": ap_val,
+                                "current_price": cp_val,
+                                "unrealized_pnl": pnl_val,
+                            })
+                    self.update_account_from_stream(
+                        available_rub=rub_val,
+                        equity_rub=equity,
+                        positions_data=parsed_pos,
+                    )
+                    return bal
                 except Exception as e:
                     err_str = str(e)
                     if ("NOT_FOUND" in err_str or "not found" in err_str.lower()) and retry == 0:
                         if self._handle_account_not_found(self.client_id):
                             continue
+                    if self._is_transaq_error(err_str):
+                        self.mark_transaq_disconnected(err_str)
+                        with self._account_cache_lock:
+                            return self._cached_account_balance
                     logger.warning(f"[Финам gRPC] Ошибка get_balance: {e}. Переход на REST...")
                     break
+
+        if time_module.time() < self._transaq_disconnected_until:
+            with self._account_cache_lock:
+                return self._cached_account_balance
 
         # 2. Резерв через REST /v1/accounts/{account_id}
         for retry in range(2):
@@ -961,9 +1085,29 @@ class FinamAdapter(BaseExchangeAdapter):
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> Optional[List[Position]]:
-        """Запрашивает список открытых позиций через gRPC AccountsService или REST."""
+        """
+        Запрашивает список открытых позиций через стрим SubscribeAccount, gRPC AccountsService.GetAccount или REST.
+        КРИТИЧЕСКАЯ ЗАЩИТА: Если сервер Transaq временно недоступен ({-2007} No connection to Transaq server / DEADLINE_EXCEEDED),
+        НЕ выполняет фоллбэк на REST (который при отключенном Transaq возвращает HTTP 200 с пустым списком positions: []),
+        а возвращает None, чтобы робот сохранил свои открытые позиции в неприкосновенности.
+        """
         if not self.authenticate() or not self.client_id:
             return None
+
+        now = time_module.time()
+        if now < self._transaq_disconnected_until:
+            return None
+
+        sub_obj = getattr(self, "stream_subscriber", None)
+        acc_stream_active = bool(sub_obj and getattr(sub_obj, "account_stream_connected", False))
+        cache_ttl = 12.0 if force_refresh else 60.0
+
+        with self._account_cache_lock:
+            if (
+                self._cached_account_positions is not None
+                and (now - self._cached_account_update_ts) <= (45.0 if acc_stream_active else cache_ttl)
+            ):
+                return list(self._cached_account_positions)
 
         # 1. Попытка через gRPC AccountsService.GetAccount
         if self._use_grpc and self._grpc_client:
@@ -971,6 +1115,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 try:
                     acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
                     positions = []
+                    parsed_pos: List[Dict[str, Any]] = []
                     for pos in acc_resp.positions:
                         sym = str(pos.symbol or "").strip().upper()
                         ticker = sym.split("@")[0]
@@ -989,24 +1134,64 @@ class FinamAdapter(BaseExchangeAdapter):
                             currency="RUB",
                             broker=self._broker_id
                         ))
+                        parsed_pos.append({
+                            "ticker": ticker,
+                            "quantity": qty,
+                            "average_price": avg_p,
+                            "current_price": cur_p,
+                            "unrealized_pnl": pnl,
+                        })
+                    equity = _proto_decimal_to_float(getattr(acc_resp, "equity", 0))
+                    rub_val = 0.0
+                    if getattr(acc_resp, "cash", None):
+                        for c in acc_resp.cash:
+                            cur = str(getattr(c, "currency_code", "") or "").upper()
+                            if cur == "RUB" or not cur:
+                                rub_val = _proto_decimal_to_float(c)
+                                break
+                    if rub_val == 0.0 and getattr(acc_resp, "portfolio_mc", None):
+                        rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
+                    self.update_account_from_stream(
+                        available_rub=rub_val,
+                        equity_rub=equity,
+                        positions_data=parsed_pos,
+                    )
                     return positions
                 except Exception as e:
                     err_str = str(e)
                     if ("NOT_FOUND" in err_str or "not found" in err_str.lower()) and retry == 0:
                         if self._handle_account_not_found(self.client_id):
                             continue
+                    if self._is_transaq_error(err_str):
+                        self.mark_transaq_disconnected(err_str)
+                        return None
                     logger.warning(f"[Финам gRPC] Ошибка get_positions: {e}. Переход на REST...")
                     break
 
-        # 2. Резерв через REST
+        if time_module.time() < self._transaq_disconnected_until:
+            return None
+
+        # 2. Резерв через REST (только когда gRPC отключен не из-за аварии Transaq)
         for retry in range(2):
             try:
                 resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
                 if resp and resp.status_code == 200 and resp.text.strip():
                     data = resp.json()
-                    positions_raw = data.get("positions", []) if isinstance(data, dict) else []
+                    if not isinstance(data, dict) or "positions" not in data:
+                        return None
+                    positions_raw = data.get("positions")
+                    if not isinstance(positions_raw, list):
+                        return None
+                    # Если REST вернул пустой список позиций и нулевой equity/cash — это признак недоступности Transaq
+                    equity_chk = _to_decimal(data.get("equity"))
+                    cash_chk = data.get("cash", [])
+                    if not positions_raw and equity_chk <= 0 and not cash_chk:
+                        logger.warning(
+                            "🛡️ [Финам REST] Получен пустой профиль счёта (positions=[], equity=0) — игнорируем во избежание сброса позиций."
+                        )
+                        return None
                     positions = []
-                    for pos in (positions_raw if isinstance(positions_raw, list) else []):
+                    for pos in positions_raw:
                         if not isinstance(pos, dict):
                             continue
                         raw_sym = str(pos.get("symbol") or pos.get("securityCode") or "").strip().upper()

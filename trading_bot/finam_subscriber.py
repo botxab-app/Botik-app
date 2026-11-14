@@ -31,6 +31,7 @@ except ImportError:
 # Официальный gRPC SDK Финам
 try:
     import finam_trade_api.orders as finam_orders_mod
+    import finam_trade_api.accounts as finam_accounts_mod
     from finam_trade_api.market_data import (
         SubscribeQuoteRequest,
         SubscribeBarsRequest,
@@ -39,6 +40,7 @@ try:
     )
     from finam_trade_api.orders import SubscribeOrdersRequest
     from finam_trade_api.accounts import GetAccountRequest
+    SubscribeAccountRequest = getattr(finam_accounts_mod, "SubscribeAccountRequest", None) or GetAccountRequest
     SubscribeTradesRequest = getattr(finam_orders_mod, "SubscribeTradesRequest", None)
     OrderTradeRequest = getattr(finam_orders_mod, "OrderTradeRequest", None)
     GrpcOrderStatus = getattr(finam_orders_mod, "OrderStatus", None)
@@ -46,6 +48,8 @@ try:
     GRPC_AVAILABLE = True
 except ImportError:
     finam_orders_mod = None
+    finam_accounts_mod = None
+    SubscribeAccountRequest = None
     SubscribeTradesRequest = None
     OrderTradeRequest = None
     GrpcOrderStatus = None
@@ -407,6 +411,7 @@ class FinamStreamSubscriber:
                         self.is_connected = False
                         self.orders_stream_connected = False
                         self.trades_stream_connected = False
+                        self.account_stream_connected = False
 
                     if not self._is_running:
                         break
@@ -451,8 +456,61 @@ class FinamStreamSubscriber:
                     break
                 time.sleep(self._reconnect_delay)
 
+    def _dispatch_grpc_account(self, acc_resp: Any) -> None:
+        """Обрабатывает событие из gRPC потока SubscribeAccount и передает баланс и позиции в адаптер."""
+        if not acc_resp or not self.adapter or not hasattr(self.adapter, "update_account_from_stream"):
+            return
+        try:
+            # В некоторых версиях proto данные лежат напрямую в acc_resp, либо внутри acc_resp.account
+            acc_obj = getattr(acc_resp, "account", None) or acc_resp
+            equity = _parse_finam_decimal(getattr(acc_obj, "equity", None), 0.0)
+            rub_val = 0.0
+            cash_list = getattr(acc_obj, "cash", None)
+            if cash_list:
+                for c in cash_list:
+                    cur = str(getattr(c, "currency_code", "") or getattr(c, "currency", "") or "").upper()
+                    if cur == "RUB" or not cur:
+                        rub_val = _parse_finam_decimal(c, 0.0)
+                        break
+            if rub_val == 0.0:
+                pmc = getattr(acc_obj, "portfolio_mc", None)
+                if pmc is not None:
+                    rub_val = _parse_finam_decimal(getattr(pmc, "available_cash", None), 0.0)
+            if rub_val == 0.0 and equity > 0:
+                rub_val = equity
+            if equity == 0.0 and rub_val > 0:
+                equity = rub_val
+
+            raw_positions = getattr(acc_obj, "positions", None)
+            parsed_positions: List[Dict[str, Any]] = []
+            if raw_positions is not None:
+                for pos in raw_positions:
+                    sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+                    ticker = sym.split("@")[0]
+                    if not ticker:
+                        continue
+                    qty = _parse_finam_decimal(getattr(pos, "quantity", None), 0.0)
+                    avg_p = _parse_finam_decimal(getattr(pos, "average_price", None), 0.0)
+                    cur_p = _parse_finam_decimal(getattr(pos, "current_price", None), 0.0) or avg_p
+                    pnl = _parse_finam_decimal(getattr(pos, "unrealized_pnl", None), 0.0)
+                    parsed_positions.append({
+                        "ticker": ticker,
+                        "quantity": qty,
+                        "average_price": avg_p,
+                        "current_price": cur_p,
+                        "unrealized_pnl": pnl,
+                    })
+
+            self.adapter.update_account_from_stream(
+                available_rub=rub_val,
+                equity_rub=equity,
+                positions_data=parsed_positions,
+            )
+        except Exception as e:
+            logger.debug(f"[Финам SubscribeAccount] Ошибка разбора пакета счета: {e}")
+
     def _run_grpc_streaming(self, client: Any):
-        """Запуск подписок gRPC Server / Bidirectional Streaming (Quotes, Bars, SubscribeOrders, SubscribeTrades / SubscribeOrderTrade)."""
+        """Запуск подписок gRPC Server / Bidirectional Streaming (Quotes, Bars, SubscribeAccount, SubscribeOrders, SubscribeTrades)."""
         symbols: List[str] = []
         for inst in self._subscriptions:
             raw_ticker = inst.get("ticker") or ""
@@ -568,6 +626,33 @@ class FinamStreamSubscriber:
             except Exception as e:
                 logger.debug(f"[Финам Stream gRPC Bars] Завершен для {sym}: {e}")
 
+        # 2.5. Поток состояния счета и открытых позиций: SubscribeAccount (https://api.finam.ru/docs/grpc/#subscribeaccount)
+        def account_listener(target_account: str):
+            while self._is_running and self._using_grpc_stream:
+                try:
+                    accounts_svc = getattr(client, "accounts", None)
+                    sub_acc_fn = getattr(accounts_svc, "SubscribeAccount", None) if accounts_svc else None
+                    if sub_acc_fn is None or SubscribeAccountRequest is None:
+                        return
+                    acc_stream = sub_acc_fn(SubscribeAccountRequest(account_id=target_account))
+                    self.account_stream_connected = True
+                    logger.info(f"📡 [Финам AccountStream] Подписка SubscribeAccount активна (счёт: {target_account})")
+                    for resp in acc_stream:
+                        if not self._is_running or not self._using_grpc_stream:
+                            break
+                        self._dispatch_grpc_account(resp)
+                except Exception as e:
+                    self.account_stream_connected = False
+                    err_s = str(e)
+                    if "UNIMPLEMENTED" in err_s:
+                        logger.debug("[Финам AccountStream] Метод SubscribeAccount не поддерживается текущей версией SDK/сервера")
+                        return
+                    if ("-2007" in err_s or "Transaq" in err_s) and self.adapter and hasattr(self.adapter, "mark_transaq_disconnected"):
+                        self.adapter.mark_transaq_disconnected(err_s)
+                    logger.debug(f"[Финам Stream gRPC SubscribeAccount] Переподключение: {e}")
+                    if self._is_running and self._using_grpc_stream:
+                        time.sleep(5.0)
+
         # 3. Потоки заявок и сделок: SubscribeOrders + SubscribeTrades (с fallback на SubscribeOrderTrade)
         def orders_listener(target_account: str):
             while self._is_running and self._using_grpc_stream:
@@ -593,6 +678,8 @@ class FinamStreamSubscriber:
                 except Exception as e:
                     self.orders_stream_connected = False
                     err_s = str(e)
+                    if ("-2007" in err_s or "Transaq" in err_s) and self.adapter and hasattr(self.adapter, "mark_transaq_disconnected"):
+                        self.adapter.mark_transaq_disconnected(err_s)
                     if "UNIMPLEMENTED" in err_s and hasattr(client.orders, "SubscribeOrderTrade") and OrderTradeRequest is not None:
                         _run_combined_order_trade_stream(target_account)
                         return
@@ -620,6 +707,9 @@ class FinamStreamSubscriber:
                         return
                 except Exception as e:
                     self.trades_stream_connected = False
+                    err_s = str(e)
+                    if ("-2007" in err_s or "Transaq" in err_s) and self.adapter and hasattr(self.adapter, "mark_transaq_disconnected"):
+                        self.adapter.mark_transaq_disconnected(err_s)
                     logger.debug(f"[Финам Stream gRPC SubscribeTrades] Переподключение: {e}")
                     if self._is_running and self._using_grpc_stream:
                         time.sleep(3.0)
@@ -674,6 +764,8 @@ class FinamStreamSubscriber:
             bars_threads.append(bt)
 
         if acc_id:
+            at = threading.Thread(target=account_listener, args=(acc_id,), daemon=True, name="Finam-gRPC-Account")
+            at.start()
             ot = threading.Thread(target=orders_listener, args=(acc_id,), daemon=True, name="Finam-gRPC-Orders")
             ot.start()
             tt = threading.Thread(target=trades_listener, args=(acc_id,), daemon=True, name="Finam-gRPC-Trades")

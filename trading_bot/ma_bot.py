@@ -952,15 +952,28 @@ class MABot(BCSBaseBot):
         self._last_signals = dict(signals)
         return signals
 
+    def _get_current_position_side(self) -> Optional[str]:
+        if getattr(self, 'position_open', False):
+            return 'long'
+        if getattr(self, 'short_position_open', False):
+            return 'short'
+        return None
+
     def check_signal(self) -> Optional[str]:
         signals = self.get_all_signals()
-        return self.signal_combiner.combine(signals)
+        return self.signal_combiner.combine(
+            signals,
+            current_position_side=self._get_current_position_side()
+        )
 
-    def get_trend_state_signal(self) -> Optional[str]:
+    def get_trend_state_signal(self, for_entry: bool = False) -> Optional[str]:
         """
         Оценивает текущую фазу (состояние) тренда по активным индикаторам (в отличие от одномоментного пересечения).
-        Используется для проверки актуальности отложенной заявки («вдогонку») на открытии новой сессии
-        или при перестановке лимитной заявки, когда сам бар пересечения уже позади.
+        Используется для проверки актуальности отложенной заявки («вдогонку») на открытии новой сессии,
+        подтверждения закрытия позиции в Анти-Дребезге или при перестановке лимитной заявки.
+        При конфликте BUY и SELL в режиме ANY:
+        - если позиция открыта (и for_entry=False), приоритет отдается сигналу закрытия текущей позиции;
+        - если позиции нет (или for_entry=True), возвращается None (NONE).
         """
         state_signals: Dict[str, Optional[str]] = {}
         for strategy in self.strategies:
@@ -980,9 +993,11 @@ class MABot(BCSBaseBot):
                     elif diff < -step_deadband:
                         st_sig = 'SELL'
             elif strategy == 'macd_hist':
-                # Для гистограммы MACD тренд на SELL сохраняется, пока гистограмма отрицательна (< 0),
-                # либо линии MACD находятся в медвежьем положении (macd_line < signal_line), либо гистограмма падает
-                if self.histogram is not None:
+                # Сначала проверяем прямое срабатывание паттерна гистограммы MACD (например, N падающих/растущих столбиков подряд)
+                direct_hist_sig = self.check_signal_macd_hist()
+                if direct_hist_sig in ('BUY', 'SELL'):
+                    st_sig = direct_hist_sig
+                elif self.histogram is not None:
                     is_falling = len(self.hist_history) >= 2 and self.hist_history[-1] < self.hist_history[-2]
                     is_rising = len(self.hist_history) >= 2 and self.hist_history[-1] > self.hist_history[-2]
                     macd_bearish = (self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line)
@@ -1000,7 +1015,9 @@ class MABot(BCSBaseBot):
                         st_sig = 'SELL'
             if st_sig:
                 state_signals[strategy] = st_sig
-        return self.signal_combiner.combine(state_signals)
+
+        pos_side = None if for_entry else self._get_current_position_side()
+        return self.signal_combiner.combine(state_signals, current_position_side=pos_side)
 
     def check_initial_bias_signal(self) -> Optional[str]:
         """
@@ -1086,23 +1103,43 @@ class MABot(BCSBaseBot):
         Определяет, вызван ли противоположный сигнал на закрытие позиции микроскопическим касанием линий
         (дребезгом в 1-2 шага цены в точке пересечения):
         1. Позиция была открыта менее 120 секунд назад (линии еще не успели разойтись от точки входа), ИЛИ
-        2. В стратегии MACD величина гистограммы (спред между MACD и Signal) находится в зоне микро-шума
-           (меньше max(0.005, 3 шагов цены MACD) либо меньше 25% от средней амплитуды гистограммы за последние 20 баров).
+        2. Сигнал закрытия вызван исключительно касанием линий MACD (а не подтвержденным паттерном macd_hist / rsi),
+           и величина гистограммы находится в зоне микро-шума относительно шага цены инструмента
+           (меньше удвоенного шага MACD либо меньше 25% от средней амплитуды гистограммы за последние 20 баров).
         """
         now = time_module.time()
         since_entry = now - getattr(self, '_last_entry_trade_ts', 0.0)
         if 0.0 < since_entry < 120.0:
             return True
 
+        last_sigs = getattr(self, '_last_signals', None) or {}
+        if last_sigs.get('macd_hist') == close_signal or last_sigs.get('rsi') == close_signal:
+            return False
+
         if self.use_macd and self.histogram is not None:
             abs_hist = abs(float(self.histogram))
             recent_h = [abs(float(x)) for x in (getattr(self, 'hist_history', None) or [])[-20:] if x is not None]
             avg_amp = (sum(recent_h) / len(recent_h)) if recent_h else 0.0
-            deadband = max(0.005, self._get_macd_step_deadband() * 2.0, avg_amp * 0.25)
+            deadband = max(self._get_macd_step_deadband() * 2.0, avg_amp * 0.25)
             if abs_hist <= deadband:
                 return True
 
         return False
+
+    def _is_orderbook_spread_sane(self, max_spread_pct: float = 1.5) -> Tuple[bool, float]:
+        """
+        Проверяет, не раздвинут ли спред стакана аномально широко (например, на открытии/закрытии сессии,
+        в дискретном аукционе или при пустом стакане).
+        Возвращает (is_sane, current_spread_pct).
+        """
+        spread = getattr(self, 'cached_spread', None)
+        ref_price = getattr(self, 'cached_price', None) or getattr(self, 'last_valid_price', None)
+        if spread is not None and ref_price is not None and float(spread) > 0 and float(ref_price) > 0:
+            spread_pct = (float(spread) / float(ref_price)) * 100.0
+            if spread_pct > max_spread_pct:
+                return False, spread_pct
+            return True, spread_pct
+        return True, 0.0
 
     def is_deferred_signal_still_valid(self, deferred: Dict[str, Any], curr_p: float) -> Tuple[bool, str]:
         """
@@ -1156,7 +1193,7 @@ class MABot(BCSBaseBot):
             if adverse_pct > max_adverse_pct:
                 return False, f"Цена пошла против сигнала на {adverse_pct:.2f}% (порог отмены {max_adverse_pct:.2f}%)"
 
-        trend_state = self.get_trend_state_signal()
+        trend_state = self.get_trend_state_signal(for_entry=True)
         if trend_state and trend_state != target_sig:
             return False, f"Индикаторы развернулись в {trend_state} (ожидался {target_sig})"
 
@@ -1196,6 +1233,17 @@ class MABot(BCSBaseBot):
     def open_long(self, percent: float, limit_price: Optional[float] = None) -> bool:
         if self.has_pending_buy_orders():
             return False
+        if self.order_type != "limit":
+            spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
+            if not spread_ok:
+                now_sp = time_module.time()
+                if now_sp - getattr(self, '_last_spread_guard_log', 0.0) >= 15.0:
+                    self._last_spread_guard_log = now_sp
+                    logger.warning(
+                        f"🛡️ [Spread Guard] Вход в LONG по {self.ticker} по рынку отложен: "
+                        f"спред стакана слишком широк ({spread_pct:.2f}% > 1.50%). Ожидаем нормализации стакана..."
+                    )
+                return False
         self.cancel_orders_by_side('sell')
         if self.order_type == "limit":
             p = self.get_execution_limit_price('buy', explicit_limit_price=limit_price)
@@ -1250,6 +1298,17 @@ class MABot(BCSBaseBot):
             return False
         if self.has_pending_sell_orders():
             return False
+        if self.order_type != "limit":
+            spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
+            if not spread_ok:
+                now_sp = time_module.time()
+                if now_sp - getattr(self, '_last_spread_guard_log', 0.0) >= 15.0:
+                    self._last_spread_guard_log = now_sp
+                    logger.warning(
+                        f"🛡️ [Spread Guard] Вход в SHORT по {self.ticker} по рынку отложен: "
+                        f"спред стакана слишком широк ({spread_pct:.2f}% > 1.50%). Ожидаем нормализации стакана..."
+                    )
+                return False
         self.cancel_orders_by_side('buy')
         if self.order_type == "limit":
             p = self.get_execution_limit_price('sell', explicit_limit_price=limit_price)
@@ -1399,12 +1458,15 @@ class MABot(BCSBaseBot):
                 # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
                 adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
                 if curr_p and connection_ready and market_open:
-                    # Проверка адекватности котировки относительно последней свечи (защита от неликвидного стакана)
+                    # Проверка адекватности котировки и спреда стакана относительно последней свечи (защита от неликвидного стакана / аукциона)
                     price_sane = True
                     if self.candles and len(self.candles) > 0:
                         ref_c = float(self.candles[-1].get('close', 0.0) or 0.0)
                         if ref_c > 0 and abs(curr_p - ref_c) / ref_c > 0.15:
                             price_sane = False
+                    spread_sane, _ = self._is_orderbook_spread_sane(max_spread_pct=1.5)
+                    if not spread_sane:
+                        price_sane = False
 
                     has_deferred_closing = bool(
                         getattr(self, 'deferred_order', None) and self.deferred_order.get('is_closing')
@@ -1760,7 +1822,9 @@ class MABot(BCSBaseBot):
                         self._last_indicator_close_side = None
                         ind_close_side = None
 
-                    trend_state = self.get_trend_state_signal()
+                    trend_state = self.get_trend_state_signal(
+                        for_entry=not (self.position_open or self.short_position_open)
+                    )
                     catchup_candidate = None
 
                     # Для MACD сигнал вдогонку после пилы допускается только если гистограмма вышла
@@ -1769,6 +1833,9 @@ class MABot(BCSBaseBot):
                     if self.use_macd and self.histogram is not None:
                         if abs(float(self.histogram)) <= self._get_macd_step_deadband() * 2.0:
                             macd_spread_ok = False
+
+                    curr_bar_key = self._get_current_bar_key()
+                    ind_close_bar_key = getattr(self, '_last_indicator_close_bar_key', None)
 
                     if pending_ws_sig:
                         if trend_state == pending_ws_sig and macd_spread_ok:
@@ -1786,8 +1853,9 @@ class MABot(BCSBaseBot):
                         and trend_state
                         and trend_state != ind_close_side
                         and macd_spread_ok
+                        and (curr_bar_key is None or curr_bar_key != ind_close_bar_key)
                     ):
-                        # После закрытия позиции по сигналу индикатора линии уверенно разошлись в обратную сторону,
+                        # После закрытия позиции по сигналу индикатора и смены бара линии уверенно разошлись в обратную сторону,
                         # но робот оставался вне рынка (например, из-за cooldown или синхронизации свечей)
                         catchup_candidate = trend_state
 
@@ -1850,6 +1918,7 @@ class MABot(BCSBaseBot):
                                     self._close_confirm_signal = None
                                     self._last_indicator_close_side = 'BUY'
                                     self._last_indicator_close_ts = time_module.time()
+                                    self._last_indicator_close_bar_key = self._get_current_bar_key()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
@@ -1904,6 +1973,7 @@ class MABot(BCSBaseBot):
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
                                         self._last_indicator_close_side = None
+                                        self._last_indicator_close_bar_key = None
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'buy':
                                             self.deferred_order = None
                                         emit_trading_event(
@@ -1939,6 +2009,7 @@ class MABot(BCSBaseBot):
                                     self._close_confirm_signal = None
                                     self._last_indicator_close_side = 'SELL'
                                     self._last_indicator_close_ts = time_module.time()
+                                    self._last_indicator_close_bar_key = self._get_current_bar_key()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие LONG выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT

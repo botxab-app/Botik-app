@@ -40,7 +40,7 @@ class SignalCombiner:
     def set_weights(self, weights: Dict[str, float]):
         self.weights = {k: float(v) for k, v in weights.items()}
     
-    def combine(self, signals: Dict[str, Optional[str]]) -> Optional[str]:
+    def combine(self, signals: Dict[str, Optional[str]], current_position_side: Optional[str] = None) -> Optional[str]:
         if not signals:
             return None
             
@@ -50,6 +50,17 @@ class SignalCombiner:
             return None
             
         if self.mode == 'any':
+            unique_signals = set(active_signals.values())
+            if 'BUY' in unique_signals and 'SELL' in unique_signals:
+                # При конфликте BUY и SELL в режиме ANY:
+                # - если открыта текущая позиция, приоритет отдается сигналу её закрытия;
+                # - если робот вне рынка (FLAT), результирующее состояние — NONE (None).
+                pos_side = str(current_position_side or '').lower()
+                if pos_side == 'long':
+                    return 'SELL'
+                if pos_side == 'short':
+                    return 'BUY'
+                return None
             return next(iter(active_signals.values()))
             
         elif self.mode == 'all':

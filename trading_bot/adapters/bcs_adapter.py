@@ -1562,11 +1562,19 @@ class BcsAdapter(BaseExchangeAdapter):
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Проверяет доступность торговой сессии на основе MOEX ISS, расписания БКС и торговых часов.
-        Не блокирует торги в выходные дни, если биржа или брокер проводят сессию.
+        Проверяет доступность непрерывной торговой сессии на основе MOEX ISS, расписания БКС и торговых часов
+        (исключая дискретные аукционы открытия/закрытия, в которых биржа отклоняет рыночные заявки).
         """
         from datetime import time as dt_time, timedelta
         clean = (ticker or "SBER").strip().upper()
+
+        now_utc_t = datetime.now(timezone.utc).time()
+        if now_utc_t < dt_time(7, 0):
+            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if now_utc_t >= dt_time(20, 49, 50):
+            return False, f"Аукцион закрытия / окончание вечерней сессии MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if dt_time(15, 39, 50) <= now_utc_t < dt_time(16, 5, 0):
+            return False, f"Аукцион закрытия основной сессии / вечерний клиринг MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
         # 1. Приоритетная проверка официального статуса торгов MOEX ISS
         try:
@@ -1581,8 +1589,10 @@ class BcsAdapter(BaseExchangeAdapter):
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st == "N":
                 return False, "MOEX ISS: торги закрыты (статус N)"
-            if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+            if moex_st == "A":
+                return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+            if moex_st == "T":
+                return True, f"MOEX ISS: непрерывные торги активны (статус T, сессия {moex_sess or '1'})"
 
         # 2. Проверяем расписание БКС
         sched = self.get_trading_schedule(clean, "TQBR")
@@ -1623,7 +1633,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 if matched_session:
                     s_type = matched_session.get("tradingSessionType", "Сессия")
                     s_status = str(matched_session.get("tradingSessionStatus", "")).upper()
-                    if s_status == "OPEN":
+                    if s_status == "OPEN" and "AUCTION" not in str(s_type).upper():
                         return True, f"БКС API: '{s_type}' (OPEN)"
                     else:
                         return False, f"БКС API: '{s_type}' ({s_status})"
@@ -1631,12 +1641,12 @@ class BcsAdapter(BaseExchangeAdapter):
                     # Расписание получено, но текущее время не попадает ни в одну торговую сессию
                     return False, "БКС API: перерыв между сессиями / ночная пауза"
 
-        # 3. Резервный расчет по времени торговых сессий MOEX (МСК UTC+3)
+        # 3. Резервный расчет по времени непрерывных торговых сессий MOEX (МСК UTC+3)
         msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
-            return True, "По расписанию сессий MOEX (МСК)"
+        if dt_time(10, 0) <= msk_now < dt_time(18, 39, 50) or dt_time(19, 5) <= msk_now < dt_time(23, 49, 50):
+            return True, "По расписанию непрерывных торгов MOEX (МСК)"
 
-        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
+        return False, "Вне времени непрерывных торговых сессий MOEX (ночной перерыв / клиринг / аукцион)"
 
     def search_orders(
         self,

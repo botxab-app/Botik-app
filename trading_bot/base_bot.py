@@ -2158,7 +2158,7 @@ class BCSBaseBot:
     def _on_ws_close(self, ws, code, msg):
         self.ws_connected = False
 
-    def _process_portfolio_item(self, item: Dict):
+    def _process_portfolio_item(self, item: Dict, defer_sync: bool = False):
         try:
             item_type = str(item.get('type') or '')
             upper_type = str(item.get('upperType') or '')
@@ -2194,7 +2194,7 @@ class BCSBaseBot:
             existing = self.ws_positions.get(ticker)
             if not existing or term == 'T365' or (existing.get('term') != 'T365' and qty != 0):
                 self.ws_positions[ticker] = pos_data.copy()
-            if self.ticker and ticker == self.ticker.strip().upper():
+            if not defer_sync and self.ticker and ticker == self.ticker.strip().upper():
                 if term == 'T365' or f'{ticker}_T365' not in self._ws_positions_by_term:
                     self._sync_position_from_ws(qty, avg_price, term=term)
         except Exception:
@@ -2234,6 +2234,8 @@ class BCSBaseBot:
         if exec_qty <= 0:
             return
         self._last_local_fill_ts = time_module.time()
+        self._zero_pos_confirm_count = 0
+        self._zero_pos_first_ts = 0.0
         s_norm = str(side or '').strip().lower()
         is_buy = s_norm in ('1', 'buy', 'long')
         p = exec_price if exec_price > 0 else (self.cached_price or 0.0)
@@ -2322,7 +2324,12 @@ class BCSBaseBot:
         )
         if hasattr(self, 'adapter') and self.adapter:
             qty, avg = self.adapter.get_position(self.ticker, force_refresh=force_rest)
-            remote_signed = float(qty or 0.0)
+            # КРИТИЧЕСКАЯ ЗАЩИТА: если адаптер вернул None (ошибка сети / тайм-аут gRPC / отключение Transaq),
+            # ни в коем случае не приводим None к 0.0 и не сбрасываем открытую позицию!
+            if qty is None:
+                self._connection_state['position_frozen'] = True
+                return False
+            remote_signed = float(qty)
             # Защита от задержки клиринга и пересчета averagePositionPrice в REST /portfolio (1–15 сек после сделки):
             # в течение 15 секунд после любого подтвержденного исполнения (_last_local_fill_ts)
             # не позволяем REST /portfolio менять локальную позицию или затирать цену входа нулем
@@ -2335,7 +2342,7 @@ class BCSBaseBot:
                     )
                 self._connection_state['position_frozen'] = False
                 return True
-            self._sync_position_from_ws(qty, avg, term=self._get_position_settle_code())
+            self._sync_position_from_ws(remote_signed, avg or 0.0, term=self._get_position_settle_code())
             self._connection_state['position_frozen'] = False
             return True
         real_qty, real_avg = self._get_reliable_position(force_rest)
@@ -2344,7 +2351,7 @@ class BCSBaseBot:
         if recent_fill_age < 15.0:
             self._connection_state['position_frozen'] = False
             return True
-        self._sync_position_from_ws(real_qty, real_avg, term=self._get_position_settle_code())
+        self._sync_position_from_ws(real_qty, real_avg or 0.0, term=self._get_position_settle_code())
         self._connection_state['position_frozen'] = False
         return True
 
@@ -2358,11 +2365,13 @@ class BCSBaseBot:
     def detect_position_reopen(self) -> bool:
         return False
 
-    def _sync_position_from_ws(self, ws_qty: float, ws_avg_price: float, term: Optional[str] = None):
+    def _sync_position_from_ws(self, ws_qty: Optional[float], ws_avg_price: Optional[float], term: Optional[str] = None):
+        if ws_qty is None:
+            return
         settle_code = self._get_position_settle_code()
         if not settle_code:
             return
-        qty = float(ws_qty or 0.0)
+        qty = float(ws_qty)
         avg = float(ws_avg_price or 0.0)
 
         # 1. Защита от перезаписи локальной позиции или цены входа в течение 15 секунд после сделки (_last_local_fill_ts)
@@ -2399,13 +2408,44 @@ class BCSBaseBot:
             # 3. Если робот удерживает собственную позицию LONG:
             if self.position_open and self.current_quantity > 0:
                 if qty <= 1e-6:
-                    # На брокере 0 акций (позиция закрыта извне вручную): проверяем активные ордера и сбрасываем в flat
+                    # Защита 1: Во внеторговое время (ночью / в клиринг / в аукцион) позиция не может быть закрыта вручную на бирже,
+                    # поэтому нулевой остаток от брокера — это технический сбой шлюза/клиринга. Игнорируем!
+                    try:
+                        market_open_now, _ = self.is_trading_available(self.ticker)
+                    except Exception:
+                        market_open_now = True
+                    if not market_open_now:
+                        logger.debug(
+                            f"🛡️ [Position Guard] Получен 0 шт. по {self.ticker} во внеторговое время — "
+                            f"сохраняем открытую позицию LONG ({self.current_quantity:.0f} шт.)."
+                        )
+                        return
+
                     if self.has_pending_orders():
                         self.reconcile_active_orders(force=True)
                     if not self.has_pending_orders():
+                        # Защита 2: Требуем минимум 3 последовательных подтверждения нуля на протяжении >= 60 секунд
+                        # во время активной торговой сессии, чтобы исключить сброс при 1-секундном лаге портфеля
+                        now_z = time_module.time()
+                        z_cnt = int(getattr(self, '_zero_pos_confirm_count', 0) or 0) + 1
+                        z_first = float(getattr(self, '_zero_pos_first_ts', 0.0) or 0.0)
+                        if z_cnt == 1 or z_first <= 0.0:
+                            z_first = now_z
+                        self._zero_pos_confirm_count = z_cnt
+                        self._zero_pos_first_ts = z_first
+                        z_elapsed = now_z - z_first
+                        if z_cnt < 3 or z_elapsed < 60.0:
+                            logger.info(
+                                f"⏳ [Position Guard] Брокер вернул 0 шт. по открытой позиции LONG {self.ticker} "
+                                f"(проверка {z_cnt}/3, {z_elapsed:.0f}с/60с) — ожидаем повторного подтверждения..."
+                            )
+                            return
+
+                        self._zero_pos_confirm_count = 0
+                        self._zero_pos_first_ts = 0.0
                         logger.info(
                             f"ℹ️ [Position Sync] Открытая роботом позиция LONG по {self.ticker} ({self.current_quantity:.0f} шт.) "
-                            f"больше не числится на счете брокера (закрыта извне) — сбрасываем локальную позицию."
+                            f"больше не числится на счете брокера (подтверждено закрытие извне) — сбрасываем локальную позицию."
                         )
                         self.current_quantity = 0.0
                         self.position_open = False
@@ -2423,6 +2463,8 @@ class BCSBaseBot:
                             self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
                         self._save_realized_pl_state()
                 else:
+                    self._zero_pos_confirm_count = 0
+                    self._zero_pos_first_ts = 0.0
                     # Не увеличиваем позицию бота от ручных докупок извне; уменьшаем только если часть продана извне
                     if qty < self.current_quantity:
                         self.current_quantity = qty
@@ -2437,12 +2479,40 @@ class BCSBaseBot:
             # 4. Если робот удерживает собственную позицию SHORT:
             if self.short_position_open and self.short_quantity > 0:
                 if qty >= -1e-6:
+                    try:
+                        market_open_now, _ = self.is_trading_available(self.ticker)
+                    except Exception:
+                        market_open_now = True
+                    if not market_open_now:
+                        logger.debug(
+                            f"🛡️ [Position Guard] Получен 0 шт. по {self.ticker} во внеторговое время — "
+                            f"сохраняем открытую позицию SHORT (-{self.short_quantity:.0f} шт.)."
+                        )
+                        return
+
                     if self.has_pending_orders():
                         self.reconcile_active_orders(force=True)
                     if not self.has_pending_orders():
+                        now_z = time_module.time()
+                        z_cnt = int(getattr(self, '_zero_pos_confirm_count', 0) or 0) + 1
+                        z_first = float(getattr(self, '_zero_pos_first_ts', 0.0) or 0.0)
+                        if z_cnt == 1 or z_first <= 0.0:
+                            z_first = now_z
+                        self._zero_pos_confirm_count = z_cnt
+                        self._zero_pos_first_ts = z_first
+                        z_elapsed = now_z - z_first
+                        if z_cnt < 3 or z_elapsed < 60.0:
+                            logger.info(
+                                f"⏳ [Position Guard] Брокер вернул 0 шт. по открытой позиции SHORT {self.ticker} "
+                                f"(проверка {z_cnt}/3, {z_elapsed:.0f}с/60с) — ожидаем повторного подтверждения..."
+                            )
+                            return
+
+                        self._zero_pos_confirm_count = 0
+                        self._zero_pos_first_ts = 0.0
                         logger.info(
                             f"ℹ️ [Position Sync] Открытая роботом позиция SHORT по {self.ticker} (-{self.short_quantity:.0f} шт.) "
-                            f"больше не числится на счете брокера (закрыта извне) — сбрасываем локальную позицию."
+                            f"больше не числится на счете брокера (подтверждено закрытие извне) — сбрасываем локальную позицию."
                         )
                         self.short_quantity = 0.0
                         self.short_position_open = False
@@ -2460,6 +2530,8 @@ class BCSBaseBot:
                             self._depo_limits.pop(f'{self.ticker}_{settle_code}', None)
                         self._save_realized_pl_state()
                 else:
+                    self._zero_pos_confirm_count = 0
+                    self._zero_pos_first_ts = 0.0
                     abs_q = abs(qty)
                     if abs_q < self.short_quantity:
                         self.short_quantity = abs_q
@@ -2627,13 +2699,15 @@ class BCSBaseBot:
                 if self.trades_count == 0 and sdata.get('cycles_completed'):
                     self.trades_count = int(sdata.get('cycles_completed') or 0)
                 # Миграция при первом запуске после обновления: восстанавливаем позицию из state.json ТОЛЬКО если
-                # последний сигнал самого робота соответствовал открытию этой позиции (а не внешнему захвату из портфеля)
+                # она была явно подтверждена как собственная сделка бота (own_position_confirmed) или соответствует сигналу входа
                 if not self._own_position_confirmed and sdata.get('position_open') and float(sdata.get('current_quantity') or 0.0) > 0:
                     m_state = sdata.get('multik_state') or {}
                     pos_side = str(m_state.get('position_side') or 'long').lower()
                     last_sig = str(m_state.get('last_signal') or '').upper()
                     is_genuine_bot_pos = (
-                        (pos_side == 'long' and last_sig == 'BUY')
+                        bool(m_state.get('own_position_confirmed'))
+                        or bool(sdata.get('own_position_confirmed'))
+                        or (pos_side == 'long' and last_sig == 'BUY')
                         or (pos_side == 'short' and last_sig == 'SELL')
                     )
                     if is_genuine_bot_pos:

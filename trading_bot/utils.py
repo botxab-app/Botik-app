@@ -203,14 +203,14 @@ def is_market_open(
         # Проверяем официальный статус инструмента на Мосбирже через ISS API
         moex_status, _ = get_moex_trading_status(ticker or "SBER", class_code)
         if moex_status is not None:
-            if moex_status in ("T", "A"):
-                # 'T' = нормальные торги, 'A' = аукцион открытия/закрытия
+            if moex_status == "T":
+                # 'T' = непрерывные торги (рыночные и лимитные заявки доступны)
                 return True
-            elif moex_status == "N":
-                # Биржа явно сообщает, что торги закрыты
+            elif moex_status in ("N", "A"):
+                # 'N' = торги закрыты, 'A' = дискретный аукцион открытия/закрытия (рыночные заявки отклоняются биржей)
                 return False
 
-    # 3. Вспомогательная проверка по времени торговых сессий (UTC+3)
+    # 3. Вспомогательная проверка по времени непрерывных торговых сессий (UTC+3)
     msk_tz = timezone(timedelta(hours=3))
     if target_dt is not None:
         if target_dt.tzinfo is None:
@@ -221,11 +221,11 @@ def is_market_open(
         msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
 
     current_time = msk_time.time()
-    # Основная торговая сессия: 09:50 - 18:40 МСК
-    if dt_time(9, 50) <= current_time <= dt_time(18, 40):
+    # Основная непрерывная торговая сессия: 10:00 - 18:39:50 МСК (без аукциона открытия 09:50-10:00 и аукциона закрытия 18:40-18:45)
+    if dt_time(10, 0) <= current_time < dt_time(18, 39, 50):
         return True
-    # Вечерняя торговая сессия: 19:05 - 23:50 МСК
-    if dt_time(19, 5) <= current_time <= dt_time(23, 50):
+    # Вечерняя непрерывная торговая сессия: 19:05 - 23:49:50 МСК
+    if dt_time(19, 5) <= current_time < dt_time(23, 49, 50):
         return True
 
     return False
