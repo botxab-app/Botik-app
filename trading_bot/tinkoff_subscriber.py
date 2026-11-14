@@ -409,10 +409,7 @@ class TinkoffStreamSubscriber:
         self._timeframe = time_frame.upper()
         self._is_running = True
 
-        self._thread = threading.Thread(target=self._stream_loop, daemon=True, name="TBank-Stream")
-        self._thread.start()
-
-        # Запускаем стримы отслеживания заявок и сделок (OrdersStreamService: OrderStateStream + TradesStream)
+        # Запускаем стримы отслеживания заявок и сделок (OrdersStreamService: OrderStateStream)
         if not self.account_id and self.adapter:
             try:
                 if hasattr(self.adapter, "authenticate"):
@@ -421,21 +418,38 @@ class TinkoffStreamSubscriber:
             except Exception:
                 pass
 
-        if self.account_id:
-            if self.on_order_state_update is not None:
-                self._order_state_thread = threading.Thread(
-                    target=self._order_state_stream_loop,
-                    daemon=True,
-                    name="TBank-OrderStateStream",
-                )
-                self._order_state_thread.start()
-            if self.on_trades_update is not None:
-                self._trades_thread = threading.Thread(
-                    target=self._trades_stream_loop,
-                    daemon=True,
-                    name="TBank-TradesStream",
-                )
-                self._trades_thread.start()
+        prev_stack = 0
+        try:
+            prev_stack = threading.stack_size(512 * 1024)
+        except Exception:
+            prev_stack = 0
+
+        try:
+            self._thread = threading.Thread(target=self._stream_loop, daemon=True, name="TBank-Stream")
+            self._thread.start()
+
+            if self.account_id:
+                if self.on_order_state_update is not None:
+                    self._order_state_thread = threading.Thread(
+                        target=self._order_state_stream_loop,
+                        daemon=True,
+                        name="TBank-OrderStateStream",
+                    )
+                    self._order_state_thread.start()
+                    self.trades_stream_connected = True
+                elif self.on_trades_update is not None:
+                    self._trades_thread = threading.Thread(
+                        target=self._trades_stream_loop,
+                        daemon=True,
+                        name="TBank-TradesStream",
+                    )
+                    self._trades_thread.start()
+        finally:
+            if prev_stack is not None:
+                try:
+                    threading.stack_size(prev_stack)
+                except Exception:
+                    pass
 
         proto_label = "gRPC HTTP/2" if self._use_grpc else "WebSocket"
         logger.info(
@@ -539,6 +553,7 @@ class TinkoffStreamSubscriber:
                         )
                         self._order_state_stream = stream
                         self.orders_stream_connected = True
+                        self.trades_stream_connected = True
                         for event in stream:
                             if not self._is_running:
                                 break
@@ -549,11 +564,27 @@ class TinkoffStreamSubscriber:
                                     f"✅ [T-Bank OrdersStream] Подписка gRPC OrderStateStream активна (stream_id={event['subscription'].get('streamId')})"
                                 )
                                 continue
-                            if "orderState" in event and self.on_order_state_update:
-                                try:
-                                    self.on_order_state_update(event["orderState"])
-                                except Exception as cb_err:
-                                    logger.debug(f"[T-Bank OrdersStream] Ошибка callback OrderStateStream: {cb_err}")
+                            if "orderState" in event:
+                                os_payload = event["orderState"]
+                                if self.on_order_state_update:
+                                    try:
+                                        self.on_order_state_update(os_payload)
+                                    except Exception as cb_err:
+                                        logger.debug(f"[T-Bank OrdersStream] Ошибка callback OrderStateStream: {cb_err}")
+                                # OrderState уже включает список сделок trades — передаем их в on_trades_update без запуска дублирующего потока
+                                if self.on_trades_update and isinstance(os_payload, dict) and os_payload.get("trades"):
+                                    try:
+                                        self.on_trades_update({
+                                            "orderId": os_payload.get("orderId", ""),
+                                            "createdAt": os_payload.get("createdAt", ""),
+                                            "direction": os_payload.get("direction", ""),
+                                            "figi": os_payload.get("figi", ""),
+                                            "trades": os_payload.get("trades", []),
+                                            "accountId": os_payload.get("accountId", ""),
+                                            "instrumentUid": os_payload.get("instrumentUid", ""),
+                                        })
+                                    except Exception as tr_err:
+                                        logger.debug(f"[T-Bank OrdersStream] Ошибка проброса сделок в on_trades_update: {tr_err}")
                     except Exception as err:
                         if self._is_running:
                             logger.debug(f"[T-Bank OrdersStream] Сбой gRPC OrderStateStream (попытка {attempt + 1}): {err}")

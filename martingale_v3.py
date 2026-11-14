@@ -63,13 +63,16 @@ except Exception:
 
 # ====================== ДИСПЕТЧЕР УВЕДОМЛЕНИЙ ======================
 try:
-    from trading_bot.common import emit_trading_event
+    from trading_bot.common import emit_trading_event, release_unused_memory
 except Exception:
     try:
-        from common import emit_trading_event
+        from common import emit_trading_event, release_unused_memory
     except Exception as _notif_err:
         def emit_trading_event(*args, **kwargs):
             logging.getLogger("martingale").warning(f"⚠️ [NotificationDispatcher] emit_trading_event недоступен: {_notif_err}")
+        def release_unused_memory():
+            import gc
+            gc.collect()
 
 # ====================== ОБЩИЙ SSL КОНТЕКСТ ======================
 # Предотвращает фрагментацию кучи и рост RAM при повторной инициализации контекстов OpenSSL
@@ -2035,6 +2038,8 @@ class LongBot:
 
         broker_title = self.adapter.broker_name if self.adapter else ("BCS Trade API" if self.bcs_client else "СЕРВЕРНЫЙ СИМУЛЯТОР")
         logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (' + broker_title + ')' if not self.paper_mode else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+        self._last_memory_trim_time = time_module.time()
+        release_unused_memory()
 
     def _is_pid_alive(self, pid: int) -> bool:
         try:
@@ -3932,6 +3937,12 @@ class LongBot:
             if not getattr(self, 'preflight_passed', False):
                 self.save_state()
                 return 10.0
+
+        # Периодический возврат неиспользуемых страниц кучи ОС (раз в 15 минут)
+        now_tick = time_module.time()
+        if now_tick - getattr(self, '_last_memory_trim_time', 0.0) >= 900.0:
+            self._last_memory_trim_time = now_tick
+            release_unused_memory()
 
         # 1. Проверка часов работы биржи ПЕРЕД любыми сетевыми запросами цены
         is_market_open, schedule_reason = self.check_schedule()

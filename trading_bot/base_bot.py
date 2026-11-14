@@ -42,15 +42,6 @@ from dataclasses import dataclass, asdict
 try:
     from .common import logger, clean_emoji, emit_trading_event
     from .candle_subscriber import LastCandleSubscriber
-    from .tinkoff_subscriber import TinkoffStreamSubscriber
-    try:
-        from .alor_subscriber import AlorStreamSubscriber
-    except ImportError:
-        AlorStreamSubscriber = None
-    try:
-        from .finam_subscriber import FinamStreamSubscriber
-    except ImportError:
-        FinamStreamSubscriber = None
     from .utils import is_empty_candle, check_ticker_exists
     from .adapters import (
         BaseExchangeAdapter,
@@ -64,20 +55,8 @@ try:
         TickerInfo,
     )
 except ImportError:
-    from common import logger, clean_emoji
+    from common import logger, clean_emoji, emit_trading_event
     from candle_subscriber import LastCandleSubscriber
-    try:
-        from tinkoff_subscriber import TinkoffStreamSubscriber
-    except ImportError:
-        TinkoffStreamSubscriber = None
-    try:
-        from alor_subscriber import AlorStreamSubscriber
-    except ImportError:
-        AlorStreamSubscriber = None
-    try:
-        from finam_subscriber import FinamStreamSubscriber
-    except ImportError:
-        FinamStreamSubscriber = None
     from utils import is_empty_candle, check_ticker_exists
     from adapters import (
         BaseExchangeAdapter,
@@ -830,6 +809,13 @@ class BCSBaseBot:
     def start_candle_subscription(self, instruments: List[Dict[str, str]], time_frame: str = "M1", callback: Optional[Callable] = None):
         self.last_candle_callback = callback
         if getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank"):
+            try:
+                from .tinkoff_subscriber import TinkoffStreamSubscriber
+            except ImportError:
+                try:
+                    from tinkoff_subscriber import TinkoffStreamSubscriber
+                except ImportError:
+                    TinkoffStreamSubscriber = None
             if TinkoffStreamSubscriber is not None:
                 token = getattr(self.adapter, "api_token", "") or self.refresh_token
                 acc_id = getattr(self.adapter, "account_id", None) or getattr(self, "account_id", None)
@@ -853,6 +839,13 @@ class BCSBaseBot:
                 return
 
         if getattr(self, "broker_id", "bcs") == "alor":
+            try:
+                from .alor_subscriber import AlorStreamSubscriber
+            except ImportError:
+                try:
+                    from alor_subscriber import AlorStreamSubscriber
+                except ImportError:
+                    AlorStreamSubscriber = None
             if AlorStreamSubscriber is not None:
                 token_provider = getattr(self.adapter, "get_jwt_token", None) or (lambda: getattr(self.adapter, "jwt_token", "") or self.refresh_token)
                 self.candle_subscriber = AlorStreamSubscriber(
@@ -869,6 +862,13 @@ class BCSBaseBot:
                 return
 
         if getattr(self, "broker_id", "bcs") == "finam":
+            try:
+                from .finam_subscriber import FinamStreamSubscriber
+            except ImportError:
+                try:
+                    from finam_subscriber import FinamStreamSubscriber
+                except ImportError:
+                    FinamStreamSubscriber = None
             if FinamStreamSubscriber is not None:
                 token_provider = getattr(self.adapter, "get_jwt_token", None) or (lambda: getattr(self.adapter, "jwt_token", "") or self.refresh_token)
                 acc_id = getattr(self.adapter, "client_id", None) or getattr(self, "account_id", None)

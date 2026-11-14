@@ -1249,6 +1249,34 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
 # 5. ВЫСОКОУРОВНЕВЫЙ НАТИВНЫЙ КЛИЕНТ TINKOFF GRPC (HTTP/2)
 # =====================================================================
 
+_SHARED_SSL_CREDS: Optional[Any] = None
+_SHARED_SSL_CREDS_LOCK = threading.Lock()
+
+
+def _get_shared_grpc_ssl_credentials() -> Any:
+    """
+    Возвращает единый (Singleton) объект grpc.ssl_channel_credentials на весь процесс.
+    Исключает повторное чтение ca-certificates.crt (~220 КБ) и дублирование дерева
+    сертификатов X509_STORE в C-куче BoringSSL при создании/переподключении каждого канала.
+    """
+    global _SHARED_SSL_CREDS
+    if _SHARED_SSL_CREDS is not None:
+        return _SHARED_SSL_CREDS
+    with _SHARED_SSL_CREDS_LOCK:
+        if _SHARED_SSL_CREDS is None:
+            root_certs: Optional[bytes] = None
+            ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
+            if ca_path and os.path.exists(ca_path):
+                try:
+                    with open(ca_path, "rb") as f:
+                        root_certs = f.read()
+                except Exception:
+                    root_certs = None
+            _SHARED_SSL_CREDS = grpc.ssl_channel_credentials(root_certificates=root_certs)
+            del root_certs
+    return _SHARED_SSL_CREDS
+
+
 class TinkoffGrpcClient:
     """
     Нативный клиент gRPC (HTTP/2 + Protobuf) для T-Invest API (invest-public-api.tbank.ru:443).
@@ -1269,7 +1297,7 @@ class TinkoffGrpcClient:
         self._targets = [target] if target else ([SANDBOX_GRPC_TARGET] if sandbox else list(PROD_GRPC_TARGETS))
         self._target_idx = 0
         self._channel: Optional[Any] = None
-        # Изолированные HTTP/2 каналы для каждого стрима (market_data, order_state, trades),
+        # Изолированные HTTP/2 каналы для стримов (market_data и orders_stream),
         # чтобы сбой или переподключение одного потока никогда не вызывало 'Channel closed!' у других
         self._stream_channels: Dict[str, Any] = {}
         self._lock = threading.RLock()
@@ -1297,21 +1325,16 @@ class TinkoffGrpcClient:
     def _create_new_channel(self) -> Any:
         if not GRPC_AVAILABLE:
             raise RuntimeError("Пакет grpcio не установлен")
-        root_certs: Optional[bytes] = None
-        ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
-        if ca_path and os.path.exists(ca_path):
-            try:
-                with open(ca_path, "rb") as f:
-                    root_certs = f.read()
-            except Exception:
-                root_certs = None
-        creds = grpc.ssl_channel_credentials(root_certificates=root_certs)
+        creds = _get_shared_grpc_ssl_credentials()
         options = [
             ("grpc.keepalive_time_ms", 30000),
             ("grpc.keepalive_timeout_ms", 10000),
             ("grpc.keepalive_permit_without_calls", 1),
             ("grpc.http2.max_pings_without_data", 0),
-            ("grpc.max_receive_message_length", 16 * 1024 * 1024),
+            ("grpc.max_receive_message_length", 2 * 1024 * 1024),
+            ("grpc.max_send_message_length", 512 * 1024),
+            ("grpc.http2.lookahead_bytes", 65536),
+            ("grpc.enable_retries", 0),
         ]
         return grpc.secure_channel(self.current_target, creds, options=options)
 
@@ -1321,18 +1344,28 @@ class TinkoffGrpcClient:
                 self._channel = self._create_new_channel()
             return self._channel
 
+    @staticmethod
+    def _normalize_stream_key(stream_key: str) -> str:
+        # Мультиплексируем легковесные потоки OrdersStreamService (order_state и trades)
+        # в один общий HTTP/2 канал, сохраняя изоляцию от высокочастотного market_data
+        if stream_key in ("order_state", "trades", "orders_stream"):
+            return "orders_stream"
+        return stream_key
+
     def _get_stream_channel(self, stream_key: str) -> Any:
+        norm_key = self._normalize_stream_key(stream_key)
         with self._lock:
-            ch = self._stream_channels.get(stream_key)
+            ch = self._stream_channels.get(norm_key)
             if ch is None:
                 ch = self._create_new_channel()
-                self._stream_channels[stream_key] = ch
+                self._stream_channels[norm_key] = ch
             return ch
 
     def reset_stream_channel(self, stream_key: str, switch_target: bool = False):
         """Сбрасывает только изолированный канал конкретного стрима, не затрагивая соседние потоки."""
+        norm_key = self._normalize_stream_key(stream_key)
         with self._lock:
-            ch = self._stream_channels.pop(stream_key, None)
+            ch = self._stream_channels.pop(norm_key, None)
             if ch is not None:
                 try:
                     ch.close()

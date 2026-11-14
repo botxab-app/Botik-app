@@ -1,26 +1,8 @@
 # trading_bot/__init__.py
 try:
     from .common import logger, clean_emoji
-    from .base_bot import BCSBaseBot
-    from .strategies import SignalCombiner, DivergenceTrackerPrice, StrategyType
-    from .ma_bot import MABot
-    from .utils import check_ticker_exists, suggest_similar_tickers
-    from .candle_subscriber import LastCandleSubscriber, Candle
-    try:
-        from .finam_subscriber import FinamStreamSubscriber
-    except ImportError:
-        FinamStreamSubscriber = None
 except ImportError:
     from common import logger, clean_emoji
-    from base_bot import BCSBaseBot
-    from strategies import SignalCombiner, DivergenceTrackerPrice, StrategyType
-    from ma_bot import MABot
-    from utils import check_ticker_exists, suggest_similar_tickers
-    from candle_subscriber import LastCandleSubscriber, Candle
-    try:
-        from finam_subscriber import FinamStreamSubscriber
-    except ImportError:
-        FinamStreamSubscriber = None
 
 __all__ = [
     'logger',
@@ -36,4 +18,50 @@ __all__ = [
     'Candle',
     'FinamStreamSubscriber',
 ]
+
+
+def __getattr__(name: str):
+    """Ленивая (отложенная) подгрузка тяжелых классов пакета по PEP 562 для экономии RAM."""
+    if name == "BCSBaseBot":
+        try:
+            from .base_bot import BCSBaseBot
+        except ImportError:
+            from base_bot import BCSBaseBot
+        return BCSBaseBot
+    if name in ("SignalCombiner", "DivergenceTrackerPrice", "StrategyType"):
+        try:
+            from . import strategies as _strat
+        except ImportError:
+            import strategies as _strat
+        return getattr(_strat, name)
+    if name == "MABot":
+        try:
+            from .ma_bot import MABot
+        except ImportError:
+            from ma_bot import MABot
+        return MABot
+    if name in ("check_ticker_exists", "suggest_similar_tickers"):
+        try:
+            from . import utils as _utils
+        except ImportError:
+            import utils as _utils
+        return getattr(_utils, name)
+    if name in ("LastCandleSubscriber", "Candle"):
+        try:
+            from . import candle_subscriber as _cs
+        except ImportError:
+            import candle_subscriber as _cs
+        return getattr(_cs, name)
+    if name == "FinamStreamSubscriber":
+        try:
+            from .finam_subscriber import FinamStreamSubscriber
+            return FinamStreamSubscriber
+        except ImportError:
+            try:
+                from finam_subscriber import FinamStreamSubscriber
+                return FinamStreamSubscriber
+            except ImportError:
+                return None
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 

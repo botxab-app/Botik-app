@@ -432,3 +432,38 @@ def emit_trading_event(bot_id: str = "", category: str = "trades", severity: str
     t.start()
 
 
+_LIBC_MALLOC_TRIM = None
+_LIBC_INITIALIZED = False
+
+
+def release_unused_memory() -> None:
+    """
+    Освобождает неиспользуемые объекты Python (gc.collect) и возвращает
+    свободные страницы C-кучи (glibc arena) обратно ядру Linux через malloc_trim(0).
+    Полностью безопасно для активных потоков и открытых сокетов/gRPC-каналов.
+    """
+    global _LIBC_MALLOC_TRIM, _LIBC_INITIALIZED
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+
+    if not _LIBC_INITIALIZED:
+        _LIBC_INITIALIZED = True
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6")
+            if hasattr(libc, "malloc_trim"):
+                trim_fn = libc.malloc_trim
+                trim_fn.argtypes = [ctypes.c_size_t]
+                trim_fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = trim_fn
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass

@@ -180,6 +180,12 @@ def main():
     if args.daily_loss > 0:
         bot.set_daily_loss_limit(args.daily_loss)
 
+    try:
+        from trading_bot.common import release_unused_memory
+        release_unused_memory()
+    except Exception:
+        pass
+
     # Handle termination signals
     def handle_signal(signum, frame):
         logger.info(f"Получен сигнал {signum}, завершение работы Multik...")

@@ -3,10 +3,6 @@
 
 import asyncio
 import json
-try:
-    import aiohttp
-except ImportError:
-    aiohttp = None
 
 try:
     import websockets
@@ -166,7 +162,9 @@ class LastCandleSubscriber:
         if sync_token:
             return sync_token
 
-        if not aiohttp:
+        try:
+            import aiohttp
+        except ImportError:
             return None
 
         data = {
