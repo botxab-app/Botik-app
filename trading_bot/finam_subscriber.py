@@ -186,6 +186,7 @@ class FinamStreamSubscriber:
         self.is_connected = False
         self.orders_stream_connected = False
         self.trades_stream_connected = False
+        self.account_stream_connected = False
         self._is_running = False
         self._ws: Optional[Any] = None
         self._thread: Optional[threading.Thread] = None
