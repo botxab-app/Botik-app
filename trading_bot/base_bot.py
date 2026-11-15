@@ -1294,27 +1294,6 @@ class BCSBaseBot:
             comm = float(order_event.get("commission") or 0.0)
             status_desc = str(order_event.get("status_description") or "").strip()
 
-            # Если из SubscribeTrades уже пришли реальные сделки по этому order_id — берем точную средневзвешенную цену и комиссию
-            if order_id and hasattr(self, "adapter") and hasattr(self.adapter, "get_cached_order_trade_stats"):
-                t_qty, t_avg_p, t_comm = self.adapter.get_cached_order_trade_stats(order_id)
-                if t_qty > exec_qty:
-                    exec_qty = t_qty
-                if t_avg_p > 0:
-                    avg_price = t_avg_p
-                if t_comm > 0:
-                    comm = t_comm
-
-            used_fallback_price = False
-            if avg_price <= 0 and meta:
-                avg_price = float(meta.get("price") or self.cached_price or 0.0)
-                used_fallback_price = True
-
-            side_code = (
-                "1"
-                if "BUY" in side_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
-                else "2"
-            )
-
             # Полная классификация по 29 статусам Finam Trade API:
             # Переходные статусы (PENDING_CANCEL, PENDING_NEW, SUSPENDED, FORWARDING, WAIT, GUARD_TIME, CORRECTION)
             # НЕ являются терминальными и не должны удалять заявку из active_orders до финального подтверждения биржи.
@@ -1341,6 +1320,29 @@ class BCSBaseBot:
                 k in raw_st for k in ("REJECT", "DENIED", "FAILED", "DISABLED")
             )
 
+            # Если из SubscribeTrades уже пришли реальные сделки по этому order_id — берем точную средневзвешенную цену и комиссию.
+            # При промежуточном статусе PARTIALLY_FILLED НЕ заменяем exec_qty суммой всех сделок из кэша,
+            # чтобы не поглотить полный объем до прихода FILLED и не пропустить расчет реализованного P&L.
+            if order_id and hasattr(self, "adapter") and hasattr(self.adapter, "get_cached_order_trade_stats"):
+                t_qty, t_avg_p, t_comm = self.adapter.get_cached_order_trade_stats(order_id)
+                if (not is_partial or exec_qty <= 0) and t_qty > exec_qty:
+                    exec_qty = t_qty
+                if t_avg_p > 0:
+                    avg_price = t_avg_p
+                if t_comm > 0:
+                    comm = t_comm
+
+            used_fallback_price = False
+            if avg_price <= 0 and meta:
+                avg_price = float(meta.get("price") or self.cached_price or 0.0)
+                used_fallback_price = True
+
+            side_code = (
+                "1"
+                if "BUY" in side_str or (meta and str(meta.get("side", "")).lower() in ("buy", "long", "1"))
+                else "2"
+            )
+
             if is_filled:
                 if exec_qty <= 0 and meta:
                     exec_qty = float(meta.get("quantity") or 0.0)
@@ -1351,8 +1353,24 @@ class BCSBaseBot:
                         float(self._order_pos_applied_qty.get(order_id, 0.0) if order_id else 0.0),
                         float(self._order_pos_applied_qty.get(tracked_key, 0.0) if tracked_key else 0.0),
                     )
-                    # Если этот ордер уже был полностью учтен ранее (например, повтор события при переподключении стрима)
-                    if exec_qty > 0 and already_applied >= exec_qty - 1e-6:
+                    already_filled_status = (meta is not None and meta.get("status") == OrderStatus.FILLED)
+                    is_closing_order = bool((meta or {}).get("is_closing")) or (
+                        (meta or {}).get("prev_pos_side") in ("long", "short")
+                        and (
+                            (side_code == "2" and (meta or {}).get("prev_pos_side") == "long")
+                            or (side_code == "1" and (meta or {}).get("prev_pos_side") == "short")
+                        )
+                    )
+                    pl_tracker = getattr(self, "_order_pl_applied_qty", {}) or {}
+                    already_pl_qty = max(
+                        float((meta or {}).get("pl_applied_qty", 0.0) or 0.0),
+                        float(pl_tracker.get(cid, 0.0) if cid else 0.0),
+                        float(pl_tracker.get(order_id, 0.0) if order_id else 0.0),
+                        float(pl_tracker.get(tracked_key, 0.0) if tracked_key else 0.0),
+                    )
+                    needs_pl = is_closing_order and exec_qty > 0 and already_pl_qty < exec_qty - 1e-6
+                    # Если этот ордер уже был полностью учтен ранее (включая P&L для закрывающей сделки)
+                    if exec_qty > 0 and already_applied >= exec_qty - 1e-6 and already_filled_status and not needs_pl:
                         for rm_key in (tracked_key, cid, order_id):
                             if rm_key:
                                 self._remove_active_order(rm_key)
@@ -3731,6 +3749,9 @@ class BCSBaseBot:
             "clearing",
             "приостановлен",
             "код 8",
+            "торги по этому финансовому инструменту сейчас не проводятся",
+            "торги не проводятся",
+            "сейчас не проводятся",
         )
         return any(k in lower for k in keywords)
 

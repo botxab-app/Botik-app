@@ -307,9 +307,10 @@ class FinamStreamSubscriber:
 
         avg_p = limit_p
         comm = 0.0
+        is_partial_st = "PARTIAL" in str(status_str or "").upper()
         if self.adapter and hasattr(self.adapter, "get_cached_order_trade_stats") and oid:
             t_qty, t_avg_p, t_comm = self.adapter.get_cached_order_trade_stats(oid)
-            if t_qty > exec_qty:
+            if (not is_partial_st or exec_qty <= 0) and t_qty > exec_qty:
                 exec_qty = t_qty
             if t_avg_p > 0:
                 avg_p = t_avg_p

@@ -174,6 +174,9 @@ class MABot(BCSBaseBot):
         self._whipsaw_pending_ts: float = 0.0
         self._last_indicator_close_side: Optional[str] = None
         self._last_indicator_close_ts: float = 0.0
+        self._last_indicator_close_bar_key: Optional[str] = None
+        self._last_macd_hist_signal_bar_key: Optional[str] = None
+        self._last_macd_hist_signal_value: Optional[str] = None
         self._last_entry_trade_ts: float = 0.0
         self._close_confirm_signal: Optional[str] = None
         self._close_confirm_started_ts: float = 0.0
@@ -223,6 +226,9 @@ class MABot(BCSBaseBot):
         self.update_indicators()
         self._latched_macd_signal = None
         self._latched_ma_signal = None
+        _, init_hist_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
+        if init_hist_bar_key:
+            self._last_macd_hist_signal_bar_key = init_hist_bar_key
         self.save_state()
 
     def _load_saved_deferred_order(self) -> None:
@@ -598,6 +604,21 @@ class MABot(BCSBaseBot):
             bucket = now.replace(minute=m, second=0, microsecond=0)
         return bucket.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def _get_current_bar_key(self) -> Optional[str]:
+        """Возвращает нормализованный ключ текущего временного бара (UTC ISO)."""
+        try:
+            bucket_key = self._get_current_bucket_time()
+            if bucket_key:
+                return bucket_key
+        except Exception:
+            pass
+        candles = getattr(self, 'candles', None)
+        if candles:
+            k = candle_key(candles[-1])
+            if k:
+                return k
+        return None
+
     def is_market_open(self, target_dt: Optional[datetime] = None) -> bool:
         """
         Динамическая проверка доступности торгов по расписанию брокера / MOEX ISS.
@@ -887,42 +908,99 @@ class MABot(BCSBaseBot):
             return 'SELL'
         return None
 
-    def check_signal_macd_hist(self) -> Optional[str]:
+    def _get_macd_hist_deadband(self) -> float:
         """
-        Сигнал разворота импульса по гистограмме MACD:
-        - BUY: гистограмма ниже 0 и растет threshold баров подряд (затухание давления медведей)
-               либо пересекает нулевой уровень снизу вверх.
-        - SELL: гистограмма выше 0 и снижается threshold баров подряд (затухание давления быков)
-               либо пересекает нулевой уровень сверху вниз.
+        Минимально значимый шаг изменения столбца гистограммы MACD.
+        Фильтрует микро-колебания меньше ~0.75 от эффекта 1 шага цены.
         """
-        if not hasattr(self, 'hist_history') or not self.hist_history:
-            return None
-        threshold = max(1, getattr(self, 'hist_bars_threshold', 3))
-        if len(self.hist_history) < threshold + 1:
-            return None
+        return max(self._get_macd_step_deadband() * 0.5, 1e-6)
 
-        recent = self.hist_history[-(threshold + 1):]
+    def _get_closed_macd_hist_series(self) -> Tuple[List[float], Optional[str]]:
+        """
+        Возвращает серию значений гистограммы MACD строго по ЗАКРЫТЫМ барам
+        и ключ времени последнего закрытого бара.
+        """
+        hist_list = list(getattr(self, 'hist_history', None) or [])
+        if not hist_list:
+            return [], None
+
+        candles = getattr(self, 'candles', None) or []
+        if candles:
+            last_c_key = candle_key(candles[-1])
+            try:
+                bucket_key = self._get_current_bucket_time()
+            except Exception:
+                bucket_key = ""
+            if last_c_key and bucket_key and last_c_key >= bucket_key:
+                closed_hist = hist_list[:-1]
+                closed_bar_key = candle_key(candles[-2]) if len(candles) >= 2 else None
+                return closed_hist, closed_bar_key
+            return hist_list, (last_c_key or None)
+
+        return hist_list, None
+
+    def _evaluate_macd_hist_closed_pattern(self) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[float]]:
+        """
+        Оценивает паттерн гистограммы MACD строго по закрытым барам с учетом deadband,
+        не изменяя состояние защелки (latch).
+        """
+        closed_hist, closed_bar_key = self._get_closed_macd_hist_series()
+        if not closed_hist:
+            return None, closed_bar_key, None, None
+
+        threshold = max(1, getattr(self, 'hist_bars_threshold', 3))
+        if len(closed_hist) < threshold + 1:
+            curr_val = closed_hist[-1] if closed_hist else None
+            prev_val = closed_hist[-2] if len(closed_hist) >= 2 else None
+            return None, closed_bar_key, prev_val, curr_val
+
+        recent = closed_hist[-(threshold + 1):]
         curr = recent[-1]
         prev = recent[-2]
+        hist_eps = self._get_macd_hist_deadband()
 
-        is_rising = all(recent[i] > recent[i - 1] for i in range(1, len(recent)))
-        is_falling = all(recent[i] < recent[i - 1] for i in range(1, len(recent)))
+        is_rising = all((recent[i] - recent[i - 1]) > hist_eps for i in range(1, len(recent)))
+        is_falling = all((recent[i - 1] - recent[i]) > hist_eps for i in range(1, len(recent)))
 
-        # Переход через ноль
-        if prev <= 0 and curr > 0:
-            return 'BUY'
-        if prev >= 0 and curr < 0:
-            return 'SELL'
+        # Переход через ноль по закрытому бару с защитой от прилипших линий
+        if prev <= 0 and curr > hist_eps:
+            return 'BUY', closed_bar_key, prev, curr
+        if prev >= 0 and curr < -hist_eps:
+            return 'SELL', closed_bar_key, prev, curr
 
         # Разворот в отрицательной зоне (затухание снижения)
         if is_rising and curr < 0:
-            return 'BUY'
+            return 'BUY', closed_bar_key, prev, curr
 
         # Разворот в положительной зоне (затухание роста)
         if is_falling and curr > 0:
-            return 'SELL'
+            return 'SELL', closed_bar_key, prev, curr
 
-        return None
+        return None, closed_bar_key, prev, curr
+
+    def check_signal_macd_hist(self) -> Optional[str]:
+        """
+        Сигнал разворота импульса по гистограмме MACD (строго по закрытым барам):
+        - BUY: гистограмма ниже 0 и растет threshold закрытых баров подряд (с учетом deadband)
+               либо пересекает нулевой уровень снизу вверх.
+        - SELL: гистограмма выше 0 и снижается threshold закрытых баров подряд (с учетом deadband)
+               либо пересекает нулевой уровень сверху вниз.
+        Выдаёт сигнал не более одного раза на каждый закрытый бар.
+        """
+        sig, closed_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
+        if not sig:
+            return None
+
+        if closed_bar_key:
+            if (
+                getattr(self, '_last_macd_hist_signal_bar_key', None) == closed_bar_key
+                and getattr(self, '_last_macd_hist_signal_value', None) == sig
+            ):
+                return None
+            self._last_macd_hist_signal_bar_key = closed_bar_key
+            self._last_macd_hist_signal_value = sig
+
+        return sig
 
     def check_signal_rsi(self) -> Optional[str]:
         if self.rsi_value is None:
@@ -993,20 +1071,24 @@ class MABot(BCSBaseBot):
                     elif diff < -step_deadband:
                         st_sig = 'SELL'
             elif strategy == 'macd_hist':
-                # Сначала проверяем прямое срабатывание паттерна гистограммы MACD (например, N падающих/растущих столбиков подряд)
-                direct_hist_sig = self.check_signal_macd_hist()
+                # Оцениваем состояние гистограммы строго по закрытым барам (без потребления одноразовой защёлки)
+                direct_hist_sig, _, _, _ = self._evaluate_macd_hist_closed_pattern()
                 if direct_hist_sig in ('BUY', 'SELL'):
                     st_sig = direct_hist_sig
-                elif self.histogram is not None:
-                    is_falling = len(self.hist_history) >= 2 and self.hist_history[-1] < self.hist_history[-2]
-                    is_rising = len(self.hist_history) >= 2 and self.hist_history[-1] > self.hist_history[-2]
-                    macd_bearish = (self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line)
-                    macd_bullish = (self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line)
-                    if self.histogram < 0 or is_falling or macd_bearish:
-                        if not (self.histogram > 0 and is_rising and macd_bullish):
-                            st_sig = 'SELL' if (self.histogram < 0 or is_falling or macd_bearish) and not (is_rising and self.histogram > 0) else None
-                    if st_sig is None and (self.histogram > 0 or is_rising or macd_bullish):
-                        st_sig = 'BUY'
+                else:
+                    closed_hist, _ = self._get_closed_macd_hist_series()
+                    if closed_hist:
+                        closed_h = closed_hist[-1]
+                        hist_eps = self._get_macd_hist_deadband()
+                        is_falling = len(closed_hist) >= 2 and (closed_hist[-2] - closed_h) > hist_eps
+                        is_rising = len(closed_hist) >= 2 and (closed_h - closed_hist[-2]) > hist_eps
+                        macd_bearish = (self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line)
+                        macd_bullish = (self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line)
+                        if closed_h < 0 or is_falling or macd_bearish:
+                            if not (closed_h > 0 and is_rising and macd_bullish):
+                                st_sig = 'SELL' if (closed_h < 0 or is_falling or macd_bearish) and not (is_rising and closed_h > 0) else None
+                        if st_sig is None and (closed_h > 0 or is_rising or macd_bullish):
+                            st_sig = 'BUY'
             elif strategy == 'rsi':
                 if self.rsi_value is not None:
                     if self.rsi_value <= min(50, self.rsi_oversold + 12):
@@ -1899,7 +1981,23 @@ class MABot(BCSBaseBot):
                             self._last_indicator_close_side = None
 
                 if signal and curr_p and market_open:
-                    if not connection_ready:
+                    if time_module.time() < getattr(self, '_order_retry_cooldown_until', 0.0):
+                        is_closing_sig = (
+                            (signal == 'SELL' and self.position_open)
+                            or (signal == 'BUY' and self.short_position_open)
+                        )
+                        if is_closing_sig and not getattr(self, 'deferred_order', None):
+                            self._register_deferred_order(
+                                {
+                                    'side': 'sell' if signal == 'SELL' else 'buy',
+                                    'price': curr_p,
+                                    'signal_price': curr_p,
+                                    'is_short': False,
+                                    'is_closing': True,
+                                },
+                                reason="ORDER_RETRY_COOLDOWN"
+                            )
+                    elif not connection_ready:
                         if time_module.time() - getattr(self, '_last_recovery_warn', 0) > 30:
                             logger.warning(
                                 f"⚠️ Торговый сигнал {signal} обнаружен, но выставление ордера отложено: ожидание готовности WS-потоков брокера"
@@ -2072,6 +2170,7 @@ class MABot(BCSBaseBot):
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
                                         self._last_indicator_close_side = None
+                                        self._last_indicator_close_bar_key = None
                                         if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'sell':
                                             self.deferred_order = None
                                         emit_trading_event(
