@@ -198,6 +198,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._last_grpc_attempt_time: float = 0.0
         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._exchange_cache: Dict[str, str] = {}
+        self._weekend_flag_cache: Dict[str, bool] = {}
 
     GRPC_FAILBACK_INTERVAL = 60.0
 
@@ -408,6 +410,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if uid:
             self._uid_cache[clean_ticker] = uid
             self._id_to_ticker[uid] = clean_ticker
+
+        exchange_val = str(inst.get("exchange") or "").strip().upper()
+        if exchange_val:
+            self._exchange_cache[clean_ticker] = exchange_val
+        if "weekendFlag" in inst:
+            self._weekend_flag_cache[clean_ticker] = bool(inst.get("weekendFlag", False))
 
         self._ticker_info_cache[clean_ticker] = TickerInfo(
             ticker=clean_ticker,
@@ -1369,82 +1377,208 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.debug(f"[Т-Банк Adapter] Ошибка GetTradingStatus {clean}: {e}")
         return cached[1] if cached else None
 
+    def _fetch_exchange_schedule(self, exchange: str = "MOEX") -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает календарь торговых сессий напрямую у брокера Т-Банк (InstrumentsService/TradingSchedules)
+        с обязательными параметрами from / to в UTC (исключает HTTP 400 / INVALID_ARGUMENT в REST и gRPC).
+        Кэшируется на 300 секунд по имени площадки.
+        """
+        ex_name = (exchange or "MOEX").strip()
+        now_ts = time_module.time()
+        cached = self._schedule_cache.get(ex_name)
+        if cached and (now_ts - cached[0] < 300.0):
+            return dict(cached[1])
+
+        now_utc = datetime.now(timezone.utc)
+        msk_tz = timezone(timedelta(hours=3))
+        msk_now = now_utc.astimezone(msk_tz)
+        msk_date_str = msk_now.strftime("%Y-%m-%d")
+        utc_date_str = now_utc.strftime("%Y-%m-%d")
+
+        # Начало текущих суток UTC -> +2 дня (в пределах разрешенного окна 7 дней)
+        from_dt = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        to_dt = from_dt + timedelta(days=2)
+        from_iso = from_dt.isoformat().replace("+00:00", "Z")
+        to_iso = to_dt.isoformat().replace("+00:00", "Z")
+
+        data: Dict[str, Any] = {}
+        try:
+            if self._use_grpc and self._grpc_client:
+                data = self._grpc_client.get_trading_schedules(
+                    exchange=ex_name,
+                    from_dt=from_dt,
+                    to_dt=to_dt,
+                    timeout=6.0,
+                )
+            else:
+                sc, data, err_msg = self._rest_post(
+                    "InstrumentsService",
+                    "TradingSchedules",
+                    {"exchange": ex_name, "from": from_iso, "to": to_iso},
+                    timeout=6.0,
+                )
+                if sc == 400:
+                    # Повтор с текущим моментом UTC на случай строгой проверки нижней границы `from`
+                    alt_from = now_utc.replace(microsecond=0)
+                    alt_to = alt_from + timedelta(days=2)
+                    sc, data, err_msg = self._rest_post(
+                        "InstrumentsService",
+                        "TradingSchedules",
+                        {
+                            "exchange": ex_name,
+                            "from": alt_from.isoformat().replace("+00:00", "Z"),
+                            "to": alt_to.isoformat().replace("+00:00", "Z"),
+                        },
+                        timeout=6.0,
+                    )
+                if sc != 200:
+                    logger.debug(f"[Т-Банк Adapter] TradingSchedules({ex_name}) вернул HTTP {sc}: {err_msg}")
+                    data = {}
+
+            if data and isinstance(data, dict):
+                exchanges = data.get("exchanges", [])
+                daily_schedule: List[Dict[str, Any]] = []
+                is_work_day = False
+
+                for ex in exchanges:
+                    days = ex.get("days", [])
+                    if not days:
+                        continue
+
+                    # Подбираем запись именно за сегодняшний день (по дате MSK или UTC)
+                    today = None
+                    for d in days:
+                        d_iso = str(d.get("date") or "")
+                        if not d_iso:
+                            continue
+                        try:
+                            d_dt = datetime.fromisoformat(d_iso.replace("Z", "+00:00"))
+                            d_msk = d_dt.astimezone(msk_tz).strftime("%Y-%m-%d")
+                            d_utc = d_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                            if d_msk == msk_date_str or d_utc == utc_date_str:
+                                today = d
+                                break
+                        except Exception:
+                            if d_iso[:10] in (msk_date_str, utc_date_str):
+                                today = d
+                                break
+                    if today is None:
+                        today = days[0]
+
+                    is_work_day = bool(today.get("isTradingDay", False))
+                    if is_work_day:
+                        if today.get("openingAuctionStartTime") and today.get("startTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": f"Аукцион открытия ({ex_name})",
+                                "tradingSessionStatus": "OPEN",
+                                "startDate": today["openingAuctionStartTime"],
+                                "endDate": today["startTime"],
+                            })
+                        if today.get("startTime") and today.get("endTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": f"Основная торговая сессия ({ex_name})",
+                                "tradingSessionStatus": "OPEN",
+                                "startDate": today["startTime"],
+                                "endDate": today["endTime"],
+                            })
+                        if today.get("eveningOpeningAuctionStartTime") and today.get("eveningStartTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": f"Аукцион открытия вечерней сессии ({ex_name})",
+                                "tradingSessionStatus": "OPEN",
+                                "startDate": today["eveningOpeningAuctionStartTime"],
+                                "endDate": today["eveningStartTime"],
+                            })
+                        if today.get("eveningStartTime") and today.get("eveningEndTime"):
+                            daily_schedule.append({
+                                "tradingSessionType": f"Вечерняя торговая сессия ({ex_name})",
+                                "tradingSessionStatus": "OPEN",
+                                "startDate": today["eveningStartTime"],
+                                "endDate": today["eveningEndTime"],
+                            })
+                    break
+
+                data["dailySchedule"] = daily_schedule
+                data["isWorkDay"] = is_work_day
+                data["exchange"] = ex_name
+                self._schedule_cache[ex_name] = (now_ts, data)
+                return dict(data)
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка TradingSchedules({ex_name}): {e}")
+            if cached:
+                return dict(cached[1])
+        return dict(cached[1]) if cached else None
+
+    @staticmethod
+    def _has_active_session_now(schedule_data: Optional[Dict[str, Any]], now_utc: datetime) -> bool:
+        if not schedule_data or not schedule_data.get("isWorkDay"):
+            return False
+        for session in schedule_data.get("dailySchedule") or []:
+            st_raw = session.get("startDate")
+            et_raw = session.get("endDate")
+            if not st_raw or not et_raw:
+                continue
+            try:
+                if "T" in str(st_raw) and "T" in str(et_raw):
+                    st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    et_dt = datetime.fromisoformat(str(et_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    if st_dt <= now_utc <= et_dt:
+                        return True
+            except Exception:
+                continue
+        return False
+
     def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
         """
-        Запрашивает календарь торговых сессий Т-Банка (InstrumentsService/TradingSchedules, кэш 300 сек)
-        и сверяет его с реальным торговым статусом конкретного тикера (MarketDataService/GetTradingStatus),
-        приводя к унифицированному формату dailySchedule для роботов.
+        Получает расписание и реальный торговый статус инструмента непосредственно у брокера Т-Банк:
+        1. Запрашивает календарь TradingSchedules (MOEX, а в выходные/неторговые дни также MOEX_WEEKEND).
+        2. Всегда проверяет реальный статус инструмента (MarketDataService/GetTradingStatus)
+           и допускает торговлю ТОЛЬКО в официальные биржевые сессии (блокируя DEALER_* режимы).
         """
         if not self.authenticate():
             return None
         clean = (ticker or "SBER").strip().upper()
-        now_ts = time_module.time()
+        self.resolve_instrument_id(clean)
 
-        # 1. Получаем базовое расписание биржи MOEX (InstrumentsService/TradingSchedules, кэш 300 сек)
-        cached = self._schedule_cache.get("MOEX")
-        base_data: Dict[str, Any] = {}
-        if cached and (now_ts - cached[0] < 300.0):
-            base_data = dict(cached[1])
-        else:
-            try:
-                if self._use_grpc and self._grpc_client:
-                    data = self._grpc_client.get_trading_schedules(exchange="MOEX", timeout=6.0)
-                else:
-                    sc, data, _ = self._rest_post("InstrumentsService", "TradingSchedules", {"exchange": "MOEX"}, timeout=6.0)
-                    if sc != 200:
-                        data = {}
+        now_utc = datetime.now(timezone.utc)
+        msk_weekday = (now_utc + timedelta(hours=3)).weekday()
 
-                if data and isinstance(data, dict):
-                    exchanges = data.get("exchanges", [])
-                    daily_schedule = []
-                    is_work_day = True
-                    for ex in exchanges:
-                        days = ex.get("days", [])
-                        if days:
-                            today = days[0]
-                            is_work_day = bool(today.get("isTradingDay", True))
-                            if today.get("openingAuctionStartTime") and today.get("startTime"):
-                                daily_schedule.append({
-                                    "tradingSessionType": "Аукцион открытия",
-                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                    "startDate": today["openingAuctionStartTime"],
-                                    "endDate": today["startTime"],
-                                })
-                            if today.get("startTime") and today.get("endTime"):
-                                daily_schedule.append({
-                                    "tradingSessionType": "Основная торговая сессия",
-                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                    "startDate": today["startTime"],
-                                    "endDate": today["endTime"],
-                                })
-                            if today.get("eveningStartTime") and today.get("eveningEndTime"):
-                                daily_schedule.append({
-                                    "tradingSessionType": "Вечерняя торговая сессия",
-                                    "tradingSessionStatus": "OPEN" if is_work_day else "CLOSED",
-                                    "startDate": today["eveningStartTime"],
-                                    "endDate": today["eveningEndTime"],
-                                })
-                            break
-                    data["dailySchedule"] = daily_schedule
-                    data["isWorkDay"] = is_work_day
-                    self._schedule_cache["MOEX"] = (now_ts, data)
-                    base_data = dict(data)
-            except Exception as e:
-                logger.debug(f"[Т-Банк Adapter] Ошибка TradingSchedules: {e}")
-                if cached:
-                    base_data = dict(cached[1])
+        # 1. Календарь площадок непосредственно из T-Invest API (без MOEX ISS)
+        base_data = self._fetch_exchange_schedule("MOEX") or {}
+        weekend_data: Optional[Dict[str, Any]] = None
+        if msk_weekday >= 5 or not base_data.get("isWorkDay"):
+            weekend_data = self._fetch_exchange_schedule("MOEX_WEEKEND")
 
-        # Если сегодня выходной по расписанию биржи — сразу возвращаем выходной день
-        if base_data and base_data.get("isWorkDay") is False:
-            return base_data
+        # Выбираем актуальное брокерское расписание: приоритет MOEX (если активен), иначе MOEX_WEEKEND
+        preferred_schedule = base_data
+        if weekend_data and weekend_data.get("isWorkDay") and weekend_data.get("dailySchedule"):
+            if not base_data.get("isWorkDay") or self._has_active_session_now(weekend_data, now_utc):
+                preferred_schedule = weekend_data
 
-        # 2. В рабочий день уточняем реальный статус конкретного инструмента (GetTradingStatus)
-        # Это защищает от фальстарта на утренней сессии/аукционе для бумаг, где рыночные заявки еще не доступны.
+        # 2. Всегда уточняем реальный торговый статус конкретного инструмента (GetTradingStatus)
         status_data = self.get_trading_status(clean)
         if status_data and isinstance(status_data, dict):
             st = str(status_data.get("tradingStatus") or "").upper()
             api_avail = bool(status_data.get("apiTradeAvailableFlag", True))
+            limit_avail = bool(status_data.get("limitOrderAvailableFlag", True))
             market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
+
+            # Жёстко блокируем внебиржевую дилерскую торговлю Т-Банка (только официальная сессия биржи)
+            if st in (
+                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
+            ):
+                return {
+                    "isWorkDay": False,
+                    "dailySchedule": [
+                        {
+                            "tradingSessionType": f"Внебиржевой дилерский режим ({st}) — официальная биржевая сессия закрыта",
+                            "tradingSessionStatus": "CLOSED",
+                            "startDate": "00:00:00",
+                            "endDate": "23:59:59",
+                        }
+                    ],
+                }
 
             if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",
@@ -1462,6 +1596,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             "tradingSessionStatus": "OPEN" if api_avail else "CLOSED",
                             "startDate": "00:00:00",
                             "endDate": "23:59:59",
+                            "marketOrderAvailable": market_avail,
+                            "limitOrderAvailable": limit_avail,
                         }
                     ],
                 }
@@ -1470,15 +1606,14 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st
                 in (
                     "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
-                    "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
                     "SECURITY_TRADING_STATUS_SESSION_CLOSE",
                     "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
-                    "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
                 )
                 or not api_avail
+                or not (limit_avail or market_avail)
             ):
                 return {
-                    "isWorkDay": True,
+                    "isWorkDay": bool(preferred_schedule.get("isWorkDay", False)),
                     "dailySchedule": [
                         {
                             "tradingSessionType": f"Торги по {clean} сейчас не проводятся ({st})",
@@ -1489,43 +1624,54 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     ],
                 }
 
-            if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
-                # Внебиржевая дилерская торговля Т-Банка (ночью и в выходные вне биржевой сессии MOEX) —
-                # блокируем торговлю и генерацию внебиржевых свечей
-                return {
-                    "isWorkDay": False,
-                    "dailySchedule": [
-                        {
-                            "tradingSessionType": f"Внебиржевой дилерский режим ({st}) — биржа закрыта",
-                            "tradingSessionStatus": "CLOSED",
-                            "startDate": "00:00:00",
-                            "endDate": "23:59:59",
-                        }
-                    ],
-                }
-
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_SESSION_OPEN",
-            ) and api_avail and not market_avail:
+            ) and api_avail and (limit_avail or market_avail):
+                # Если в официальном календаре брокера (MOEX / MOEX_WEEKEND) есть активная сессия на сейчас — возвращаем её,
+                # дополняя флагами доступности ордеров инструмента.
+                if self._has_active_session_now(preferred_schedule, now_utc):
+                    enriched = dict(preferred_schedule)
+                    enriched["dailySchedule"] = [
+                        {
+                            **s,
+                            "marketOrderAvailable": market_avail,
+                            "limitOrderAvailable": limit_avail,
+                        }
+                        for s in (preferred_schedule.get("dailySchedule") or [])
+                    ]
+                    return enriched
+
+                # Если GetTradingStatus подтвердил официальную биржевую сессию (например, рабочая суббота или
+                # дополнительная официальная сессия), а календарь MOEX/MOEX_WEEKEND не совпал — доверяем статусу инструмента
+                session_label = (
+                    f"Официальная торговая сессия {clean} (доступны только лимитные заявки)"
+                    if not market_avail
+                    else f"Официальная торговая сессия {clean} ({st})"
+                )
                 return {
                     "isWorkDay": True,
                     "dailySchedule": [
                         {
-                            "tradingSessionType": f"Аукцион открытия {clean} (рыночные заявки ещё не доступны)",
+                            "tradingSessionType": session_label,
                             "tradingSessionStatus": "OPEN",
                             "startDate": "00:00:00",
                             "endDate": "23:59:59",
+                            "marketOrderAvailable": market_avail,
+                            "limitOrderAvailable": limit_avail,
                         }
                     ],
                 }
 
+        if preferred_schedule and (preferred_schedule.get("dailySchedule") or "isWorkDay" in preferred_schedule):
+            return preferred_schedule
         return base_data if base_data else None
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Проверяет доступность биржевой торговой сессии через T-Bank MarketDataService/GetTradingStatus.
-        Полностью блокирует внебиржевой дилерский режим (DEALER_NORMAL_TRADING) и ночное время (00:00–06:50 МСК).
+        Проверяет доступность официальной биржевой торговой сессии непосредственно через API Т-Банка
+        (MarketDataService/GetTradingStatus и InstrumentsService/TradingSchedules), без фолбэков на MOEX ISS.
+        Полностью блокирует внебиржевой дилерский режим (DEALER_*) и ночное время (00:00–06:50 МСК).
         """
         clean = (ticker or "SBER").strip().upper()
         now_utc = datetime.now(timezone.utc)
@@ -1539,8 +1685,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
             limit_avail = bool(status_data.get("limitOrderAvailableFlag", True))
             market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
 
-            if st == "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING":
-                return False, f"Т-Банк API: {st} (внебиржевой дилерский режим — биржевые торги закрыты)"
+            if st in (
+                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
+                "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
+            ):
+                return False, f"Т-Банк API: {st} (внебиржевой дилерский режим — официальные биржевые торги закрыты)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
@@ -1548,7 +1698,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             ) and api_avail and (limit_avail or market_avail):
                 if is_moex_night:
                     return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
-                return True, f"Т-Банк API: {st} (биржевые торги активны)"
+                return True, f"Т-Банк API: {st} (официальные биржевые торги активны)"
 
             if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",
@@ -1556,6 +1706,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
                 "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
                 "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
+                "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION",
             ) and api_avail and limit_avail:
                 return True, f"Т-Банк API: {st} (период аукциона)"
 
@@ -1563,10 +1714,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st
                 in (
                     "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
-                    "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
                     "SECURITY_TRADING_STATUS_SESSION_CLOSE",
                     "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
-                    "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
                 )
                 or not api_avail
                 or not (limit_avail or market_avail)
@@ -1576,27 +1725,18 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if is_moex_night:
             return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
 
-        # Резервный источник: проверка через MOEX ISS
-        try:
-            from ..utils import get_moex_trading_status
-        except ImportError:
-            try:
-                from utils import get_moex_trading_status
-            except ImportError:
-                get_moex_trading_status = None
+        # Резерв только через официальный календарь самого брокера Т-Банк (TradingSchedules), без MOEX ISS
+        msk_weekday = (now_utc + timedelta(hours=3)).weekday()
+        moex_sched = self._fetch_exchange_schedule("MOEX")
+        if self._has_active_session_now(moex_sched, now_utc):
+            return True, "Т-Банк API: активная сессия по расписанию MOEX"
 
-        if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
-            if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
-            if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")):
+            weekend_sched = self._fetch_exchange_schedule("MOEX_WEEKEND")
+            if self._has_active_session_now(weekend_sched, now_utc):
+                return True, "Т-Банк API: активная официальная сессия MOEX_WEEKEND"
+            if weekend_sched and weekend_sched.get("isWorkDay") is False and (not moex_sched or moex_sched.get("isWorkDay") is False):
+                return False, "Т-Банк API: выходной день"
 
-        # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
-        from datetime import time as dt_time, timedelta
-        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
-            return True, "По расписанию сессий MOEX (МСК)"
-
-        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
+        return False, "Т-Банк API: вне торговой сессии"
 

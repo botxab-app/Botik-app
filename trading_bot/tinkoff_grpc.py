@@ -1493,11 +1493,17 @@ class TinkoffGrpcClient:
             timeout=timeout,
         )
 
-    def get_trading_schedules(self, exchange: str = "MOEX", timeout: float = 6.0) -> Dict[str, Any]:
+    def get_trading_schedules(
+        self,
+        exchange: str = "MOEX",
+        from_dt: Any = None,
+        to_dt: Any = None,
+        timeout: float = 6.0,
+    ) -> Dict[str, Any]:
         return self._unary_call(
             "InstrumentsService",
             "TradingSchedules",
-            encode_trading_schedules_req(exchange=exchange),
+            encode_trading_schedules_req(exchange=exchange, from_dt=from_dt, to_dt=to_dt),
             decode_trading_schedules_resp,
             timeout=timeout,
         )

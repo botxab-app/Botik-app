@@ -2673,6 +2673,8 @@ class LongBot:
                         return False, f"{sched_label}: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
 
                     if s_status in ('OPEN', 'AVAILABLE', 'ACTIVE') or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
+                        if matched_session.get('marketOrderAvailable') is False and is_market_order:
+                            return False, f"{sched_label}: '{s_type}' — рыночные заявки временно недоступны для инструмента (доступны только лимитные)"
                         if is_auction and is_market_order:
                             return False, f"{sched_label}: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
                         elif is_auction and not is_market_order:
@@ -2690,7 +2692,11 @@ class LongBot:
                 if is_work_day is False:
                     return False, f"{sched_label}: выходной день"
 
-        # 2. Резервный расчет по расписанию MOEX TQBR (в стандарте UTC)
+        # Если брокерский адаптер подключен (LIVE), проверяем доступность торгов напрямую у брокера без MOEX ISS
+        if self.adapter and hasattr(self.adapter, 'is_trading_available') and not self.paper_mode:
+            return self.adapter.is_trading_available(self.ticker)
+
+        # 2. Резервный расчет по локальному расписанию MOEX TQBR (только для бумажного режима / без адаптера)
         utc_now = datetime.now(timezone.utc)
         current_time = utc_now.time()
         # Торговый день определяется с учетом утреннего старта (03:45 UTC / 06:45 МСК)
@@ -2698,18 +2704,7 @@ class LongBot:
         weekday = trading_day_dt.weekday()
 
         if weekday >= 5:
-            # Проверяем фактический статус инструмента на Мосбирже (на случай рабочей субботы/выходных торгов)
-            try:
-                from trading_bot.utils import get_moex_trading_status
-                moex_st, moex_sess = get_moex_trading_status(self.ticker, self.class_code or "TQBR")
-                if moex_st in ("T", "A"):
-                    pass  # Биржа проводит торги в выходной день! Продолжаем проверку времени сессии
-                elif moex_st == "N":
-                    return False, f"MOEX ISS: Выходной / неторговый день (статус N, день недели {weekday + 1})"
-                else:
-                    return False, f"MOEX: Выходной день (день недели {weekday + 1})"
-            except Exception:
-                return False, f"MOEX: Выходной день (день недели {weekday + 1})"
+            return False, f"MOEX: Выходной день (день недели {weekday + 1})"
 
         is_market_order = getattr(self, 'order_type', 'market') == 'market'
 
