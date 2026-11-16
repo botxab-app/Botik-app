@@ -26,6 +26,7 @@ from trading_bot.adapters.base import (
     classify_moex_msk_window,
     parse_broker_datetime,
 )
+from trading_bot.adapters.bcs_adapter import BcsAdapter
 from trading_bot.adapters.tinkoff_adapter import TinkoffAdapter
 from trading_bot.base_bot import BCSBaseBot
 from trading_bot.utils import get_market_availability
@@ -257,6 +258,94 @@ class TestDecimalAndScheduleHelpers(unittest.TestCase):
             self.assertFalse(avail.available)
             self.assertTrue(avail.is_otc_blocked)
 
+    def test_tinkoff_evening_session_and_schedule_date_matching(self):
+        # 16:44:56 UTC == 19:44:56 MSK (evening session)
+        evening_utc = datetime(2026, 11, 16, 16, 44, 56, tzinfo=timezone.utc)
+        adapter = TinkoffAdapter(api_token="test_token_1234567890")
+        adapter._auth_verified = True
+        adapter.account_id = "acc_1"
+        adapter._use_grpc = False
+
+        # Even if TradingSchedules("MOEX") returned only daytime 10:00-18:40 MSK (no evening session),
+        # live GetTradingStatus=NORMAL_TRADING during evening session must keep sessions consistent
+        daytime_only_sessions = [{
+            "start": datetime(2026, 11, 16, 7, 0, tzinfo=timezone.utc),
+            "end": datetime(2026, 11, 16, 15, 40, tzinfo=timezone.utc),
+            "status": "OPEN",
+            "type": "Основная торговая сессия (MOEX)",
+        }]
+        with patch("trading_bot.adapters.tinkoff_adapter.datetime") as mock_dt, \
+             patch.object(adapter, "get_normalized_schedule", return_value={"sessions": daytime_only_sessions, "isWorkDay": True}), \
+             patch.object(adapter, "get_trading_status", return_value={
+                 "tradingStatus": "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+                 "apiTradeAvailableFlag": True,
+                 "marketOrderAvailableFlag": True,
+                 "limitOrderAvailableFlag": True,
+             }):
+            mock_dt.now.return_value = evening_utc
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            avail = get_market_availability(ticker="RAGR", adapter=adapter, order_type="market")
+            self.assertFalse(avail.available)
+            self.assertTrue(avail.limit_available)
+            self.assertTrue(avail.limit_only)
+            self.assertTrue(
+                any(s["start"] <= evening_utc <= s["end"] and s["status"] == "OPEN" for s in (avail.sessions or []))
+            )
+
+        # _fetch_exchange_schedule must NOT pick tomorrow (2026-11-16T21:00:00Z -> 2026-11-17 MSK) as today
+        with patch("trading_bot.adapters.tinkoff_adapter.datetime") as mock_dt, \
+             patch.object(adapter, "_rest_post", return_value=(200, {
+                 "exchanges": [{
+                     "exchange": "MOEX",
+                     "days": [{
+                         "date": "2026-11-16T21:00:00Z",
+                         "isTradingDay": True,
+                         "startTime": "2026-11-17T07:00:00Z",
+                         "endTime": "2026-11-17T15:40:00Z",
+                     }],
+                 }]
+             }, "")):
+            mock_dt.now.return_value = evening_utc
+            mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            sched = adapter._fetch_exchange_schedule("MOEX")
+            self.assertIsNone(sched)
+
+    def test_bcs_schedule_naive_utc_does_not_shift_minus_3h(self):
+        adapter = BcsAdapter(refresh_token="dummy_refresh_token_over_20_chars")
+        sched = {
+            "isWorkDay": True,
+            "dailySchedule": [
+                {
+                    "startDate": "2026-11-16T16:05:00",
+                    "endDate": "2026-11-16T20:50:00",
+                    "tradingSessionType": "Вечерняя торговая сессия",
+                    "tradingSessionStatus": "OPEN",
+                },
+                {
+                    "startDate": "2026-11-16T20:50:00",
+                    "endDate": "2026-11-17T03:50:00",
+                    "tradingSessionType": "Не рабочее время/Выходной/Праздник",
+                    "tradingSessionStatus": "CLOSE",
+                },
+            ],
+        }
+        ref_utc = datetime(2026, 11, 16, 17, 50, 12, tzinfo=timezone.utc)
+        norm = adapter._normalize_schedule_data(sched, now_utc=ref_utc)
+        self.assertEqual(len(norm), 2)
+        self.assertEqual(norm[0]["start"], datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+        self.assertEqual(norm[0]["end"], datetime(2026, 11, 16, 20, 50, tzinfo=timezone.utc))
+        self.assertEqual(norm[1]["status"], "CLOSED")
+
+        with patch("trading_bot.adapters.bcs_adapter.datetime") as mock_dt, \
+             patch.object(adapter, "get_trading_schedule", return_value=sched):
+            mock_dt.now.return_value = ref_utc
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            avail = adapter.get_trading_availability("SGZH", order_type="market")
+            self.assertFalse(avail.available)
+            self.assertTrue(avail.limit_available)
+            self.assertIn("Вечерняя торговая сессия", avail.reason)
+
 
 class TestMartingaleBotCore(unittest.TestCase):
     @contextlib.contextmanager
@@ -360,6 +449,46 @@ class TestMartingaleBotCore(unittest.TestCase):
             bot._trading_schedule_cache_key = ("TQBR", "SBER", "2026-11-16")
             self.assertEqual(bot._cached_schedule_has_open_session(day_dt), False)
             self.assertFalse(bot._rest_request_allowed(day_dt))
+
+    def test_check_schedule_does_not_lock_out_on_incomplete_sessions(self):
+        fake = FakeBrokerAdapter()
+        evening_dt = datetime(2026, 11, 16, 16, 44, 56, tzinfo=timezone.utc)
+        # Simulates an adapter returning live limit_available=True during evening session,
+        # while sessions only lists daytime 10:00-18:40 MSK (or empty [])
+        fake.availability = TradingSessionAvailability(
+            available=False,
+            reason="Т-Банк API: RAGR (вечерняя торговая сессия (19:05–23:50 МСК)) — рыночные заявки недоступны, разрешены только лимитные",
+            market_available=False,
+            limit_available=True,
+            session_key="2026-11-16:EVENING",
+            sessions=[{
+                "start": datetime(2026, 11, 16, 7, 0, tzinfo=timezone.utc),
+                "end": datetime(2026, 11, 16, 15, 40, tzinfo=timezone.utc),
+                "status": "OPEN",
+            }],
+        )
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="market")
+            current_now = [evening_dt]
+
+            class FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    dt = current_now[0]
+                    return dt.astimezone(tz) if tz is not None else dt
+
+            with patch("martingale_v3.datetime", FixedDatetime):
+                # Tick 1: switches to limit and returns True
+                ok1, reason1 = bot.check_schedule()
+                self.assertTrue(ok1, f"Expected Tick 1 open, got closed: {reason1}")
+                self.assertEqual(bot.effective_order_type(), "limit")
+
+                # Tick 2 (3 seconds later): must STILL return True, not lock out via schedule cache!
+                bot._avail_cache = None
+                current_now[0] = datetime(2026, 11, 16, 16, 44, 59, tzinfo=timezone.utc)
+                ok2, reason2 = bot.check_schedule()
+                self.assertTrue(ok2, f"Expected Tick 2 open, got closed: {reason2}")
+                self.assertTrue(bot._rest_request_allowed(current_now[0]))
 
     def test_pending_averaging_order_blocks_duplicates_and_cancels_before_tp(self):
         fake = FakeBrokerAdapter(price=100.0)
@@ -515,6 +644,56 @@ class TestMartingaleBotCore(unittest.TestCase):
                 self.assertEqual(bot2.current_step, 0)
                 self.assertEqual(bot2.current_quantity, 25)
                 self.assertEqual(bot2._market_reject_count, 0)
+
+    def test_closed_cache_preserves_reason_dedup_and_fmt_price(self):
+        fake = FakeBrokerAdapter()
+        closed_dt = datetime(2026, 11, 16, 18, 0, 0, tzinfo=timezone.utc)
+        fake.availability = TradingSessionAvailability(
+            available=False,
+            reason="БКС API: 'Не рабочее время/Выходной/Праздник' (CLOSE)",
+            market_available=False,
+            limit_available=False,
+            session_key="2026-11-16:EVENING:CLOSED",
+            sessions=[{
+                "start": datetime(2026, 11, 16, 7, 0, tzinfo=timezone.utc),
+                "end": datetime(2026, 11, 16, 15, 40, tzinfo=timezone.utc),
+                "status": "OPEN",
+            }],
+        )
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="market")
+            self.assertEqual(bot._fmt_price(0.8277), "0.8277")
+            bot.scale = 4
+            self.assertEqual(bot._fmt_price(0.83), "0.8300")
+
+            f = martingale_v3.DedupFilter(flush_interval=60)
+            self.assertEqual(
+                f._normalize_message("сейчас 06:04:12 цена 0.8277"),
+                "сейчас XX:XX:XX цена X.XX",
+            )
+
+            class FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return closed_dt.astimezone(tz) if tz is not None else closed_dt
+
+            with patch("martingale_v3.datetime", FixedDatetime):
+                ok1, reason1 = bot.check_schedule()
+                self.assertFalse(ok1)
+                self.assertIn("Не рабочее время", reason1)
+
+                # Simulate 15s avail cache expiry within 180s schedule cache window
+                bot._avail_cache = None
+                ok2, reason2 = bot.check_schedule()
+                self.assertFalse(ok2)
+                self.assertEqual(reason2, reason1)
+
+                # run_tick logs once on entry, then suppresses identical schedule logs for 30 min
+                with patch.object(martingale_v3.logger, "info") as mock_info:
+                    bot.run_tick()
+                    bot.run_tick()
+                    sched_logs = [c for c in mock_info.call_args_list if "Торги на MOEX TQBR" in str(c)]
+                    self.assertEqual(len(sched_logs), 1)
 
 
 class TestMultikBaseBotCore(unittest.TestCase):

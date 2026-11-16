@@ -1565,7 +1565,7 @@ class BcsAdapter(BaseExchangeAdapter):
             return []
         ref_utc = now_utc or datetime.now(timezone.utc)
         raw_sessions = sched.get("dailySchedule", []) or sched.get("sessions", []) or []
-        closed_markers = ("CLOSED", "NON_TRADING", "HALT", "STANDBY", "NOT_AVAILABLE", "NIGHT")
+        closed_markers = ("CLOSED", "NON_TRADING", "HALT", "STANDBY", "NOT_AVAILABLE", "NIGHT", "НЕ РАБОЧЕЕ ВРЕМЯ")
         clearing_markers = ("CLEARING", "BREAK", "PAUSE")
         norm: List[Dict[str, Any]] = []
         for s in raw_sessions:
@@ -1573,8 +1573,8 @@ class BcsAdapter(BaseExchangeAdapter):
                 continue
             st_raw = s.get("startDate") or s.get("start") or s.get("start_time")
             et_raw = s.get("endDate") or s.get("end") or s.get("end_time")
-            st_dt = parse_broker_datetime(st_raw, now_utc=ref_utc, default_tz=MSK_TZ)
-            et_dt = parse_broker_datetime(et_raw, now_utc=ref_utc, default_tz=MSK_TZ)
+            st_dt = parse_broker_datetime(st_raw, now_utc=ref_utc, default_tz=timezone.utc)
+            et_dt = parse_broker_datetime(et_raw, now_utc=ref_utc, default_tz=timezone.utc)
             if not st_dt or not et_dt:
                 continue
             if et_dt < st_dt:
@@ -1582,7 +1582,7 @@ class BcsAdapter(BaseExchangeAdapter):
             s_type = str(s.get("tradingSessionType") or s.get("type") or "Сессия").strip()
             s_status = str(s.get("tradingSessionStatus") or s.get("status") or "").strip().upper()
             upper_combo = f"{s_type.upper()} {s_status}"
-            is_closed = any(m in upper_combo for m in closed_markers)
+            is_closed = (s_status in ("CLOSE", "CLOSED")) or any(m in upper_combo for m in closed_markers)
             is_clearing = any(m in upper_combo for m in clearing_markers)
             norm.append({
                 "start": st_dt,
@@ -1590,6 +1590,8 @@ class BcsAdapter(BaseExchangeAdapter):
                 "status": "CLOSED" if is_closed else "OPEN",
                 "type": s_type,
                 "raw_status": s_status,
+                "raw_start": str(st_raw or ""),
+                "raw_end": str(et_raw or ""),
                 "is_clearing": is_clearing,
             })
         return norm
@@ -1653,6 +1655,15 @@ class BcsAdapter(BaseExchangeAdapter):
                 s_type = matched_session["type"]
                 s_status = matched_session["raw_status"]
                 if matched_session["status"] == "CLOSED":
+                    if lim_win:
+                        diag_key = (clean, s_type, matched_session.get("raw_start"), matched_session.get("raw_end"))
+                        if getattr(self, "_last_closed_diag_key", None) != diag_key:
+                            self._last_closed_diag_key = diag_key
+                            logger.info(
+                                f"ℹ️ [BCS Schedule] {clean}: фаза '{s_type}' ({s_status or 'CLOSED'}) "
+                                f"[{matched_session['start'].strftime('%H:%M:%S')}..{matched_session['end'].strftime('%H:%M:%S')} UTC | "
+                                f"raw: {matched_session.get('raw_start')}..{matched_session.get('raw_end')}]"
+                            )
                     return TradingSessionAvailability(
                         available=False,
                         reason=f"БКС API: '{s_type}' ({s_status or 'CLOSED'})",

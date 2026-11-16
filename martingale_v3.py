@@ -235,9 +235,9 @@ class DedupFilter(logging.Filter):
     
     def _normalize_message(self, msg: str) -> str:
         import re
-        normalized = re.sub(r'\d+\.\d+', 'X.XX', msg)
+        normalized = re.sub(r'\d{2}:\d{2}:\d{2}', 'XX:XX:XX', msg)
+        normalized = re.sub(r'\d+\.\d+', 'X.XX', normalized)
         normalized = re.sub(r'\d+', 'X', normalized)
-        normalized = re.sub(r'\d{2}:\d{2}:\d{2}', 'XX:XX:XX', normalized)
         return normalized
     
     def _should_dedup(self, msg: str) -> bool:
@@ -400,7 +400,7 @@ try:
 except Exception as log_err:
     logger.warning(f"⚠️ Не удалось подключить запись в файл logs/long_bot.log ({log_err}). Логирование продолжается в консоль.")
 
-dedup_filter = DedupFilter(flush_interval=10)
+dedup_filter = DedupFilter(flush_interval=60)
 logger.addFilter(dedup_filter)
 
 
@@ -708,11 +708,13 @@ class LongBot:
         self.free_cash = None
 
         self._last_schedule_log_time = 0.0
+        self._last_logged_schedule_reason = None
         self._last_saved_market_status = None
         self._last_offhours_save_time = 0.0
         self._trading_schedule_cache: Optional[Dict[str, Any]] = None
         self._trading_schedule_cache_key: Optional[Tuple[str, str, str]] = None
         self._trading_schedule_cache_time: float = 0.0
+        self._trading_schedule_closed_reason: Optional[str] = None
         self._avail_cache: Optional[Tuple[bool, str]] = None
         self._avail_cache_key: Optional[str] = None
         self._avail_cache_time: float = 0.0
@@ -987,7 +989,7 @@ class LongBot:
                 if self.cached_price <= 0 and self.average_price > 0:
                     self.cached_price = self.average_price
 
-                logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self.average_price:.2f} ₽ (из {state_file})")
+                logger.info(f"🔄 [{self.name}] Восстановлено локальное состояние: шаг {self.current_step}, объем {self.current_quantity} шт., средняя {self._fmt_price(self.average_price)} ₽ (из {state_file})")
             elif 'total_realized_profit' in saved:
                 self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
                 self.cycles_completed = int(saved.get('cycles_completed', 0))
@@ -1018,6 +1020,13 @@ class LongBot:
             price_step=float(getattr(self, 'price_step', 0.01) or 0.01),
             scale=getattr(self, 'scale', None),
         )
+
+    def _fmt_price(self, price: float) -> str:
+        val = float(price or 0.0)
+        prec = max(2, int(getattr(self, 'scale', 2) or 2))
+        if prec == 2 and val > 0 and abs(val - round(val, 2)) > 1e-5:
+            prec = 4
+        return f"{val:.{prec}f}"
 
     def adjust_quantity_to_lot(self, quantity: int) -> int:
         """Выравнивает количество акций до кратности лоту инструмента."""
@@ -1313,7 +1322,7 @@ class LongBot:
                     self.last_trade_quantity = preserved_last_qty
                     logger.info(
                         f"✅ [{self.name}] [PREFLIGHT SUCCESS] Брокер {broker_name} подтвердил позицию: {self.current_quantity} шт. "
-                        f"по средней {self.average_price:.2f} ₽. Сетка мартингейла активна."
+                        f"по средней {self._fmt_price(self.average_price)} ₽. Сетка мартингейла активна."
                     )
                 else:
                     saved_qty = self.current_quantity if self.position_open else 0
@@ -1411,6 +1420,8 @@ class LongBot:
 
         sessions = schedule.get('sessions')
         if not isinstance(sessions, list):
+            return None
+        if not sessions and not schedule.get('is_holiday', False):
             return None
         for session in sessions:
             start = session.get('start')
@@ -1555,13 +1566,9 @@ class LongBot:
         cfg_type = getattr(self, '_configured_order_type', 'market') or 'market'
         cls_code = str(getattr(self, 'class_code', 'TQBR') or 'TQBR')
 
-        # 1. Ночной технологический блок (21:00–03:00 UTC / 00:00–06:00 МСК) или закрытая по кэшу сессия -> без REST
-        cached_open = self._cached_schedule_has_open_session(now_utc)
-        if cached_open is False:
-            return False, "Биржа закрыта (кэш расписания торговых сессий)"
-
-        if self._is_rest_night_blocked(now_utc):
-            win_key, _, _, win_label = classify_moex_msk_window(now_utc)
+        # 1. Ночной технологический блок (21:00–03:00 UTC / 00:00–06:00 МСК) и ночное окно МСК (23:50–06:50) -> без REST
+        win_key, _, lim_win, win_label = classify_moex_msk_window(now_utc)
+        if self._is_rest_night_blocked(now_utc) or not lim_win:
             if TradingSessionAvailability is not None:
                 self._sync_session_order_mode(
                     TradingSessionAvailability(
@@ -1582,6 +1589,12 @@ class LongBot:
         ):
             return self._avail_cache
 
+        # 2. Кратковременный кэш закрытого расписания (TTL 180с), сохраняющий исходную причину без чередования текста в логах
+        cached_open = self._cached_schedule_has_open_session(now_utc)
+        if cached_open is False and (now_ts - float(getattr(self, '_trading_schedule_cache_time', 0.0) or 0.0) <= 180.0):
+            cached_reason = getattr(self, '_trading_schedule_closed_reason', None) or "Биржа закрыта (кэш расписания торговых сессий)"
+            return False, cached_reason
+
         if get_market_availability is not None:
             try:
                 avail_obj = get_market_availability(
@@ -1591,10 +1604,36 @@ class LongBot:
                     order_type=cfg_type,
                 )
                 if getattr(avail_obj, 'sessions', None) is not None:
-                    now_msk_date = now_utc.astimezone(MSK_TZ).date().isoformat()
-                    self._trading_schedule_cache = {'sessions': list(avail_obj.sessions or [])}
-                    self._trading_schedule_cache_key = (cls_code, str(self.ticker), now_msk_date)
-                    self._trading_schedule_cache_time = now_ts
+                    sessions_list = list(avail_obj.sessions or [])
+                    is_holiday = ":HOLIDAY" in str(getattr(avail_obj, 'session_key', '') or '')
+                    if sessions_list or is_holiday:
+                        now_msk_date = now_utc.astimezone(MSK_TZ).date().isoformat()
+                        cand_cache = {'sessions': sessions_list, 'is_holiday': is_holiday}
+                        if getattr(avail_obj, 'limit_available', False):
+                            has_now = any(
+                                isinstance(s.get('start'), datetime)
+                                and isinstance(s.get('end'), datetime)
+                                and str(s.get('status') or '').upper() == 'OPEN'
+                                and (s['start'] if s['start'].tzinfo is not None else s['start'].replace(tzinfo=timezone.utc))
+                                <= now_utc
+                                <= (s['end'] if s['end'].tzinfo is not None else s['end'].replace(tzinfo=timezone.utc))
+                                for s in sessions_list
+                            )
+                            if has_now:
+                                self._trading_schedule_cache = cand_cache
+                                self._trading_schedule_cache_key = (cls_code, str(self.ticker), now_msk_date)
+                                self._trading_schedule_cache_time = now_ts
+                                self._trading_schedule_closed_reason = None
+                            else:
+                                self._trading_schedule_cache = None
+                                self._trading_schedule_cache_key = None
+                                self._trading_schedule_cache_time = 0.0
+                                self._trading_schedule_closed_reason = None
+                        else:
+                            self._trading_schedule_cache = cand_cache
+                            self._trading_schedule_cache_key = (cls_code, str(self.ticker), now_msk_date)
+                            self._trading_schedule_cache_time = now_ts
+                            self._trading_schedule_closed_reason = str(getattr(avail_obj, 'reason', '') or '') or None
 
                 self._sync_session_order_mode(avail_obj)
                 if getattr(avail_obj, 'is_otc_blocked', False):
@@ -3273,9 +3312,11 @@ class LongBot:
         if not is_market_open:
             now = time_module.time()
             is_auction = any(k in schedule_reason.lower() for k in ('аукцион', 'auction'))
-            log_interval = 30 if is_auction else 120
-            if now - self._last_schedule_log_time > log_interval:
+            log_interval = 300 if is_auction else 1800
+            reason_changed = (schedule_reason != getattr(self, '_last_logged_schedule_reason', None))
+            if reason_changed or (now - self._last_schedule_log_time >= log_interval):
                 self._last_schedule_log_time = now
+                self._last_logged_schedule_reason = schedule_reason
                 if is_auction:
                     logger.info(f"⏸️ [{self.name}] {schedule_reason}")
                 else:
@@ -3304,6 +3345,9 @@ class LongBot:
 
             # Адаптивный интервал сна: 15 сек при аукционе, 60 сек в нерабочее время / выходной / техперерыв
             return 15.0 if is_auction else 60.0
+
+        self._last_logged_schedule_reason = None
+        self._last_schedule_log_time = 0.0
 
         # 2. Только если рынок открыт — опрашиваем актуальную цену (WebSocket -> адаптер -> fallback MOEX ISS)
         price = self.get_current_price()

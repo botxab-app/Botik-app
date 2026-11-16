@@ -1415,9 +1415,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
         msk_date_str = msk_now.strftime("%Y-%m-%d")
         utc_date_str = now_utc.strftime("%Y-%m-%d")
 
-        # Начало текущих суток UTC -> +2 дня (в пределах разрешенного окна 7 дней)
-        from_dt = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-        to_dt = from_dt + timedelta(days=2)
+        # Начало суток МСК соответствует 21:00 UTC предыдущего календарного дня UTC,
+        # поэтому сдвигаем нижнюю границу на 1 день назад, чтобы сегодняшний торговый день гарантированно попал в выборку
+        from_dt = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+        to_dt = from_dt + timedelta(days=3)
         from_iso = from_dt.isoformat().replace("+00:00", "Z")
         to_iso = to_dt.isoformat().replace("+00:00", "Z")
 
@@ -1459,6 +1460,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 exchanges = data.get("exchanges", [])
                 daily_schedule: List[Dict[str, Any]] = []
                 is_work_day = False
+                matched_today = False
 
                 for ex in exchanges:
                     days = ex.get("days", [])
@@ -1466,33 +1468,44 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         continue
 
                     # Подбираем запись именно за сегодняшний календарный день в МСК (UTC+3),
-                    # чтобы в 00:00–02:59 МСК не промахнуться на предыдущий UTC-день
+                    # не подменяя сегодняшний день завтрашним (days[0]) при сдвиге границ UTC
                     today = None
-                    utc_fallback = None
+                    now_covering_day = None
                     for d in days:
                         d_iso = str(d.get("date") or "")
                         if not d_iso:
                             continue
                         try:
                             d_dt = parse_broker_datetime(d_iso, now_utc=now_utc, default_tz=timezone.utc)
-                            if d_dt is None:
-                                continue
-                            d_msk = d_dt.astimezone(msk_tz).strftime("%Y-%m-%d")
-                            d_utc = d_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
-                            if d_msk == msk_date_str:
-                                today = d
-                                break
-                            if utc_fallback is None and d_utc == utc_date_str:
-                                utc_fallback = d
+                            if d_dt is not None:
+                                d_msk = d_dt.astimezone(msk_tz).strftime("%Y-%m-%d")
+                                if d_msk == msk_date_str:
+                                    today = d
+                                    break
                         except Exception:
                             if d_iso[:10] == msk_date_str:
                                 today = d
                                 break
-                            if utc_fallback is None and d_iso[:10] == utc_date_str:
-                                utc_fallback = d
-                    if today is None:
-                        today = utc_fallback or days[0]
 
+                        if now_covering_day is None:
+                            for st_k, et_k in (
+                                ("openingAuctionStartTime", "startTime"),
+                                ("startTime", "endTime"),
+                                ("eveningOpeningAuctionStartTime", "eveningStartTime"),
+                                ("eveningStartTime", "eveningEndTime"),
+                            ):
+                                st_p = parse_broker_datetime(d.get(st_k), now_utc=now_utc, default_tz=timezone.utc)
+                                et_p = parse_broker_datetime(d.get(et_k), now_utc=now_utc, default_tz=timezone.utc)
+                                if st_p and et_p and st_p <= now_utc <= et_p:
+                                    now_covering_day = d
+                                    break
+
+                    if today is None:
+                        today = now_covering_day
+                    if today is None:
+                        continue
+
+                    matched_today = True
                     is_work_day = bool(today.get("isTradingDay", False))
                     if is_work_day:
                         if today.get("openingAuctionStartTime") and today.get("startTime"):
@@ -1525,6 +1538,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             })
                     break
 
+                if not matched_today:
+                    return dict(cached[1]) if cached else None
+
                 data["dailySchedule"] = daily_schedule
                 data["isWorkDay"] = is_work_day
                 data["exchange"] = ex_name
@@ -1555,17 +1571,48 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 continue
         return False
 
+    @staticmethod
+    def _current_msk_window_session(now_utc: datetime) -> Optional[Dict[str, Any]]:
+        """Возвращает текущее торговое окно MOEX в МСК как нормализованную OPEN-сессию."""
+        msk_now = now_utc.astimezone(MSK_TZ)
+        d = msk_now.date()
+        t = msk_now.time()
+        windows = [
+            (dt_time(6, 50), dt_time(7, 0), "Аукцион открытия утренней сессии (МСК)"),
+            (dt_time(7, 0), dt_time(9, 50), "Утренняя торговая сессия (МСК)"),
+            (dt_time(9, 50), dt_time(10, 0), "Аукцион открытия основной сессии (МСК)"),
+            (dt_time(10, 0), dt_time(18, 40), "Основная торговая сессия (МСК)"),
+            (dt_time(18, 40), dt_time(18, 50), "Аукцион закрытия основной сессии (МСК)"),
+            (dt_time(18, 50), dt_time(19, 0), "Вечерний клиринг MOEX (МСК)"),
+            (dt_time(19, 0), dt_time(19, 5), "Аукцион открытия вечерней сессии (МСК)"),
+            (dt_time(19, 5), dt_time(23, 50), "Вечерняя торговая сессия (МСК)"),
+        ]
+        for s_t, e_t, label in windows:
+            if s_t <= t < e_t:
+                st_utc = datetime(d.year, d.month, d.day, s_t.hour, s_t.minute, 0, tzinfo=MSK_TZ).astimezone(timezone.utc)
+                et_utc = datetime(d.year, d.month, d.day, e_t.hour, e_t.minute, 0, tzinfo=MSK_TZ).astimezone(timezone.utc)
+                return {"start": st_utc, "end": et_utc, "status": "OPEN", "type": label}
+        return None
+
     def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        clean = (ticker or "SBER").strip().upper()
         now_utc = datetime.now(timezone.utc)
-        msk_weekday = now_utc.astimezone(MSK_TZ).weekday()
+        msk_now = now_utc.astimezone(MSK_TZ)
+        msk_weekday = msk_now.weekday()
+
+        inst_exchange = str(self._exchange_cache.get(clean) or "").strip()
         moex_sched = self._fetch_exchange_schedule("MOEX")
-        weekend_sched: Optional[Dict[str, Any]] = None
-        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")):
-            weekend_sched = self._fetch_exchange_schedule("MOEX_WEEKEND")
+
+        sched_list: List[Optional[Dict[str, Any]]] = [moex_sched]
+        if inst_exchange and inst_exchange not in ("MOEX", "MOEX_WEEKEND"):
+            sched_list.append(self._fetch_exchange_schedule(inst_exchange))
+        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")) or self._weekend_flag_cache.get(clean):
+            sched_list.append(self._fetch_exchange_schedule("MOEX_WEEKEND"))
 
         norm_sessions: List[Dict[str, Any]] = []
+        seen_intervals = set()
         any_work_day = False
-        for sched_data in (moex_sched, weekend_sched):
+        for sched_data in sched_list:
             if not sched_data or not sched_data.get("isWorkDay"):
                 continue
             any_work_day = True
@@ -1573,12 +1620,35 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st_dt = parse_broker_datetime(session.get("startDate"), now_utc=now_utc, default_tz=timezone.utc)
                 et_dt = parse_broker_datetime(session.get("endDate"), now_utc=now_utc, default_tz=timezone.utc)
                 if st_dt and et_dt:
+                    key = (st_dt, et_dt)
+                    if key in seen_intervals:
+                        continue
+                    seen_intervals.add(key)
                     norm_sessions.append({
                         "start": st_dt,
                         "end": et_dt,
                         "status": "OPEN",
                         "type": str(session.get("tradingSessionType") or "Сессия"),
                     })
+
+        # На вечерней сессии (19:00–23:50 МСК), если основное расписание MOEX её пропустило,
+        # добираем отдельное расписание MOEX_EVENING_WEEKEND (если оно доступно в T-Invest API)
+        if msk_now.time() >= dt_time(19, 0) and not any(s["start"] <= now_utc <= s["end"] for s in norm_sessions):
+            eve_sched = self._fetch_exchange_schedule("MOEX_EVENING_WEEKEND")
+            if eve_sched and eve_sched.get("isWorkDay"):
+                any_work_day = True
+                for session in eve_sched.get("dailySchedule") or []:
+                    st_dt = parse_broker_datetime(session.get("startDate"), now_utc=now_utc, default_tz=timezone.utc)
+                    et_dt = parse_broker_datetime(session.get("endDate"), now_utc=now_utc, default_tz=timezone.utc)
+                    if st_dt and et_dt and (st_dt, et_dt) not in seen_intervals:
+                        seen_intervals.add((st_dt, et_dt))
+                        norm_sessions.append({
+                            "start": st_dt,
+                            "end": et_dt,
+                            "status": "OPEN",
+                            "type": str(session.get("tradingSessionType") or "Вечерняя сессия"),
+                        })
+
         return {"sessions": norm_sessions, "isWorkDay": any_work_day}
 
     def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
@@ -1595,7 +1665,15 @@ class TinkoffAdapter(BaseExchangeAdapter):
         now_utc = datetime.now(timezone.utc)
         win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
         norm_sched = self.get_normalized_schedule(clean, "TQBR")
-        norm_sessions = norm_sched.get("sessions", []) if norm_sched else []
+        norm_sessions = list(norm_sched.get("sessions", []) if norm_sched else [])
+
+        def _ensure_open_session_for_now(sessions_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if any(s.get("status") == "OPEN" and s["start"] <= now_utc <= s["end"] for s in sessions_list):
+                return sessions_list
+            cur_win = self._current_msk_window_session(now_utc)
+            if cur_win is not None:
+                return sessions_list + [cur_win]
+            return sessions_list
 
         # 1. Приоритет: фактический статус инструмента в реальном времени (MarketDataService/GetTradingStatus)
         status_data = self.get_trading_status(clean)
@@ -1658,7 +1736,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     market_available=False,
                     limit_available=True,
                     session_key=f"{win_key}:AUCTION",
-                    sessions=norm_sessions,
+                    sessions=_ensure_open_session_for_now(norm_sessions),
                 )
 
             if st == "SECURITY_TRADING_STATUS_BREAK_IN_TRADING":
@@ -1682,7 +1760,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     market_available=False,
                     limit_available=True,
                     session_key=f"{win_key}:CLEARING",
-                    sessions=norm_sessions,
+                    sessions=_ensure_open_session_for_now(norm_sessions),
                 )
 
             if (
@@ -1723,7 +1801,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     market_available=eff_mkt,
                     limit_available=eff_lim,
                     session_key=win_key,
-                    sessions=norm_sessions,
+                    sessions=_ensure_open_session_for_now(norm_sessions) if eff_lim else norm_sessions,
                 )
 
         if not lim_win:

@@ -523,6 +523,8 @@ class BCSBaseBot:
         sessions = schedule.get('sessions')
         if not isinstance(sessions, list):
             return None
+        if not sessions and not schedule.get('is_holiday', False):
+            return None
         for session in sessions:
             start = session.get('start')
             end = session.get('end')
@@ -4984,10 +4986,34 @@ class BCSBaseBot:
                 order_type=cfg_type,
             )
             if getattr(avail_obj, 'sessions', None) is not None:
-                now_msk_date = datetime.now(timezone.utc).astimezone(MSK_TZ).date().isoformat()
-                self._trading_schedule_cache = {'sessions': list(avail_obj.sessions or [])}
-                self._trading_schedule_cache_key = (cls_code, str(t), now_msk_date)
-                self._trading_schedule_cache_time = time_module.time()
+                now_utc = datetime.now(timezone.utc)
+                sessions_list = list(avail_obj.sessions or [])
+                is_holiday = ":HOLIDAY" in str(getattr(avail_obj, 'session_key', '') or '')
+                if sessions_list or is_holiday:
+                    now_msk_date = now_utc.astimezone(MSK_TZ).date().isoformat()
+                    cand_cache = {'sessions': sessions_list, 'is_holiday': is_holiday}
+                    if getattr(avail_obj, 'limit_available', False):
+                        has_now = any(
+                            isinstance(s.get('start'), datetime)
+                            and isinstance(s.get('end'), datetime)
+                            and str(s.get('status') or '').upper() == 'OPEN'
+                            and (s['start'] if s['start'].tzinfo is not None else s['start'].replace(tzinfo=timezone.utc))
+                            <= now_utc
+                            <= (s['end'] if s['end'].tzinfo is not None else s['end'].replace(tzinfo=timezone.utc))
+                            for s in sessions_list
+                        )
+                        if has_now:
+                            self._trading_schedule_cache = cand_cache
+                            self._trading_schedule_cache_key = (cls_code, str(t), now_msk_date)
+                            self._trading_schedule_cache_time = time_module.time()
+                        else:
+                            self._trading_schedule_cache = None
+                            self._trading_schedule_cache_key = None
+                            self._trading_schedule_cache_time = 0.0
+                    else:
+                        self._trading_schedule_cache = cand_cache
+                        self._trading_schedule_cache_key = (cls_code, str(t), now_msk_date)
+                        self._trading_schedule_cache_time = time_module.time()
 
             self._sync_session_order_mode(avail_obj)
             if avail_obj.is_otc_blocked:
