@@ -227,10 +227,16 @@ class TestDecimalAndScheduleHelpers(unittest.TestCase):
         # Naive string treated as MSK (UTC+3) -> 19:05 MSK == 16:05 UTC
         dt2 = parse_broker_datetime("2026-11-16T19:05:00")
         self.assertEqual(dt2, datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
-        # HH:MM string treated as MSK
+        # HH:MM string treated as MSK by default, and as UTC when default_tz=timezone.utc
         ref = datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc)
         dt3 = parse_broker_datetime("19:05", now_utc=ref)
         self.assertEqual(dt3, datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+        dt4 = parse_broker_datetime("20:50:00", now_utc=ref, default_tz=timezone.utc)
+        self.assertEqual(dt4, datetime(2026, 11, 16, 20, 50, tzinfo=timezone.utc))
+        # Boundary across UTC/MSK midnight (21:30 UTC == 00:30 MSK next day)
+        ref_late_utc = datetime(2026, 11, 16, 21, 30, tzinfo=timezone.utc)
+        dt5 = parse_broker_datetime("20:50:00", now_utc=ref_late_utc, default_tz=timezone.utc)
+        self.assertEqual(dt5, datetime(2026, 11, 16, 20, 50, tzinfo=timezone.utc))
 
     def test_tinkoff_clearing_and_dealer_flags(self):
         adapter = TinkoffAdapter(api_token="test_token_1234567890")
@@ -345,6 +351,41 @@ class TestDecimalAndScheduleHelpers(unittest.TestCase):
             self.assertFalse(avail.available)
             self.assertTrue(avail.limit_available)
             self.assertIn("Вечерняя торговая сессия", avail.reason)
+
+        # Also verify pure HH:MM:SS UTC strings returned by BCS API (e.g. "20:50:00".."01:00:00")
+        sched_hhmmss = {
+            "isWorkDay": True,
+            "dailySchedule": [
+                {
+                    "startDate": "16:05:00",
+                    "endDate": "20:50:00",
+                    "tradingSessionType": "Вечерняя торговая сессия",
+                    "tradingSessionStatus": "OPEN",
+                },
+                {
+                    "startDate": "20:50:00",
+                    "endDate": "01:00:00",
+                    "tradingSessionType": "Не рабочее время/Выходной/Праздник",
+                    "tradingSessionStatus": "CLOSE",
+                },
+            ],
+        }
+        norm_hhmmss = adapter._normalize_schedule_data(sched_hhmmss, now_utc=ref_utc)
+        self.assertEqual(len(norm_hhmmss), 2)
+        self.assertEqual(norm_hhmmss[0]["start"], datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+        self.assertEqual(norm_hhmmss[0]["end"], datetime(2026, 11, 16, 20, 50, tzinfo=timezone.utc))
+        self.assertEqual(norm_hhmmss[1]["start"], datetime(2026, 11, 16, 20, 50, tzinfo=timezone.utc))
+        self.assertEqual(norm_hhmmss[1]["end"], datetime(2026, 11, 17, 1, 0, tzinfo=timezone.utc))
+        self.assertEqual(norm_hhmmss[1]["status"], "CLOSED")
+
+        with patch("trading_bot.adapters.bcs_adapter.datetime") as mock_dt, \
+             patch.object(adapter, "get_trading_schedule", return_value=sched_hhmmss):
+            mock_dt.now.return_value = ref_utc
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            avail_hhmmss = adapter.get_trading_availability("SGZH", order_type="limit")
+            self.assertTrue(avail_hhmmss.available)
+            self.assertTrue(avail_hhmmss.limit_available)
+            self.assertIn("Вечерняя торговая сессия", avail_hhmmss.reason)
 
 
 class TestMartingaleBotCore(unittest.TestCase):

@@ -21,13 +21,14 @@ def parse_broker_datetime(raw_val: Any, now_utc: Optional[datetime] = None, defa
     Надёжный двусторонний парсер времени из расписания брокера:
     - ISO-строка с 'Z' или '+HH:MM' -> переводится в timezone-aware UTC.
     - Наивная ISO-строка без часового пояса -> привязывается к default_tz (по умолчанию MSK UTC+3) и переводится в UTC.
-    - Строка 'HH:MM[:SS]' -> привязывается к текущим суткам в МСК и переводится в UTC.
+    - Строка 'HH:MM[:SS]' -> привязывается к текущим суткам в default_tz (по умолчанию MSK UTC+3) и переводится в UTC.
     """
     if raw_val is None:
         return None
+    tz_target = default_tz or MSK_TZ
     if isinstance(raw_val, datetime):
         if raw_val.tzinfo is None:
-            return raw_val.replace(tzinfo=default_tz).astimezone(timezone.utc)
+            return raw_val.replace(tzinfo=tz_target).astimezone(timezone.utc)
         return raw_val.astimezone(timezone.utc)
 
     s = str(raw_val).strip()
@@ -43,7 +44,7 @@ def parse_broker_datetime(raw_val: Any, now_utc: Optional[datetime] = None, defa
             norm_s = s.replace("Z", "+00:00")
             dt = datetime.fromisoformat(norm_s)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=default_tz)
+                dt = dt.replace(tzinfo=tz_target)
             return dt.astimezone(timezone.utc)
         except Exception:
             pass
@@ -54,9 +55,9 @@ def parse_broker_datetime(raw_val: Any, now_utc: Optional[datetime] = None, defa
             hh = int(parts[0])
             mm = int(parts[1]) if len(parts) > 1 else 0
             ss = int(parts[2].split(".")[0]) if len(parts) > 2 else 0
-            msk_date = ref_utc.astimezone(MSK_TZ).date()
-            msk_dt = datetime(msk_date.year, msk_date.month, msk_date.day, hh, mm, ss, tzinfo=MSK_TZ)
-            return msk_dt.astimezone(timezone.utc)
+            target_date = ref_utc.astimezone(tz_target).date()
+            local_dt = datetime(target_date.year, target_date.month, target_date.day, hh, mm, ss, tzinfo=tz_target)
+            return local_dt.astimezone(timezone.utc)
         except Exception:
             pass
 
