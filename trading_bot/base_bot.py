@@ -4851,8 +4851,12 @@ class BCSBaseBot:
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
         t = ticker or getattr(self, 'ticker', None)
+        o_type = getattr(self, 'order_type', 'market') or 'market'
         if hasattr(self, 'adapter') and self.adapter and hasattr(self.adapter, 'is_trading_available'):
-            return self.adapter.is_trading_available(t)
+            try:
+                return self.adapter.is_trading_available(t, order_type=o_type)
+            except TypeError:
+                return self.adapter.is_trading_available(t)
         try:
             from .utils import is_market_open
             avail = is_market_open(ticker=t, adapter=getattr(self, 'adapter', None))

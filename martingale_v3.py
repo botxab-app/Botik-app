@@ -2586,24 +2586,41 @@ class LongBot:
 
     def check_schedule(self) -> Tuple[bool, str]:
         """
-        Проверка доступности торгов на MOEX TQBR.
-        Приоритет 1: Официальный BCS Information Service (актуальное суточное расписание сессий).
-        Приоритет 2 (резервный): Расписание сессий MOEX TQBR (UTC+3).
+        Унифицированная проверка доступности торгов:
+        1. При наличии брокерского адаптера (LIVE) делегирует проверку единому методу
+           adapter.is_trading_available(ticker, order_type=...) с кэшированием на 60 сек.
+        2. Для legacy bcs_client (без адаптера) проверяет суточное расписание БКС.
+        3. В бумажном режиме (paper_mode) использует локальное расписание MOEX TQBR.
         """
         if getattr(self, 'ignore_schedule', False):
             return True, "Принудительный режим (--ignore-schedule)"
 
-        # 1. Запрос динамического суточного расписания из адаптера или БКС Trade API (кэш 60 сек)
-        schedule_source = None
-        if self.adapter and hasattr(self.adapter, 'get_trading_schedule') and not self.paper_mode:
-            schedule_source = self.adapter
-        elif self.bcs_client and not self.paper_mode:
-            schedule_source = self.bcs_client
+        order_type = getattr(self, 'order_type', 'market') or 'market'
+        now_ts = time_module.time()
 
-        if schedule_source:
-            now_ts = time_module.time()
+        # 1. Единая проверка через адаптер брокера (Т-Банк, БКС, Финам, Алор)
+        if self.adapter and hasattr(self.adapter, 'is_trading_available') and not self.paper_mode:
+            cached_res = getattr(self, '_avail_cache', None)
+            cached_order_type = getattr(self, '_avail_cache_order_type', None)
+            if (
+                cached_res is not None
+                and cached_order_type == order_type
+                and (now_ts - getattr(self, '_avail_cache_time', 0.0) <= 60.0)
+            ):
+                return cached_res
+            try:
+                res = self.adapter.is_trading_available(self.ticker, order_type=order_type)
+            except TypeError:
+                res = self.adapter.is_trading_available(self.ticker)
+            self._avail_cache = res
+            self._avail_cache_order_type = order_type
+            self._avail_cache_time = now_ts
+            return res
+
+        # 2. Legacy-ветка для прямого bcs_client (если адаптер не подключен)
+        if self.bcs_client and not self.paper_mode:
             if not hasattr(self, '_schedule_cache') or self._schedule_cache is None or now_ts - getattr(self, '_schedule_cache_time', 0.0) > 60:
-                self._schedule_cache = schedule_source.get_trading_schedule(self.ticker, self.class_code or 'TQBR')
+                self._schedule_cache = self.bcs_client.get_trading_schedule(self.ticker, self.class_code or 'TQBR')
                 self._schedule_cache_time = now_ts
 
             if self._schedule_cache and isinstance(self._schedule_cache, dict):
@@ -2642,61 +2659,40 @@ class LongBot:
                     et_raw = session.get('endDate') or session.get('end') or session.get('end_time')
                     st_val, et_val, is_full_dt = _parse_session_bounds(st_raw, et_raw)
                     if st_val is not None and et_val is not None:
-                        if is_full_dt:
-                            if st_val <= now_utc <= et_val:
-                                matched_session = session
-                                break
-                        else:
-                            if _is_in_range(now_utc_time, st_val, et_val):
-                                matched_session = session
-                                break
+                        if (is_full_dt and st_val <= now_utc <= et_val) or (not is_full_dt and _is_in_range(now_utc_time, st_val, et_val)):
+                            matched_session = session
+                            break
 
-                sched_label = self.adapter.broker_name if self.adapter else "БКС API"
                 closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
-
                 if matched_session:
                     s_type = matched_session.get('tradingSessionType') or matched_session.get('type') or 'Сессия'
                     s_status = str(matched_session.get('tradingSessionStatus') or matched_session.get('status') or '').upper()
-
                     if any(m in str(s_type).upper() for m in closed_markers) or any(m in s_status for m in closed_markers):
-                        return False, f"{sched_label}: '{s_type}' ({s_status or 'CLOSED'})"
-
+                        return False, f"БКС API: '{s_type}' ({s_status or 'CLOSED'})"
                     is_auction = any(k in str(s_type).lower() for k in ('аукцион', 'auction'))
-                    is_market_order = getattr(self, 'order_type', 'market') == 'market'
-
-                    # Защита от торговли в неликвидную утреннюю сессию (до 07:00 UTC / 10:00 МСК) и в периоды аукционов MOEX
+                    is_market_order = order_type == 'market'
                     if now_utc_time < time(6, 50):
-                        return False, f"{sched_label}: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
+                        return False, f"БКС API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
                     if time(6, 50) <= now_utc_time < time(7, 0) and is_market_order:
-                        return False, f"{sched_label}: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
+                        return False, "БКС API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
                     if time(15, 40) <= now_utc_time < time(16, 5) and is_market_order:
-                        return False, f"{sched_label}: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
-
+                        return False, "БКС API: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
                     if s_status in ('OPEN', 'AVAILABLE', 'ACTIVE') or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
-                        if matched_session.get('marketOrderAvailable') is False and is_market_order:
-                            return False, f"{sched_label}: '{s_type}' — рыночные заявки временно недоступны для инструмента (доступны только лимитные)"
                         if is_auction and is_market_order:
-                            return False, f"{sched_label}: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
-                        elif is_auction and not is_market_order:
-                            return True, f"{sched_label}: '{s_type}' (лимитные заявки разрешены биржей)"
-                        return True, f"{sched_label}: '{s_type}' (OPEN)"
-                    else:
-                        return False, f"{sched_label}: '{s_type}' ({s_status})"
+                            return False, f"БКС API: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
+                        if is_auction and not is_market_order:
+                            return True, f"БКС API: '{s_type}' (лимитные заявки разрешены биржей)"
+                        return True, f"БКС API: '{s_type}' (OPEN)"
+                    return False, f"БКС API: '{s_type}' ({s_status})"
 
-                # Если сессии переданы, но текущее время не совпало ни с одной
                 if daily_schedule:
-                    return False, f"{sched_label}: перерыв между сессиями / ночная пауза"
+                    return False, "БКС API: перерыв между сессиями / ночная пауза"
 
-                # Если сессии не совпали, проверяем общий флаг рабочего дня
                 is_work_day = self._schedule_cache.get('isWorkDay', self._schedule_cache.get('isWorkingDay'))
                 if is_work_day is False:
-                    return False, f"{sched_label}: выходной день"
+                    return False, "БКС API: выходной день"
 
-        # Если брокерский адаптер подключен (LIVE), проверяем доступность торгов напрямую у брокера без MOEX ISS
-        if self.adapter and hasattr(self.adapter, 'is_trading_available') and not self.paper_mode:
-            return self.adapter.is_trading_available(self.ticker)
-
-        # 2. Резервный расчет по локальному расписанию MOEX TQBR (только для бумажного режима / без адаптера)
+        # 3. Резервный расчет по локальному расписанию MOEX TQBR (бумажный режим / без адаптера)
         utc_now = datetime.now(timezone.utc)
         current_time = utc_now.time()
         # Торговый день определяется с учетом утреннего старта (03:45 UTC / 06:45 МСК)

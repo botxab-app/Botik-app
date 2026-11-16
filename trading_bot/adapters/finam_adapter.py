@@ -2204,38 +2204,20 @@ class FinamAdapter(BaseExchangeAdapter):
 
         return cached[1] if cached else None
 
-    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии через MOEX ISS и расписание Финам."""
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        """Проверяет доступность торговой сессии с приоритетом официального расписания Финам и учётом типа заявки."""
         from datetime import time as dt_time
         clean = (ticker or "SBER").split("@")[0].strip().upper()
+        is_market = (order_type or "market").strip().lower() == "market"
 
-        now_utc_t = datetime.now(timezone.utc).time()
-        if now_utc_t < dt_time(7, 0):
-            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        now_utc = datetime.now(timezone.utc)
+        now_utc_t = now_utc.time()
 
-        # 1. Приоритетная проверка официального статуса торгов на Московской бирже (MOEX ISS TQBR):
-        #    Гарантированно отсекает ночной дежурный режим (market standby), клиринг и выходные.
-        try:
-            from ..utils import get_moex_trading_status
-        except ImportError:
-            try:
-                from utils import get_moex_trading_status
-            except ImportError:
-                get_moex_trading_status = None
-
-        if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
-            if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
-            if moex_st in ("T", "A"):
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
-
-        # 2. Проверка по расписанию Финам с учетом полного UTC времени и фильтрацией закрытых/технических сессий
+        # 1. Приоритетная проверка по официальному расписанию Финам Trade API
         sched = self.get_trading_schedule(clean, "TQBR")
         if sched and isinstance(sched, dict):
             sessions = sched.get("sessions") or sched.get("schedule", [])
             if sessions and isinstance(sessions, list):
-                now_utc = datetime.now(timezone.utc)
                 closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
                 for s in sessions:
                     if not isinstance(s, dict):
@@ -2258,13 +2240,49 @@ class FinamAdapter(BaseExchangeAdapter):
                         if st_dt <= now_utc <= et_dt:
                             if s_type and any(m in s_type for m in closed_markers):
                                 return False, f"Финам Trade API: неторговый период ({s_type})"
-                            if s_type:
-                                return True, f"Финам Trade API: торговая сессия ({s_type})"
+                            if now_utc_t < dt_time(6, 50):
+                                return False, f"Финам Trade API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+                            is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                            if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
+                                return False, "Финам Trade API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
+                            if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
+                                return False, "Финам Trade API: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
+                            if is_auction and is_market:
+                                return False, f"Финам Trade API: Аукцион ({s_type}) — рыночные заявки заблокированы"
+                            if is_auction and not is_market:
+                                return True, f"Финам Trade API: Аукцион ({s_type}) — лимитные заявки разрешены"
+                            return True, f"Финам Trade API: торговая сессия ({s_type or 'OPEN'})"
                     except Exception:
                         pass
+                return False, "Финам Trade API: перерыв между сессиями / выходной"
 
-        # 3. Защитный fallback по времени торговых сессий MOEX (МСК UTC+3), если внешние API недоступны
-        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if dt_time(9, 50) <= msk_now <= dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+        # 2. Резервная проверка при недоступности расписания Финам
+        if now_utc_t < dt_time(6, 50):
+            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+
+        try:
+            from ..utils import get_moex_trading_status
+        except ImportError:
+            try:
+                from utils import get_moex_trading_status
+            except ImportError:
+                get_moex_trading_status = None
+
+        if get_moex_trading_status:
+            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            if moex_st == "N":
+                return False, "MOEX ISS: торги закрыты (статус N)"
+            if moex_st == "A":
+                if is_market:
+                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+            if moex_st == "T":
+                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+
+        # 3. Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
+        msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
+        if dt_time(10, 0) <= msk_now < dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
             return True, "По расписанию сессий MOEX (МСК)"
-        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв)"
+        if (dt_time(9, 50) <= msk_now < dt_time(10, 0) or dt_time(18, 40) <= msk_now < dt_time(19, 5)) and not is_market:
+            return True, "Аукцион MOEX (лимитные заявки разрешены)"
+        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв или аукцион)"

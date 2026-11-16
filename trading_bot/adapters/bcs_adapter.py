@@ -1560,23 +1560,96 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
         return cached[1] if cached else None
 
-    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
         """
-        Проверяет доступность непрерывной торговой сессии на основе MOEX ISS, расписания БКС и торговых часов
-        (исключая дискретные аукционы открытия/закрытия, в которых биржа отклоняет рыночные заявки).
+        Проверяет доступность торговой сессии с приоритетом официального расписания БКС,
+        учитывая тип заявки (market/limit) в периоды аукционов и клиринга.
         """
-        from datetime import time as dt_time, timedelta
+        from datetime import time as dt_time
         clean = (ticker or "SBER").strip().upper()
+        is_market = (order_type or "market").strip().lower() == "market"
 
-        now_utc_t = datetime.now(timezone.utc).time()
-        if now_utc_t < dt_time(7, 0):
+        now_utc = datetime.now(timezone.utc)
+        now_utc_t = now_utc.time()
+
+        # 1. Приоритет: официальное расписание БКС (BCS Information Service)
+        sched = self.get_trading_schedule(clean, "TQBR")
+        if sched and isinstance(sched, dict):
+            daily_schedule = sched.get("dailySchedule", []) or sched.get("sessions", [])
+            closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
+
+            def _parse_bounds(st_str: str, et_str: str):
+                if not st_str or not et_str:
+                    return None, None, False
+                try:
+                    if "T" in str(st_str) and "T" in str(et_str):
+                        st_dt = datetime.fromisoformat(str(st_str).replace("Z", "+00:00")).astimezone(timezone.utc)
+                        et_dt = datetime.fromisoformat(str(et_str).replace("Z", "+00:00")).astimezone(timezone.utc)
+                        return st_dt, et_dt, True
+                except Exception:
+                    pass
+                try:
+                    def _to_t(v: str) -> time:
+                        parts = str(v).split(":")
+                        return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0, int(parts[2]) if len(parts) > 2 else 0)
+                    return _to_t(st_str), _to_t(et_str), False
+                except Exception:
+                    return None, None, False
+
+            def _in_t_range(cur_t: time, start_t: time, end_t: time) -> bool:
+                if start_t <= end_t:
+                    return start_t <= cur_t <= end_t
+                return cur_t >= start_t or cur_t <= end_t
+
+            matched_session = None
+            for session in daily_schedule:
+                if not isinstance(session, dict):
+                    continue
+                st_raw = session.get("startDate") or session.get("start") or session.get("start_time")
+                et_raw = session.get("endDate") or session.get("end") or session.get("end_time")
+                st_val, et_val, is_full_dt = _parse_bounds(st_raw, et_raw)
+                if st_val is not None and et_val is not None:
+                    if (is_full_dt and st_val <= now_utc <= et_val) or (not is_full_dt and _in_t_range(now_utc_t, st_val, et_val)):
+                        matched_session = session
+                        break
+
+            if matched_session:
+                s_type = matched_session.get("tradingSessionType") or matched_session.get("type") or "Сессия"
+                s_status = str(matched_session.get("tradingSessionStatus") or matched_session.get("status") or "").upper()
+                if any(m in str(s_type).upper() for m in closed_markers) or any(m in s_status for m in closed_markers):
+                    return False, f"БКС API: '{s_type}' ({s_status or 'CLOSED'})"
+
+                if now_utc_t < dt_time(6, 50):
+                    return False, f"БКС API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+
+                is_auction = any(k in str(s_type).lower() for k in ("аукцион", "auction"))
+                if s_status in ("OPEN", "AVAILABLE", "ACTIVE") or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
+                    if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
+                        return False, "БКС API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
+                    if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
+                        return False, "БКС API: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
+                    if is_auction and is_market:
+                        return False, f"БКС API: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
+                    if is_auction and not is_market:
+                        return True, f"БКС API: '{s_type}' (лимитные заявки разрешены биржей)"
+                    return True, f"БКС API: '{s_type}' (OPEN)"
+                return False, f"БКС API: '{s_type}' ({s_status})"
+
+            if daily_schedule:
+                return False, "БКС API: перерыв между сессиями / ночная пауза"
+
+            is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
+            if is_work_day is False:
+                return False, "БКС API: выходной / неторговый день"
+
+        # 2. Резерв при недоступности расписания БКС: MOEX ISS и торговые часы
+        if now_utc_t < dt_time(6, 50):
             return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
         if now_utc_t >= dt_time(20, 49, 50):
             return False, f"Аукцион закрытия / окончание вечерней сессии MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
-        if dt_time(15, 39, 50) <= now_utc_t < dt_time(16, 5, 0):
+        if dt_time(15, 39, 50) <= now_utc_t < dt_time(16, 5, 0) and is_market:
             return False, f"Аукцион закрытия основной сессии / вечерний клиринг MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
-        # 1. Приоритетная проверка официального статуса торгов MOEX ISS
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -1590,61 +1663,17 @@ class BcsAdapter(BaseExchangeAdapter):
             if moex_st == "N":
                 return False, "MOEX ISS: торги закрыты (статус N)"
             if moex_st == "A":
-                return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                if is_market:
+                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
             if moex_st == "T":
                 return True, f"MOEX ISS: непрерывные торги активны (статус T, сессия {moex_sess or '1'})"
 
-        # 2. Проверяем расписание БКС
-        sched = self.get_trading_schedule(clean, "TQBR")
-        if sched and isinstance(sched, dict):
-            is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
-            if is_work_day is False:
-                return False, "БКС API: выходной / неторговый день"
-
-            daily_schedule = sched.get("dailySchedule", [])
-            if daily_schedule:
-                now_utc = datetime.now(timezone.utc).time()
-
-                def _parse_time(t_str: str) -> Optional[time]:
-                    if not t_str:
-                        return None
-                    try:
-                        if "T" in t_str:
-                            dt = datetime.fromisoformat(t_str.replace("Z", "+00:00"))
-                            return dt.astimezone(timezone.utc).time()
-                        parts = t_str.split(":")
-                        return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0, int(parts[2]) if len(parts) > 2 else 0)
-                    except Exception:
-                        return None
-
-                def _is_in_range(now_t: time, start_t: time, end_t: time) -> bool:
-                    if start_t <= end_t:
-                        return start_t <= now_t <= end_t
-                    return now_t >= start_t or now_t <= end_t
-
-                matched_session = None
-                for session in daily_schedule:
-                    st = _parse_time(session.get("startDate", ""))
-                    et = _parse_time(session.get("endDate", ""))
-                    if st and et and _is_in_range(now_utc, st, et):
-                        matched_session = session
-                        break
-
-                if matched_session:
-                    s_type = matched_session.get("tradingSessionType", "Сессия")
-                    s_status = str(matched_session.get("tradingSessionStatus", "")).upper()
-                    if s_status == "OPEN" and "AUCTION" not in str(s_type).upper():
-                        return True, f"БКС API: '{s_type}' (OPEN)"
-                    else:
-                        return False, f"БКС API: '{s_type}' ({s_status})"
-                else:
-                    # Расписание получено, но текущее время не попадает ни в одну торговую сессию
-                    return False, "БКС API: перерыв между сессиями / ночная пауза"
-
-        # 3. Резервный расчет по времени непрерывных торговых сессий MOEX (МСК UTC+3)
-        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
+        msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
         if dt_time(10, 0) <= msk_now < dt_time(18, 39, 50) or dt_time(19, 5) <= msk_now < dt_time(23, 49, 50):
             return True, "По расписанию непрерывных торгов MOEX (МСК)"
+        if dt_time(9, 50) <= msk_now < dt_time(10, 0) and not is_market:
+            return True, "Аукцион открытия MOEX (лимитные заявки разрешены)"
 
         return False, "Вне времени непрерывных торговых сессий MOEX (ночной перерыв / клиринг / аукцион)"
 

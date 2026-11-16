@@ -222,8 +222,8 @@ class BaseExchangeAdapter(ABC):
         """Запрашивает официальное расписание торгов инструмента у брокера (кэшируется адаптером)."""
         return None
 
-    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии на бирже для инструмента."""
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        """Проверяет доступность торговой сессии на бирже для инструмента с учётом типа заявки (market/limit)."""
         return True, "Сессия открыта"
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:

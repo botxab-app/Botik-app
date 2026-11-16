@@ -15,7 +15,7 @@ import logging
 import math
 import time as time_module
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, time as dt_time
 from typing import Dict, List, Optional, Tuple, Any
 
 try:
@@ -1527,34 +1527,22 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 continue
         return False
 
-    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
         """
-        Получает расписание и реальный торговый статус инструмента непосредственно у брокера Т-Банк:
-        1. Запрашивает календарь TradingSchedules (MOEX, а в выходные/неторговые дни также MOEX_WEEKEND).
-        2. Всегда проверяет реальный статус инструмента (MarketDataService/GetTradingStatus)
-           и допускает торговлю ТОЛЬКО в официальные биржевые сессии (блокируя DEALER_* режимы).
+        Единая точка проверки доступности официальной биржевой торговой сессии непосредственно через API Т-Банка
+        (MarketDataService/GetTradingStatus и InstrumentsService/TradingSchedules), без фолбэков на MOEX ISS.
+        Учитывает тип заявки (market/limit), жёстко блокирует внебиржевой дилерский режим (DEALER_*),
+        ночное время (00:00–06:50 МСК) и неликвидную утреннюю сессию (до 06:50 UTC / 09:50 МСК).
         """
-        if not self.authenticate():
-            return None
         clean = (ticker or "SBER").strip().upper()
-        self.resolve_instrument_id(clean)
+        is_market = (order_type or "market").strip().lower() == "market"
 
         now_utc = datetime.now(timezone.utc)
-        msk_weekday = (now_utc + timedelta(hours=3)).weekday()
+        now_utc_time = now_utc.time()
+        utc_minutes = now_utc.hour * 60 + now_utc.minute
+        is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
 
-        # 1. Календарь площадок непосредственно из T-Invest API (без MOEX ISS)
-        base_data = self._fetch_exchange_schedule("MOEX") or {}
-        weekend_data: Optional[Dict[str, Any]] = None
-        if msk_weekday >= 5 or not base_data.get("isWorkDay"):
-            weekend_data = self._fetch_exchange_schedule("MOEX_WEEKEND")
-
-        # Выбираем актуальное брокерское расписание: приоритет MOEX (если активен), иначе MOEX_WEEKEND
-        preferred_schedule = base_data
-        if weekend_data and weekend_data.get("isWorkDay") and weekend_data.get("dailySchedule"):
-            if not base_data.get("isWorkDay") or self._has_active_session_now(weekend_data, now_utc):
-                preferred_schedule = weekend_data
-
-        # 2. Всегда уточняем реальный торговый статус конкретного инструмента (GetTradingStatus)
+        # 1. Приоритет: фактический статус инструмента в реальном времени (MarketDataService/GetTradingStatus)
         status_data = self.get_trading_status(clean)
         if status_data and isinstance(status_data, dict):
             st = str(status_data.get("tradingStatus") or "").upper()
@@ -1568,147 +1556,21 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
                 "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
             ):
-                return {
-                    "isWorkDay": False,
-                    "dailySchedule": [
-                        {
-                            "tradingSessionType": f"Внебиржевой дилерский режим ({st}) — официальная биржевая сессия закрыта",
-                            "tradingSessionStatus": "CLOSED",
-                            "startDate": "00:00:00",
-                            "endDate": "23:59:59",
-                        }
-                    ],
-                }
-
-            if st in (
-                "SECURITY_TRADING_STATUS_OPENING_PERIOD",
-                "SECURITY_TRADING_STATUS_OPENING_AUCTION_PERIOD",
-                "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
-                "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
-                "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
-                "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION",
-            ):
-                return {
-                    "isWorkDay": True,
-                    "dailySchedule": [
-                        {
-                            "tradingSessionType": f"Аукцион MOEX ({st})",
-                            "tradingSessionStatus": "OPEN" if api_avail else "CLOSED",
-                            "startDate": "00:00:00",
-                            "endDate": "23:59:59",
-                            "marketOrderAvailable": market_avail,
-                            "limitOrderAvailable": limit_avail,
-                        }
-                    ],
-                }
-
-            if (
-                st
-                in (
-                    "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
-                    "SECURITY_TRADING_STATUS_SESSION_CLOSE",
-                    "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
-                )
-                or not api_avail
-                or not (limit_avail or market_avail)
-            ):
-                return {
-                    "isWorkDay": bool(preferred_schedule.get("isWorkDay", False)),
-                    "dailySchedule": [
-                        {
-                            "tradingSessionType": f"Торги по {clean} сейчас не проводятся ({st})",
-                            "tradingSessionStatus": "CLOSED",
-                            "startDate": "00:00:00",
-                            "endDate": "23:59:59",
-                        }
-                    ],
-                }
-
-            if st in (
-                "SECURITY_TRADING_STATUS_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_SESSION_OPEN",
-            ) and api_avail and (limit_avail or market_avail):
-                # Если в официальном календаре брокера (MOEX / MOEX_WEEKEND) есть активная сессия на сейчас — возвращаем её,
-                # дополняя флагами доступности ордеров инструмента.
-                if self._has_active_session_now(preferred_schedule, now_utc):
-                    enriched = dict(preferred_schedule)
-                    enriched["dailySchedule"] = [
-                        {
-                            **s,
-                            "marketOrderAvailable": market_avail,
-                            "limitOrderAvailable": limit_avail,
-                        }
-                        for s in (preferred_schedule.get("dailySchedule") or [])
-                    ]
-                    return enriched
-
-                # Если GetTradingStatus подтвердил официальную биржевую сессию (например, рабочая суббота или
-                # дополнительная официальная сессия), а календарь MOEX/MOEX_WEEKEND не совпал — доверяем статусу инструмента
-                session_label = (
-                    f"Официальная торговая сессия {clean} (доступны только лимитные заявки)"
-                    if not market_avail
-                    else f"Официальная торговая сессия {clean} ({st})"
-                )
-                return {
-                    "isWorkDay": True,
-                    "dailySchedule": [
-                        {
-                            "tradingSessionType": session_label,
-                            "tradingSessionStatus": "OPEN",
-                            "startDate": "00:00:00",
-                            "endDate": "23:59:59",
-                            "marketOrderAvailable": market_avail,
-                            "limitOrderAvailable": limit_avail,
-                        }
-                    ],
-                }
-
-        if preferred_schedule and (preferred_schedule.get("dailySchedule") or "isWorkDay" in preferred_schedule):
-            return preferred_schedule
-        return base_data if base_data else None
-
-    def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        """
-        Проверяет доступность официальной биржевой торговой сессии непосредственно через API Т-Банка
-        (MarketDataService/GetTradingStatus и InstrumentsService/TradingSchedules), без фолбэков на MOEX ISS.
-        Полностью блокирует внебиржевой дилерский режим (DEALER_*) и ночное время (00:00–06:50 МСК).
-        """
-        clean = (ticker or "SBER").strip().upper()
-        now_utc = datetime.now(timezone.utc)
-        utc_minutes = now_utc.hour * 60 + now_utc.minute
-        is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
-
-        status_data = self.get_trading_status(clean)
-        if status_data and isinstance(status_data, dict):
-            st = str(status_data.get("tradingStatus") or "").upper()
-            api_avail = bool(status_data.get("apiTradeAvailableFlag", True))
-            limit_avail = bool(status_data.get("limitOrderAvailableFlag", True))
-            market_avail = bool(status_data.get("marketOrderAvailableFlag", True))
-
-            if st in (
-                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
-                "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
-            ):
                 return False, f"Т-Банк API: {st} (внебиржевой дилерский режим — официальные биржевые торги закрыты)"
 
             if st in (
-                "SECURITY_TRADING_STATUS_NORMAL_TRADING",
-                "SECURITY_TRADING_STATUS_SESSION_OPEN",
-            ) and api_avail and (limit_avail or market_avail):
-                if is_moex_night:
-                    return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
-                return True, f"Т-Банк API: {st} (официальные биржевые торги активны)"
-
-            if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",
                 "SECURITY_TRADING_STATUS_OPENING_AUCTION_PERIOD",
                 "SECURITY_TRADING_STATUS_CLOSING_PERIOD",
                 "SECURITY_TRADING_STATUS_CLOSING_AUCTION",
                 "SECURITY_TRADING_STATUS_DISCRETE_AUCTION",
                 "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION",
-            ) and api_avail and limit_avail:
-                return True, f"Т-Банк API: {st} (период аукциона)"
+            ):
+                if not api_avail or not limit_avail:
+                    return False, f"Т-Банк API: Аукцион ({st}) — заявки временно недоступны"
+                if is_market:
+                    return False, f"Т-Банк API: Аукцион ({st}) — рыночные заявки заблокированы биржей"
+                return True, f"Т-Банк API: Аукцион ({st}) (лимитные заявки разрешены биржей)"
 
             if (
                 st
@@ -1722,21 +1584,52 @@ class TinkoffAdapter(BaseExchangeAdapter):
             ):
                 return False, f"Т-Банк API: {st} (торги закрыты)"
 
-        if is_moex_night:
-            return False, "MOEX: ночной перерыв между сессиями (00:00–06:50 МСК)"
+            if st in (
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+                "SECURITY_TRADING_STATUS_SESSION_OPEN",
+            ) and api_avail and (limit_avail or market_avail):
+                if is_moex_night:
+                    return False, "Т-Банк API: ночной перерыв между сессиями (00:00–06:50 МСК)"
+                if now_utc_time < dt_time(6, 50):
+                    return False, f"Т-Банк API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
+                if not market_avail and is_market:
+                    return False, f"Т-Банк API: Официальная сессия {clean} — рыночные заявки временно недоступны (доступны только лимитные)"
+                return True, f"Т-Банк API: {st} (официальные биржевые торги активны)"
 
-        # Резерв только через официальный календарь самого брокера Т-Банк (TradingSchedules), без MOEX ISS
+        if is_moex_night:
+            return False, "Т-Банк API: ночной перерыв между сессиями (00:00–06:50 МСК)"
+
+        # 2. Резерв: официальный календарь самого брокера Т-Банк (TradingSchedules для MOEX / MOEX_WEEKEND), без MOEX ISS
         msk_weekday = (now_utc + timedelta(hours=3)).weekday()
         moex_sched = self._fetch_exchange_schedule("MOEX")
-        if self._has_active_session_now(moex_sched, now_utc):
-            return True, "Т-Банк API: активная сессия по расписанию MOEX"
-
+        weekend_sched: Optional[Dict[str, Any]] = None
         if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")):
             weekend_sched = self._fetch_exchange_schedule("MOEX_WEEKEND")
-            if self._has_active_session_now(weekend_sched, now_utc):
-                return True, "Т-Банк API: активная официальная сессия MOEX_WEEKEND"
-            if weekend_sched and weekend_sched.get("isWorkDay") is False and (not moex_sched or moex_sched.get("isWorkDay") is False):
-                return False, "Т-Банк API: выходной день"
+
+        for sched_data, label in ((moex_sched, "MOEX"), (weekend_sched, "MOEX_WEEKEND")):
+            if not sched_data or not sched_data.get("isWorkDay"):
+                continue
+            for session in sched_data.get("dailySchedule") or []:
+                st_raw = session.get("startDate")
+                et_raw = session.get("endDate")
+                if not st_raw or not et_raw:
+                    continue
+                try:
+                    st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    et_dt = datetime.fromisoformat(str(et_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    if st_dt <= now_utc <= et_dt:
+                        if now_utc_time < dt_time(6, 50):
+                            return False, f"Т-Банк API: Ожидание основной сессии {label} (старт в 07:00 UTC / 10:00 МСК)"
+                        s_type = str(session.get("tradingSessionType") or "Сессия")
+                        is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                        if is_auction and is_market:
+                            return False, f"Т-Банк API: Аукцион ({s_type}) — рыночные заявки заблокированы"
+                        return True, f"Т-Банк API: '{s_type}' (OPEN)"
+                except Exception:
+                    continue
+
+        if (moex_sched and moex_sched.get("isWorkDay") is False) and (not weekend_sched or weekend_sched.get("isWorkDay") is False):
+            return False, "Т-Банк API: выходной день"
 
         return False, "Т-Банк API: вне торговой сессии"
 
