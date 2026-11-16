@@ -2290,7 +2290,7 @@ class LongBot:
         self.position_open = True
 
         scale_val = getattr(self, 'scale', 2) or 2
-        logger.info(f"🚀 [{self.name}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
+        logger.info(f"🚀 [{self.name}] [{self.ticker}] СТАРТ ЦИКЛА #{self.cycles_completed + 1}: Покупка {qty} акций ({lots} лот) по цене {price:.{scale_val}f} ₽. Инвестировано: {cost:,.2f} ₽{order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
         self._record_trade_history(
             side="BUY",
@@ -2372,7 +2372,7 @@ class LongBot:
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
         status_tag = "" if is_terminal_fill else " [ЧАСТИЧНОЕ ИСПОЛНЕНИЕ]"
         logger.info(
-            f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}{status_tag}: Докупка +{delta_qty} акций ({lots} лот) "
+            f"⚡ [{self.name}] [{self.ticker}] УСРЕДНЕНИЕ ШАГ #{self.current_step}{status_tag}: Докупка +{delta_qty} акций ({lots} лот) "
             f"по {fill_price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. "
             f"Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽) | [Ордер #{self.last_order_id}]"
         )
@@ -2454,7 +2454,7 @@ class LongBot:
         if remaining_qty == 0:
             self.cycles_completed += 1
             logger.info(
-                f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {actual_sold} акций ({lots_sold} лот) по {fill_price:.{scale_val}f} ₽. "
+                f"🎯 [{self.name}] [{self.ticker}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {actual_sold} акций ({lots_sold} лот) по {fill_price:.{scale_val}f} ₽. "
                 f"Профит: +{partial_profit:,.2f} ₽ (+{partial_profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽ | [Ордер #{self.last_order_id}]"
             )
             self._record_trade_history(
@@ -2983,7 +2983,7 @@ class LongBot:
         self.last_trade_price = price
         self.last_trade_quantity = buy_qty
 
-        logger.info(f"⚡ [{self.name}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
+        logger.info(f"⚡ [{self.name}] [{self.ticker}] УСРЕДНЕНИЕ ШАГ #{self.current_step}: Докупка +{buy_qty} акций ({lots} лот) по {price:.{scale_val}f} ₽ (+{buy_cost:,.2f} ₽). Новая средняя: {self.average_price:.{scale_val}f} ₽. Всего в позиции: {self.current_quantity} шт ({self.current_invested:,.2f} ₽){order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
         self._record_trade_history(
             side="BUY",
@@ -3146,7 +3146,7 @@ class LongBot:
         self.cycles_completed += 1
 
         scale_val = getattr(self, 'scale', 2) or 2
-        logger.info(f"🎯 [{self.name}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.{scale_val}f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
+        logger.info(f"🎯 [{self.name}] [{self.ticker}] ТЕЙК-ПРОФИТ ВЫПОЛНЕН! Продажа {qty_to_sell} акций ({lots_to_sell} лот) по {price:.{scale_val}f} ₽. Профит цикла: +{profit:,.2f} ₽ (+{profit_pct:.2f}%). Всего накоплено: +{self.total_realized_profit:,.2f} ₽{order_info}")
         broker_name = getattr(self.adapter, 'broker_name', 'БКС') if self.adapter else 'БКС'
         self._record_trade_history(
             side="SELL",

@@ -643,10 +643,33 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   // 2. Unified Trade Ledger with immutable timestamps (server trades + deterministic locked reconciliation if needed)
   const allScopedTrades = useMemo<ClientBotTradeRecord[]>(() => {
     const rawTrades = bundle?.trades || [];
-    const allowedBotIds = new Set(baseBotsStats.map((b) => b.botId));
+    const hasRealClientBots = configs.some(
+      (c) => c.id !== 'bot-sber-1' && c.id !== 'bot-gazp-1' && !['VKCO', 'VTBR', 'TQBR'].includes(c.ticker.toUpperCase())
+    );
+    const allowedTradeBotIds = new Set<string>();
+    for (const cfg of configs) {
+      const tk = cfg.ticker.toUpperCase();
+      if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) continue;
+      if (hasRealClientBots && (cfg.id === 'bot-sber-1' || cfg.id === 'bot-gazp-1')) continue;
+      if (brokerFilter !== 'all' && (cfg.broker || 'bcs') !== brokerFilter) continue;
+      if (botTypeFilter !== 'all' && (cfg.botType || 'antigeil') !== botTypeFilter) continue;
+      allowedTradeBotIds.add(cfg.id);
+    }
+    for (const b of bundle?.botsStats || []) {
+      const tk = b.ticker.toUpperCase();
+      if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) continue;
+      if (hasRealClientBots && (b.botId === 'bot-sber-1' || b.botId === 'bot-gazp-1')) continue;
+      if (brokerFilter !== 'all' && b.broker !== brokerFilter) continue;
+      if (botTypeFilter !== 'all' && b.botType !== botTypeFilter) continue;
+      allowedTradeBotIds.add(b.botId);
+    }
+
     const result: ClientBotTradeRecord[] = rawTrades.filter((t) => {
-      if (!allowedBotIds.has(t.botId)) return false;
+      if (allowedTradeBotIds.size > 0 && !allowedTradeBotIds.has(t.botId)) return false;
+      if (brokerFilter !== 'all' && t.broker.toLowerCase() !== brokerFilter) return false;
+      if (botTypeFilter !== 'all' && t.botType !== botTypeFilter) return false;
       const tk = t.ticker.toUpperCase();
+      if (selectedTicker !== 'all' && tk !== selectedTicker) return false;
       if (['VKCO', 'VTBR', 'TQBR'].includes(tk)) return false;
       if (tk === 'RAGR' && (Number(t.price) < 45 || Number(t.realizedPnlRub) < 0)) return false;
       return true;
@@ -807,7 +830,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     }
 
     return result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [bundle?.trades, baseBotsStats, processStatuses, userId]);
+  }, [bundle?.trades, bundle?.botsStats, baseBotsStats, configs, processStatuses, brokerFilter, botTypeFilter, selectedTicker, userId]);
 
   // 3. Reconcile each bot's tradesCount, volume, and winRate with allScopedTrades so "Сделки (N)" always equals the trade table count
   const enrichedBotsStats = useMemo<ClientBotDetailedStat[]>(() => {
@@ -939,7 +962,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     });
   }, [allScopedTrades, period, selectedBotId]);
 
-  // Aggregated Ticker Breakdown (always synchronized with displayedBots so cycle & trade counts match 100%)
+  // Aggregated Ticker Breakdown (synchronized with displayedBots, falling back to historical trades if no active bot runs the selected ticker)
   const resolvedTickerBreakdown = useMemo(() => {
     const map = new Map<
       string,
@@ -953,20 +976,56 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       }
     >();
 
-    for (const b of displayedBots) {
-      const cur = map.get(b.ticker) || {
-        ticker: b.ticker,
-        pnlRub: 0,
-        volumeRub: 0,
-        tradesCount: 0,
-        cyclesCompleted: 0,
-        winRatePct: b.winRatePct ?? 100,
-      };
-      cur.pnlRub += b.realizedPnlRub;
-      cur.volumeRub += b.totalVolumeRub;
-      cur.tradesCount += b.tradesCount;
-      cur.cyclesCompleted += b.cyclesCompleted;
-      map.set(b.ticker, cur);
+    if (displayedBots.length > 0) {
+      for (const b of displayedBots) {
+        const cur = map.get(b.ticker) || {
+          ticker: b.ticker,
+          pnlRub: 0,
+          volumeRub: 0,
+          tradesCount: 0,
+          cyclesCompleted: 0,
+          winRatePct: b.winRatePct ?? 100,
+        };
+        cur.pnlRub += b.realizedPnlRub;
+        cur.volumeRub += b.totalVolumeRub;
+        cur.tradesCount += b.tradesCount;
+        cur.cyclesCompleted += b.cyclesCompleted;
+        map.set(b.ticker, cur);
+      }
+    } else if (displayedTrades.length > 0) {
+      const closesByTicker = new Map<string, { wins: number; total: number }>();
+      for (const t of displayedTrades) {
+        const tk = t.ticker.toUpperCase();
+        const isClose = t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close';
+        const cur = map.get(tk) || {
+          ticker: tk,
+          pnlRub: 0,
+          volumeRub: 0,
+          tradesCount: 0,
+          cyclesCompleted: 0,
+          winRatePct: 0,
+        };
+        cur.pnlRub += Number(t.realizedPnlRub || 0);
+        cur.volumeRub += Number(t.volumeRub || 0);
+        cur.tradesCount += 1;
+        if (isClose) {
+          cur.cyclesCompleted += 1;
+          const cl = closesByTicker.get(tk) || { wins: 0, total: 0 };
+          cl.total += 1;
+          if ((t.realizedPnlRub ?? 0) >= 0) cl.wins += 1;
+          closesByTicker.set(tk, cl);
+        }
+        map.set(tk, cur);
+      }
+      for (const [tk, cur] of map.entries()) {
+        const cl = closesByTicker.get(tk);
+        cur.winRatePct =
+          cl && cl.total > 0
+            ? Number(((cl.wins / cl.total) * 100).toFixed(1))
+            : cur.pnlRub > 0
+            ? 100
+            : 0;
+      }
     }
 
     return Array.from(map.values())
@@ -976,12 +1035,20 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         volumeRub: Number(item.volumeRub.toFixed(2)),
       }))
       .sort((a, b) => b.pnlRub - a.pnlRub);
-  }, [displayedBots]);
+  }, [displayedBots, displayedTrades]);
 
   // Overview KPIs (live-reconciled)
   const overview = useMemo(() => {
     const base = bundle?.overview;
-    const totalRealizedRub = displayedBots.reduce((acc, b) => acc + b.realizedPnlRub, 0);
+    const closingTrades = displayedTrades.filter(
+      (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
+    );
+    const winningCloses = closingTrades.filter((t) => (t.realizedPnlRub ?? 0) >= 0);
+
+    const hasScopedBots = displayedBots.length > 0;
+    const totalRealizedRub = hasScopedBots
+      ? displayedBots.reduce((acc, b) => acc + b.realizedPnlRub, 0)
+      : displayedTrades.reduce((acc, t) => acc + (Number(t.realizedPnlRub) || 0), 0);
     const totalAllocatedRub = displayedBots.reduce((acc, b) => acc + b.allocatedBudgetRub, 0);
     const multikWithoutFixedBudgetCount = displayedBots.filter(
       (b) => b.botType === 'multik' && b.allocatedBudgetRub === 0
@@ -993,7 +1060,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     const unrealizedPct =
       totalInvestedRub > 0 ? Number(((unrealizedRub / totalInvestedRub) * 100).toFixed(2)) : 0;
     const openPositionsCount = displayedBots.filter((b) => b.positionOpen).length;
-    const totalCycles = displayedBots.reduce((acc, b) => acc + b.cyclesCompleted, 0);
+    const totalCycles = hasScopedBots
+      ? displayedBots.reduce((acc, b) => acc + b.cyclesCompleted, 0)
+      : closingTrades.length;
     const totalTrades = Math.max(
       displayedTrades.length,
       displayedBots.reduce((acc, b) => acc + b.tradesCount, 0)
@@ -1006,10 +1075,6 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       (computedTradesVolume > 0 ? computedTradesVolume : computedBotsVolume).toFixed(2)
     );
 
-    const closingTrades = displayedTrades.filter(
-      (t) => t.side === 'SELL' || t.tradeType === 'take_profit' || t.tradeType === 'close'
-    );
-    const winningCloses = closingTrades.filter((t) => (t.realizedPnlRub ?? 0) >= 0);
     const computedWinRatePct =
       closingTrades.length > 0
         ? Number(((winningCloses.length / closingTrades.length) * 100).toFixed(1))

@@ -324,7 +324,9 @@ class StatisticsService {
             orderId: r.order_id || undefined,
             createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
           };
-          this.tradesById.set(rec.id, rec);
+          if (!this.tradesById.has(rec.id)) {
+            this.tradesById.set(rec.id, rec);
+          }
         }
         this.sanitizeDuplicateOpenPosRecords();
         this.scheduleDiskSave();
@@ -351,7 +353,74 @@ class StatisticsService {
     }, 1000);
   }
 
-  private saveTradeRecord(record: BotTradeRecord, persistToBotDir = true): boolean {
+  private updateTradeInBotDir(botId: string, updatedRecord: BotTradeRecord): void {
+    if (!botId || !updatedRecord?.id) return;
+    try {
+      const workdir = botProcessManager.getBotWorkdir(botId);
+      const botHistPath = path.join(workdir, 'trades_history.json');
+      if (!fs.existsSync(botHistPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(botHistPath, 'utf-8'));
+      if (!Array.isArray(parsed)) return;
+
+      let fileChanged = false;
+      const nextList = parsed.map((item) => {
+        if (!item || item.id !== updatedRecord.id) return item;
+        const needsTicker = Boolean(updatedRecord.ticker && item.ticker !== updatedRecord.ticker);
+        const needsBotName = Boolean(updatedRecord.botName && item.botName !== updatedRecord.botName);
+        const needsOrderId = Boolean(!item.orderId && updatedRecord.orderId);
+        const needsEntryPrice = Boolean(
+          (item.entryPrice === null || item.entryPrice === undefined) &&
+            updatedRecord.entryPrice !== null &&
+            updatedRecord.entryPrice !== undefined
+        );
+        if (needsTicker || needsBotName || needsOrderId || needsEntryPrice) {
+          fileChanged = true;
+          return {
+            ...item,
+            ticker: updatedRecord.ticker || item.ticker,
+            botName: updatedRecord.botName || item.botName,
+            orderId: item.orderId || updatedRecord.orderId,
+            entryPrice:
+              item.entryPrice !== null && item.entryPrice !== undefined
+                ? item.entryPrice
+                : updatedRecord.entryPrice,
+          };
+        }
+        return item;
+      });
+
+      if (fileChanged) {
+        fs.writeFileSync(botHistPath, JSON.stringify(nextList, null, 2), {
+          encoding: 'utf-8',
+          mode: 0o600,
+        });
+      }
+    } catch (_) {}
+  }
+
+  private persistMetadataUpdate(
+    existing: BotTradeRecord,
+    record: BotTradeRecord,
+    persistToBotDir: boolean
+  ): void {
+    this.scheduleDiskSave();
+    if (persistToBotDir && existing.botId) {
+      this.updateTradeInBotDir(existing.botId, existing);
+    }
+    if (isPostgresConfigured()) {
+      query('UPDATE bot_trades SET ticker = $1, bot_name = $2 WHERE id = $3', [
+        existing.ticker,
+        existing.botName,
+        existing.id,
+      ]).catch(() => {});
+    }
+  }
+
+  private saveTradeRecord(
+    record: BotTradeRecord,
+    persistToBotDir = true,
+    allowUpdateMetadata = false
+  ): boolean {
     if (!record || !record.id || record.quantity <= 0 || record.price <= 0) {
       return false;
     }
@@ -372,9 +441,11 @@ class StatisticsService {
     }
 
     // Never overwrite an existing record's immutable timestamp, but enrich missing orderId / entryPrice
+    // and optionally repair stale trd_log_* ticker/botName metadata inferred before session-context tracking
     if (this.tradesById.has(record.id)) {
       const existingSameId = this.tradesById.get(record.id)!;
       let enriched = false;
+      let metadataUpdated = false;
       if (!existingSameId.orderId && record.orderId) {
         existingSameId.orderId = record.orderId;
         enriched = true;
@@ -387,7 +458,19 @@ class StatisticsService {
         existingSameId.entryPrice = record.entryPrice;
         enriched = true;
       }
-      if (enriched) {
+      if (allowUpdateMetadata && existingSameId.id.startsWith('trd_log_')) {
+        if (record.ticker && existingSameId.ticker !== record.ticker) {
+          existingSameId.ticker = record.ticker;
+          metadataUpdated = true;
+        }
+        if (record.botName && existingSameId.botName !== record.botName) {
+          existingSameId.botName = record.botName;
+          metadataUpdated = true;
+        }
+      }
+      if (metadataUpdated) {
+        this.persistMetadataUpdate(existingSameId, record, persistToBotDir);
+      } else if (enriched) {
         this.scheduleDiskSave();
       }
       return false;
@@ -403,12 +486,29 @@ class StatisticsService {
         existing.side === record.side &&
         Math.abs(existing.quantity - record.quantity) < 0.001
       ) {
+        let enriched = false;
+        let metadataUpdated = false;
         if (
           (existing.entryPrice === null || existing.entryPrice === undefined) &&
           record.entryPrice !== null &&
           record.entryPrice !== undefined
         ) {
           existing.entryPrice = record.entryPrice;
+          enriched = true;
+        }
+        if (allowUpdateMetadata && existing.id.startsWith('trd_log_')) {
+          if (record.ticker && existing.ticker !== record.ticker) {
+            existing.ticker = record.ticker;
+            metadataUpdated = true;
+          }
+          if (record.botName && existing.botName !== record.botName) {
+            existing.botName = record.botName;
+            metadataUpdated = true;
+          }
+        }
+        if (metadataUpdated) {
+          this.persistMetadataUpdate(existing, record, persistToBotDir);
+        } else if (enriched) {
           this.scheduleDiskSave();
         }
         return false;
@@ -423,6 +523,7 @@ class StatisticsService {
         Math.abs(new Date(existing.createdAt).getTime() - new Date(record.createdAt).getTime()) < 2500
       ) {
         let enriched = false;
+        let metadataUpdated = false;
         if (!existing.orderId && record.orderId) {
           existing.orderId = record.orderId;
           enriched = true;
@@ -435,7 +536,19 @@ class StatisticsService {
           existing.entryPrice = record.entryPrice;
           enriched = true;
         }
-        if (enriched) {
+        if (allowUpdateMetadata && existing.id.startsWith('trd_log_')) {
+          if (record.ticker && existing.ticker !== record.ticker) {
+            existing.ticker = record.ticker;
+            metadataUpdated = true;
+          }
+          if (record.botName && existing.botName !== record.botName) {
+            existing.botName = record.botName;
+            metadataUpdated = true;
+          }
+        }
+        if (metadataUpdated) {
+          this.persistMetadataUpdate(existing, record, persistToBotDir);
+        } else if (enriched) {
           this.scheduleDiskSave();
         }
         return false;
@@ -467,13 +580,17 @@ class StatisticsService {
     }
 
     if (isPostgresConfigured()) {
+      const conflictClause =
+        allowUpdateMetadata && record.id.startsWith('trd_log_')
+          ? 'ON CONFLICT (id) DO UPDATE SET ticker = EXCLUDED.ticker, bot_name = EXCLUDED.bot_name'
+          : 'ON CONFLICT (id) DO NOTHING';
       query(
         `INSERT INTO bot_trades (
           id, user_id, bot_id, bot_name, bot_type, broker, ticker,
           side, trade_type, step, quantity, price, volume_rub,
           entry_price, realized_pnl_rub, realized_pnl_pct, commission, order_id, created_at
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-        ON CONFLICT (id) DO NOTHING`,
+        ${conflictClause}`,
         [
           record.id,
           record.userId,
@@ -1299,6 +1416,73 @@ class StatisticsService {
     return d.toISOString().slice(0, 10);
   }
 
+  private extractTickerFromBotName(name: string): string | null {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return null;
+    const ignoredWords = new Set([
+      'MULTIK',
+      'ANTIGEIL',
+      'TEST',
+      'LONG',
+      'SHORT',
+      'PRO',
+      'MOEX',
+      'LIVE',
+      'DEMO',
+      'BOT',
+      'TRADER',
+      'SERVER',
+      'SUPERVISOR',
+      'BCS',
+      'FINAM',
+      'TINKOFF',
+      'ALOR',
+      'PAPER',
+      'TQBR',
+      'SPBR',
+      'CETS',
+      'USD',
+      'RUB',
+    ]);
+    const prefixMatch = trimmed.match(/^(?:Робот|Bot)\s+([A-Z][A-Z0-9._-]{2,9})(?:\s|\(|$)/i);
+    if (prefixMatch) {
+      const cand = prefixMatch[1].toUpperCase();
+      if (!ignoredWords.has(cand)) return cand;
+    }
+    const parenMatch = trimmed.match(/\(([A-Z][A-Z0-9._-]{2,9})\)/);
+    if (parenMatch) {
+      const cand = parenMatch[1].toUpperCase();
+      if (!ignoredWords.has(cand)) return cand;
+    }
+    return null;
+  }
+
+  private extractLogTradeContext(line: string): { lineBotName?: string; lineTicker?: string } {
+    const ignoredBrackets = new Set(['INFO', 'WARNING', 'ERROR', 'DEBUG', 'DEDUP']);
+    const withTickerMatch = line.match(
+      /\[([^\]]+)\]\s+\[([A-Z0-9._-]{2,12})\]\s+(?:СТАРТ ЦИКЛА|УСРЕДНЕНИЕ ШАГ|ТЕЙК-ПРОФИТ ВЫПОЛНЕН)/i
+    );
+    if (withTickerMatch) {
+      const rawName = withTickerMatch[1].trim();
+      const rawTicker = withTickerMatch[2].toUpperCase();
+      return {
+        lineBotName: !ignoredBrackets.has(rawName.toUpperCase()) ? rawName : undefined,
+        lineTicker: rawTicker,
+      };
+    }
+
+    const nameOnlyMatch = line.match(
+      /\[([^\]]+)\]\s+(?:СТАРТ ЦИКЛА|УСРЕДНЕНИЕ ШАГ|ТЕЙК-ПРОФИТ ВЫПОЛНЕН)/i
+    );
+    if (nameOnlyMatch) {
+      const rawName = nameOnlyMatch[1].trim();
+      if (!ignoredBrackets.has(rawName.toUpperCase())) {
+        return { lineBotName: rawName };
+      }
+    }
+    return {};
+  }
+
   private backfillFromBotLog(
     userId: string,
     botId: string,
@@ -1419,7 +1603,7 @@ class StatisticsService {
           ) {
             this.tradesById.delete(tid);
           } else if (
-            ticker === 'RAGR' &&
+            rec.ticker?.toUpperCase() === 'RAGR' &&
             (Number(rec.price) < 45 ||
               Number(rec.realizedPnlRub) < 0 ||
               (rec.entryPrice !== null && rec.entryPrice !== undefined && Number(rec.entryPrice) > 0 && Number(rec.entryPrice) < 45))
@@ -1430,10 +1614,52 @@ class StatisticsService {
       }
 
       let lastValidEntryPrice = 0;
+      let currentLogTicker: string | null = null;
+      let currentLogBotName: string | null = null;
 
       for (let idx = 0; idx < lines.length; idx++) {
         const line = lines[idx];
-        if (!line || !lineTimes[idx] || !lineDates[idx]) continue;
+        if (!line) continue;
+
+        // Track historical ticker and bot name chronologically across bot restarts / config edits
+        if (
+          line.includes('--ticker') &&
+          (line.includes('Запуск Python процесса') ||
+            line.includes('martingale_v3.py') ||
+            line.includes('multik_runner.py'))
+        ) {
+          const tkMatch = line.match(/--ticker\s+([A-Z0-9._-]+)/i);
+          if (tkMatch) {
+            currentLogTicker = tkMatch[1].toUpperCase();
+          }
+          const nameMatch = line.match(/--name\s+(.+?)(?=\s+--[a-z-]+|$)/i);
+          if (nameMatch && nameMatch[1].trim()) {
+            currentLogBotName = nameMatch[1].trim();
+          }
+        }
+
+        const initMatch = line.match(/\[([^\]]+)\]\s*Инициализирован\s+в\s+.*?\bТикер=([A-Z0-9._-]+)/i);
+        if (initMatch) {
+          const initName = initMatch[1].trim();
+          if (!['INFO', 'WARNING', 'ERROR', 'DEBUG', 'DEDUP'].includes(initName.toUpperCase())) {
+            currentLogBotName = initName;
+          }
+          currentLogTicker = initMatch[2].toUpperCase();
+        }
+
+        if (!currentLogTicker) {
+          const streamMatch = line.match(
+            /(?:M1 свечи|стрим (?:Финам|Т-Инвестиций) для)\s+([A-Z0-9._-]+)/i
+          );
+          if (streamMatch) {
+            const cand = streamMatch[1].toUpperCase();
+            if (!['TQBR', 'SPBR', 'CETS', 'MOEX', 'TQIF', 'TQTF', 'TQOB'].includes(cand)) {
+              currentLogTicker = cand;
+            }
+          }
+        }
+
+        if (!lineTimes[idx] || !lineDates[idx]) continue;
 
         const isoTs = `${lineDates[idx]}T${lineTimes[idx]}Z`;
 
@@ -1443,11 +1669,18 @@ class StatisticsService {
           const qty = Number(startMatch[2]);
           const price = Number(startMatch[3]);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
+          const { lineBotName, lineTicker } = this.extractLogTradeContext(line);
+          const effectiveBotName = lineBotName || currentLogBotName || botName;
+          const effectiveTicker =
+            lineTicker ||
+            currentLogTicker ||
+            (lineBotName ? this.extractTickerFromBotName(lineBotName) : null) ||
+            ticker;
 
           // Skip phantom lot-divided rapid cycles before [STATE RECOVERY]
           if (
             (idx < stateRecoveryIdx && lastValidEntryPrice > 0 && price < lastValidEntryPrice * 0.5) ||
-            (ticker === 'RAGR' && price < 40)
+            (effectiveTicker === 'RAGR' && price < 40)
           ) {
             continue;
           }
@@ -1455,10 +1688,15 @@ class StatisticsService {
           if (qty > 0 && price > 0) {
             lastValidEntryPrice = price;
             const orderId = ordMatch ? ordMatch[1] : undefined;
-            // Remove any earlier trd_log_start_ record with the same orderId but wrong date prefix
+            // Remove any earlier trd_log_* record with the same orderId but wrong date prefix
             if (orderId) {
               for (const [tid, rec] of this.tradesById.entries()) {
-                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                if (
+                  tid.startsWith('trd_log_') &&
+                  rec.botId === botId &&
+                  rec.orderId === orderId &&
+                  rec.createdAt !== isoTs
+                ) {
                   this.tradesById.delete(tid);
                 }
               }
@@ -1468,10 +1706,10 @@ class StatisticsService {
                 id: `trd_log_start_${botId}_${isoTs}_${qty}`,
                 userId,
                 botId,
-                botName,
+                botName: effectiveBotName,
                 botType,
                 broker,
-                ticker,
+                ticker: effectiveTicker,
                 side: 'BUY',
                 tradeType: 'entry',
                 step: 0,
@@ -1485,6 +1723,7 @@ class StatisticsService {
                 orderId,
                 createdAt: isoTs,
               },
+              true,
               true
             );
           }
@@ -1500,11 +1739,24 @@ class StatisticsService {
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
           const newAvgMatch = line.match(/Новая средняя:\s*([\d.]+)\s*₽/i);
           const newAvgPrice = newAvgMatch ? Number(newAvgMatch[1]) : null;
+          const { lineBotName, lineTicker } = this.extractLogTradeContext(line);
+          const effectiveBotName = lineBotName || currentLogBotName || botName;
+          const effectiveTicker =
+            lineTicker ||
+            currentLogTicker ||
+            (lineBotName ? this.extractTickerFromBotName(lineBotName) : null) ||
+            ticker;
+
           if (qty > 0 && price > 0) {
             const orderId = ordMatch ? ordMatch[1] : undefined;
             if (orderId) {
               for (const [tid, rec] of this.tradesById.entries()) {
-                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                if (
+                  tid.startsWith('trd_log_') &&
+                  rec.botId === botId &&
+                  rec.orderId === orderId &&
+                  rec.createdAt !== isoTs
+                ) {
                   this.tradesById.delete(tid);
                 }
               }
@@ -1514,10 +1766,10 @@ class StatisticsService {
                 id: `trd_log_avg_${botId}_${isoTs}_s${step}_${qty}`,
                 userId,
                 botId,
-                botName,
+                botName: effectiveBotName,
                 botType,
                 broker,
-                ticker,
+                ticker: effectiveTicker,
                 side: 'BUY',
                 tradeType: 'averaging',
                 step,
@@ -1531,6 +1783,7 @@ class StatisticsService {
                 orderId,
                 createdAt: isoTs,
               },
+              true,
               true
             );
           }
@@ -1549,11 +1802,18 @@ class StatisticsService {
           let profitRub = Number(rawProfitStr);
           let profitPct = Number(rawPctStr);
           const ordMatch = line.match(/Заявка #([a-zA-Z0-9_-]+)/i);
+          const { lineBotName, lineTicker } = this.extractLogTradeContext(line);
+          const effectiveBotName = lineBotName || currentLogBotName || botName;
+          const effectiveTicker =
+            lineTicker ||
+            currentLogTicker ||
+            (lineBotName ? this.extractTickerFromBotName(lineBotName) : null) ||
+            ticker;
 
           // Handle the Nov 2 lot-division anomaly before [STATE RECOVERY]
           if (
             (idx < stateRecoveryIdx && lastValidEntryPrice > 0 && price < lastValidEntryPrice * 0.5) ||
-            (ticker === 'RAGR' && price < 40)
+            (effectiveTicker === 'RAGR' && price < 40)
           ) {
             // If this is the true close of Cycle #3 (where price was divided by qty = 3, e.g. 24.89 * 3 = 74.67 ₽),
             // reconstruct the true sale price and profit, then reset lastValidEntryPrice so subsequent phantom TPs are skipped.
@@ -1576,7 +1836,12 @@ class StatisticsService {
             const orderId = ordMatch ? ordMatch[1] : undefined;
             if (orderId) {
               for (const [tid, rec] of this.tradesById.entries()) {
-                if (rec.botId === botId && rec.orderId === orderId && rec.createdAt !== isoTs) {
+                if (
+                  tid.startsWith('trd_log_') &&
+                  rec.botId === botId &&
+                  rec.orderId === orderId &&
+                  rec.createdAt !== isoTs
+                ) {
                   this.tradesById.delete(tid);
                 }
               }
@@ -1586,10 +1851,10 @@ class StatisticsService {
                 id: `trd_log_tp_${botId}_${isoTs}_${qty}`,
                 userId,
                 botId,
-                botName,
+                botName: effectiveBotName,
                 botType,
                 broker,
-                ticker,
+                ticker: effectiveTicker,
                 side: 'SELL',
                 tradeType: 'take_profit',
                 step: null,
@@ -1603,6 +1868,7 @@ class StatisticsService {
                 orderId,
                 createdAt: isoTs,
               },
+              true,
               true
             );
           }
