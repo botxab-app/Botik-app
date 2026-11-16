@@ -1266,13 +1266,19 @@ class BcsApiClient:
         # Торговый день определяется с учетом утреннего старта (03:45 UTC / 06:45 МСК)
         trading_day_dt = utc_now - timedelta(hours=3, minutes=45)
         is_weekday = trading_day_dt.weekday() < 5
+        is_morning_auction = is_weekday and (time(3, 50) <= utc_time < time(4, 0))
         is_opening_auction = is_weekday and (time(6, 50) <= utc_time < time(7, 0))
         is_closing_auction = is_weekday and (time(15, 40) <= utc_time < time(15, 50))
         is_evening_auction = is_weekday and (time(16, 0) <= utc_time < time(16, 5))
-        is_any_auction = is_opening_auction or is_closing_auction or is_evening_auction
+        is_any_auction = is_morning_auction or is_opening_auction or is_closing_auction or is_evening_auction
 
         if order_type_code == "1" and is_any_auction:
-            auction_desc = "открытия (06:50–07:00 UTC)" if is_opening_auction else ("закрытия (15:40–15:50 UTC)" if is_closing_auction else "открытия вечерней сессии (16:00–16:05 UTC)")
+            auction_desc = (
+                "открытия утренней сессии (03:50–04:00 UTC)" if is_morning_auction
+                else ("открытия (06:50–07:00 UTC)" if is_opening_auction
+                else ("закрытия (15:40–15:50 UTC)" if is_closing_auction
+                else "открытия вечерней сессии (16:00–16:05 UTC)"))
+            )
             block_msg = f"Рыночные заявки заблокированы предохранителем бота: на MOEX идет аукцион {auction_desc}. Рыночные заявки запрещены регламентом биржи."
             logger.warning(f"⏸️ [BCS TRADE API] {block_msg}")
             return False, None, block_msg, None
@@ -2671,8 +2677,10 @@ class LongBot:
                         return False, f"БКС API: '{s_type}' ({s_status or 'CLOSED'})"
                     is_auction = any(k in str(s_type).lower() for k in ('аукцион', 'auction'))
                     is_market_order = order_type == 'market'
-                    if now_utc_time < time(6, 50):
-                        return False, f"БКС API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
+                    if now_utc_time < time(3, 50):
+                        return False, f"БКС API: ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
+                    if time(3, 50) <= now_utc_time < time(4, 0) and is_market_order:
+                        return False, "БКС API: Аукцион открытия утренней сессии (03:50–04:00 UTC / 06:50–07:00 МСК) — рыночные заявки заблокированы"
                     if time(6, 50) <= now_utc_time < time(7, 0) and is_market_order:
                         return False, "БКС API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
                     if time(15, 40) <= now_utc_time < time(16, 5) and is_market_order:
@@ -2703,6 +2711,17 @@ class LongBot:
             return False, f"MOEX: Выходной день (день недели {weekday + 1})"
 
         is_market_order = getattr(self, 'order_type', 'market') == 'market'
+
+        # 0. Аукцион открытия утренней сессии (03:50:00 - 03:59:59 UTC / 06:50–07:00 МСК)
+        if time(3, 50) <= current_time < time(4, 0):
+            if is_market_order:
+                return False, f"MOEX: Аукцион открытия утренней сессии (03:50–04:00 UTC). Рыночные заявки заблокированы биржей, ожидание старта в 04:00:00 UTC ({current_time.strftime('%H:%M:%S')} UTC)"
+            else:
+                return True, f"MOEX: Аукцион открытия утренней сессии (03:50–04:00 UTC). Лимитные заявки разрешены биржей"
+
+        # 0b. Утренняя сессия непрерывных торгов (04:00:00 - 06:49:59 UTC / 07:00–09:50 МСК)
+        if time(4, 0) <= current_time < time(6, 50):
+            return True, "MOEX: Утренняя торговая сессия (04:00–06:50 UTC / 07:00–09:50 МСК)"
 
         # 1. Аукцион открытия (06:50:00 - 06:59:59 UTC / 09:50–10:00 МСК)
         if time(6, 50) <= current_time < time(7, 0):
@@ -2737,7 +2756,7 @@ class LongBot:
         if time(16, 5) <= current_time <= time(20, 50):
             return True, "MOEX: Вечерняя торговая сессия (16:05–20:50 UTC)"
 
-        return False, f"MOEX: Вне торговых часов ({current_time.strftime('%H:%M')} UTC). Открытие в 06:50/07:00 UTC"
+        return False, f"MOEX: Вне торговых часов ({current_time.strftime('%H:%M')} UTC). Открытие в 03:50/04:00 UTC"
 
     def _load_instrument_info(self):
         """

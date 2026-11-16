@@ -1532,7 +1532,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         Единая точка проверки доступности официальной биржевой торговой сессии непосредственно через API Т-Банка
         (MarketDataService/GetTradingStatus и InstrumentsService/TradingSchedules), без фолбэков на MOEX ISS.
         Учитывает тип заявки (market/limit), жёстко блокирует внебиржевой дилерский режим (DEALER_*),
-        ночное время (00:00–06:50 МСК) и неликвидную утреннюю сессию (до 06:50 UTC / 09:50 МСК).
+        ночное время (00:00–06:50 МСК) и разрешает официальную утреннюю, основную и вечернюю сессии.
         """
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
@@ -1590,8 +1590,6 @@ class TinkoffAdapter(BaseExchangeAdapter):
             ) and api_avail and (limit_avail or market_avail):
                 if is_moex_night:
                     return False, "Т-Банк API: ночной перерыв между сессиями (00:00–06:50 МСК)"
-                if now_utc_time < dt_time(6, 50):
-                    return False, f"Т-Банк API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_time.strftime('%H:%M')} UTC)"
                 if not market_avail and is_market:
                     return False, f"Т-Банк API: Официальная сессия {clean} — рыночные заявки временно недоступны (доступны только лимитные)"
                 return True, f"Т-Банк API: {st} (официальные биржевые торги активны)"
@@ -1618,13 +1616,15 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
                     et_dt = datetime.fromisoformat(str(et_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
                     if st_dt <= now_utc <= et_dt:
-                        if now_utc_time < dt_time(6, 50):
-                            return False, f"Т-Банк API: Ожидание основной сессии {label} (старт в 07:00 UTC / 10:00 МСК)"
                         s_type = str(session.get("tradingSessionType") or "Сессия")
                         is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                        if dt_time(3, 50) <= now_utc_time < dt_time(4, 0) and is_market:
+                            return False, "Т-Банк API: Аукцион открытия утренней сессии (06:50–07:00 МСК) — рыночные заявки заблокированы"
+                        if dt_time(6, 50) <= now_utc_time < dt_time(7, 0) and is_market:
+                            return False, "Т-Банк API: Аукцион открытия основной сессии (09:50–10:00 МСК) — рыночные заявки заблокированы"
                         if is_auction and is_market:
                             return False, f"Т-Банк API: Аукцион ({s_type}) — рыночные заявки заблокированы"
-                        return True, f"Т-Банк API: '{s_type}' (OPEN)"
+                        return True, f"Т-Банк API: '{s_type}' ({label} OPEN)"
                 except Exception:
                     continue
 

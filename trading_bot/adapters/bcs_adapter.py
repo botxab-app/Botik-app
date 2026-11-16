@@ -1619,11 +1619,13 @@ class BcsAdapter(BaseExchangeAdapter):
                 if any(m in str(s_type).upper() for m in closed_markers) or any(m in s_status for m in closed_markers):
                     return False, f"БКС API: '{s_type}' ({s_status or 'CLOSED'})"
 
-                if now_utc_t < dt_time(6, 50):
-                    return False, f"БКС API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+                if now_utc_t < dt_time(3, 50):
+                    return False, f"БКС API: ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
                 is_auction = any(k in str(s_type).lower() for k in ("аукцион", "auction"))
                 if s_status in ("OPEN", "AVAILABLE", "ACTIVE") or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
+                    if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
+                        return False, "БКС API: Аукцион открытия утренней сессии (03:50–04:00 UTC / 06:50–07:00 МСК) — рыночные заявки заблокированы"
                     if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
                         return False, "БКС API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
                     if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
@@ -1643,10 +1645,14 @@ class BcsAdapter(BaseExchangeAdapter):
                 return False, "БКС API: выходной / неторговый день"
 
         # 2. Резерв при недоступности расписания БКС: MOEX ISS и торговые часы
-        if now_utc_t < dt_time(6, 50):
-            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if now_utc_t < dt_time(3, 50):
+            return False, f"Ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
         if now_utc_t >= dt_time(20, 49, 50):
             return False, f"Аукцион закрытия / окончание вечерней сессии MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
+            return False, f"Аукцион открытия утренней сессии MOEX TQBR (06:50–07:00 МСК) — рыночные заявки заблокированы"
+        if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
+            return False, f"Аукцион открытия основной сессии MOEX TQBR (09:50–10:00 МСК) — рыночные заявки заблокированы"
         if dt_time(15, 39, 50) <= now_utc_t < dt_time(16, 5, 0) and is_market:
             return False, f"Аукцион закрытия основной сессии / вечерний клиринг MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
@@ -1670,10 +1676,19 @@ class BcsAdapter(BaseExchangeAdapter):
                 return True, f"MOEX ISS: непрерывные торги активны (статус T, сессия {moex_sess or '1'})"
 
         msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
-        if dt_time(10, 0) <= msk_now < dt_time(18, 39, 50) or dt_time(19, 5) <= msk_now < dt_time(23, 49, 50):
+        if (
+            dt_time(7, 0) <= msk_now < dt_time(9, 50)
+            or dt_time(10, 0) <= msk_now < dt_time(18, 39, 50)
+            or dt_time(19, 5) <= msk_now < dt_time(23, 49, 50)
+        ):
             return True, "По расписанию непрерывных торгов MOEX (МСК)"
-        if dt_time(9, 50) <= msk_now < dt_time(10, 0) and not is_market:
-            return True, "Аукцион открытия MOEX (лимитные заявки разрешены)"
+        if (
+            dt_time(6, 50) <= msk_now < dt_time(7, 0)
+            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
+            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
+            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
+        ) and not is_market:
+            return True, "Аукцион MOEX (лимитные заявки разрешены)"
 
         return False, "Вне времени непрерывных торговых сессий MOEX (ночной перерыв / клиринг / аукцион)"
 

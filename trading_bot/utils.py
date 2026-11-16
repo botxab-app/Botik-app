@@ -221,6 +221,9 @@ def is_market_open(
         msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
 
     current_time = msk_time.time()
+    # Утренняя непрерывная торговая сессия: 07:00 - 09:50 МСК (без аукциона открытия 06:50-07:00)
+    if dt_time(7, 0) <= current_time < dt_time(9, 50):
+        return True
     # Основная непрерывная торговая сессия: 10:00 - 18:39:50 МСК (без аукциона открытия 09:50-10:00 и аукциона закрытия 18:40-18:45)
     if dt_time(10, 0) <= current_time < dt_time(18, 39, 50):
         return True

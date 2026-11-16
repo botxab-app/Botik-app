@@ -493,10 +493,19 @@ class AlorAdapter(BaseExchangeAdapter):
 
         # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
         msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if dt_time(10, 0) <= msk_now < dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+        if (
+            dt_time(7, 0) <= msk_now < dt_time(9, 50)
+            or dt_time(10, 0) <= msk_now < dt_time(18, 40)
+            or dt_time(19, 5) <= msk_now <= dt_time(23, 50)
+        ):
             return True, "По расписанию сессий MOEX (МСК)"
-        if (dt_time(9, 50) <= msk_now < dt_time(10, 0) or dt_time(18, 40) <= msk_now < dt_time(19, 5)) and not is_market:
+        if (
+            dt_time(6, 50) <= msk_now < dt_time(7, 0)
+            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
+            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
+            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
+        ) and not is_market:
             return True, "Аукцион MOEX (лимитные заявки разрешены)"
 
-        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв или аукцион)"
+        return False, "Вне времени торговых сессий MOEX (ночной перерыв, клиринг или аукцион)"
 

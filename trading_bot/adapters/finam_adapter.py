@@ -2178,9 +2178,6 @@ class FinamAdapter(BaseExchangeAdapter):
                             et_dt = end_pb.ToDatetime().replace(tzinfo=timezone.utc)
                         raw_type = getattr(s, "type", None) or getattr(s, "trading_session_type", None) or getattr(s, "status", None)
                         s_type = str(getattr(raw_type, "name", raw_type) or "").strip().upper()
-                        # На MOEX TQBR утренняя сессия (до 07:00 UTC / 10:00 МСК) отличается низкой ликвидностью и широким спредом
-                        if st_dt and et_dt and et_dt.time() <= datetime.strptime("07:00:00", "%H:%M:%S").time():
-                            s_type = f"MORNING_PAUSE_{s_type}"
                         sessions.append({
                             "type": s_type,
                             "start": st_dt.isoformat() if st_dt else "",
@@ -2240,9 +2237,11 @@ class FinamAdapter(BaseExchangeAdapter):
                         if st_dt <= now_utc <= et_dt:
                             if s_type and any(m in s_type for m in closed_markers):
                                 return False, f"Финам Trade API: неторговый период ({s_type})"
-                            if now_utc_t < dt_time(6, 50):
-                                return False, f"Финам Trade API: Ожидание основной сессии MOEX TQBR (старт в 07:00 UTC / 10:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+                            if now_utc_t < dt_time(3, 50):
+                                return False, f"Финам Trade API: ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
                             is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                            if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
+                                return False, "Финам Trade API: Аукцион открытия утренней сессии (03:50–04:00 UTC / 06:50–07:00 МСК) — рыночные заявки заблокированы"
                             if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
                                 return False, "Финам Trade API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
                             if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
@@ -2257,8 +2256,8 @@ class FinamAdapter(BaseExchangeAdapter):
                 return False, "Финам Trade API: перерыв между сессиями / выходной"
 
         # 2. Резервная проверка при недоступности расписания Финам
-        if now_utc_t < dt_time(6, 50):
-            return False, f"Ожидание открытия основной сессии MOEX TQBR в 07:00 UTC / 10:00 МСК (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if now_utc_t < dt_time(3, 50):
+            return False, f"Ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
 
         try:
             from ..utils import get_moex_trading_status
@@ -2281,8 +2280,17 @@ class FinamAdapter(BaseExchangeAdapter):
 
         # 3. Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
         msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
-        if dt_time(10, 0) <= msk_now < dt_time(18, 40) or dt_time(19, 5) <= msk_now <= dt_time(23, 50):
+        if (
+            dt_time(7, 0) <= msk_now < dt_time(9, 50)
+            or dt_time(10, 0) <= msk_now < dt_time(18, 40)
+            or dt_time(19, 5) <= msk_now <= dt_time(23, 50)
+        ):
             return True, "По расписанию сессий MOEX (МСК)"
-        if (dt_time(9, 50) <= msk_now < dt_time(10, 0) or dt_time(18, 40) <= msk_now < dt_time(19, 5)) and not is_market:
+        if (
+            dt_time(6, 50) <= msk_now < dt_time(7, 0)
+            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
+            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
+            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
+        ) and not is_market:
             return True, "Аукцион MOEX (лимитные заявки разрешены)"
-        return False, "Вне времени торговых сессий MOEX (ночной/утренний перерыв или аукцион)"
+        return False, "Вне времени торговых сессий MOEX (ночной перерыв, клиринг или аукцион)"
