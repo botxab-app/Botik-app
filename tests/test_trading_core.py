@@ -745,5 +745,157 @@ class TestMultikBaseBotCore(unittest.TestCase):
             self.assertFalse(bot._is_rest_night_blocked(datetime(2026, 11, 16, 8, 30, tzinfo=timezone.utc)))
 
 
+class TestFinamAndLoggingFixes(unittest.TestCase):
+    def test_finam_broker_name_and_client_order_id_20char_resolution(self):
+        from trading_bot.adapters.finam_adapter import FinamAdapter
+
+        adapter = FinamAdapter(api_token="finam_secret_token_over_20_chars", client_id="2093429")
+        # Before authentication, must not prematurely claim REST
+        self.assertEqual(adapter.broker_name, "Финам (Trade API)")
+        adapter._auth_verified = True
+        self.assertEqual(adapter.broker_name, "Финам (Trade API REST)")
+        adapter._use_grpc = True
+        self.assertEqual(adapter.broker_name, "Финам (Trade API gRPC)")
+
+        # 36-char UUID sent by martingale_v3 vs 20-char normalized cid stored on Finam
+        full_uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        short_cid = FinamAdapter._normalize_client_order_id(full_uuid)
+        self.assertEqual(short_cid, "a1b2c3d4e5f67890abcd")
+        self.assertEqual(len(short_cid), 20)
+
+        adapter.record_order_mapping("987654321", short_cid)
+        self.assertEqual(adapter._resolve_exchange_order_id(full_uuid), "987654321")
+        self.assertEqual(adapter._resolve_exchange_order_id(short_cid), "987654321")
+        self.assertEqual(adapter._resolve_exchange_order_id("", client_order_id=full_uuid), "987654321")
+
+        # REST fallback lookup by unmapped full 36-char UUID must match 20-char client_order_id returned by Finam
+        adapter._use_grpc = False
+        full_uuid_rest = "b2c3d4e5-f678-90ab-cdef-1234567890ab"
+
+        class _FakeResp:
+            status_code = 200
+            text = '{"orders": [{"order_id": "555111", "client_order_id": "b2c3d4e5f67890abcdef", "status": "ORDER_STATUS_FILLED", "executed_quantity": "11", "average_price": "45.03"}]}'
+
+            def json(self):
+                import json as _json
+                return _json.loads(self.text)
+
+        with patch.object(adapter, "authenticate", return_value=True), \
+             patch.object(adapter, "_request_api", side_effect=[None, _FakeResp()]):
+            st = adapter.get_order_status(full_uuid_rest, client_order_id=full_uuid_rest)
+            self.assertIsNotNone(st)
+            self.assertEqual(st.order_id, "555111")
+            self.assertEqual(st.status, OrderStatus.FILLED)
+            self.assertEqual(st.executed_qty, 11.0)
+
+    def test_finam_late_trading_evening_availability(self):
+        from trading_bot.adapters.finam_adapter import FinamAdapter
+
+        adapter = FinamAdapter(api_token="finam_secret_token_over_20_chars", client_id="2093429")
+        # 16:46:22 UTC == 19:46:22 MSK (evening LATE_TRADING session)
+        evening_utc = datetime(2026, 11, 16, 16, 46, 22, tzinfo=timezone.utc)
+        sched = {
+            "symbol": "DELI@MISX",
+            "sessions": [{
+                "type": "LATE_TRADING",
+                "start": "2026-11-16T16:05:00Z",
+                "end": "2026-11-16T20:50:00Z",
+            }],
+        }
+        with patch("trading_bot.adapters.finam_adapter.datetime") as mock_dt, \
+             patch.object(adapter, "get_trading_schedule", return_value=sched):
+            mock_dt.now.return_value = evening_utc
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            avail_mkt = get_market_availability(ticker="DELI", adapter=adapter, order_type="market")
+            self.assertFalse(avail_mkt.available)
+            self.assertFalse(avail_mkt.market_available)
+            self.assertTrue(avail_mkt.limit_available)
+            self.assertTrue(avail_mkt.limit_only)
+
+            avail_lim = get_market_availability(ticker="DELI", adapter=adapter, order_type="limit")
+            self.assertTrue(avail_lim.available)
+            self.assertTrue(avail_lim.limit_available)
+
+    def test_external_adapter_and_subscriber_info_logs_visible_and_masked(self):
+        import io
+        import logging
+
+        martingale_v3.configure_external_loggers()
+        buf = io.StringIO()
+        prev_stream = martingale_v3.console_handler.stream
+        martingale_v3.console_handler.setStream(buf)
+        try:
+            finam_log = logging.getLogger("FinamAdapter")
+            tb_log = logging.getLogger("TradingBot")
+            factory_log = logging.getLogger("AdapterFactory")
+
+            # Must have exactly one StreamHandler (non-file) so WARNINGs are never duplicated
+            for lg in (finam_log, tb_log, factory_log):
+                stream_handlers = [
+                    h for h in lg.handlers
+                    if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+                ]
+                self.assertEqual(len(stream_handlers), 1, f"Duplicate console handlers on {lg.name}")
+
+            finam_log.info("🔑 [Финам gRPC] Авторизация успешна")
+            tb_log.info("🔗 [Финам gRPC Stream] SubscribeQuote активен")
+            factory_log.info("🔌 Инициализирован коннектор Финам (Trade API)")
+            finam_log.warning("Bearer super_secret_token_value_12345")
+
+            output = buf.getvalue()
+            self.assertIn("Авторизация успешна", output)
+            self.assertIn("SubscribeQuote активен", output)
+            self.assertIn("Инициализирован коннектор Финам", output)
+            self.assertNotIn("super_secret_token_value_12345", output)
+            self.assertIn("Bearer ***MASKED***", output)
+            self.assertEqual(output.count("Bearer ***MASKED***"), 1)
+        finally:
+            martingale_v3.console_handler.setStream(prev_stream)
+
+    def test_stream_price_source_preserved_in_get_current_price(self):
+        fake = FakeBrokerAdapter(broker_id_val="finam", price=45.05)
+        fake._cached_stream_price = 45.05
+        fake._cached_stream_price_time = 9e18
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                cfg = {
+                    "id": "test_finam_bot",
+                    "name": "TestFinamBot",
+                    "ticker": "DELI",
+                    "broker": "bcs",  # Avoid starting real FinamStreamSubscriber thread in __init__
+                    "E": 1000.0,
+                    "P": 1.5,
+                    "Z": 0.5,
+                    "C": 0.8,
+                    "orderType": "limit",
+                    "workdir": tmpdir,
+                }
+                with patch.object(martingale_v3.ExchangeAdapterFactory, "create", return_value=fake), \
+                     patch.object(martingale_v3.LongBot, "start_bcs_websocket", return_value=None):
+                    bot = martingale_v3.LongBot(config=cfg, token="dummy_refresh_token_over_20_chars", bot_id="test_finam_bot", workdir=tmpdir)
+
+                class _FakeStream:
+                    is_connected = True
+
+                bot.finam_ws_client = _FakeStream()
+                bot.cached_price = 45.05
+                bot.price_source = "finam_ws"
+                bot._stream_price_update_time = __import__("time").time()
+
+                p = bot.get_current_price()
+                self.assertEqual(p, 45.05)
+                self.assertEqual(bot.price_source, "finam_ws")
+
+                # Even with force_refresh=True, fresh stream cache on adapter preserves finam_ws
+                p2 = bot.get_current_price(force_refresh=True)
+                self.assertEqual(p2, 45.05)
+                self.assertEqual(bot.price_source, "finam_ws")
+            finally:
+                os.chdir(prev_cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

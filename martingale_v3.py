@@ -198,7 +198,7 @@ class TokenMaskingFilter(logging.Filter):
     """Автоматически маскирует любые секретные токены, ключи и Bearer в записях лога"""
     JWT_PATTERN = re.compile(r'eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*')
     BEARER_PATTERN = re.compile(r'Bearer\s+[a-zA-Z0-9._-]+', re.IGNORECASE)
-    JSON_TOKEN_PATTERN = re.compile(r'"(refresh_token|token|access_token)":\s*"[^"]+"', re.IGNORECASE)
+    JSON_TOKEN_PATTERN = re.compile(r'"(refresh_token|token|access_token|secret|api_token)":\s*"[^"]+"', re.IGNORECASE)
 
     def filter(self, record):
         try:
@@ -345,31 +345,26 @@ class DedupFilter(logging.Filter):
                 self._is_flushing = False
 
 # ====================== ЛОГИРОВАНИЕ ======================
+token_masking_filter = TokenMaskingFilter()
+
 logger = logging.getLogger("LongBot")
 logger.setLevel(logging.INFO)
 console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setLevel(logging.INFO)
 console_formatter = logging.Formatter('%(asctime)s UTC [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 console_formatter.converter = time_module.gmtime
 console_handler.setFormatter(console_formatter)
+console_handler.addFilter(token_masking_filter)
 logger.addHandler(console_handler)
 logger.propagate = False
 
-# Единый форматтер для корневого логгера и логгеров брокерских адаптеров (BCSAdapter, FinamAdapter и др.)
+# Единый форматтер для корневого логгера
 root_logger = logging.getLogger()
 if not root_logger.handlers:
     root_logger.addHandler(console_handler)
     root_logger.setLevel(logging.INFO)
 
-for adapter_name in ("BCSAdapter", "TinkoffAdapter", "FinamAdapter", "AlorAdapter", "PaperAdapter", "ExchangeAdapterFactory"):
-    ad_log = logging.getLogger(adapter_name)
-    ad_log.setLevel(logging.INFO)
-    if not ad_log.handlers:
-        ad_log.addHandler(console_handler)
-    ad_log.propagate = False
-
-token_masking_filter = TokenMaskingFilter()
-logger.addFilter(token_masking_filter)
-
+file_handler = None
 try:
     os.makedirs('logs', mode=0o700, exist_ok=True)
     os.makedirs('state', mode=0o700, exist_ok=True)
@@ -392,6 +387,7 @@ try:
     except Exception:
         pass
 
+    file_handler.setLevel(logging.INFO)
     file_fmt = logging.Formatter('%(asctime)s UTC - %(name)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     file_fmt.converter = time_module.gmtime
     file_handler.setFormatter(file_fmt)
@@ -399,6 +395,43 @@ try:
     logger.addHandler(file_handler)
 except Exception as log_err:
     logger.warning(f"⚠️ Не удалось подключить запись в файл logs/long_bot.log ({log_err}). Логирование продолжается в консоль.")
+
+EXTERNAL_LOGGERS = (
+    "BCSAdapter",
+    "TinkoffAdapter",
+    "FinamAdapter",
+    "AlorAdapter",
+    "PaperAdapter",
+    "AdapterFactory",
+    "ExchangeAdapterFactory",
+    "TinkoffGrpc",
+    "TradingBot",
+)
+
+def configure_external_loggers():
+    """
+    Перенаправляет INFO+ логи брокерских адаптеров и потоковых подписчиков (TradingBot)
+    в stdout (console_handler) и logs/long_bot.log без дублирования и потери сообщений < WARNING.
+    """
+    for ext_name in EXTERNAL_LOGGERS:
+        ext_log = logging.getLogger(ext_name)
+        ext_log.setLevel(logging.INFO)
+        for h in list(ext_log.handlers):
+            is_console = isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler)
+            is_default_tb_file = isinstance(h, RotatingFileHandler) and os.path.basename(getattr(h, "baseFilename", "")) == "trading_bot.log"
+            if is_console or is_default_tb_file:
+                try:
+                    h.close()
+                except Exception:
+                    pass
+                ext_log.removeHandler(h)
+        if console_handler not in ext_log.handlers:
+            ext_log.addHandler(console_handler)
+        if file_handler is not None and file_handler not in ext_log.handlers:
+            ext_log.addHandler(file_handler)
+        ext_log.propagate = False
+
+configure_external_loggers()
 
 dedup_filter = DedupFilter(flush_interval=60)
 logger.addFilter(dedup_filter)
@@ -702,6 +735,7 @@ class LongBot:
         self.is_running = True
         self.cached_price = 0.0
         self.price_source = "moex_iss"
+        self._stream_price_update_time: float = 0.0
         self.bcs_ws_client: Optional[BcsMarketDataWsClient] = None
         self.bcs_ws_started: bool = False
         self.paper_mode = not bool(self.refresh_token and len(self.refresh_token) > 20)
@@ -762,7 +796,7 @@ class LongBot:
         if self.broker == "bcs" and not self.paper_mode and self.adapter and self.position_open:
             self.start_bcs_websocket()
 
-        # Если брокер Финам и есть авторизованный адаптер, запускаем официальный Finam WebSocket стрим
+        # Если брокер Финам и есть авторизованный адаптер, запускаем официальный Finam gRPC / WebSocket стрим
         if self.broker == "finam" and not self.paper_mode and self.adapter:
             try:
                 try:
@@ -776,6 +810,7 @@ class LongBot:
                         if p and p > 0:
                             self.cached_price = p
                             self.price_source = "finam_ws"
+                            self._stream_price_update_time = time_module.time()
                             if hasattr(self.adapter, "update_cached_stream_price"):
                                 self.adapter.update_cached_stream_price(p)
 
@@ -787,9 +822,9 @@ class LongBot:
                     )
                     self.finam_ws_client.start([{"ticker": self.ticker}], time_frame="M1")
                     self.adapter.stream_subscriber = self.finam_ws_client
-                    logger.info(f"⚡ [{self.name}] Запущен официальный WebSocket стрим Финам (AsyncAPI v1) для {self.ticker}")
+                    logger.info(f"⚡ [{self.name}] Запущен официальный gRPC / WebSocket стрим Финам для {self.ticker}")
             except Exception as e:
-                logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать WebSocket Финам: {e}")
+                logger.warning(f"⚠️ [{self.name}] Не удалось инициализировать стрим Финам: {e}")
 
         # Если брокер Т-Банк (Т-Инвестиции) и есть авторизованный адаптер, запускаем двунаправленный gRPC / WebSocket поток
         if self.broker in ("tinkoff", "tbank") and not self.paper_mode and self.adapter:
@@ -804,6 +839,7 @@ class LongBot:
                         if p and p > 0:
                             self.cached_price = p
                             self.price_source = "tbank_ws"
+                            self._stream_price_update_time = time_module.time()
                             if hasattr(self.adapter, "update_cached_stream_price"):
                                 self.adapter.update_cached_stream_price(p)
 
@@ -1763,6 +1799,20 @@ class LongBot:
             self.price_source = "bcs_ws"
             return self.cached_price
 
+        stream_client = getattr(self, "finam_ws_client", None) or getattr(self, "tinkoff_ws_client", None)
+        stream_label = "finam_ws" if getattr(self, "finam_ws_client", None) else ("tbank_ws" if getattr(self, "tinkoff_ws_client", None) else None)
+        if (
+            not force_refresh
+            and stream_client is not None
+            and getattr(stream_client, "is_connected", False)
+            and self.cached_price > 0
+            and (now - getattr(self, "_stream_price_update_time", 0.0)) <= 15.0
+            and (not self.adapter or getattr(self.adapter, "_cached_stream_price_time", 0.0) > 0.0)
+        ):
+            if stream_label:
+                self.price_source = stream_label
+            return self.cached_price
+
         if not force_refresh and not self._rest_request_allowed():
             return self.cached_price if self.cached_price > 0 else None
 
@@ -1772,7 +1822,12 @@ class LongBot:
                 ad_price = self.adapter.get_ticker_price(self.ticker)
                 if ad_price and ad_price > 0:
                     self.cached_price = ad_price
-                    self.price_source = f"{self.adapter.broker_id}_adapter"
+                    is_fresh_stream = (
+                        stream_client is not None
+                        and getattr(stream_client, "is_connected", False)
+                        and (now - getattr(self.adapter, "_cached_stream_price_time", 0.0)) <= 2.5
+                    )
+                    self.price_source = stream_label if (is_fresh_stream and stream_label) else f"{self.adapter.broker_id}_adapter"
                     return ad_price
             except Exception:
                 pass

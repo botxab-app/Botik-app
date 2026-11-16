@@ -222,7 +222,9 @@ def setup_logging(
         "FinamAdapter",
         "AlorAdapter",
         "PaperAdapter",
+        "AdapterFactory",
         "ExchangeAdapterFactory",
+        "TinkoffGrpc",
     ):
         ad_log = logging.getLogger(adapter_logger_name)
         ad_log.setLevel(logging.INFO)

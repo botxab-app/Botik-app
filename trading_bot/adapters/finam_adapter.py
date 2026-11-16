@@ -429,12 +429,23 @@ class FinamAdapter(BaseExchangeAdapter):
                 self._cached_account_positions = pos_list
             self._cached_account_update_ts = now
 
+    @staticmethod
+    def _normalize_client_order_id(raw_cid: Optional[str]) -> str:
+        """Нормализует client_order_id к 20-символьному формату Finam Trade API (без дефисов)."""
+        s = str(raw_cid or "").strip()
+        if not s:
+            return ""
+        return s.replace("-", "")[:20]
+
     def record_order_mapping(self, order_id: Optional[str], client_order_id: Optional[str]) -> None:
-        """Сохраняет двустороннюю связь между биржевым order_id и клиентским client_order_id."""
+        """Сохраняет двустороннюю связь между биржевым order_id и клиентским client_order_id (включая усечённый 20-символьный вариант)."""
         oid = str(order_id or "").strip()
         cid = str(client_order_id or "").strip()
         if oid and cid and oid != cid:
             self._client_to_order_id[cid] = oid
+            norm_cid = self._normalize_client_order_id(cid)
+            if norm_cid and norm_cid != cid:
+                self._client_to_order_id[norm_cid] = oid
             self._order_to_client_id[oid] = cid
 
     def record_trade_execution(
@@ -487,14 +498,17 @@ class FinamAdapter(BaseExchangeAdapter):
     def _resolve_exchange_order_id(self, order_or_client_id: str, client_order_id: Optional[str] = None) -> str:
         """
         Преобразует переданный идентификатор в системный биржевой order_id Финам.
-        Если передан client_order_id, ищет системный order_id в кэше или через быстрый запрос GetOrders.
+        Если передан client_order_id (в том числе полный 36-символьный UUID), ищет системный order_id в кэше или через GetOrders.
         """
         raw_id = str(order_or_client_id or "").strip()
         cid = str(client_order_id or "").strip()
-        if raw_id in self._client_to_order_id:
-            return self._client_to_order_id[raw_id]
-        if cid and cid in self._client_to_order_id:
-            return self._client_to_order_id[cid]
+        norm_raw = self._normalize_client_order_id(raw_id)
+        norm_cid = self._normalize_client_order_id(cid)
+        candidates = [c for c in (raw_id, cid, norm_raw, norm_cid) if c]
+
+        for cand in candidates:
+            if cand in self._client_to_order_id:
+                return self._client_to_order_id[cand]
         if raw_id in self._order_to_client_id:
             return raw_id
 
@@ -507,10 +521,9 @@ class FinamAdapter(BaseExchangeAdapter):
                     st_cid = str(getattr(getattr(st, "order", None), "client_order_id", "") or "").strip()
                     if st_oid and st_cid:
                         self.record_order_mapping(st_oid, st_cid)
-                if raw_id in self._client_to_order_id:
-                    return self._client_to_order_id[raw_id]
-                if cid and cid in self._client_to_order_id:
-                    return self._client_to_order_id[cid]
+                for cand in candidates:
+                    if cand in self._client_to_order_id:
+                        return self._client_to_order_id[cand]
             except Exception:
                 pass
         return raw_id
@@ -711,7 +724,9 @@ class FinamAdapter(BaseExchangeAdapter):
     def broker_name(self) -> str:
         if self._use_grpc:
             return "Финам (Trade API gRPC)"
-        return "Финам (Trade API REST)"
+        if self._auth_verified:
+            return "Финам (Trade API REST)"
+        return "Финам (Trade API)"
 
     def _headers(self) -> Dict[str, str]:
         token = self.jwt_token or self.api_token
@@ -1549,8 +1564,8 @@ class FinamAdapter(BaseExchangeAdapter):
             )
 
         # Ограничение длины client_order_id у Финам (не более 20 символов)
-        raw_cid = client_order_id or uuid.uuid4().hex[:16]
-        cid = raw_cid.replace("-", "")[:20]
+        raw_cid = str(client_order_id or "").strip() or uuid.uuid4().hex[:16]
+        cid = self._normalize_client_order_id(raw_cid)
 
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX" if "@" not in ticker else ticker
@@ -1590,6 +1605,8 @@ class FinamAdapter(BaseExchangeAdapter):
                 self.invalidate_price_cache()
                 oid = str(getattr(state, "order_id", "") or cid).strip()
                 self.record_order_mapping(oid, cid)
+                if raw_cid and raw_cid != cid:
+                    self.record_order_mapping(oid, raw_cid)
                 mapped_status = _map_grpc_order_status(getattr(state, "status", None))
                 if mapped_status == OrderStatus.UNKNOWN:
                     mapped_status = OrderStatus.NEW
@@ -1671,6 +1688,8 @@ class FinamAdapter(BaseExchangeAdapter):
                         state = self._grpc_client.orders.PlaceOrder(req)
                         oid = str(getattr(state, "order_id", "") or cid).strip()
                         self.record_order_mapping(oid, cid)
+                        if raw_cid and raw_cid != cid:
+                            self.record_order_mapping(oid, raw_cid)
                         mapped_status = _map_grpc_order_status(getattr(state, "status", None))
                         if mapped_status == OrderStatus.UNKNOWN:
                             mapped_status = OrderStatus.NEW
@@ -1760,6 +1779,8 @@ class FinamAdapter(BaseExchangeAdapter):
                     res = resp.json() if resp.text.strip() else {}
                     oid = str(res.get("order_id") or res.get("orderId") or cid).strip()
                     self.record_order_mapping(oid, cid)
+                    if raw_cid and raw_cid != cid:
+                        self.record_order_mapping(oid, raw_cid)
                     mapped_st = _map_grpc_order_status(res.get("status"))
                     if mapped_st == OrderStatus.UNKNOWN:
                         mapped_st = OrderStatus.NEW
@@ -1958,6 +1979,9 @@ class FinamAdapter(BaseExchangeAdapter):
 
         clean_id = str(order_id or "").strip()
         c_target = str(client_order_id or clean_id).strip()
+        norm_clean = self._normalize_client_order_id(clean_id)
+        norm_c_target = self._normalize_client_order_id(c_target)
+        cid_candidates = {x for x in (clean_id, c_target, norm_clean, norm_c_target) if x}
         target_oid = self._resolve_exchange_order_id(clean_id, c_target)
 
         # 1. Основной путь: gRPC OrdersService.GetOrder по системному order_id
@@ -1981,8 +2005,8 @@ class FinamAdapter(BaseExchangeAdapter):
                         self.record_order_mapping(st_oid, st_cid)
                     if (
                         (target_oid and st_oid == target_oid)
-                        or (clean_id and (st_oid == clean_id or st_cid == clean_id))
-                        or (c_target and (st_oid == c_target or st_cid == c_target))
+                        or (st_oid and st_oid in cid_candidates)
+                        or (st_cid and st_cid in cid_candidates)
                     ):
                         return self._build_order_result_from_grpc_state(st, st_oid or target_oid, c_target)
             except Exception as e:
@@ -2019,9 +2043,8 @@ class FinamAdapter(BaseExchangeAdapter):
                             self.record_order_mapping(oid, cid)
                         if (
                             (target_oid and oid == target_oid)
-                            or oid == clean_id
-                            or cid == clean_id
-                            or (c_target and (oid == c_target or cid == c_target))
+                            or (oid and oid in cid_candidates)
+                            or (cid and cid in cid_candidates)
                         ):
                             data = o
                             break
