@@ -1,0 +1,570 @@
+# -*- coding: utf-8 -*-
+import contextlib
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from trading_bot.adapters.base import (
+    AccountBalance,
+    BaseExchangeAdapter,
+    OrderResult,
+    OrderSide,
+    OrderStatus,
+    Position,
+    TickerInfo,
+    TradingSessionAvailability,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
+    classify_moex_msk_window,
+    parse_broker_datetime,
+)
+from trading_bot.adapters.tinkoff_adapter import TinkoffAdapter
+from trading_bot.base_bot import BCSBaseBot
+from trading_bot.utils import get_market_availability
+import martingale_v3
+
+
+class FakeBrokerAdapter(BaseExchangeAdapter):
+    """In-memory mock broker adapter for deterministic unit tests."""
+
+    def __init__(self, broker_id_val: str = "bcs", price: float = 100.0):
+        self._broker_id = broker_id_val
+        self.price = price
+        self.balance_available = 100000.0
+        self.pos_qty = 0.0
+        self.pos_avg = 0.0
+        self.lot_size = 1
+        self.price_step = 0.01
+        self.price_scale = 2
+        self.availability = TradingSessionAvailability(
+            available=True,
+            reason="Основная сессия открыта",
+            market_available=True,
+            limit_available=True,
+            session_key="2026-11-16:MAIN",
+        )
+        self.sent_orders: List[Dict[str, Any]] = []
+        self.order_statuses: Dict[str, OrderResult] = {}
+        self.active_orders: List[OrderResult] = []
+        self.cancelled_ids: List[str] = []
+        self.cancel_succeeds = True
+        self.next_send_behavior: Optional[Tuple[bool, OrderStatus, float, Optional[str]]] = None
+        self.rest_calls = 0
+
+    @property
+    def broker_id(self) -> str:
+        return self._broker_id
+
+    @property
+    def broker_name(self) -> str:
+        return f"Fake({self._broker_id})"
+
+    def authenticate(self) -> bool:
+        return True
+
+    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        self.rest_calls += 1
+        return AccountBalance(available=self.balance_available, total=self.balance_available, broker=self._broker_id)
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+        self.rest_calls += 1
+        return self.pos_qty, self.pos_avg
+
+    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        return []
+
+    def place_market_order(self, ticker: str, side: OrderSide, quantity: int, client_order_id: Optional[str] = None) -> OrderResult:
+        return self._place("market", ticker, side, quantity, self.price, client_order_id)
+
+    def place_limit_order(self, ticker: str, side: OrderSide, quantity: int, price: float, client_order_id: Optional[str] = None) -> OrderResult:
+        return self._place("limit", ticker, side, quantity, price, client_order_id)
+
+    def _place(self, otype: str, ticker: str, side: OrderSide, quantity: int, price: float, cid: Optional[str]) -> OrderResult:
+        oid = f"ord_{len(self.sent_orders) + 1}"
+        cid_val = cid or f"cid_{oid}"
+        self.sent_orders.append({
+            "order_id": oid,
+            "client_order_id": cid_val,
+            "order_type": otype,
+            "ticker": ticker,
+            "side": side.value,
+            "quantity": quantity,
+            "price": price,
+        })
+        if self.next_send_behavior is not None:
+            ok, status, exec_qty, err = self.next_send_behavior
+            res = OrderResult(
+                success=ok,
+                order_id=oid,
+                client_order_id=cid_val,
+                status=status,
+                executed_qty=exec_qty,
+                avg_price=price,
+                error_message=err,
+                broker=self._broker_id,
+            )
+        else:
+            res = OrderResult(
+                success=True,
+                order_id=oid,
+                client_order_id=cid_val,
+                status=OrderStatus.NEW,
+                executed_qty=0.0,
+                avg_price=price,
+                broker=self._broker_id,
+            )
+        if res.success and res.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and res.executed_qty > 0:
+            if side == OrderSide.BUY:
+                self.pos_qty += float(res.executed_qty)
+            else:
+                self.pos_qty = max(0.0, self.pos_qty - float(res.executed_qty))
+        if res.success and res.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED):
+            self.order_statuses[oid] = res
+            self.order_statuses[cid_val] = res
+            self.active_orders = [o for o in self.active_orders if o.order_id != oid] + [res]
+        return res
+
+    def cancel_order(self, order_id: str) -> bool:
+        self.cancelled_ids.append(order_id)
+        if not self.cancel_succeeds:
+            return False
+        st = self.order_statuses.get(order_id)
+        if st:
+            cancelled = OrderResult(
+                success=True,
+                order_id=st.order_id,
+                client_order_id=st.client_order_id,
+                status=OrderStatus.CANCELLED,
+                executed_qty=st.executed_qty,
+                avg_price=st.avg_price,
+                broker=self._broker_id,
+            )
+            self.order_statuses[st.order_id] = cancelled
+            if st.client_order_id:
+                self.order_statuses[st.client_order_id] = cancelled
+            self.active_orders = [o for o in self.active_orders if o.order_id != st.order_id]
+        return True
+
+    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        return self.order_statuses.get(order_id) or (self.order_statuses.get(client_order_id) if client_order_id else None)
+
+    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+        return list(self.active_orders)
+
+    def get_ticker_price(self, ticker: str) -> Optional[float]:
+        self.rest_calls += 1
+        return self.price
+
+    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+        return TickerInfo(
+            ticker=ticker,
+            lot_size=self.lot_size,
+            price_step=self.price_step,
+            price_scale=self.price_scale,
+        )
+
+    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+        return []
+
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+        return self.availability
+
+
+class TestDecimalAndScheduleHelpers(unittest.TestCase):
+    def test_decimal_price_step_and_lot_alignment(self):
+        self.assertEqual(adjust_price_to_step_decimal(100.1234, 0.05, 2), 100.10)
+        self.assertEqual(adjust_price_to_step_decimal(100.126, 0.05, 2), 100.15)
+        self.assertEqual(adjust_price_to_step_decimal(0.03476, 0.0005, 4), 0.035)
+        self.assertEqual(adjust_price_to_step_decimal(0.0, 0.01, 2), 0.0)
+        self.assertEqual(adjust_quantity_to_lot(25, 10), 20)
+        self.assertEqual(adjust_quantity_to_lot(3, 10), 10)
+        self.assertEqual(adjust_quantity_to_lot(0, 10), 0)
+
+    def test_utc_and_msk_window_classification(self):
+        # 02:30 UTC == 05:30 MSK -> Night closed
+        key, mkt, lim, _ = classify_moex_msk_window(datetime(2026, 11, 16, 2, 30, tzinfo=timezone.utc))
+        self.assertIn("NIGHT", key)
+        self.assertFalse(mkt)
+        self.assertFalse(lim)
+
+        # 03:55 UTC == 06:55 MSK -> Morning auction (limit-only)
+        key, mkt, lim, _ = classify_moex_msk_window(datetime(2026, 11, 16, 3, 55, tzinfo=timezone.utc))
+        self.assertIn("MORNING_AUCTION", key)
+        self.assertFalse(mkt)
+        self.assertTrue(lim)
+
+        # 08:00 UTC == 11:00 MSK -> Main session (market + limit)
+        key, mkt, lim, _ = classify_moex_msk_window(datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc))
+        self.assertIn("MAIN", key)
+        self.assertTrue(mkt)
+        self.assertTrue(lim)
+
+        # 15:55 UTC == 18:55 MSK -> Clearing (limit-only)
+        key, mkt, lim, _ = classify_moex_msk_window(datetime(2026, 11, 16, 15, 55, tzinfo=timezone.utc))
+        self.assertIn("CLEARING", key)
+        self.assertFalse(mkt)
+        self.assertTrue(lim)
+
+        # 17:30 UTC == 20:30 MSK -> Evening session (forced limit-only!)
+        key, mkt, lim, _ = classify_moex_msk_window(datetime(2026, 11, 16, 17, 30, tzinfo=timezone.utc))
+        self.assertIn("EVENING", key)
+        self.assertFalse(mkt)
+        self.assertTrue(lim)
+
+    def test_parse_broker_datetime_msk_utc_bidirectional(self):
+        # Explicit UTC 'Z'
+        dt1 = parse_broker_datetime("2026-11-16T16:05:00Z")
+        self.assertEqual(dt1, datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+        # Naive string treated as MSK (UTC+3) -> 19:05 MSK == 16:05 UTC
+        dt2 = parse_broker_datetime("2026-11-16T19:05:00")
+        self.assertEqual(dt2, datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+        # HH:MM string treated as MSK
+        ref = datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc)
+        dt3 = parse_broker_datetime("19:05", now_utc=ref)
+        self.assertEqual(dt3, datetime(2026, 11, 16, 16, 5, tzinfo=timezone.utc))
+
+    def test_tinkoff_clearing_and_dealer_flags(self):
+        adapter = TinkoffAdapter(api_token="test_token_1234567890")
+        with patch("trading_bot.adapters.tinkoff_adapter.classify_moex_msk_window", return_value=("2026-11-16:MAIN", True, True, "Основная сессия")), \
+             patch.object(adapter, "get_normalized_schedule", return_value={"sessions": [], "isWorkDay": True}), \
+             patch.object(adapter, "get_trading_status", return_value={
+                 "tradingStatus": "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
+                 "apiTradeAvailableFlag": True,
+                 "marketOrderAvailableFlag": False,
+                 "limitOrderAvailableFlag": False,
+             }):
+            avail = get_market_availability(ticker="SBER", adapter=adapter, order_type="limit")
+            self.assertFalse(avail.available)
+            self.assertFalse(avail.limit_available)
+
+        with patch("trading_bot.adapters.tinkoff_adapter.classify_moex_msk_window", return_value=("2026-11-16:MAIN", True, True, "Основная сессия")), \
+             patch.object(adapter, "get_normalized_schedule", return_value={"sessions": [], "isWorkDay": True}), \
+             patch.object(adapter, "get_trading_status", return_value={
+                 "tradingStatus": "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING",
+                 "apiTradeAvailableFlag": True,
+                 "marketOrderAvailableFlag": True,
+                 "limitOrderAvailableFlag": True,
+             }):
+            avail = get_market_availability(ticker="SBER", adapter=adapter, order_type="limit")
+            self.assertFalse(avail.available)
+            self.assertTrue(avail.is_otc_blocked)
+
+
+class TestMartingaleBotCore(unittest.TestCase):
+    @contextlib.contextmanager
+    def _isolated_dir(self):
+        prev_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.chdir(tmpdir)
+            try:
+                yield tmpdir
+            finally:
+                os.chdir(prev_cwd)
+
+    def _create_bot(self, tmpdir: str, fake_adapter: FakeBrokerAdapter, order_type: str = "market") -> martingale_v3.LongBot:
+        cfg = {
+            "id": "test_bot_1",
+            "name": "TestLongBot",
+            "ticker": "SBER",
+            "broker": "bcs",
+            "E": 50000.0,
+            "P": 2.0,
+            "Z": 1.0,
+            "C": 0.8,
+            "orderType": order_type,
+            "startAmount": 5000.0,
+            "workdir": tmpdir,
+        }
+        with patch.object(martingale_v3.ExchangeAdapterFactory, "create", return_value=fake_adapter), \
+             patch.object(martingale_v3.LongBot, "start_bcs_websocket", return_value=None):
+            bot = martingale_v3.LongBot(config=cfg, token="dummy_refresh_token_over_20_chars", bot_id="test_bot_1", workdir=tmpdir)
+        bot.paper_mode = False
+        bot.preflight_passed = True
+        bot.free_cash = 100000.0
+        bot._last_cash_check_time = 9e18  # bypass live balance rest spam inside tight tick unit tests
+        return bot
+
+    def test_session_mode_switching_and_3_rejects(self):
+        fake = FakeBrokerAdapter()
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="market")
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            # 1. Evening limit-only session switches market -> limit automatically
+            bot._sync_session_order_mode(TradingSessionAvailability(
+                available=True,
+                reason="Вечерняя сессия (19:05–23:50 МСК)",
+                market_available=False,
+                limit_available=True,
+                session_key="2026-11-16:EVENING",
+            ))
+            self.assertEqual(bot.effective_order_type(), "limit")
+
+            # 2. Next morning session with market_available=True switches back to market
+            bot._sync_session_order_mode(TradingSessionAvailability(
+                available=True,
+                reason="Основная сессия",
+                market_available=True,
+                limit_available=True,
+                session_key="2026-11-17:MAIN",
+            ))
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            # 3. Non-mode rejects (insufficient funds, qualification) do NOT increment 3-reject counter
+            self.assertFalse(bot._record_market_order_reject_if_applicable("Недостаточно средств на счёте (код 12)"))
+            self.assertFalse(bot._record_market_order_reject_if_applicable("30079: Требуется тестирование квалификации"))
+            self.assertEqual(bot._market_reject_count, 0)
+
+            # 4. Two mode rejects keep market; 3rd switches to limit for session; fill/session resets counter
+            self.assertFalse(bot._record_market_order_reject_if_applicable("Рыночные заявки запрещены в текущей фазе"))
+            self.assertEqual(bot._market_reject_count, 1)
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            self.assertFalse(bot._record_market_order_reject_if_applicable("market order not allowed"))
+            self.assertEqual(bot._market_reject_count, 2)
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            self.assertTrue(bot._record_market_order_reject_if_applicable("OrdRejReason=11 only limit orders"))
+            self.assertEqual(bot._market_reject_count, 3)
+            self.assertEqual(bot.effective_order_type(), "limit")
+
+            bot._reset_market_reject_counter_on_fill()
+            self.assertEqual(bot._market_reject_count, 0)
+
+    def test_night_block_and_closed_schedule_suppresses_rest(self):
+        fake = FakeBrokerAdapter()
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="market")
+            # Night window: 22:00 UTC (01:00 MSK)
+            night_dt = datetime(2026, 11, 16, 22, 0, tzinfo=timezone.utc)
+            self.assertTrue(bot._is_rest_night_blocked(night_dt))
+            self.assertFalse(bot._rest_request_allowed(night_dt))
+
+            # Closed schedule cache during daytime (08:30 UTC) also blocks non-forced REST
+            day_dt = datetime(2026, 11, 16, 8, 30, tzinfo=timezone.utc)
+            bot._trading_schedule_cache = {
+                "sessions": [{
+                    "start": datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc),
+                    "end": datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc),
+                    "status": "OPEN",
+                }]
+            }
+            bot._trading_schedule_cache_key = ("TQBR", "SBER", "2026-11-16")
+            self.assertEqual(bot._cached_schedule_has_open_session(day_dt), False)
+            self.assertFalse(bot._rest_request_allowed(day_dt))
+
+    def test_pending_averaging_order_blocks_duplicates_and_cancels_before_tp(self):
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.lot_size = 1
+        fake.price_step = 0.05
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="limit")
+            # Existing step-0 open position: 10 shares @ 100.00 (in both bot and broker)
+            bot.position_open = True
+            bot.current_step = 0
+            bot.current_quantity = 10
+            bot.average_price = 100.0
+            bot.current_invested = 1000.0
+            bot.last_trade_price = 100.0
+            bot.last_trade_quantity = 10
+            fake.pos_qty = 10.0
+            fake.pos_avg = 100.0
+
+            # Drop to 97.52 (< 98.0 drop threshold): places NEW limit buy at 97.50 (rounded to step 0.05), stays pending
+            fake.price = 97.52
+            fake.next_send_behavior = (True, OrderStatus.NEW, 0.0, None)
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+
+            self.assertEqual(len(fake.sent_orders), 1)
+            self.assertEqual(fake.sent_orders[0]["side"], "BUY")
+            self.assertEqual(fake.sent_orders[0]["price"], 97.50)
+            self.assertIsNotNone(bot.pending_averaging_order)
+            # Must NOT pretend unfilled order executed
+            self.assertEqual(bot.current_step, 0)
+            self.assertEqual(bot.current_quantity, 10)
+            self.assertEqual(bot.current_invested, 1000.0)
+
+            # Second tick still below drop_price: NO duplicate averaging buy!
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")):
+                bot.run_tick()
+            self.assertEqual(len(fake.sent_orders), 1)
+
+            # Price rallies to TP (101.50 >= 101.00): if cancel fails, TP MUST NOT be sent
+            fake.price = 101.50
+            fake.cancel_succeeds = False
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+            self.assertEqual(len(fake.sent_orders), 1)  # No SELL placed because cancel wasn't confirmed
+
+            # Now cancel succeeds and next send fills TP immediately -> cancels buy first, then sells actual 10 shares
+            fake.cancel_succeeds = True
+            fake.next_send_behavior = (True, OrderStatus.FILLED, 10.0, None)
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+            self.assertEqual(len(fake.sent_orders), 2)
+            self.assertEqual(fake.sent_orders[1]["side"], "SELL")
+            self.assertEqual(fake.sent_orders[1]["quantity"], 10)
+            self.assertIsNone(bot.pending_averaging_order)
+            self.assertFalse(bot.position_open)
+            self.assertEqual(bot.cycles_completed, 1)
+
+    def test_variant_b_partial_tp_preserves_grid_anchors_and_scales_next_buy(self):
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.lot_size = 1
+        fake.price_step = 0.01
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="limit")
+            # Suppose Step 1 is already active: 10 shares @ avg 99.0, last buy was 5 shares @ 98.0
+            bot.position_open = True
+            bot.current_step = 1
+            bot.current_quantity = 10
+            bot.average_price = 99.0
+            bot.current_invested = 990.0
+            bot.last_trade_price = 98.0
+            bot.last_trade_quantity = 5
+            fake.pos_qty = 10.0
+            fake.pos_avg = 99.0
+
+            # Price hits TP (100.50 >= 99.99): places limit SELL 10 shares, partially filled 4 shares immediately
+            fake.price = 100.50
+            fake.next_send_behavior = (True, OrderStatus.PARTIALLY_FILLED, 4.0, None)
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+
+            self.assertTrue(bot.position_open)
+            self.assertIsNotNone(bot.pending_tp_order)
+            self.assertEqual(bot.current_quantity, 6)
+            self.assertAlmostEqual(bot.current_invested, 594.0, places=2)
+            # Variant B invariants preserved:
+            self.assertEqual(bot.average_price, 99.0)
+            self.assertEqual(bot.current_step, 1)
+            self.assertEqual(bot.last_trade_price, 98.0)
+            self.assertEqual(bot.last_trade_quantity, 5)
+            # Partial realized profit: 4 * (100.50 - 99.0) = 6.0
+            self.assertAlmostEqual(bot.total_realized_profit, 6.0, places=2)
+
+            # Price drops to 95.90 (<= last_trade_price * 0.98 = 96.04):
+            # Must cancel pending_tp_order FIRST and place averaging buy sized proportionally
+            # effective_ref_qty = min(last_trade_quantity=5, current_quantity=6) = 5 -> last_cost = 5 * 98 = 490 -> C*last_cost = 392 -> 4 shares @ 95.90
+            fake.price = 95.90
+            fake.next_send_behavior = (True, OrderStatus.NEW, 0.0, None)
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+
+            self.assertIsNone(bot.pending_tp_order)
+            self.assertEqual(len(fake.sent_orders), 2)
+            self.assertEqual(fake.sent_orders[1]["side"], "BUY")
+            self.assertEqual(fake.sent_orders[1]["quantity"], 4)
+            self.assertIsNotNone(bot.pending_averaging_order)
+
+    def test_step_0_chasing_and_no_phantom_profit_on_new_tp(self):
+        fake = FakeBrokerAdapter(price=100.0)
+        with self._isolated_dir() as tmpdir:
+            bot = self._create_bot(tmpdir, fake, order_type="limit")
+            bot.position_open = True
+            bot.current_step = 0
+            bot.current_quantity = 5
+            bot.average_price = 100.0
+            bot.current_invested = 500.0
+            bot.last_trade_price = 100.0
+            bot.last_trade_quantity = 5
+            fake.pos_qty = 5.0
+            fake.pos_avg = 100.0
+
+            # Limit TP stays NEW (status 0) -> must NOT close cycle or record profit
+            fake.price = 101.20
+            fake.next_send_behavior = (True, OrderStatus.NEW, 0.0, None)
+            with patch.object(bot, "check_schedule", return_value=(True, "MAIN")), \
+                 patch("time.sleep", return_value=None):
+                bot.run_tick()
+
+            self.assertTrue(bot.position_open)
+            self.assertEqual(bot.cycles_completed, 0)
+            self.assertEqual(bot.total_realized_profit, 0.0)
+            self.assertIsNotNone(bot.pending_tp_order)
+
+            # Verify Step 0 chasing invokes wait_for_limit_order_with_price_check and resets reject counter on fill
+            fake2 = FakeBrokerAdapter(price=100.0)
+            with self._isolated_dir() as tmpdir2:
+                bot2 = self._create_bot(tmpdir2, fake2, order_type="limit")
+                bot2._market_reject_count = 2
+                fake2.pos_qty = 0.0
+                fake2.price = 100.0
+                fake2.next_send_behavior = (True, OrderStatus.NEW, 0.0, None)
+                with patch.object(bot2, "wait_for_limit_order_with_price_check", return_value=(True, 25, 100.05, "FILLED")) as mock_wait, \
+                     patch.object(bot2, "_broker_get_position", side_effect=[(0.0, 0.0), (25.0, 100.05)]), \
+                     patch("time.sleep", return_value=None):
+                    bot2.execute_start_trade(100.0)
+
+                mock_wait.assert_called_once()
+                self.assertTrue(bot2.position_open)
+                self.assertEqual(bot2.current_step, 0)
+                self.assertEqual(bot2.current_quantity, 25)
+                self.assertEqual(bot2._market_reject_count, 0)
+
+
+class TestMultikBaseBotCore(unittest.TestCase):
+    def test_multik_session_mode_3_rejects_and_night_rest_block(self):
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = BCSBaseBot(
+                refresh_token="dummy_refresh_token_over_20_chars",
+                order_type="market",
+                clear_console=False,
+                workdir=tmpdir,
+                adapter=fake,
+                broker="tinkoff",
+            )
+            bot.ticker = "SBER"
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            # Evening session forces limit immediately without waiting for 3 rejects
+            bot._sync_session_order_mode(TradingSessionAvailability(
+                available=True,
+                reason="Вечерняя сессия (19:05–23:50 МСК)",
+                market_available=False,
+                limit_available=True,
+                session_key="2026-11-16:EVENING",
+            ))
+            self.assertEqual(bot.effective_order_type(), "limit")
+
+            # Next day main session restores market
+            bot._sync_session_order_mode(TradingSessionAvailability(
+                available=True,
+                reason="Основная сессия",
+                market_available=True,
+                limit_available=True,
+                session_key="2026-11-17:MAIN",
+            ))
+            self.assertEqual(bot.effective_order_type(), "market")
+
+            # Non-mode error ignored; 3 mode rejects switch to limit
+            bot._handle_sync_order_reject("BUY", 1, None, False, False, "Недостаточно средств [12]", is_limit=False)
+            self.assertEqual(bot._market_reject_count, 0)
+            bot._handle_sync_order_reject("BUY", 1, None, False, False, "Рыночные заявки запрещены", is_limit=False)
+            bot._handle_sync_order_reject("BUY", 1, None, False, False, "only limit orders", is_limit=False)
+            self.assertEqual(bot.effective_order_type(), "market")
+            bot._handle_sync_order_reject("BUY", 1, None, False, False, "OrdRejReason=11", is_limit=False)
+            self.assertEqual(bot.effective_order_type(), "limit")
+
+            # Night block 21:00-03:00 UTC (22:30 UTC == 01:30 MSK)
+            self.assertTrue(bot._is_rest_night_blocked(datetime(2026, 11, 16, 22, 30, tzinfo=timezone.utc)))
+            self.assertFalse(bot._is_rest_night_blocked(datetime(2026, 11, 16, 8, 30, tzinfo=timezone.utc)))
+
+
+if __name__ == "__main__":
+    unittest.main()

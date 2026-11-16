@@ -743,8 +743,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       orderType: body.orderType,
       broker: body.broker,
       brokerAccountId: body.brokerAccountId,
-      token: body.refreshToken || body.token,
-      ignoreSchedule: body.ignoreSchedule
+      token: body.refreshToken || body.token
     });
     if (result.success && user?.id) {
       bonusService.awardActivity(user.id, 'FIRST_BOT_LAUNCH').catch(() => {});

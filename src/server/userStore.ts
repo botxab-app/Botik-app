@@ -1778,7 +1778,6 @@ class UserStore {
         stateRecovered.startLots = Number(fullStateFallback.start_lots);
       }
       if (fullStateFallback.account_id) stateRecovered.brokerAccountId = fullStateFallback.account_id;
-      if (fullStateFallback.ignore_schedule !== undefined) stateRecovered.ignoreSchedule = Boolean(fullStateFallback.ignore_schedule);
     }
 
     if (multikStateFallback && Object.keys(multikStateFallback).length > 0) {

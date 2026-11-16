@@ -177,61 +177,138 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
     return None, None
 
 
+def get_market_availability(
+    target_dt: Optional[datetime] = None,
+    ticker: Optional[str] = None,
+    class_code: str = "TQBR",
+    adapter: Optional[Any] = None,
+    order_type: str = "market",
+):
+    """
+    Единая точка проверки доступности торгов для Мультика и Мартингейла:
+    - Возвращает TradingSessionAvailability(available, reason, market_available, limit_available, session_key, sessions).
+    - При переданном adapter делегирует в adapter.get_trading_availability(..., order_type=order_type).
+    - Без адаптера (или с target_dt) использует единые правила MOEX TQBR (МСК <-> UTC) + MOEX ISS статус.
+    """
+    from datetime import timezone
+    try:
+        from .adapters.base import TradingSessionAvailability, classify_moex_msk_window
+    except ImportError:
+        from trading_bot.adapters.base import TradingSessionAvailability, classify_moex_msk_window
+
+    is_market = (order_type or "market").strip().lower() == "market"
+
+    # 1. Приоритет: адаптер брокера (real-time)
+    if target_dt is None and adapter is not None:
+        if hasattr(adapter, "get_trading_availability"):
+            try:
+                return adapter.get_trading_availability(ticker, order_type=order_type)
+            except Exception as e:
+                logger.debug(f"[get_market_availability] Ошибка get_trading_availability адаптера: {e}")
+        if hasattr(adapter, "is_trading_available"):
+            try:
+                try:
+                    avail, reason = adapter.is_trading_available(ticker, order_type=order_type)
+                except TypeError:
+                    avail, reason = adapter.is_trading_available(ticker)
+                win_key, mkt_win, lim_win, _ = classify_moex_msk_window()
+                return TradingSessionAvailability(
+                    available=bool(avail),
+                    reason=str(reason),
+                    market_available=mkt_win if avail else False,
+                    limit_available=lim_win if avail else False,
+                    session_key=win_key,
+                )
+            except Exception as e:
+                logger.debug(f"[get_market_availability] Ошибка is_trading_available адаптера: {e}")
+
+    # 2. Оценка фазы торгов по МСК (UTC+3)
+    ref_utc = target_dt
+    if ref_utc is not None and ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(ref_utc)
+
+    # Ночь (23:50–06:50 МСК): торги закрыты для всех заявок
+    if not lim_win:
+        return TradingSessionAvailability(
+            available=False,
+            reason=f"Торги закрыты: {win_label}",
+            market_available=False,
+            limit_available=False,
+            session_key=win_key,
+        )
+
+    # 3. Проверка актуального статуса инструмента через MOEX ISS (для real-time)
+    if target_dt is None:
+        moex_status, moex_sess = get_moex_trading_status(ticker or "SBER", class_code)
+        if moex_status == "N":
+            return TradingSessionAvailability(
+                available=False,
+                reason="MOEX ISS: торги закрыты (статус N)",
+                market_available=False,
+                limit_available=False,
+                session_key=f"{win_key}:CLOSED",
+            )
+        if moex_status == "A":
+            return TradingSessionAvailability(
+                available=(not is_market),
+                reason=(
+                    f"MOEX ISS: дискретный аукцион (статус A, сессия {moex_sess or '1'}) — рыночные заявки недоступны"
+                    if is_market
+                    else f"MOEX ISS: дискретный аукцион (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                ),
+                market_available=False,
+                limit_available=True,
+                session_key=f"{win_key}:AUCTION_A",
+            )
+        if moex_status == "T":
+            avail = mkt_win if is_market else lim_win
+            return TradingSessionAvailability(
+                available=avail,
+                reason=(
+                    f"MOEX ISS: {win_label} — разрешены только лимитные заявки"
+                    if not mkt_win
+                    else f"MOEX ISS: непрерывные торги активны ({win_label})"
+                ),
+                market_available=mkt_win,
+                limit_available=lim_win,
+                session_key=win_key,
+            )
+
+    avail = mkt_win if is_market else lim_win
+    return TradingSessionAvailability(
+        available=avail,
+        reason=(
+            f"MOEX: {win_label} — разрешены только лимитные заявки"
+            if not mkt_win
+            else f"MOEX: {win_label}"
+        ),
+        market_available=mkt_win,
+        limit_available=lim_win,
+        session_key=win_key,
+    )
+
+
 def is_market_open(
     target_dt: Optional[datetime] = None,
     ticker: Optional[str] = None,
     class_code: str = "TQBR",
-    adapter: Optional[Any] = None
+    adapter: Optional[Any] = None,
+    order_type: str = "market",
 ) -> bool:
     """
-    Проверяет доступность торгов на Московской бирже (TQBR) с использованием динамического расписания.
-    НЕ блокирует субботы и воскресенья вслепую: если биржа проводит торги в выходной день
-    (перенос праздников, рабочая суббота), статус определяется по официальному расписанию брокера / MOEX ISS.
+    Унифицированная проверка доступности торгов на Московской бирже (TQBR) с учётом типа заявки.
+    Используется и в Мультике, и в Мартингейле.
     """
-    from datetime import datetime, time as dt_time, timezone, timedelta
-
-    # 1. Если проверяется текущий момент (real-time) и передан адаптер брокера — используем его проверку
-    if target_dt is None and adapter is not None and hasattr(adapter, "is_trading_available"):
-        try:
-            avail, _ = adapter.is_trading_available(ticker)
-            return bool(avail)
-        except Exception as e:
-            logger.debug(f"[is_market_open] Ошибка проверки через адаптер: {e}")
-
-    # 2. Если проверяется текущий момент (real-time)
-    if target_dt is None:
-        # Проверяем официальный статус инструмента на Мосбирже через ISS API
-        moex_status, _ = get_moex_trading_status(ticker or "SBER", class_code)
-        if moex_status is not None:
-            if moex_status == "T":
-                # 'T' = непрерывные торги (рыночные и лимитные заявки доступны)
-                return True
-            elif moex_status in ("N", "A"):
-                # 'N' = торги закрыты, 'A' = дискретный аукцион открытия/закрытия (рыночные заявки отклоняются биржей)
-                return False
-
-    # 3. Вспомогательная проверка по времени непрерывных торговых сессий (UTC+3)
-    msk_tz = timezone(timedelta(hours=3))
-    if target_dt is not None:
-        if target_dt.tzinfo is None:
-            msk_time = target_dt.replace(tzinfo=timezone.utc).astimezone(msk_tz)
-        else:
-            msk_time = target_dt.astimezone(msk_tz)
-    else:
-        msk_time = datetime.now(timezone.utc).astimezone(msk_tz)
-
-    current_time = msk_time.time()
-    # Утренняя непрерывная торговая сессия: 07:00 - 09:50 МСК (без аукциона открытия 06:50-07:00)
-    if dt_time(7, 0) <= current_time < dt_time(9, 50):
-        return True
-    # Основная непрерывная торговая сессия: 10:00 - 18:39:50 МСК (без аукциона открытия 09:50-10:00 и аукциона закрытия 18:40-18:45)
-    if dt_time(10, 0) <= current_time < dt_time(18, 39, 50):
-        return True
-    # Вечерняя непрерывная торговая сессия: 19:05 - 23:49:50 МСК
-    if dt_time(19, 5) <= current_time < dt_time(23, 49, 50):
-        return True
-
-    return False
+    return bool(
+        get_market_availability(
+            target_dt=target_dt,
+            ticker=ticker,
+            class_code=class_code,
+            adapter=adapter,
+            order_type=order_type,
+        ).available
+    )
 
 
 def get_current_moscow_time() -> str:

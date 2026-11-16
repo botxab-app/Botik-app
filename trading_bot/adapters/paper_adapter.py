@@ -28,6 +28,10 @@ from .base import (
     AccountBalance,
     Position,
     TickerInfo,
+    TradingSessionAvailability,
+    classify_moex_msk_window,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
 )
 
 
@@ -237,10 +241,17 @@ class PaperAdapter(BaseExchangeAdapter):
         client_order_id: Optional[str] = None
     ) -> OrderResult:
         clean = ticker.strip().upper()
+        info = self.get_ticker_info(clean)
+        lot_sz = int(getattr(info, "lot_size", 1) or 1) if info else 1
+        step = float(getattr(info, "price_step", 0.01) or 0.01) if info else 0.01
+        scale = int(getattr(info, "price_scale", 2) or 2) if info else 2
+        adj_qty = adjust_quantity_to_lot(quantity, lot_sz)
+        adj_price = adjust_price_to_step_decimal(price, step, scale) if price and price > 0 else price
+
         cid = client_order_id or str(uuid.uuid4())
         oid = f"sim_{int(time_module.time()*1000)}"
 
-        cost = quantity * price
+        cost = adj_qty * adj_price
         commission = cost * 0.0004  # 0.04% commission simulation
 
         if side.is_buy():
@@ -260,11 +271,11 @@ class PaperAdapter(BaseExchangeAdapter):
             pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
             current_qty = pos['qty']
             if current_qty >= 0:
-                new_qty = current_qty + quantity
-                new_avg = ((current_qty * pos['avg_price']) + (quantity * price)) / new_qty if new_qty > 0 else 0.0
+                new_qty = current_qty + adj_qty
+                new_avg = ((current_qty * pos['avg_price']) + (adj_qty * adj_price)) / new_qty if new_qty > 0 else 0.0
             else:
-                new_qty = current_qty + quantity
-                new_avg = pos['avg_price'] if new_qty < 0 else (price if new_qty > 0 else 0.0)
+                new_qty = current_qty + adj_qty
+                new_avg = pos['avg_price'] if new_qty < 0 else (adj_price if new_qty > 0 else 0.0)
 
             self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
         else:
@@ -272,11 +283,11 @@ class PaperAdapter(BaseExchangeAdapter):
             pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
             current_qty = pos['qty']
             if current_qty <= 0:
-                new_qty = current_qty - quantity
-                new_avg = ((abs(current_qty) * pos['avg_price']) + (quantity * price)) / abs(new_qty) if abs(new_qty) > 0 else 0.0
+                new_qty = current_qty - adj_qty
+                new_avg = ((abs(current_qty) * pos['avg_price']) + (adj_qty * adj_price)) / abs(new_qty) if abs(new_qty) > 0 else 0.0
             else:
-                new_qty = current_qty - quantity
-                new_avg = pos['avg_price'] if new_qty > 0 else (price if new_qty < 0 else 0.0)
+                new_qty = current_qty - adj_qty
+                new_avg = pos['avg_price'] if new_qty > 0 else (adj_price if new_qty < 0 else 0.0)
 
             self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
 
@@ -287,8 +298,8 @@ class PaperAdapter(BaseExchangeAdapter):
             order_id=oid,
             client_order_id=cid,
             status=OrderStatus.FILLED,
-            executed_qty=float(quantity),
-            avg_price=price,
+            executed_qty=float(adj_qty),
+            avg_price=adj_price,
             commission=commission,
             broker=self._broker_id
         )
@@ -315,10 +326,22 @@ class PaperAdapter(BaseExchangeAdapter):
                 res.append(ord_res)
         return res
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        """В режиме симуляции (Paper) статус торгов определяется статусом MOEX ISS и типом заявки."""
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+        """В режиме симуляции (Paper) статус торгов определяется общими правилами MOEX (UTC<->МСК + MOEX ISS)."""
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
+        now_utc = datetime.now(timezone.utc)
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+
+        if not lim_win:
+            return TradingSessionAvailability(
+                available=False,
+                reason=f"Paper: ночной перерыв — {win_label}",
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+            )
+
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -330,29 +353,52 @@ class PaperAdapter(BaseExchangeAdapter):
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason="MOEX ISS: торги закрыты (статус N)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                )
             if moex_st == "A":
-                if is_market:
-                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
-                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                        if is_market
+                        else f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:AUCTION_A",
+                )
             if moex_st == "T":
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                avail = mkt_win if is_market else lim_win
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=(
+                        f"MOEX ISS: {win_label} — разрешены только лимитные заявки"
+                        if not mkt_win
+                        else f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=mkt_win,
+                    limit_available=lim_win,
+                    session_key=win_key,
+                )
 
-        # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
-        from datetime import time as dt_time, timedelta
-        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if (
-            dt_time(7, 0) <= msk_now < dt_time(9, 50)
-            or dt_time(10, 0) <= msk_now < dt_time(18, 40)
-            or dt_time(19, 5) <= msk_now <= dt_time(23, 50)
-        ):
-            return True, "По расписанию сессий MOEX (МСК)"
-        if (
-            dt_time(6, 50) <= msk_now < dt_time(7, 0)
-            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
-            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
-            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
-        ) and not is_market:
-            return True, "Аукцион MOEX (лимитные заявки разрешены)"
+        avail = mkt_win if is_market else lim_win
+        return TradingSessionAvailability(
+            available=avail,
+            reason=(
+                f"MOEX: {win_label} — разрешены только лимитные заявки"
+                if not mkt_win
+                else f"MOEX: {win_label}"
+            ),
+            market_available=mkt_win,
+            limit_available=lim_win,
+            session_key=win_key,
+        )
 
-        return False, "Вне времени торговых сессий MOEX (ночной перерыв, клиринг или аукцион)"
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason

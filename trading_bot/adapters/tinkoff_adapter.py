@@ -56,6 +56,7 @@ except ImportError:
 
 from .base import (
     BaseExchangeAdapter,
+    MSK_TZ,
     OrderSide,
     OrderType,
     OrderStatus,
@@ -63,6 +64,11 @@ from .base import (
     AccountBalance,
     Position,
     TickerInfo,
+    TradingSessionAvailability,
+    parse_broker_datetime,
+    classify_moex_msk_window,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
 )
 
 logger = logging.getLogger("TinkoffAdapter")
@@ -869,7 +875,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         info = self.get_ticker_info(clean)
         lot_size = info.lot_size if (info and info.lot_size > 0) else 1
-        lots = max(1, int(quantity) // lot_size)
+        adj_qty = adjust_quantity_to_lot(quantity, lot_size)
+        lots = max(1, adj_qty // lot_size)
+        adj_price = price
+        if order_type == OrderType.LIMIT and price is not None and price > 0:
+            step = float(getattr(info, "price_step", 0.01) or 0.01) if info else 0.01
+            scale = int(getattr(info, "price_scale", 2) or 2) if info else 2
+            adj_price = adjust_price_to_step_decimal(price, step, scale)
 
         # 1. Нативный gRPC вызов OrdersService/PostOrder
         if self._use_grpc and self._grpc_client:
@@ -881,7 +893,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     account_id=self.account_id,
                     order_type=t_order_type,
                     order_id=cid,
-                    price=price if order_type == OrderType.LIMIT else None,
+                    price=adj_price if order_type == OrderType.LIMIT else None,
                     timeout=10.0,
                 )
                 oid = str(res.get("orderId") or cid)
@@ -929,8 +941,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         }
         if figi:
             payload["figi"] = figi
-        if price is not None and order_type == OrderType.LIMIT:
-            payload["price"] = float_to_quotation(price)
+        if adj_price is not None and order_type == OrderType.LIMIT:
+            payload["price"] = float_to_quotation(adj_price)
 
         try:
             service = "SandboxService" if self.sandbox else "OrdersService"
@@ -1075,11 +1087,19 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         clean = (ticker or "").strip().upper()
         lot_size = 1
+        step = 0.01
+        scale = 2
         if clean:
             info = self.get_ticker_info(clean)
-            if info and info.lot_size > 0:
-                lot_size = info.lot_size
-        lots = max(1, int(quantity) // lot_size)
+            if info:
+                if info.lot_size > 0:
+                    lot_size = info.lot_size
+                if info.price_step and info.price_step > 0:
+                    step = float(info.price_step)
+                scale = int(getattr(info, "price_scale", 2) or 2)
+        adj_qty = adjust_quantity_to_lot(quantity, lot_size)
+        lots = max(1, adj_qty // lot_size)
+        adj_price = adjust_price_to_step_decimal(price, step, scale) if price and price > 0 else price
 
         if self._use_grpc and self._grpc_client:
             try:
@@ -1088,7 +1108,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     order_id=str(order_id),
                     idempotency_key=cid,
                     quantity=lots,
-                    price=price,
+                    price=adj_price,
                     timeout=10.0,
                 )
                 new_oid = str(res.get("orderId") or order_id)
@@ -1131,7 +1151,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             "orderId": str(order_id),
             "idempotencyKey": cid,
             "quantity": str(lots),
-            "price": float_to_quotation(price),
+            "price": float_to_quotation(adj_price),
             "priceType": "PRICE_TYPE_CURRENCY",
         }
         try:
@@ -1445,25 +1465,33 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     if not days:
                         continue
 
-                    # Подбираем запись именно за сегодняшний день (по дате MSK или UTC)
+                    # Подбираем запись именно за сегодняшний календарный день в МСК (UTC+3),
+                    # чтобы в 00:00–02:59 МСК не промахнуться на предыдущий UTC-день
                     today = None
+                    utc_fallback = None
                     for d in days:
                         d_iso = str(d.get("date") or "")
                         if not d_iso:
                             continue
                         try:
-                            d_dt = datetime.fromisoformat(d_iso.replace("Z", "+00:00"))
+                            d_dt = parse_broker_datetime(d_iso, now_utc=now_utc, default_tz=timezone.utc)
+                            if d_dt is None:
+                                continue
                             d_msk = d_dt.astimezone(msk_tz).strftime("%Y-%m-%d")
                             d_utc = d_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
-                            if d_msk == msk_date_str or d_utc == utc_date_str:
+                            if d_msk == msk_date_str:
                                 today = d
                                 break
+                            if utc_fallback is None and d_utc == utc_date_str:
+                                utc_fallback = d
                         except Exception:
-                            if d_iso[:10] in (msk_date_str, utc_date_str):
+                            if d_iso[:10] == msk_date_str:
                                 today = d
                                 break
+                            if utc_fallback is None and d_iso[:10] == utc_date_str:
+                                utc_fallback = d
                     if today is None:
-                        today = days[0]
+                        today = utc_fallback or days[0]
 
                     is_work_day = bool(today.get("isTradingDay", False))
                     if is_work_day:
@@ -1527,20 +1555,47 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 continue
         return False
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        now_utc = datetime.now(timezone.utc)
+        msk_weekday = now_utc.astimezone(MSK_TZ).weekday()
+        moex_sched = self._fetch_exchange_schedule("MOEX")
+        weekend_sched: Optional[Dict[str, Any]] = None
+        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")):
+            weekend_sched = self._fetch_exchange_schedule("MOEX_WEEKEND")
+
+        norm_sessions: List[Dict[str, Any]] = []
+        any_work_day = False
+        for sched_data in (moex_sched, weekend_sched):
+            if not sched_data or not sched_data.get("isWorkDay"):
+                continue
+            any_work_day = True
+            for session in sched_data.get("dailySchedule") or []:
+                st_dt = parse_broker_datetime(session.get("startDate"), now_utc=now_utc, default_tz=timezone.utc)
+                et_dt = parse_broker_datetime(session.get("endDate"), now_utc=now_utc, default_tz=timezone.utc)
+                if st_dt and et_dt:
+                    norm_sessions.append({
+                        "start": st_dt,
+                        "end": et_dt,
+                        "status": "OPEN",
+                        "type": str(session.get("tradingSessionType") or "Сессия"),
+                    })
+        return {"sessions": norm_sessions, "isWorkDay": any_work_day}
+
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
         """
-        Единая точка проверки доступности официальной биржевой торговой сессии непосредственно через API Т-Банка
-        (MarketDataService/GetTradingStatus и InstrumentsService/TradingSchedules), без фолбэков на MOEX ISS.
-        Учитывает тип заявки (market/limit), жёстко блокирует внебиржевой дилерский режим (DEALER_*),
-        ночное время (00:00–06:50 МСК) и разрешает официальную утреннюю, основную и вечернюю сессии.
+        Унифицированная проверка доступности официальной биржевой торговой сессии Т-Банка:
+        - DEALER_* (внебиржевой дилерский режим) блокируется безоговорочно для всех заявок.
+        - Во время клиринга / BREAK_IN_TRADING доверяет apiTradeAvailableFlag & limitOrderAvailableFlag (при False — не пускает).
+        - Ночное время (23:50–06:50 МСК) всегда закрыто.
+        - Вечерняя сессия (19:05–23:50 МСК), аукционы и клиринги принудительно разрешают только лимитные заявки.
         """
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
 
         now_utc = datetime.now(timezone.utc)
-        now_utc_time = now_utc.time()
-        utc_minutes = now_utc.hour * 60 + now_utc.minute
-        is_moex_night = (utc_minutes >= 21 * 60) or (utc_minutes < 3 * 60 + 50)
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+        norm_sched = self.get_normalized_schedule(clean, "TQBR")
+        norm_sessions = norm_sched.get("sessions", []) if norm_sched else []
 
         # 1. Приоритет: фактический статус инструмента в реальном времени (MarketDataService/GetTradingStatus)
         status_data = self.get_trading_status(clean)
@@ -1556,7 +1611,25 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING",
                 "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING",
             ):
-                return False, f"Т-Банк API: {st} (внебиржевой дилерский режим — официальные биржевые торги закрыты)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason=f"Т-Банк API: {st} (внебиржевой дилерский режим — заблокирован)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:DEALER",
+                    is_otc_blocked=True,
+                    sessions=norm_sessions,
+                )
+
+            if not lim_win:
+                return TradingSessionAvailability(
+                    available=False,
+                    reason=f"Т-Банк API: ночной перерыв — {win_label}",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
 
             if st in (
                 "SECURITY_TRADING_STATUS_OPENING_PERIOD",
@@ -1567,69 +1640,148 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION",
             ):
                 if not api_avail or not limit_avail:
-                    return False, f"Т-Банк API: Аукцион ({st}) — заявки временно недоступны"
-                if is_market:
-                    return False, f"Т-Банк API: Аукцион ({st}) — рыночные заявки заблокированы биржей"
-                return True, f"Т-Банк API: Аукцион ({st}) (лимитные заявки разрешены биржей)"
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Т-Банк API: Аукцион ({st}) — заявки временно недоступны",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLOSED",
+                        sessions=norm_sessions,
+                    )
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        f"Т-Банк API: Аукцион ({st}) — рыночные заявки заблокированы биржей"
+                        if is_market
+                        else f"Т-Банк API: Аукцион ({st}) — лимитные заявки разрешены биржей"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:AUCTION",
+                    sessions=norm_sessions,
+                )
+
+            if st == "SECURITY_TRADING_STATUS_BREAK_IN_TRADING":
+                # Во время технического клиринга / перерыва доверяем limitOrderAvailableFlag
+                if not api_avail or not limit_avail:
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Т-Банк API: {st} (клиринг/перерыв, limit_avail={limit_avail})",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:BREAK",
+                        sessions=norm_sessions,
+                    )
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        f"Т-Банк API: клиринг ({st}) — рыночные заявки заблокированы, разрешены только лимитные"
+                        if is_market
+                        else f"Т-Банк API: клиринг ({st}) — лимитные заявки разрешены"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:CLEARING",
+                    sessions=norm_sessions,
+                )
 
             if (
-                st
-                in (
+                st in (
                     "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
                     "SECURITY_TRADING_STATUS_SESSION_CLOSE",
-                    "SECURITY_TRADING_STATUS_BREAK_IN_TRADING",
                 )
                 or not api_avail
                 or not (limit_avail or market_avail)
             ):
-                return False, f"Т-Банк API: {st} (торги закрыты)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason=f"Т-Банк API: {st} (торги закрыты)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                    sessions=norm_sessions,
+                )
 
             if st in (
                 "SECURITY_TRADING_STATUS_NORMAL_TRADING",
                 "SECURITY_TRADING_STATUS_SESSION_OPEN",
             ) and api_avail and (limit_avail or market_avail):
-                if is_moex_night:
-                    return False, "Т-Банк API: ночной перерыв между сессиями (00:00–06:50 МСК)"
-                if not market_avail and is_market:
-                    return False, f"Т-Банк API: Официальная сессия {clean} — рыночные заявки временно недоступны (доступны только лимитные)"
-                return True, f"Т-Банк API: {st} (официальные биржевые торги активны)"
+                eff_mkt = bool(market_avail and mkt_win)
+                eff_lim = bool(limit_avail and lim_win)
+                avail = eff_mkt if is_market else eff_lim
+                if not eff_mkt:
+                    reason = (
+                        f"Т-Банк API: {clean} ({win_label}) — рыночные заявки недоступны, разрешены только лимитные"
+                        if is_market
+                        else f"Т-Банк API: {clean} ({win_label}) — лимитные заявки разрешены"
+                    )
+                else:
+                    reason = f"Т-Банк API: {st} (официальные биржевые торги активны)"
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=reason,
+                    market_available=eff_mkt,
+                    limit_available=eff_lim,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
 
-        if is_moex_night:
-            return False, "Т-Банк API: ночной перерыв между сессиями (00:00–06:50 МСК)"
+        if not lim_win:
+            return TradingSessionAvailability(
+                available=False,
+                reason=f"Т-Банк API: ночной перерыв — {win_label}",
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+                sessions=norm_sessions,
+            )
 
-        # 2. Резерв: официальный календарь самого брокера Т-Банк (TradingSchedules для MOEX / MOEX_WEEKEND), без MOEX ISS
-        msk_weekday = (now_utc + timedelta(hours=3)).weekday()
-        moex_sched = self._fetch_exchange_schedule("MOEX")
-        weekend_sched: Optional[Dict[str, Any]] = None
-        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")):
-            weekend_sched = self._fetch_exchange_schedule("MOEX_WEEKEND")
+        # 2. Резерв: официальный календарь самого брокера Т-Банк (TradingSchedules для MOEX / MOEX_WEEKEND)
+        for sess in norm_sessions:
+            if sess["start"] <= now_utc <= sess["end"]:
+                s_type = str(sess.get("type") or "Сессия")
+                is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                eff_mkt = bool(mkt_win and not is_auction)
+                eff_lim = bool(lim_win)
+                avail = eff_mkt if is_market else eff_lim
+                if not eff_mkt:
+                    reason = (
+                        f"Т-Банк API: '{s_type}' ({win_label}) — рыночные заявки заблокированы, разрешены только лимитные"
+                        if is_market
+                        else f"Т-Банк API: '{s_type}' ({win_label}) — лимитные заявки разрешены"
+                    )
+                else:
+                    reason = f"Т-Банк API: '{s_type}' (MOEX OPEN)"
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=reason,
+                    market_available=eff_mkt,
+                    limit_available=eff_lim,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
 
-        for sched_data, label in ((moex_sched, "MOEX"), (weekend_sched, "MOEX_WEEKEND")):
-            if not sched_data or not sched_data.get("isWorkDay"):
-                continue
-            for session in sched_data.get("dailySchedule") or []:
-                st_raw = session.get("startDate")
-                et_raw = session.get("endDate")
-                if not st_raw or not et_raw:
-                    continue
-                try:
-                    st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-                    et_dt = datetime.fromisoformat(str(et_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-                    if st_dt <= now_utc <= et_dt:
-                        s_type = str(session.get("tradingSessionType") or "Сессия")
-                        is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
-                        if dt_time(3, 50) <= now_utc_time < dt_time(4, 0) and is_market:
-                            return False, "Т-Банк API: Аукцион открытия утренней сессии (06:50–07:00 МСК) — рыночные заявки заблокированы"
-                        if dt_time(6, 50) <= now_utc_time < dt_time(7, 0) and is_market:
-                            return False, "Т-Банк API: Аукцион открытия основной сессии (09:50–10:00 МСК) — рыночные заявки заблокированы"
-                        if is_auction and is_market:
-                            return False, f"Т-Банк API: Аукцион ({s_type}) — рыночные заявки заблокированы"
-                        return True, f"Т-Банк API: '{s_type}' ({label} OPEN)"
-                except Exception:
-                    continue
+        if norm_sched and norm_sched.get("isWorkDay") is False:
+            return TradingSessionAvailability(
+                available=False,
+                reason="Т-Банк API: выходной день",
+                market_available=False,
+                limit_available=False,
+                session_key=f"{win_key}:HOLIDAY",
+                sessions=norm_sessions,
+            )
 
-        if (moex_sched and moex_sched.get("isWorkDay") is False) and (not weekend_sched or weekend_sched.get("isWorkDay") is False):
-            return False, "Т-Банк API: выходной день"
+        return TradingSessionAvailability(
+            available=False,
+            reason="Т-Банк API: вне торговой сессии",
+            market_available=False,
+            limit_available=False,
+            session_key=f"{win_key}:CLOSED",
+            sessions=norm_sessions,
+        )
 
-        return False, "Т-Банк API: вне торговой сессии"
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason
+
 

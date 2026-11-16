@@ -30,6 +30,7 @@ except ImportError:
 
 from .base import (
     BaseExchangeAdapter,
+    MSK_TZ,
     OrderSide,
     OrderType,
     OrderStatus,
@@ -37,6 +38,11 @@ from .base import (
     AccountBalance,
     Position,
     TickerInfo,
+    TradingSessionAvailability,
+    parse_broker_datetime,
+    classify_moex_msk_window,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
 )
 
 logger = logging.getLogger("BCSAdapter")
@@ -271,6 +277,12 @@ class BcsAdapter(BaseExchangeAdapter):
             except Exception as e:
                 logger.error(f"❌ [BCS Adapter] Сетевая ошибка авторизации: {e}")
                 return False
+
+    def get_valid_token(self) -> Optional[str]:
+        """Возвращает актуальный JWT access_token БКС (при необходимости обновляет его)."""
+        if self.authenticate():
+            return self.access_token
+        return None
 
     def _fetch_portfolio_items(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         if not force_refresh:
@@ -1067,6 +1079,10 @@ class BcsAdapter(BaseExchangeAdapter):
         side_code = "1" if side.is_buy() else "2"
         type_code = "1" if order_type == OrderType.MARKET else "2"
 
+        t_info = self.get_ticker_info(ticker)
+        lot_sz = int(getattr(t_info, "lot_size", 1) or 1) if t_info else 1
+        adj_quantity = adjust_quantity_to_lot(quantity, lot_sz)
+
         # Строго по схеме CreateOrderRequest БКС (/http/operations/sync/create-order-sync и /http/operations/create)
         payload: Dict[str, Any] = {
             "clientOrderId": cid,
@@ -1074,25 +1090,14 @@ class BcsAdapter(BaseExchangeAdapter):
             "classCode": "TQBR",
             "side": side_code,
             "orderType": type_code,
-            "orderQuantity": int(quantity),
+            "orderQuantity": int(adj_quantity),
             "timeInForce": "1",
         }
 
         if price is not None:
-            t_info = self.get_ticker_info(ticker)
-            step = float(getattr(t_info, "price_step", 0.01) or 0.01)
-            scale = int(getattr(t_info, "price_scale", 2) or 2)
-            try:
-                if step > 0:
-                    p_dec = Decimal(str(price))
-                    s_dec = Decimal(str(step))
-                    ticks = (p_dec / s_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                    norm_price = float(ticks * s_dec)
-                    payload["price"] = round(norm_price, scale)
-                else:
-                    payload["price"] = round(float(price), scale)
-            except Exception:
-                payload["price"] = round(float(price), 2)
+            step = float(getattr(t_info, "price_step", 0.01) or 0.01) if t_info else 0.01
+            scale = int(getattr(t_info, "price_scale", 2) or 2) if t_info else 2
+            payload["price"] = adjust_price_to_step_decimal(price, step, scale)
 
         try:
             headers = {
@@ -1137,7 +1142,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 )
                 executed_qty = self._to_float(order_data.get("executedQuantity") or order_data.get("filledQuantity"))
                 avg_price = self._to_float(order_data.get("averagePrice") or order_data.get("price") or price or 0.0)
-                order_qty = self._to_float(order_data.get("orderQuantity") or quantity)
+                order_qty = self._to_float(order_data.get("orderQuantity") or adj_quantity)
                 commission = self._to_float(order_data.get("commission"))
 
                 if executed_qty > 0 and st in (OrderStatus.UNKNOWN, OrderStatus.NEW, OrderStatus.PENDING):
@@ -1151,7 +1156,7 @@ class BcsAdapter(BaseExchangeAdapter):
                         or res_data.get("message")
                     )
                     human_err = self.explain_reject_reason(raw_r, order_data) if raw_r else f"Статус заявки БКС: {st.value}"
-                    logger.error(f"❌ [BCS Adapter] Заявка {side.value} {quantity} {ticker} отклонена биржей ({st.value}): {human_err}")
+                    logger.error(f"❌ [BCS Adapter] Заявка {side.value} {adj_quantity} {ticker} отклонена биржей ({st.value}): {human_err}")
                     return OrderResult(
                         success=False,
                         order_id=oid,
@@ -1166,7 +1171,7 @@ class BcsAdapter(BaseExchangeAdapter):
                     )
 
                 logger.info(
-                    f"⚡ [BCS Adapter] Ордер {side.value} {quantity} {ticker} зарегистрирован! "
+                    f"⚡ [BCS Adapter] Ордер {side.value} {adj_quantity} {ticker} зарегистрирован! "
                     f"[orderId: {oid}, clientOrderId: {actual_cid}, статус: {st.value}, исполнено: {executed_qty:g}]"
                 )
                 return OrderResult(
@@ -1248,30 +1253,25 @@ class BcsAdapter(BaseExchangeAdapter):
         id_type = "1" if self._is_uuid(target_id) else "2"
         type_code = "1" if order_type == OrderType.MARKET else "2"
 
+        adj_quantity = int(quantity)
+        t_info = self.get_ticker_info(ticker) if ticker else None
+        if t_info:
+            adj_quantity = adjust_quantity_to_lot(quantity, getattr(t_info, "lot_size", 1) or 1)
+
         payload: Dict[str, Any] = {
             "orderIdType": id_type,
             "orderId": target_id,
             "clientOrderId": new_cid,
             "orderType": type_code,
-            "orderQuantity": int(quantity),
+            "orderQuantity": int(adj_quantity),
             "timeInForce": "1",
         }
 
         if price is not None:
-            if ticker:
-                t_info = self.get_ticker_info(ticker)
+            if t_info:
                 step = float(getattr(t_info, "price_step", 0.01) or 0.01)
                 scale = int(getattr(t_info, "price_scale", 2) or 2)
-                try:
-                    if step > 0:
-                        p_dec = Decimal(str(price))
-                        s_dec = Decimal(str(step))
-                        ticks = (p_dec / s_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                        payload["price"] = round(float(ticks * s_dec), scale)
-                    else:
-                        payload["price"] = round(float(price), scale)
-                except Exception:
-                    payload["price"] = round(float(price), 2)
+                payload["price"] = adjust_price_to_step_decimal(price, step, scale)
             else:
                 payload["price"] = round(float(price), 4)
 
@@ -1560,102 +1560,153 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
         return cached[1] if cached else None
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+    def _normalize_schedule_data(self, sched: Optional[Dict[str, Any]], now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        if not sched or not isinstance(sched, dict):
+            return []
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        raw_sessions = sched.get("dailySchedule", []) or sched.get("sessions", []) or []
+        closed_markers = ("CLOSED", "NON_TRADING", "HALT", "STANDBY", "NOT_AVAILABLE", "NIGHT")
+        clearing_markers = ("CLEARING", "BREAK", "PAUSE")
+        norm: List[Dict[str, Any]] = []
+        for s in raw_sessions:
+            if not isinstance(s, dict):
+                continue
+            st_raw = s.get("startDate") or s.get("start") or s.get("start_time")
+            et_raw = s.get("endDate") or s.get("end") or s.get("end_time")
+            st_dt = parse_broker_datetime(st_raw, now_utc=ref_utc, default_tz=MSK_TZ)
+            et_dt = parse_broker_datetime(et_raw, now_utc=ref_utc, default_tz=MSK_TZ)
+            if not st_dt or not et_dt:
+                continue
+            if et_dt < st_dt:
+                et_dt = et_dt + timedelta(days=1)
+            s_type = str(s.get("tradingSessionType") or s.get("type") or "Сессия").strip()
+            s_status = str(s.get("tradingSessionStatus") or s.get("status") or "").strip().upper()
+            upper_combo = f"{s_type.upper()} {s_status}"
+            is_closed = any(m in upper_combo for m in closed_markers)
+            is_clearing = any(m in upper_combo for m in clearing_markers)
+            norm.append({
+                "start": st_dt,
+                "end": et_dt,
+                "status": "CLOSED" if is_closed else "OPEN",
+                "type": s_type,
+                "raw_status": s_status,
+                "is_clearing": is_clearing,
+            })
+        return norm
+
+    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        clean = (ticker or "SBER").strip().upper()
+        sched = self.get_trading_schedule(clean, class_code)
+        if not sched or not isinstance(sched, dict):
+            return None
+        is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
+        if is_work_day is False:
+            return {"sessions": [], "isWorkDay": False}
+        norm_sessions = self._normalize_schedule_data(sched)
+        return {"sessions": norm_sessions, "isWorkDay": is_work_day}
+
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
         """
-        Проверяет доступность торговой сессии с приоритетом официального расписания БКС,
-        учитывая тип заявки (market/limit) в периоды аукционов и клиринга.
+        Унифицированная проверка доступности торговой сессии БКС:
+        - Строгая конвертация UTC <-> МСК.
+        - Ночь (23:50–06:50 МСК) и нерабочие дни (isWorkDay=False) всегда закрыты.
+        - Аукционы, клиринг (18:50–19:00 МСК) и вечерняя сессия (19:05–23:50 МСК) принудительно разрешают только лимитные заявки.
+        - При пропуске вечерней сессии / клиринга в dailySchedule БКС выполняется fallback на MOEX ISS и МСК-окна.
         """
-        from datetime import time as dt_time
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
-
         now_utc = datetime.now(timezone.utc)
-        now_utc_t = now_utc.time()
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
 
-        # 1. Приоритет: официальное расписание БКС (BCS Information Service)
         sched = self.get_trading_schedule(clean, "TQBR")
+        norm_sessions = self._normalize_schedule_data(sched, now_utc=now_utc)
+
+        if not lim_win:
+            return TradingSessionAvailability(
+                available=False,
+                reason=f"БКС API: ночной перерыв — {win_label}",
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+                sessions=norm_sessions,
+            )
+
         if sched and isinstance(sched, dict):
-            daily_schedule = sched.get("dailySchedule", []) or sched.get("sessions", [])
-            closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
-
-            def _parse_bounds(st_str: str, et_str: str):
-                if not st_str or not et_str:
-                    return None, None, False
-                try:
-                    if "T" in str(st_str) and "T" in str(et_str):
-                        st_dt = datetime.fromisoformat(str(st_str).replace("Z", "+00:00")).astimezone(timezone.utc)
-                        et_dt = datetime.fromisoformat(str(et_str).replace("Z", "+00:00")).astimezone(timezone.utc)
-                        return st_dt, et_dt, True
-                except Exception:
-                    pass
-                try:
-                    def _to_t(v: str) -> time:
-                        parts = str(v).split(":")
-                        return time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0, int(parts[2]) if len(parts) > 2 else 0)
-                    return _to_t(st_str), _to_t(et_str), False
-                except Exception:
-                    return None, None, False
-
-            def _in_t_range(cur_t: time, start_t: time, end_t: time) -> bool:
-                if start_t <= end_t:
-                    return start_t <= cur_t <= end_t
-                return cur_t >= start_t or cur_t <= end_t
-
-            matched_session = None
-            for session in daily_schedule:
-                if not isinstance(session, dict):
-                    continue
-                st_raw = session.get("startDate") or session.get("start") or session.get("start_time")
-                et_raw = session.get("endDate") or session.get("end") or session.get("end_time")
-                st_val, et_val, is_full_dt = _parse_bounds(st_raw, et_raw)
-                if st_val is not None and et_val is not None:
-                    if (is_full_dt and st_val <= now_utc <= et_val) or (not is_full_dt and _in_t_range(now_utc_t, st_val, et_val)):
-                        matched_session = session
-                        break
-
-            if matched_session:
-                s_type = matched_session.get("tradingSessionType") or matched_session.get("type") or "Сессия"
-                s_status = str(matched_session.get("tradingSessionStatus") or matched_session.get("status") or "").upper()
-                if any(m in str(s_type).upper() for m in closed_markers) or any(m in s_status for m in closed_markers):
-                    return False, f"БКС API: '{s_type}' ({s_status or 'CLOSED'})"
-
-                if now_utc_t < dt_time(3, 50):
-                    return False, f"БКС API: ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
-
-                is_auction = any(k in str(s_type).lower() for k in ("аукцион", "auction"))
-                if s_status in ("OPEN", "AVAILABLE", "ACTIVE") or (not s_status and not any(m in str(s_type).upper() for m in closed_markers)):
-                    if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
-                        return False, "БКС API: Аукцион открытия утренней сессии (03:50–04:00 UTC / 06:50–07:00 МСК) — рыночные заявки заблокированы"
-                    if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
-                        return False, "БКС API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
-                    if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
-                        return False, "БКС API: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
-                    if is_auction and is_market:
-                        return False, f"БКС API: '{s_type}' — рыночные заявки заблокированы в период аукциона MOEX"
-                    if is_auction and not is_market:
-                        return True, f"БКС API: '{s_type}' (лимитные заявки разрешены биржей)"
-                    return True, f"БКС API: '{s_type}' (OPEN)"
-                return False, f"БКС API: '{s_type}' ({s_status})"
-
-            if daily_schedule:
-                return False, "БКС API: перерыв между сессиями / ночная пауза"
-
             is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
             if is_work_day is False:
-                return False, "БКС API: выходной / неторговый день"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason="БКС API: выходной / неторговый день",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:HOLIDAY",
+                    sessions=norm_sessions,
+                )
 
-        # 2. Резерв при недоступности расписания БКС: MOEX ISS и торговые часы
-        if now_utc_t < dt_time(3, 50):
-            return False, f"Ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
-        if now_utc_t >= dt_time(20, 49, 50):
-            return False, f"Аукцион закрытия / окончание вечерней сессии MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
-        if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
-            return False, f"Аукцион открытия утренней сессии MOEX TQBR (06:50–07:00 МСК) — рыночные заявки заблокированы"
-        if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
-            return False, f"Аукцион открытия основной сессии MOEX TQBR (09:50–10:00 МСК) — рыночные заявки заблокированы"
-        if dt_time(15, 39, 50) <= now_utc_t < dt_time(16, 5, 0) and is_market:
-            return False, f"Аукцион закрытия основной сессии / вечерний клиринг MOEX TQBR (сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+            matched_session = None
+            for s in norm_sessions:
+                if s["start"] <= now_utc <= s["end"]:
+                    matched_session = s
+                    break
 
+            if matched_session:
+                s_type = matched_session["type"]
+                s_status = matched_session["raw_status"]
+                if matched_session["status"] == "CLOSED":
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"БКС API: '{s_type}' ({s_status or 'CLOSED'})",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLOSED",
+                        sessions=norm_sessions,
+                    )
+
+                is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                is_clearing = bool(matched_session.get("is_clearing"))
+                is_evening = ":EVENING" in win_key
+
+                if is_clearing and ("CLEARING" not in win_key and "CLEARING" not in s_type.upper() and "CLEARING" not in s_status):
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"БКС API: приостановка торгов '{s_type}' ({s_status or 'BREAK'})",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:BREAK",
+                        sessions=norm_sessions,
+                    )
+
+                if s_status in ("OPEN", "AVAILABLE", "ACTIVE", "") or is_clearing:
+                    eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not is_evening)
+                    eff_lim = bool(lim_win)
+                    avail = eff_mkt if is_market else eff_lim
+                    if not eff_mkt:
+                        reason = (
+                            f"БКС API: '{s_type}' ({win_label}) — рыночные заявки недоступны, разрешены только лимитные"
+                            if is_market
+                            else f"БКС API: '{s_type}' ({win_label}) — лимитные заявки разрешены"
+                        )
+                    else:
+                        reason = f"БКС API: '{s_type}' (OPEN)"
+                    return TradingSessionAvailability(
+                        available=avail,
+                        reason=reason,
+                        market_available=eff_mkt,
+                        limit_available=eff_lim,
+                        session_key=win_key,
+                        sessions=norm_sessions,
+                    )
+
+                return TradingSessionAvailability(
+                    available=False,
+                    reason=f"БКС API: '{s_type}' ({s_status})",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                    sessions=norm_sessions,
+                )
+
+        # Fallback: дневной/вечерний пропуск в dailySchedule или недоступность БКС расписания -> MOEX ISS + МСК окна
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -1667,30 +1718,59 @@ class BcsAdapter(BaseExchangeAdapter):
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason="MOEX ISS: торги закрыты (статус N)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                    sessions=norm_sessions,
+                )
             if moex_st == "A":
-                if is_market:
-                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
-                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                        if is_market
+                        else f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:AUCTION_A",
+                    sessions=norm_sessions,
+                )
             if moex_st == "T":
-                return True, f"MOEX ISS: непрерывные торги активны (статус T, сессия {moex_sess or '1'})"
+                avail = mkt_win if is_market else lim_win
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=(
+                        f"MOEX ISS: {win_label} — разрешены только лимитные заявки"
+                        if not mkt_win
+                        else f"MOEX ISS: непрерывные торги активны (статус T, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=mkt_win,
+                    limit_available=lim_win,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
 
-        msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
-        if (
-            dt_time(7, 0) <= msk_now < dt_time(9, 50)
-            or dt_time(10, 0) <= msk_now < dt_time(18, 39, 50)
-            or dt_time(19, 5) <= msk_now < dt_time(23, 49, 50)
-        ):
-            return True, "По расписанию непрерывных торгов MOEX (МСК)"
-        if (
-            dt_time(6, 50) <= msk_now < dt_time(7, 0)
-            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
-            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
-            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
-        ) and not is_market:
-            return True, "Аукцион MOEX (лимитные заявки разрешены)"
+        avail = mkt_win if is_market else lim_win
+        return TradingSessionAvailability(
+            available=avail,
+            reason=(
+                f"MOEX: {win_label} — разрешены только лимитные заявки"
+                if not mkt_win
+                else f"MOEX: {win_label}"
+            ),
+            market_available=mkt_win,
+            limit_available=lim_win,
+            session_key=win_key,
+            sessions=norm_sessions,
+        )
 
-        return False, "Вне времени непрерывных торговых сессий MOEX (ночной перерыв / клиринг / аукцион)"
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason
 
     def search_orders(
         self,

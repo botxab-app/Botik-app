@@ -65,6 +65,7 @@ except ImportError:
 
 from .base import (
     BaseExchangeAdapter,
+    MSK_TZ,
     OrderSide,
     OrderType,
     OrderStatus,
@@ -72,6 +73,11 @@ from .base import (
     AccountBalance,
     Position,
     TickerInfo,
+    TradingSessionAvailability,
+    parse_broker_datetime,
+    classify_moex_msk_window,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
 )
 
 logger = logging.getLogger("FinamAdapter")
@@ -1551,12 +1557,9 @@ class FinamAdapter(BaseExchangeAdapter):
 
         info = self.get_ticker_info(clean)
         scale = info.price_scale if info else 2
+        price_step = float(getattr(info, "price_step", 0.01) or 0.01) if info else 0.01
         lot_sz = max(1, int(info.lot_size or 1)) if info else 1
-
-        if quantity < lot_sz:
-            adj_quantity = lot_sz
-        else:
-            adj_quantity = max(lot_sz, (quantity // lot_sz) * lot_sz)
+        adj_quantity = adjust_quantity_to_lot(quantity, lot_sz)
 
         # 1. Основной путь: отправка через gRPC OrdersService.PlaceOrder
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
@@ -1579,6 +1582,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         if cur_p and cur_p > 0:
                             price = cur_p
                     if price is not None and price > 0:
+                        price = adjust_price_to_step_decimal(price, price_step, scale)
                         order_kwargs["limit_price"] = ProtoDecimal(value=f"{price:.{scale}f}")
 
                 req = GrpcOrder(**order_kwargs)
@@ -1729,6 +1733,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 if cur_p and cur_p > 0:
                     price = cur_p
             if price is not None and price > 0:
+                price = adjust_price_to_step_decimal(price, price_step, scale)
                 payload["limit_price"] = {"value": f"{price:.{scale}f}"}
 
         for rest_attempt in range(2):
@@ -2201,64 +2206,117 @@ class FinamAdapter(BaseExchangeAdapter):
 
         return cached[1] if cached else None
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии с приоритетом официального расписания Финам и учётом типа заявки."""
-        from datetime import time as dt_time
+    def _normalize_schedule_data(self, sched: Optional[Dict[str, Any]], now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        if not sched or not isinstance(sched, dict):
+            return []
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        sessions = sched.get("sessions") or sched.get("schedule", []) or []
+        closed_markers = ("CLOSED", "NON_TRADING", "HALT", "STANDBY", "NOT_AVAILABLE", "NIGHT")
+        clearing_markers = ("CLEARING", "BREAK", "PAUSE")
+        norm: List[Dict[str, Any]] = []
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            s_type = str(
+                s.get("type")
+                or s.get("tradingSessionType")
+                or s.get("status")
+                or s.get("tradingSessionStatus")
+                or ""
+            ).strip().upper()
+            interval = s.get("interval") if isinstance(s.get("interval"), dict) else {}
+            st_str = s.get("start") or s.get("startDate") or s.get("start_time") or interval.get("start_time") or interval.get("startTime")
+            et_str = s.get("end") or s.get("endDate") or s.get("end_time") or interval.get("end_time") or interval.get("endTime")
+            st_dt = parse_broker_datetime(st_str, now_utc=ref_utc, default_tz=MSK_TZ)
+            et_dt = parse_broker_datetime(et_str, now_utc=ref_utc, default_tz=MSK_TZ)
+            if not st_dt or not et_dt:
+                continue
+            if et_dt < st_dt:
+                et_dt = et_dt + timedelta(days=1)
+            is_closed = any(m in s_type for m in closed_markers)
+            is_clearing = any(m in s_type for m in clearing_markers)
+            norm.append({
+                "start": st_dt,
+                "end": et_dt,
+                "status": "CLOSED" if is_closed else "OPEN",
+                "type": s_type or "OPEN",
+                "is_clearing": is_clearing,
+            })
+        return norm
+
+    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        clean = (ticker or "SBER").split("@")[0].strip().upper()
+        sched = self.get_trading_schedule(clean, class_code)
+        if not sched or not isinstance(sched, dict):
+            return None
+        return {"sessions": self._normalize_schedule_data(sched)}
+
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+        """Проверяет доступность торговой сессии Финам в UTC/МСК с учётом лимитных фаз и вечерней сессии."""
         clean = (ticker or "SBER").split("@")[0].strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
 
         now_utc = datetime.now(timezone.utc)
-        now_utc_t = now_utc.time()
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
 
-        # 1. Приоритетная проверка по официальному расписанию Финам Trade API
         sched = self.get_trading_schedule(clean, "TQBR")
-        if sched and isinstance(sched, dict):
-            sessions = sched.get("sessions") or sched.get("schedule", [])
-            if sessions and isinstance(sessions, list):
-                closed_markers = ("CLOSED", "NON_TRADING", "BREAK", "CLEARING", "HALT", "STANDBY", "PAUSE", "NOT_AVAILABLE")
-                for s in sessions:
-                    if not isinstance(s, dict):
-                        continue
-                    s_type = str(
-                        s.get("type")
-                        or s.get("tradingSessionType")
-                        or s.get("status")
-                        or s.get("tradingSessionStatus")
-                        or ""
-                    ).strip().upper()
-                    interval = s.get("interval") if isinstance(s.get("interval"), dict) else {}
-                    st_str = s.get("start") or s.get("startDate") or s.get("start_time") or interval.get("start_time") or interval.get("startTime")
-                    et_str = s.get("end") or s.get("endDate") or s.get("end_time") or interval.get("end_time") or interval.get("endTime")
-                    if not st_str or not et_str:
-                        continue
-                    try:
-                        st_dt = datetime.fromisoformat(str(st_str).replace("Z", "+00:00")).astimezone(timezone.utc)
-                        et_dt = datetime.fromisoformat(str(et_str).replace("Z", "+00:00")).astimezone(timezone.utc)
-                        if st_dt <= now_utc <= et_dt:
-                            if s_type and any(m in s_type for m in closed_markers):
-                                return False, f"Финам Trade API: неторговый период ({s_type})"
-                            if now_utc_t < dt_time(3, 50):
-                                return False, f"Финам Trade API: ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
-                            is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
-                            if dt_time(3, 50) <= now_utc_t < dt_time(4, 0) and is_market:
-                                return False, "Финам Trade API: Аукцион открытия утренней сессии (03:50–04:00 UTC / 06:50–07:00 МСК) — рыночные заявки заблокированы"
-                            if dt_time(6, 50) <= now_utc_t < dt_time(7, 0) and is_market:
-                                return False, "Финам Trade API: Аукцион открытия основной сессии (06:50–07:00 UTC) — рыночные заявки заблокированы"
-                            if dt_time(15, 40) <= now_utc_t < dt_time(16, 5) and is_market:
-                                return False, "Финам Trade API: Аукцион закрытия / клиринг MOEX (15:40–16:05 UTC) — рыночные заявки на паузе"
-                            if is_auction and is_market:
-                                return False, f"Финам Trade API: Аукцион ({s_type}) — рыночные заявки заблокированы"
-                            if is_auction and not is_market:
-                                return True, f"Финам Trade API: Аукцион ({s_type}) — лимитные заявки разрешены"
-                            return True, f"Финам Trade API: торговая сессия ({s_type or 'OPEN'})"
-                    except Exception:
-                        pass
-                return False, "Финам Trade API: перерыв между сессиями / выходной"
+        norm_sessions = self._normalize_schedule_data(sched, now_utc=now_utc)
 
-        # 2. Резервная проверка при недоступности расписания Финам
-        if now_utc_t < dt_time(3, 50):
-            return False, f"Ночной перерыв MOEX TQBR (открытие утренней сессии в 03:50/04:00 UTC / 06:50/07:00 МСК, сейчас {now_utc_t.strftime('%H:%M')} UTC)"
+        if not lim_win:
+            return TradingSessionAvailability(
+                available=False,
+                reason=f"Финам Trade API: ночной перерыв — {win_label}",
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+                sessions=norm_sessions,
+            )
 
+        for s in norm_sessions:
+            if s["start"] <= now_utc <= s["end"]:
+                s_type = s["type"]
+                if s["status"] == "CLOSED":
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Финам Trade API: неторговый период ({s_type})",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLOSED",
+                        sessions=norm_sessions,
+                    )
+                is_clearing = bool(s.get("is_clearing"))
+                if is_clearing and ("CLEARING" not in win_key and "CLEARING" not in s_type):
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Финам Trade API: приостановка торгов ({s_type})",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:BREAK",
+                        sessions=norm_sessions,
+                    )
+                is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
+                is_evening = ":EVENING" in win_key
+                eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not is_evening)
+                eff_lim = bool(lim_win)
+                avail = eff_mkt if is_market else eff_lim
+                if not eff_mkt:
+                    reason = (
+                        f"Финам Trade API: '{s_type}' ({win_label}) — рыночные заявки недоступны, разрешены только лимитные"
+                        if is_market
+                        else f"Финам Trade API: '{s_type}' ({win_label}) — лимитные заявки разрешены"
+                    )
+                else:
+                    reason = f"Финам Trade API: торговая сессия ({s_type})"
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=reason,
+                    market_available=eff_mkt,
+                    limit_available=eff_lim,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
+
+        # Fallback: пропуск вечерней сессии/клиринга в ответе Финам или недоступность расписания -> MOEX ISS + МСК окна
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -2270,27 +2328,56 @@ class FinamAdapter(BaseExchangeAdapter):
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason="MOEX ISS: торги закрыты (статус N)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                    sessions=norm_sessions,
+                )
             if moex_st == "A":
-                if is_market:
-                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
-                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                        if is_market
+                        else f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:AUCTION_A",
+                    sessions=norm_sessions,
+                )
             if moex_st == "T":
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                avail = mkt_win if is_market else lim_win
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=(
+                        f"MOEX ISS: {win_label} — разрешены только лимитные заявки"
+                        if not mkt_win
+                        else f"MOEX ISS: торги активны (статус T, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=mkt_win,
+                    limit_available=lim_win,
+                    session_key=win_key,
+                    sessions=norm_sessions,
+                )
 
-        # 3. Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
-        msk_now = now_utc.astimezone(timezone(timedelta(hours=3))).time()
-        if (
-            dt_time(7, 0) <= msk_now < dt_time(9, 50)
-            or dt_time(10, 0) <= msk_now < dt_time(18, 40)
-            or dt_time(19, 5) <= msk_now <= dt_time(23, 50)
-        ):
-            return True, "По расписанию сессий MOEX (МСК)"
-        if (
-            dt_time(6, 50) <= msk_now < dt_time(7, 0)
-            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
-            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
-            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
-        ) and not is_market:
-            return True, "Аукцион MOEX (лимитные заявки разрешены)"
-        return False, "Вне времени торговых сессий MOEX (ночной перерыв, клиринг или аукцион)"
+        avail = mkt_win if is_market else lim_win
+        return TradingSessionAvailability(
+            available=avail,
+            reason=(
+                f"MOEX: {win_label} — разрешены только лимитные заявки"
+                if not mkt_win
+                else f"MOEX: {win_label}"
+            ),
+            market_available=mkt_win,
+            limit_available=lim_win,
+            session_key=win_key,
+            sessions=norm_sessions,
+        )
+
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason

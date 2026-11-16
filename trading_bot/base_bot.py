@@ -42,10 +42,11 @@ from dataclasses import dataclass, asdict
 try:
     from .common import logger, clean_emoji, emit_trading_event
     from .candle_subscriber import LastCandleSubscriber
-    from .utils import is_empty_candle, check_ticker_exists
+    from .utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability
     from .adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
+        MSK_TZ,
         OrderSide,
         OrderType,
         OrderStatus,
@@ -53,14 +54,16 @@ try:
         AccountBalance,
         Position,
         TickerInfo,
+        TradingSessionAvailability,
     )
 except ImportError:
     from common import logger, clean_emoji, emit_trading_event
     from candle_subscriber import LastCandleSubscriber
-    from utils import is_empty_candle, check_ticker_exists
+    from utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability
     from adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
+        MSK_TZ,
         OrderSide,
         OrderType,
         OrderStatus,
@@ -68,6 +71,7 @@ except ImportError:
         AccountBalance,
         Position,
         TickerInfo,
+        TradingSessionAvailability,
     )
 
 
@@ -260,7 +264,11 @@ class BCSBaseBot:
         self.last_balance_check: float = 0
         self.cached_price: Optional[float] = None
         self.last_price_fetch: float = 0
-        self.order_type = order_type
+        self._configured_order_type: str = str(order_type or "market").strip().lower()
+        self._session_limit_override: bool = False
+        self._market_reject_count: int = 0
+        self._last_session_key: Optional[str] = None
+        self.order_type = self._configured_order_type
         self.clear_console = clear_console
 
         self.total_pnl_state_file = os.path.join(self.workdir, "total_pnl_state.json")
@@ -504,23 +512,30 @@ class BCSBaseBot:
         if not schedule or not isinstance(now, datetime):
             return None
 
-        expected_key = (str(self.class_code), str(self.ticker), now.date().isoformat())
-        if cache_key != expected_key:
+        now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        now_msk_date = now_utc.astimezone(MSK_TZ).date().isoformat()
+        now_utc_date = now_utc.date().isoformat()
+        cls_code = str(getattr(self, 'class_code', 'TQBR') or 'TQBR')
+        tkr = str(getattr(self, 'ticker', 'SBER') or 'SBER')
+        if cache_key not in ((cls_code, tkr, now_msk_date), (cls_code, tkr, now_utc_date)):
             return None
 
-        for session in schedule.get('sessions', []) or []:
+        sessions = schedule.get('sessions')
+        if not isinstance(sessions, list):
+            return None
+        for session in sessions:
             start = session.get('start')
             end = session.get('end')
             status = str(session.get('status') or '').upper()
             if not isinstance(start, datetime) or not isinstance(end, datetime):
                 continue
-            if start.tzinfo is None and now.tzinfo is not None:
+            if start.tzinfo is None:
                 start = start.replace(tzinfo=timezone.utc)
-            if end.tzinfo is None and now.tzinfo is not None:
+            if end.tzinfo is None:
                 end = end.replace(tzinfo=timezone.utc)
             if end < start:
                 end = end + timedelta(days=1)
-            if status == 'OPEN' and start <= now <= end:
+            if status == 'OPEN' and start <= now_utc <= end:
                 return True
         return False
 
@@ -2251,6 +2266,9 @@ class BCSBaseBot:
         """
         if exec_qty <= 0:
             return
+        if getattr(self, '_market_reject_count', 0) > 0:
+            self._market_reject_count = 0
+            logger.info("✅ [Order Mode] Исполнена заявка — счётчик реджектов market-заявок сброшен.")
         self._last_local_fill_ts = time_module.time()
         self._zero_pos_confirm_count = 0
         self._zero_pos_first_ts = 0.0
@@ -4300,6 +4318,74 @@ class BCSBaseBot:
         )
         return any(m in lower for m in qual_markers)
 
+    def effective_order_type(self) -> str:
+        if getattr(self, '_configured_order_type', 'market') == 'limit' or getattr(self, '_session_limit_override', False):
+            return 'limit'
+        return getattr(self, '_configured_order_type', 'market') or 'market'
+
+    def _sync_session_order_mode(self, avail: TradingSessionAvailability) -> None:
+        new_key = str(getattr(avail, 'session_key', '') or '').strip()
+        prev_key = getattr(self, '_last_session_key', None)
+        if new_key and new_key != prev_key:
+            self._last_session_key = new_key
+            if prev_key is not None:
+                if getattr(self, '_market_reject_count', 0) > 0:
+                    logger.info(
+                        f"🔄 [Order Mode] Смена торговой сессии ({prev_key} -> {new_key}): "
+                        f"сброс счётчика реджектов market-заявок."
+                    )
+                self._market_reject_count = 0
+                if (
+                    getattr(self, '_session_limit_override', False)
+                    and avail.market_available
+                    and getattr(self, '_configured_order_type', 'market') == 'market'
+                ):
+                    self._session_limit_override = False
+                    logger.info(
+                        f"🔄 [Order Mode] Новая сессия {new_key} разрешает рыночные заявки: "
+                        f"возврат order_type -> 'market'."
+                    )
+
+        if (
+            getattr(self, '_configured_order_type', 'market') == 'market'
+            and avail.limit_only
+            and not avail.is_otc_blocked
+            and not getattr(self, '_session_limit_override', False)
+        ):
+            self._session_limit_override = True
+            logger.info(
+                f"ℹ️ [Order Mode] Сессия/брокер допускает только лимитные заявки ({avail.reason}). "
+                f"Автопереключение order_type -> 'limit' на текущую сессию без ожидания 3 реджектов."
+            )
+        self.order_type = self.effective_order_type()
+
+    @staticmethod
+    def _is_market_order_mode_reject(err_text: Optional[str]) -> bool:
+        """
+        Определяет отказ, вызванный именно запретом рыночных заявок / режимом торгов.
+        Исключает нехватку средств, квалификацию/тестирование, ошибки лотности/шага цены и сетевые сбои.
+        """
+        if not err_text:
+            return False
+        lower = str(err_text).lower()
+        excluded = (
+            'недостаточно средств', 'insufficient', 'превышен лимит', 'limit exceeded', '[12]', '{12}', 'код 12', 'code 12',
+            'квалификац', 'qualification', 'тестирован', '30079', '30081', '[257]', 'нет прав', 'код 10', 'code 10',
+            'лот', 'lot', 'шаг цены', 'price step', 'минимальн', 'кратн',
+            'timeout', 'deadline', 'unavailable', 'connection', 'сетевая ошибка', 'network',
+            'биржа закрыта', 'рынок закрыт', 'сессия закрыта', 'выходной', 'market closed', 'trading session closed',
+        )
+        if any(ex in lower for ex in excluded):
+            return False
+        mode_markers = (
+            'рыночн', 'market order', 'order_type', 'order type', 'тип заявк', 'типа заявк',
+            'только лимит', 'only limit', 'ordrejreason=11', 'ordrejreason: 11', 'rejreason=11',
+            'аукцион', 'auction', 'секци', 'режим торг', 'режима торг', 'приостановлен',
+            'недоступны рыночные', 'запрещена подача рыночных', 'market orders are not',
+            'order_type_market', 'transaction not available',
+        )
+        return any(m in lower for m in mode_markers)
+
     def _handle_sync_order_reject(self, side: str, qty: int, price: Optional[float], is_short: bool, is_closing: bool, err_text: str, is_limit: bool) -> None:
         now_ts = time_module.time()
         clean_err = self._clean_broker_error_text(err_text) or str(err_text or "").strip()
@@ -4320,27 +4406,64 @@ class BCSBaseBot:
         )
         is_qual_err = self._is_qualification_or_testing_error(clean_err)
         is_session_err = self._is_session_or_clearing_error(clean_err)
+        is_mode_reject = (not is_limit) and self._is_market_order_mode_reject(clean_err)
+
+        switched_to_limit_now = False
+        if (
+            is_mode_reject
+            and getattr(self, '_configured_order_type', 'market') == 'market'
+            and not getattr(self, '_session_limit_override', False)
+        ):
+            self._market_reject_count = int(getattr(self, '_market_reject_count', 0) or 0) + 1
+            logger.warning(
+                f"⚠️ [Order Mode] Реджект рыночной заявки по режиму торгов ({self._market_reject_count}/3): {clean_err}"
+            )
+            if self._market_reject_count >= 3:
+                self._session_limit_override = True
+                self.order_type = self.effective_order_type()
+                switched_to_limit_now = True
+                logger.warning(
+                    f"🔄 [Order Mode] Получено 3 отказа по режиму торгов для market-заявок ({self.ticker}). "
+                    f"Переключаем order_type -> 'limit' до конца текущей торговой сессии!"
+                )
+                emit_trading_event(
+                    bot_id=getattr(self, 'bot_id', self.ticker),
+                    category="risk_alerts",
+                    severity="warn",
+                    title=f"🔄 {getattr(self, 'name', self.ticker)}: Переход на лимитные заявки",
+                    message=(
+                        f"Брокер {getattr(self, 'broker_name', 'Брокер')} 3 раза отклонил рыночную заявку по {self.ticker} "
+                        f"из-за ограничений режима торгов ({clean_err}). Бот переключен на 'limit' до конца текущей сессии."
+                    ),
+                    ticker=self.ticker,
+                    bot_name=getattr(self, 'name', self.ticker),
+                    broker=getattr(self, 'broker_name', 'Брокер'),
+                    details={"rejectCount": self._market_reject_count, "errorCode": clean_err[:200]},
+                )
 
         # Для ошибки квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с), чтобы не спамить API брокера
-        cooldown_sec = 1800.0 if is_qual_err else (30.0 if is_session_err else 15.0)
-        self._order_retry_cooldown_until = max(
-            getattr(self, '_order_retry_cooldown_until', 0.0),
-            now_ts + cooldown_sec
-        )
+        cooldown_sec = 1800.0 if is_qual_err else (1.0 if switched_to_limit_now else (30.0 if is_session_err else 15.0))
+        if switched_to_limit_now:
+            self._order_retry_cooldown_until = now_ts + cooldown_sec
+        else:
+            self._order_retry_cooldown_until = max(
+                getattr(self, '_order_retry_cooldown_until', 0.0),
+                now_ts + cooldown_sec
+            )
 
         bot_id_val = getattr(self, 'bot_id', self.ticker)
         bot_name_val = getattr(self, 'name', self.ticker)
         broker_val = getattr(self, 'broker_name', 'БКС')
         order_kind = "лимитную" if is_limit else "рыночную"
 
-        if is_session_err:
+        if is_session_err or switched_to_limit_now:
             logger.info(
-                f"⏸️ [Order Gate] Брокер отклонил заявку из-за закрытой сессии/аукциона ({clean_err}). "
-                f"Сохранена отложенная заявка вдогонку до открытия торгов."
+                f"⏸️ [Order Gate] Брокер отклонил заявку ({clean_err}). "
+                f"Сохранена отложенная заявка вдогонку{' (в режиме limit)' if switched_to_limit_now else ' до открытия торгов'}."
             )
             self._register_deferred_order(
                 {'side': side, 'quantity': qty, 'price': price or self.cached_price, 'is_short': is_short, 'is_closing': is_closing},
-                reason="SESSION_CLOSED"
+                reason="MODE_LIMIT_SWITCH" if switched_to_limit_now else "SESSION_CLOSED"
             )
         elif is_qual_err:
             logger.warning(
@@ -4850,19 +4973,34 @@ class BCSBaseBot:
         return True
 
     def is_trading_available(self, ticker: Optional[str] = None) -> Tuple[bool, str]:
-        t = ticker or getattr(self, 'ticker', None)
-        o_type = getattr(self, 'order_type', 'market') or 'market'
-        if hasattr(self, 'adapter') and self.adapter and hasattr(self.adapter, 'is_trading_available'):
-            try:
-                return self.adapter.is_trading_available(t, order_type=o_type)
-            except TypeError:
-                return self.adapter.is_trading_available(t)
+        t = ticker or getattr(self, 'ticker', None) or 'SBER'
+        cls_code = str(getattr(self, 'class_code', 'TQBR') or 'TQBR')
+        cfg_type = getattr(self, '_configured_order_type', None) or getattr(self, 'order_type', 'market') or 'market'
         try:
-            from .utils import is_market_open
-            avail = is_market_open(ticker=t, adapter=getattr(self, 'adapter', None))
+            avail_obj = get_market_availability(
+                ticker=t,
+                class_code=cls_code,
+                adapter=getattr(self, 'adapter', None),
+                order_type=cfg_type,
+            )
+            if getattr(avail_obj, 'sessions', None) is not None:
+                now_msk_date = datetime.now(timezone.utc).astimezone(MSK_TZ).date().isoformat()
+                self._trading_schedule_cache = {'sessions': list(avail_obj.sessions or [])}
+                self._trading_schedule_cache_key = (cls_code, str(t), now_msk_date)
+                self._trading_schedule_cache_time = time_module.time()
+
+            self._sync_session_order_mode(avail_obj)
+            if avail_obj.is_otc_blocked:
+                return False, avail_obj.reason
+
+            eff_type = self.effective_order_type()
+            if eff_type == 'limit':
+                return bool(avail_obj.limit_available), avail_obj.reason
+            return bool(avail_obj.market_available), avail_obj.reason
+        except Exception as e:
+            logger.debug(f"[BaseBot] Ошибка get_market_availability: {e}")
+            avail = is_market_open(ticker=t, class_code=cls_code, adapter=getattr(self, 'adapter', None), order_type=self.effective_order_type())
             return (avail, "Сессия открыта" if avail else "Сессия закрыта")
-        except Exception:
-            return True, "Trading session available"
 
     def get_trading_session_status(self) -> Dict[str, Any]:
         return {

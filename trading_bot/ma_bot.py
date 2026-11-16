@@ -627,7 +627,8 @@ class MABot(BCSBaseBot):
         if target_dt is None and hasattr(self, "is_trading_available"):
             avail, _ = self.is_trading_available(self.ticker)
             return bool(avail)
-        return is_market_open(target_dt, ticker=self.ticker, adapter=getattr(self, "adapter", None))
+        eff_type = self.effective_order_type() if hasattr(self, "effective_order_type") else getattr(self, "order_type", "market")
+        return is_market_open(target_dt, ticker=self.ticker, adapter=getattr(self, "adapter", None), order_type=eff_type)
 
     def _update_live_candle(self, curr_p: float) -> bool:
         """

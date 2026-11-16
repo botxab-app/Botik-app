@@ -29,6 +29,10 @@ from .base import (
     AccountBalance,
     Position,
     TickerInfo,
+    TradingSessionAvailability,
+    classify_moex_msk_window,
+    adjust_price_to_step_decimal,
+    adjust_quantity_to_lot,
 )
 
 logger = logging.getLogger("AlorAdapter")
@@ -343,6 +347,7 @@ class AlorAdapter(BaseExchangeAdapter):
         url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/actions/{endpoint}"
 
         board = "TQBR"
+        info = None
         try:
             info = self.get_ticker_info(clean)
             if info and getattr(info, "class_code", None):
@@ -350,10 +355,16 @@ class AlorAdapter(BaseExchangeAdapter):
         except Exception:
             pass
 
+        lot_sz = int(getattr(info, "lot_size", 1) or 1) if info else 1
+        step = float(getattr(info, "price_step", 0.01) or 0.01) if info else 0.01
+        scale = int(getattr(info, "price_scale", 2) or 2) if info else 2
+        adj_quantity = adjust_quantity_to_lot(quantity, lot_sz)
+        adj_price = adjust_price_to_step_decimal(price, step, scale) if (order_type == OrderType.LIMIT and price is not None) else price
+
         payload: Dict[str, Any] = {
             "side": side_str,
             "type": endpoint,
-            "quantity": quantity,
+            "quantity": adj_quantity,
             "instrument": {
                 "symbol": clean,
                 "exchange": "MOEX",
@@ -362,8 +373,8 @@ class AlorAdapter(BaseExchangeAdapter):
             "user": {"portfolio": self.portfolio},
             "comment": cid
         }
-        if order_type == OrderType.LIMIT and price is not None:
-            payload["price"] = price
+        if order_type == OrderType.LIMIT and adj_price is not None:
+            payload["price"] = adj_price
 
         req_id = str(uuid.uuid4())
         try:
@@ -371,39 +382,20 @@ class AlorAdapter(BaseExchangeAdapter):
             if resp.status_code == 200:
                 res = resp.json()
                 oid = str(res.get("orderNumber") or cid)
-                logger.info(f"⚡ [Алор Adapter] Ордер {side.value} {quantity} {clean} ({board}) отправлен! [ID: {oid}]")
+                logger.info(f"⚡ [Алор Adapter] Ордер {side.value} {adj_quantity} {clean} ({board}) отправлен! [ID: {oid}]")
                 return OrderResult(
                     success=True,
                     order_id=oid,
                     client_order_id=cid,
                     status=OrderStatus.NEW,
                     executed_qty=0.0,
-                    avg_price=price or 0.0,
+                    avg_price=adj_price or 0.0,
                     broker=self._broker_id,
                     raw_data=res
                 )
             else:
                 err_text = resp.text[:200]
                 logger.error(f"❌ [Алор Adapter] Ошибка ордера (HTTP {resp.status_code}): {err_text}")
-
-                # Если рыночная заявка отклонена биржей из-за ограничений секции (например, в вечернюю сессию или аукцион),
-                # автоматически пробуем исполнить как лимитную заявку по текущей рыночной цене
-                if order_type == OrderType.MARKET and any(kw in err_text.lower() for kw in ("секци", "приостановлен", "рыночн")):
-                    logger.warning(f"⚠️ [Алор Adapter] Рыночные заявки недоступны на секции {board} ({err_text}). Пробуем исполнить как лимитную заявку...")
-                    cur_p = self.get_ticker_price(clean)
-                    if cur_p and cur_p > 0:
-                        step = 0.01
-                        try:
-                            t_info = self.get_ticker_info(clean)
-                            if t_info and t_info.price_step:
-                                step = t_info.price_step
-                        except Exception:
-                            pass
-                        lim_p = cur_p * 1.005 if side.is_buy() else cur_p * 0.995
-                        lim_p = round(round(lim_p / step) * step, 6)
-                        logger.info(f"⚡ [Алор Adapter] Отправка лимитной заявки-заменителя {side.value} {quantity} {clean} по цене {lim_p}")
-                        return self._send_order(clean, side, OrderType.LIMIT, quantity, price=lim_p, client_order_id=cid)
-
                 return OrderResult(
                     success=False,
                     order_id="",
@@ -467,11 +459,22 @@ class AlorAdapter(BaseExchangeAdapter):
             logger.debug(f"[Alor Adapter] Ошибка запроса активных заявок: {e}")
         return []
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        """Проверяет доступность торговой сессии для инструментов Алор через MOEX ISS и торговые часы."""
-        from datetime import time as dt_time, timedelta
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+        """Проверяет доступность торговой сессии Алор по общим правилам MOEX (UTC<->МСК + MOEX ISS)."""
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
+        now_utc = datetime.now(timezone.utc)
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+
+        if not lim_win:
+            return TradingSessionAvailability(
+                available=False,
+                reason=f"Алор: ночной перерыв — {win_label}",
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+            )
+
         try:
             from ..utils import get_moex_trading_status
         except ImportError:
@@ -483,29 +486,54 @@ class AlorAdapter(BaseExchangeAdapter):
         if get_moex_trading_status:
             moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
             if moex_st == "N":
-                return False, "MOEX ISS: торги закрыты (статус N)"
+                return TradingSessionAvailability(
+                    available=False,
+                    reason="MOEX ISS: торги закрыты (статус N)",
+                    market_available=False,
+                    limit_available=False,
+                    session_key=f"{win_key}:CLOSED",
+                )
             if moex_st == "A":
-                if is_market:
-                    return False, "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
-                return True, f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                return TradingSessionAvailability(
+                    available=(not is_market),
+                    reason=(
+                        "MOEX ISS: фаза дискретного аукциона (статус A) — рыночные заявки временно недоступны"
+                        if is_market
+                        else f"MOEX ISS: фаза дискретного аукциона (статус A, лимитные заявки разрешены, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=False,
+                    limit_available=True,
+                    session_key=f"{win_key}:AUCTION_A",
+                )
             if moex_st == "T":
-                return True, f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                avail = mkt_win if is_market else lim_win
+                return TradingSessionAvailability(
+                    available=avail,
+                    reason=(
+                        f"MOEX ISS: {win_label} — разрешены только лимитные заявки"
+                        if not mkt_win
+                        else f"MOEX ISS: торги активны (статус {moex_st}, сессия {moex_sess or '1'})"
+                    ),
+                    market_available=mkt_win,
+                    limit_available=lim_win,
+                    session_key=win_key,
+                )
 
-        # Защитный fallback по времени торговых сессий MOEX (МСК UTC+3)
-        msk_now = datetime.now(timezone(timedelta(hours=3))).time()
-        if (
-            dt_time(7, 0) <= msk_now < dt_time(9, 50)
-            or dt_time(10, 0) <= msk_now < dt_time(18, 40)
-            or dt_time(19, 5) <= msk_now <= dt_time(23, 50)
-        ):
-            return True, "По расписанию сессий MOEX (МСК)"
-        if (
-            dt_time(6, 50) <= msk_now < dt_time(7, 0)
-            or dt_time(9, 50) <= msk_now < dt_time(10, 0)
-            or dt_time(18, 40) <= msk_now < dt_time(18, 50)
-            or dt_time(19, 0) <= msk_now < dt_time(19, 5)
-        ) and not is_market:
-            return True, "Аукцион MOEX (лимитные заявки разрешены)"
+        avail = mkt_win if is_market else lim_win
+        return TradingSessionAvailability(
+            available=avail,
+            reason=(
+                f"MOEX: {win_label} — разрешены только лимитные заявки"
+                if not mkt_win
+                else f"MOEX: {win_label}"
+            ),
+            market_available=mkt_win,
+            limit_available=lim_win,
+            session_key=win_key,
+        )
 
-        return False, "Вне времени торговых сессий MOEX (ночной перерыв, клиринг или аукцион)"
+    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason
+
 

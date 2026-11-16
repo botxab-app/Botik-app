@@ -66,7 +66,6 @@ export interface ActiveBotConfig {
   orderType?: string;
   startAmountM?: number;
   startLots?: number;
-  ignoreSchedule?: boolean;
   tradeMode?: string;
   timeframe?: string;
   strategies?: string[];
@@ -1023,9 +1022,6 @@ class BotProcessManager {
         }
         if (activeAccountId) {
           args.push('--account-id', activeAccountId);
-        }
-        if (config.ignoreSchedule) {
-          args.push('--ignore-schedule');
         }
       }
 

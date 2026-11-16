@@ -7,9 +7,148 @@ Internal Exchange Protocol / Unified Connector Interface
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone, timedelta, time as dt_time
+from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Dict, List, Optional, Tuple, Any
+
+
+MSK_TZ = timezone(timedelta(hours=3))
+
+
+def parse_broker_datetime(raw_val: Any, now_utc: Optional[datetime] = None, default_tz: timezone = MSK_TZ) -> Optional[datetime]:
+    """
+    Надёжный двусторонний парсер времени из расписания брокера:
+    - ISO-строка с 'Z' или '+HH:MM' -> переводится в timezone-aware UTC.
+    - Наивная ISO-строка без часового пояса -> привязывается к default_tz (по умолчанию MSK UTC+3) и переводится в UTC.
+    - Строка 'HH:MM[:SS]' -> привязывается к текущим суткам в МСК и переводится в UTC.
+    """
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        if raw_val.tzinfo is None:
+            return raw_val.replace(tzinfo=default_tz).astimezone(timezone.utc)
+        return raw_val.astimezone(timezone.utc)
+
+    s = str(raw_val).strip()
+    if not s:
+        return None
+
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+
+    if "T" in s or " " in s or "-" in s:
+        try:
+            norm_s = s.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(norm_s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=default_tz)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            pass
+
+    if ":" in s:
+        try:
+            parts = s.split(":")
+            hh = int(parts[0])
+            mm = int(parts[1]) if len(parts) > 1 else 0
+            ss = int(parts[2].split(".")[0]) if len(parts) > 2 else 0
+            msk_date = ref_utc.astimezone(MSK_TZ).date()
+            msk_dt = datetime(msk_date.year, msk_date.month, msk_date.day, hh, mm, ss, tzinfo=MSK_TZ)
+            return msk_dt.astimezone(timezone.utc)
+        except Exception:
+            pass
+
+    return None
+
+
+def classify_moex_msk_window(now_utc: Optional[datetime] = None) -> Tuple[str, bool, bool, str]:
+    """
+    Классифицирует текущее время по официальным фазам торгов MOEX TQBR в МСК (UTC+3).
+    Возвращает: (window_code, market_allowed, limit_allowed, human_label)
+      - Ночь (23:50–06:50 МСК): закрыто для всех заявок
+      - Аукционы (06:50–07:00, 09:50–10:00, 18:40–18:50, 19:00–19:05 МСК): только лимитные заявки
+      - Клиринг (18:50–19:00 МСК): только лимитные заявки
+      - Вечерняя сессия (19:05–23:50 МСК): принудительно только лимитные заявки
+      - Утренняя (07:00–09:50 МСК) и Основная (10:00–18:40 МСК): доступны рыночные и лимитные
+    """
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    msk_now = ref_utc.astimezone(MSK_TZ)
+    t = msk_now.time()
+    msk_day = msk_now.strftime("%Y-%m-%d")
+
+    if t < dt_time(6, 50) or t >= dt_time(23, 50):
+        return f"{msk_day}:NIGHT", False, False, "ночной перерыв MOEX (23:50–06:50 МСК)"
+    if dt_time(6, 50) <= t < dt_time(7, 0):
+        return f"{msk_day}:MORNING_AUCTION", False, True, "аукцион открытия утренней сессии (06:50–07:00 МСК)"
+    if dt_time(7, 0) <= t < dt_time(9, 50):
+        return f"{msk_day}:MORNING", True, True, "утренняя торговая сессия (07:00–09:50 МСК)"
+    if dt_time(9, 50) <= t < dt_time(10, 0):
+        return f"{msk_day}:MAIN_AUCTION", False, True, "аукцион открытия основной сессии (09:50–10:00 МСК)"
+    if dt_time(10, 0) <= t < dt_time(18, 40):
+        return f"{msk_day}:MAIN", True, True, "основная торговая сессия (10:00–18:40 МСК)"
+    if dt_time(18, 40) <= t < dt_time(18, 50):
+        return f"{msk_day}:CLOSING_AUCTION", False, True, "аукцион закрытия основной сессии (18:40–18:50 МСК)"
+    if dt_time(18, 50) <= t < dt_time(19, 0):
+        return f"{msk_day}:CLEARING", False, True, "вечерний клиринг MOEX (18:50–19:00 МСК)"
+    if dt_time(19, 0) <= t < dt_time(19, 5):
+        return f"{msk_day}:EVENING_AUCTION", False, True, "аукцион открытия вечерней сессии (19:00–19:05 МСК)"
+    return f"{msk_day}:EVENING", False, True, "вечерняя торговая сессия (19:05–23:50 МСК)"
+
+
+def adjust_price_to_step_decimal(price: float, price_step: float = 0.01, scale: Optional[int] = None) -> float:
+    """Выравнивает цену строго по шагу цены (price_step) через Decimal без float-погрешностей."""
+    p = float(price or 0.0)
+    if p <= 0:
+        return 0.0
+    step = float(price_step or 0.0)
+    if step <= 0:
+        dec_scale = int(scale if scale is not None else 2)
+        return round(p, dec_scale)
+    try:
+        p_dec = Decimal(str(p))
+        s_dec = Decimal(str(step))
+        ticks = (p_dec / s_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        res = float(ticks * s_dec)
+        if res <= 0:
+            res = step
+        if scale is None:
+            exp = s_dec.normalize().as_tuple().exponent
+            dec_scale = max(0, -exp) if isinstance(exp, int) else 2
+        else:
+            dec_scale = max(0, int(scale))
+        return round(res, dec_scale)
+    except Exception:
+        return round(round(p / step) * step, int(scale if scale is not None else 6))
+
+
+def adjust_quantity_to_lot(quantity: int, lot_size: int = 1) -> int:
+    """Выравнивает количество акций вниз до кратности лоту (минимум 1 лот при quantity > 0)."""
+    lot = max(1, int(lot_size or 1))
+    qty = max(0, int(quantity or 0))
+    if qty <= 0:
+        return 0
+    lots = max(1, qty // lot)
+    return lots * lot
+
+
+@dataclass
+class TradingSessionAvailability:
+    """Расширенный статус доступности торгов с раздельными флагами market/limit и нормализованным расписанием."""
+    available: bool
+    reason: str
+    market_available: bool = False
+    limit_available: bool = False
+    session_key: str = ""
+    is_otc_blocked: bool = False
+    sessions: Optional[List[Dict[str, Any]]] = None
+
+    @property
+    def limit_only(self) -> bool:
+        return bool(self.limit_available and not self.market_available)
 
 
 class OrderSide(str, Enum):
@@ -222,9 +361,58 @@ class BaseExchangeAdapter(ABC):
         """Запрашивает официальное расписание торгов инструмента у брокера (кэшируется адаптером)."""
         return None
 
+    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """Возвращает нормализованное расписание для _trading_schedule_cache: {'sessions': [{'start': dt_utc, 'end': dt_utc, 'status': 'OPEN'|'CLOSED', 'type': str}]}."""
+        return None
+
+    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+        """
+        Расширенная проверка торговой сессии:
+        возвращает доступность для выбранного типа заявки, а также раздельные флаги market_available/limit_available
+        и ключ текущей сессии для автоматического сессионного переключения market -> limit.
+        """
+        is_mkt = (order_type or "market").strip().lower() == "market"
+        if type(self).is_trading_available is not BaseExchangeAdapter.is_trading_available:
+            avail, reason = self.is_trading_available(ticker, order_type=order_type)
+            win_key, mkt_win, lim_win, _ = classify_moex_msk_window()
+            if avail:
+                return TradingSessionAvailability(
+                    available=True,
+                    reason=reason,
+                    market_available=mkt_win if is_mkt else False,
+                    limit_available=True,
+                    session_key=win_key,
+                    sessions=self._default_sessions_from_schedule(ticker),
+                )
+            return TradingSessionAvailability(
+                available=False,
+                reason=reason,
+                market_available=False,
+                limit_available=False,
+                session_key=win_key,
+                sessions=self._default_sessions_from_schedule(ticker),
+            )
+        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window()
+        avail = mkt_win if is_mkt else lim_win
+        return TradingSessionAvailability(
+            available=avail,
+            reason=f"Сессия открыта: {win_label}" if avail else f"Торги закрыты: {win_label}",
+            market_available=mkt_win,
+            limit_available=lim_win,
+            session_key=win_key,
+            sessions=self._default_sessions_from_schedule(ticker),
+        )
+
+    def _default_sessions_from_schedule(self, ticker: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
+        norm = self.get_normalized_schedule(ticker or "SBER", "TQBR")
+        if norm and isinstance(norm, dict):
+            return norm.get("sessions")
+        return None
+
     def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
         """Проверяет доступность торговой сессии на бирже для инструмента с учётом типа заявки (market/limit)."""
-        return True, "Сессия открыта"
+        res = self.get_trading_availability(ticker, order_type=order_type)
+        return res.available, res.reason
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         """Возвращает список активных неисполненных ордеров по тикеру или всему портфелю."""
