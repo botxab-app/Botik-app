@@ -287,6 +287,9 @@ class StatisticsService {
         changed = true;
       }
     }
+    if (this.deduplicateTradeRecords()) {
+      changed = true;
+    }
     if (changed) {
       this.scheduleDiskSave();
     }
@@ -398,9 +401,167 @@ class StatisticsService {
     } catch (_) {}
   }
 
+  private removeTradeFromBotDir(botId: string, tradeId: string): void {
+    if (!botId || !tradeId) return;
+    try {
+      const workdir = botProcessManager.getBotWorkdir(botId);
+      const botHistPath = path.join(workdir, 'trades_history.json');
+      if (!fs.existsSync(botHistPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(botHistPath, 'utf-8'));
+      if (!Array.isArray(parsed)) return;
+      const nextList = parsed.filter((item) => item && item.id !== tradeId);
+      if (nextList.length !== parsed.length) {
+        fs.writeFileSync(botHistPath, JSON.stringify(nextList, null, 2), {
+          encoding: 'utf-8',
+          mode: 0o600,
+        });
+      }
+    } catch (_) {}
+  }
+
+  private areTradesDuplicates(a: BotTradeRecord, b: BotTradeRecord): boolean {
+    if (!a || !b || a.id === b.id) return false;
+    if (a.botId !== b.botId || a.side !== b.side) return false;
+    if (Math.abs(Number(a.quantity) - Number(b.quantity)) >= 0.001) return false;
+
+    const aOrd = a.orderId ? String(a.orderId).trim() : '';
+    const bOrd = b.orderId ? String(b.orderId).trim() : '';
+    const timeA = new Date(a.createdAt).getTime();
+    const timeB = new Date(b.createdAt).getTime();
+    const timeDiff = !isNaN(timeA) && !isNaN(timeB) ? Math.abs(timeA - timeB) : Infinity;
+
+    if (aOrd && bOrd) {
+      if (aOrd === bOrd) {
+        if (
+          a.id.startsWith('trd_log_') ||
+          b.id.startsWith('trd_log_') ||
+          timeDiff < 60000
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (
+      a.tradeType === b.tradeType &&
+      Math.abs(Number(a.price) - Number(b.price)) < 0.0001 &&
+      timeDiff < 5000
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private deduplicateTradeRecords(): boolean {
+    const byBot = new Map<string, BotTradeRecord[]>();
+    for (const rec of this.tradesById.values()) {
+      if (!rec || !rec.botId) continue;
+      const list = byBot.get(rec.botId) || [];
+      list.push(rec);
+      byBot.set(rec.botId, list);
+    }
+
+    let changed = false;
+    const removedIds: string[] = [];
+    const updatedKeepers: BotTradeRecord[] = [];
+
+    const scoreRecord = (r: BotTradeRecord): number => {
+      let s = 0;
+      if (r.id.startsWith('trd_log_')) s += 4;
+      if (r.orderId) s += 2;
+      if (r.entryPrice !== null && r.entryPrice !== undefined) s += 1;
+      return s;
+    };
+
+    for (const group of byBot.values()) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => scoreRecord(b) - scoreRecord(a));
+      const removedInGroup = new Set<string>();
+
+      for (let i = 0; i < group.length; i++) {
+        const keeper = group[i];
+        if (removedInGroup.has(keeper.id)) continue;
+        let keeperModified = false;
+
+        for (let j = i + 1; j < group.length; j++) {
+          const candidate = group[j];
+          if (removedInGroup.has(candidate.id)) continue;
+          if (!this.areTradesDuplicates(keeper, candidate)) continue;
+
+          if (!keeper.orderId && candidate.orderId) {
+            keeper.orderId = candidate.orderId;
+            keeperModified = true;
+          }
+          if (
+            (keeper.entryPrice === null || keeper.entryPrice === undefined) &&
+            candidate.entryPrice !== null &&
+            candidate.entryPrice !== undefined
+          ) {
+            keeper.entryPrice = candidate.entryPrice;
+            keeperModified = true;
+          }
+          if (!keeper.realizedPnlRub && candidate.realizedPnlRub) {
+            keeper.realizedPnlRub = candidate.realizedPnlRub;
+            keeperModified = true;
+          }
+          if (!keeper.realizedPnlPct && candidate.realizedPnlPct) {
+            keeper.realizedPnlPct = candidate.realizedPnlPct;
+            keeperModified = true;
+          }
+          if (!keeper.commission && candidate.commission) {
+            keeper.commission = candidate.commission;
+            keeperModified = true;
+          }
+          if (keeper.ticker !== candidate.ticker) {
+            const candImplied = this.extractTickerFromBotName(candidate.botName);
+            const keepImplied = this.extractTickerFromBotName(keeper.botName);
+            if (candImplied === candidate.ticker && keepImplied !== keeper.ticker) {
+              keeper.ticker = candidate.ticker;
+              keeper.botName = candidate.botName;
+              keeperModified = true;
+            }
+          }
+
+          removedInGroup.add(candidate.id);
+          this.tradesById.delete(candidate.id);
+          this.removeTradeFromBotDir(candidate.botId, candidate.id);
+          removedIds.push(candidate.id);
+          changed = true;
+        }
+
+        if (keeperModified) {
+          this.updateTradeInBotDir(keeper.botId, keeper);
+          updatedKeepers.push(keeper);
+          changed = true;
+        }
+      }
+    }
+
+    if (isPostgresConfigured()) {
+      if (removedIds.length > 0) {
+        query('DELETE FROM bot_trades WHERE id = ANY($1)', [removedIds]).catch(() => {});
+      }
+      for (const k of updatedKeepers) {
+        query(
+          'UPDATE bot_trades SET ticker = $1, bot_name = $2, order_id = $3, entry_price = $4 WHERE id = $5',
+          [
+            k.ticker,
+            k.botName,
+            k.orderId || null,
+            k.entryPrice !== undefined ? k.entryPrice : null,
+            k.id,
+          ]
+        ).catch(() => {});
+      }
+    }
+
+    return changed;
+  }
+
   private persistMetadataUpdate(
     existing: BotTradeRecord,
-    record: BotTradeRecord,
     persistToBotDir: boolean
   ): void {
     this.scheduleDiskSave();
@@ -408,11 +569,16 @@ class StatisticsService {
       this.updateTradeInBotDir(existing.botId, existing);
     }
     if (isPostgresConfigured()) {
-      query('UPDATE bot_trades SET ticker = $1, bot_name = $2 WHERE id = $3', [
-        existing.ticker,
-        existing.botName,
-        existing.id,
-      ]).catch(() => {});
+      query(
+        'UPDATE bot_trades SET ticker = $1, bot_name = $2, order_id = $3, entry_price = $4 WHERE id = $5',
+        [
+          existing.ticker,
+          existing.botName,
+          existing.orderId || null,
+          existing.entryPrice !== undefined ? existing.entryPrice : null,
+          existing.id,
+        ]
+      ).catch(() => {});
     }
   }
 
@@ -440,8 +606,8 @@ class StatisticsService {
       return false;
     }
 
-    // Never overwrite an existing record's immutable timestamp, but enrich missing orderId / entryPrice
-    // and optionally repair stale trd_log_* ticker/botName metadata inferred before session-context tracking
+    // Never overwrite an existing record's immutable timestamp, but enrich missing orderId / entryPrice,
+    // repair stale ticker/botName metadata when allowUpdateMetadata is true, and purge any parallel duplicate
     if (this.tradesById.has(record.id)) {
       const existingSameId = this.tradesById.get(record.id)!;
       let enriched = false;
@@ -458,7 +624,7 @@ class StatisticsService {
         existingSameId.entryPrice = record.entryPrice;
         enriched = true;
       }
-      if (allowUpdateMetadata && existingSameId.id.startsWith('trd_log_')) {
+      if (allowUpdateMetadata) {
         if (record.ticker && existingSameId.ticker !== record.ticker) {
           existingSameId.ticker = record.ticker;
           metadataUpdated = true;
@@ -468,60 +634,39 @@ class StatisticsService {
           metadataUpdated = true;
         }
       }
-      if (metadataUpdated) {
-        this.persistMetadataUpdate(existingSameId, record, persistToBotDir);
-      } else if (enriched) {
-        this.scheduleDiskSave();
+
+      for (const [otherId, otherRec] of this.tradesById.entries()) {
+        if (otherId === record.id) continue;
+        if (this.areTradesDuplicates(existingSameId, otherRec)) {
+          if (!existingSameId.orderId && otherRec.orderId) {
+            existingSameId.orderId = otherRec.orderId;
+          }
+          if (
+            (existingSameId.entryPrice === null || existingSameId.entryPrice === undefined) &&
+            otherRec.entryPrice !== null &&
+            otherRec.entryPrice !== undefined
+          ) {
+            existingSameId.entryPrice = otherRec.entryPrice;
+          }
+          this.tradesById.delete(otherId);
+          this.removeTradeFromBotDir(otherRec.botId, otherId);
+          if (isPostgresConfigured()) {
+            query('DELETE FROM bot_trades WHERE id = $1', [otherId]).catch(() => {});
+          }
+          metadataUpdated = true;
+        }
+      }
+
+      if (metadataUpdated || enriched) {
+        this.persistMetadataUpdate(existingSameId, persistToBotDir);
       }
       return false;
     }
 
-    // Deduplication check by orderId + tradeType + botId or close timestamp
+    // Deduplication check by orderId or close timestamp (< 5s)
     for (const existing of this.tradesById.values()) {
       if (existing.id === record.id) return false;
-      if (
-        record.orderId &&
-        existing.orderId === record.orderId &&
-        existing.botId === record.botId &&
-        existing.side === record.side &&
-        Math.abs(existing.quantity - record.quantity) < 0.001
-      ) {
-        let enriched = false;
-        let metadataUpdated = false;
-        if (
-          (existing.entryPrice === null || existing.entryPrice === undefined) &&
-          record.entryPrice !== null &&
-          record.entryPrice !== undefined
-        ) {
-          existing.entryPrice = record.entryPrice;
-          enriched = true;
-        }
-        if (allowUpdateMetadata && existing.id.startsWith('trd_log_')) {
-          if (record.ticker && existing.ticker !== record.ticker) {
-            existing.ticker = record.ticker;
-            metadataUpdated = true;
-          }
-          if (record.botName && existing.botName !== record.botName) {
-            existing.botName = record.botName;
-            metadataUpdated = true;
-          }
-        }
-        if (metadataUpdated) {
-          this.persistMetadataUpdate(existing, record, persistToBotDir);
-        } else if (enriched) {
-          this.scheduleDiskSave();
-        }
-        return false;
-      }
-      // Prevent duplicate event ingestion within 2.5 seconds for identical bot/side/qty/price
-      if (
-        existing.botId === record.botId &&
-        existing.side === record.side &&
-        existing.tradeType === record.tradeType &&
-        Math.abs(existing.quantity - record.quantity) < 0.001 &&
-        Math.abs(existing.price - record.price) < 0.0001 &&
-        Math.abs(new Date(existing.createdAt).getTime() - new Date(record.createdAt).getTime()) < 2500
-      ) {
+      if (this.areTradesDuplicates(existing, record)) {
         let enriched = false;
         let metadataUpdated = false;
         if (!existing.orderId && record.orderId) {
@@ -536,7 +681,7 @@ class StatisticsService {
           existing.entryPrice = record.entryPrice;
           enriched = true;
         }
-        if (allowUpdateMetadata && existing.id.startsWith('trd_log_')) {
+        if (allowUpdateMetadata) {
           if (record.ticker && existing.ticker !== record.ticker) {
             existing.ticker = record.ticker;
             metadataUpdated = true;
@@ -546,10 +691,8 @@ class StatisticsService {
             metadataUpdated = true;
           }
         }
-        if (metadataUpdated) {
-          this.persistMetadataUpdate(existing, record, persistToBotDir);
-        } else if (enriched) {
-          this.scheduleDiskSave();
+        if (metadataUpdated || enriched) {
+          this.persistMetadataUpdate(existing, persistToBotDir);
         }
         return false;
       }
@@ -580,10 +723,9 @@ class StatisticsService {
     }
 
     if (isPostgresConfigured()) {
-      const conflictClause =
-        allowUpdateMetadata && record.id.startsWith('trd_log_')
-          ? 'ON CONFLICT (id) DO UPDATE SET ticker = EXCLUDED.ticker, bot_name = EXCLUDED.bot_name'
-          : 'ON CONFLICT (id) DO NOTHING';
+      const conflictClause = allowUpdateMetadata
+        ? 'ON CONFLICT (id) DO UPDATE SET ticker = EXCLUDED.ticker, bot_name = EXCLUDED.bot_name, order_id = COALESCE(bot_trades.order_id, EXCLUDED.order_id), entry_price = COALESCE(bot_trades.entry_price, EXCLUDED.entry_price)'
+        : 'ON CONFLICT (id) DO NOTHING';
       query(
         `INSERT INTO bot_trades (
           id, user_id, bot_id, bot_name, bot_type, broker, ticker,
@@ -1368,6 +1510,9 @@ class StatisticsService {
             }
           }
         }
+      }
+      if (this.deduplicateTradeRecords()) {
+        this.scheduleDiskSave();
       }
     } catch (e) {
       console.warn('[StatisticsService] Error in syncUserBotData:', e);
@@ -2293,8 +2438,21 @@ class StatisticsService {
           }
         : null;
 
-    // 4. Build 14-day (or 30-day) Daily Timeline in UTC for chart
-    const timelineDays = period === '30d' ? 30 : period === '7d' ? 7 : 14;
+    // 4. Build Daily Timeline in UTC for chart (continuous from earliest trade when period === 'all', min 14 days)
+    let timelineDays = period === '30d' ? 30 : period === '7d' ? 7 : 14;
+    if (period === 'all' && chartTrades.length > 0) {
+      let earliestMs = now;
+      for (const tr of chartTrades) {
+        const ms = new Date(this.safeIsoString(tr.createdAt)).getTime();
+        if (!isNaN(ms) && ms < earliestMs) {
+          earliestMs = ms;
+        }
+      }
+      const todayUtcMidnight = new Date(new Date(now).toISOString().slice(0, 10) + 'T00:00:00Z').getTime();
+      const earliestUtcMidnight = new Date(new Date(earliestMs).toISOString().slice(0, 10) + 'T00:00:00Z').getTime();
+      const spanDays = Math.round((todayUtcMidnight - earliestUtcMidnight) / (24 * 3600 * 1000)) + 1;
+      timelineDays = Math.max(14, Math.min(180, spanDays));
+    }
     const dayMap = new Map<string, { pnlRub: number; tradesCount: number; volumeRub: number }>();
 
     for (let i = timelineDays - 1; i >= 0; i--) {

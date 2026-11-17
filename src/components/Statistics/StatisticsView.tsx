@@ -677,7 +677,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
     for (const b of baseBotsStats) {
       const botTrades = result.filter((t) => t.botId === b.botId);
-      const hasRealTrades = botTrades.some(
+      const rawBotTrades = rawTrades.filter((t) => t.botId === b.botId);
+      const hasRealTrades = [...botTrades, ...rawBotTrades].some(
         (t) => !t.id.startsWith('trd_cycle_') && !t.id.startsWith('trd_open_pos_') && !t.id.startsWith('synth_')
       );
       if (hasRealTrades) {
@@ -829,7 +830,38 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       }
     }
 
-    return result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    // Deduplicate parallel records (e.g. trd_log_* vs trd_<botId>_*) preferring records with orderId and entryPrice
+    const scoreItem = (r: ClientBotTradeRecord) =>
+      (r.id.startsWith('trd_log_') ? 4 : 0) + (r.orderId ? 2 : 0) + (r.entryPrice !== null && r.entryPrice !== undefined ? 1 : 0);
+    const sortedByScore = [...result].sort((a, b) => scoreItem(b) - scoreItem(a));
+    const deduplicated: ClientBotTradeRecord[] = [];
+    for (const item of sortedByScore) {
+      const existing = deduplicated.find((ex) => {
+        if (ex.botId !== item.botId || ex.side !== item.side) return false;
+        if (Math.abs(Number(ex.quantity) - Number(item.quantity)) >= 0.001) return false;
+        const exOrd = ex.orderId ? String(ex.orderId).trim() : '';
+        const itOrd = item.orderId ? String(item.orderId).trim() : '';
+        const tDiff = Math.abs(new Date(ex.createdAt).getTime() - new Date(item.createdAt).getTime());
+        if (exOrd && itOrd) {
+          return exOrd === itOrd && (ex.id.startsWith('trd_log_') || item.id.startsWith('trd_log_') || tDiff < 60000);
+        }
+        return (
+          ex.tradeType === item.tradeType &&
+          Math.abs(Number(ex.price) - Number(item.price)) < 0.0001 &&
+          tDiff < 5000
+        );
+      });
+      if (existing) {
+        if (!existing.orderId && item.orderId) existing.orderId = item.orderId;
+        if ((existing.entryPrice === null || existing.entryPrice === undefined) && item.entryPrice !== null && item.entryPrice !== undefined) {
+          existing.entryPrice = item.entryPrice;
+        }
+      } else {
+        deduplicated.push({ ...item });
+      }
+    }
+
+    return deduplicated.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [bundle?.trades, bundle?.botsStats, baseBotsStats, configs, processStatuses, brokerFilter, botTypeFilter, selectedTicker, userId]);
 
   // 3. Reconcile each bot's tradesCount, volume, and winRate with allScopedTrades so "Сделки (N)" always equals the trade table count
@@ -914,8 +946,27 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
   // Aggregated Daily Timeline in UTC strictly from unified trades so chart & ledger always match 100%
   const resolvedDailyTimeline = useMemo(() => {
-    const daysCount = period === '30d' ? 30 : period === '7d' ? 7 : 14;
+    const tradesForChart = allScopedTrades.filter((t) => {
+      if (selectedBotId !== 'all' && t.botId !== selectedBotId) return false;
+      return true;
+    });
+
     const now = Date.now();
+    let daysCount = period === '30d' ? 30 : period === '7d' ? 7 : 14;
+    if (period === 'all' && tradesForChart.length > 0) {
+      let earliestMs = now;
+      for (const t of tradesForChart) {
+        const ms = new Date(t.createdAt).getTime();
+        if (!isNaN(ms) && ms < earliestMs) {
+          earliestMs = ms;
+        }
+      }
+      const todayUtcMidnight = new Date(new Date(now).toISOString().slice(0, 10) + 'T00:00:00Z').getTime();
+      const earliestUtcMidnight = new Date(new Date(earliestMs).toISOString().slice(0, 10) + 'T00:00:00Z').getTime();
+      const spanDays = Math.round((todayUtcMidnight - earliestUtcMidnight) / 86400000) + 1;
+      daysCount = Math.max(14, Math.min(180, spanDays));
+    }
+
     const dayMap = new Map<
       string,
       { date: string; label: string; pnlRub: number; tradesCount: number; volumeRub: number }
@@ -928,16 +979,15 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       dayMap.set(key, { date: key, label, pnlRub: 0, tradesCount: 0, volumeRub: 0 });
     }
 
-    const tradesForChart = allScopedTrades.filter((t) => {
-      if (selectedBotId !== 'all' && t.botId !== selectedBotId) return false;
-      return true;
-    });
-
     // Aggregate from unified trades
     for (const t of tradesForChart) {
       const d = new Date(t.createdAt);
       if (isNaN(d.getTime())) continue;
       const key = d.toISOString().slice(0, 10);
+      if (!dayMap.has(key) && period === 'all') {
+        const label = d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+        dayMap.set(key, { date: key, label, pnlRub: 0, tradesCount: 0, volumeRub: 0 });
+      }
       const item = dayMap.get(key);
       if (item) {
         item.pnlRub += t.realizedPnlRub || 0;
@@ -1371,7 +1421,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                       ? '14 дней'
                       : period === '30d'
                       ? '30 дней'
-                      : '14 дней'}
+                      : `всё время · ${overview.dailyTimeline.length} дн.`}
                     )
                   </span>
                 </h2>
