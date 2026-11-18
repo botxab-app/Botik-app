@@ -234,9 +234,11 @@ class MABot(BCSBaseBot):
         self.update_indicators()
         self._latched_macd_signal = None
         self._latched_ma_signal = None
-        _, init_hist_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
+        init_hist_sig, init_hist_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
         if init_hist_bar_key:
             self._last_macd_hist_signal_bar_key = init_hist_bar_key
+            if init_hist_sig:
+                self._last_macd_hist_signal_value = init_hist_sig
         self.save_state()
 
     def _load_saved_deferred_order(self) -> None:
@@ -956,6 +958,94 @@ class MABot(BCSBaseBot):
 
         return hist_list, None
 
+    def _analyze_closed_macd_hist_colors(
+        self,
+        closed_hist: List[float],
+        hist_eps: float,
+        threshold: int,
+    ) -> Dict[str, Any]:
+        """
+        Разбирает закрытую серию гистограммы MACD на 4 цвета:
+        - < 0: 'red' (снижение, diff < -hist_eps) и 'pink' (рост, diff > hist_eps)
+        - > 0: 'dark_green' (рост, diff > hist_eps) и 'light_green' (снижение, diff < -hist_eps)
+        Единичный сигнал формируется строго на одном баре, на котором счётчик
+        после смены цвета достигает threshold:
+        - pink_after_red_count == threshold -> 'BUY'
+        - light_green_after_dark_green_count == threshold -> 'SELL'
+        На последующих барах той же серии возвращается None до новой смены цвета.
+        Пересечение нулевой линии само по себе сигналом не является.
+        """
+        colors: List[str] = []
+        seen_red = False
+        seen_dark_green = False
+        pink_count = 0
+        light_green_count = 0
+        last_color: Optional[str] = None
+        last_signal: Optional[str] = None
+
+        for i in range(1, len(closed_hist)):
+            prev_v = float(closed_hist[i - 1])
+            curr_v = float(closed_hist[i])
+            diff = curr_v - prev_v
+            bar_sig: Optional[str] = None
+
+            if curr_v < 0:
+                seen_dark_green = False
+                light_green_count = 0
+                if diff < -hist_eps:
+                    last_color = 'red'
+                    seen_red = True
+                    pink_count = 0
+                elif diff > hist_eps:
+                    last_color = 'pink'
+                    if seen_red:
+                        pink_count += 1
+                        if pink_count == threshold:
+                            bar_sig = 'BUY'
+                    else:
+                        pink_count = 0
+                else:
+                    if last_color not in ('red', 'pink'):
+                        last_color = 'red'
+                if last_color:
+                    colors.append(last_color)
+            elif curr_v > 0:
+                seen_red = False
+                pink_count = 0
+                if diff > hist_eps:
+                    last_color = 'dark_green'
+                    seen_dark_green = True
+                    light_green_count = 0
+                elif diff < -hist_eps:
+                    last_color = 'light_green'
+                    if seen_dark_green:
+                        light_green_count += 1
+                        if light_green_count == threshold:
+                            bar_sig = 'SELL'
+                    else:
+                        light_green_count = 0
+                else:
+                    if last_color not in ('dark_green', 'light_green'):
+                        last_color = 'dark_green'
+                if last_color:
+                    colors.append(last_color)
+            else:
+                seen_red = False
+                seen_dark_green = False
+                pink_count = 0
+                light_green_count = 0
+                last_color = None
+
+            last_signal = bar_sig
+
+        return {
+            'colors': colors,
+            'last_color': last_color,
+            'pink_after_red_count': pink_count,
+            'light_green_after_dark_green_count': light_green_count,
+            'signal': last_signal,
+        }
+
     def _evaluate_macd_hist_closed_pattern(self) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[float]]:
         """
         Оценивает паттерн гистограммы MACD строго по закрытым барам с учетом deadband,
@@ -963,45 +1053,39 @@ class MABot(BCSBaseBot):
         """
         closed_hist, closed_bar_key = self._get_closed_macd_hist_series()
         if not closed_hist:
+            self.color_history = []
+            self.pink_after_red_count = 0
+            self.light_green_after_dark_green_count = 0
+            self.last_color = None
             return None, closed_bar_key, None, None
 
         threshold = max(1, getattr(self, 'hist_bars_threshold', 3))
-        if len(closed_hist) < threshold + 1:
-            curr_val = closed_hist[-1] if closed_hist else None
-            prev_val = closed_hist[-2] if len(closed_hist) >= 2 else None
+        curr_val = closed_hist[-1]
+        prev_val = closed_hist[-2] if len(closed_hist) >= 2 else None
+        if len(closed_hist) < 2:
+            self.color_history = []
+            self.pink_after_red_count = 0
+            self.light_green_after_dark_green_count = 0
+            self.last_color = None
             return None, closed_bar_key, prev_val, curr_val
 
-        recent = closed_hist[-(threshold + 1):]
-        curr = recent[-1]
-        prev = recent[-2]
         hist_eps = self._get_macd_hist_deadband()
+        analysis = self._analyze_closed_macd_hist_colors(closed_hist, hist_eps, threshold)
+        self.color_history = analysis['colors']
+        self.pink_after_red_count = analysis['pink_after_red_count']
+        self.light_green_after_dark_green_count = analysis['light_green_after_dark_green_count']
+        self.last_color = analysis['last_color']
 
-        is_rising = all((recent[i] - recent[i - 1]) > hist_eps for i in range(1, len(recent)))
-        is_falling = all((recent[i - 1] - recent[i]) > hist_eps for i in range(1, len(recent)))
-
-        # Переход через ноль по закрытому бару с защитой от прилипших линий
-        if prev <= 0 and curr > hist_eps:
-            return 'BUY', closed_bar_key, prev, curr
-        if prev >= 0 and curr < -hist_eps:
-            return 'SELL', closed_bar_key, prev, curr
-
-        # Разворот в отрицательной зоне (затухание снижения)
-        if is_rising and curr < 0:
-            return 'BUY', closed_bar_key, prev, curr
-
-        # Разворот в положительной зоне (затухание роста)
-        if is_falling and curr > 0:
-            return 'SELL', closed_bar_key, prev, curr
-
-        return None, closed_bar_key, prev, curr
+        return analysis['signal'], closed_bar_key, prev_val, curr_val
 
     def check_signal_macd_hist(self) -> Optional[str]:
         """
-        Сигнал разворота импульса по гистограмме MACD (строго по закрытым барам):
-        - BUY: гистограмма ниже 0 и растет threshold закрытых баров подряд (с учетом deadband)
-               либо пересекает нулевой уровень снизу вверх.
-        - SELL: гистограмма выше 0 и снижается threshold закрытых баров подряд (с учетом deadband)
-               либо пересекает нулевой уровень сверху вниз.
+        Единичный сигнал разворота импульса по гистограмме MACD (строго по закрытым барам):
+        - BUY: гистограмма ниже 0, после красных баров (снижения) начинается рост (розовые бары);
+               сигнал выдаётся строго один раз на баре, где счётчик розовых баров == hist_bars_threshold.
+        - SELL: гистограмма выше 0, после тёмно-зелёных баров (роста) начинается снижение (светло-зелёные бары);
+                сигнал выдаётся строго один раз на баре, где счётчик светло-зелёных баров == hist_bars_threshold.
+        На последующих барах той же серии возвращает None до новой смены цвета.
         Выдаёт сигнал не более одного раза на каждый закрытый бар.
         """
         sig, closed_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
@@ -1093,19 +1177,11 @@ class MABot(BCSBaseBot):
                 if direct_hist_sig in ('BUY', 'SELL'):
                     st_sig = direct_hist_sig
                 else:
-                    closed_hist, _ = self._get_closed_macd_hist_series()
-                    if closed_hist:
-                        closed_h = closed_hist[-1]
-                        hist_eps = self._get_macd_hist_deadband()
-                        is_falling = len(closed_hist) >= 2 and (closed_hist[-2] - closed_h) > hist_eps
-                        is_rising = len(closed_hist) >= 2 and (closed_h - closed_hist[-2]) > hist_eps
-                        macd_bearish = (self.macd_line is not None and self.signal_line is not None and self.macd_line < self.signal_line)
-                        macd_bullish = (self.macd_line is not None and self.signal_line is not None and self.macd_line > self.signal_line)
-                        if closed_h < 0 or is_falling or macd_bearish:
-                            if not (closed_h > 0 and is_rising and macd_bullish):
-                                st_sig = 'SELL' if (closed_h < 0 or is_falling or macd_bearish) and not (is_rising and closed_h > 0) else None
-                        if st_sig is None and (closed_h > 0 or is_rising or macd_bullish):
-                            st_sig = 'BUY'
+                    last_c = getattr(self, 'last_color', None)
+                    if last_c in ('pink', 'dark_green'):
+                        st_sig = 'BUY'
+                    elif last_c in ('light_green', 'red'):
+                        st_sig = 'SELL'
             elif strategy == 'rsi':
                 if self.rsi_value is not None:
                     if self.rsi_value <= min(50, self.rsi_oversold + 12):

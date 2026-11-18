@@ -546,7 +546,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   🟢 Сигнал BUY (Покупка / Выход из шорта)
                 </span>
                 <span className="text-emerald-700 dark:text-emerald-400 text-[11px] leading-relaxed">
-                  Гистограмма ниже 0. После падения столбики начинают расти {histBarsThreshold} бара(ов) подряд или пересекают нулевой уровень снизу вверх.
+                  Гистограмма ниже 0. При смене цвета с красного на розовый единичный сигнал формируется строго на {histBarsThreshold}-м баре роста подряд (далее сигнал None до новой смены цвета).
                 </span>
               </div>
 
@@ -555,7 +555,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   🔴 Сигнал SELL (Шорт / Выход из лонга)
                 </span>
                 <span className="text-rose-700 dark:text-rose-400 text-[11px] leading-relaxed">
-                  Гистограмма выше 0. После роста столбики начинают снижаться {histBarsThreshold} бара(ов) подряд или пересекают нулевой уровень сверху вниз.
+                  Гистограмма выше 0. При смене цвета с тёмно-зелёного на светло-зелёный единичный сигнал формируется строго на {histBarsThreshold}-м баре снижения подряд (далее сигнал None до новой смены цвета).
                 </span>
               </div>
             </div>

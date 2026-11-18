@@ -1378,5 +1378,206 @@ class TestP0P1P2BotFixes(unittest.TestCase):
             self.assertIsNone(bot.deferred_order)
 
 
+class TestMacdHistSignalCore(unittest.TestCase):
+    def _create_hist_bot(
+        self,
+        tmpdir: str,
+        fake: FakeBrokerAdapter,
+        hist_bars_threshold: int = 1,
+        candles: Optional[List[Dict[str, Any]]] = None,
+        hist_series: Optional[List[float]] = None,
+    ) -> Any:
+        from trading_bot.ma_bot import MABot
+
+        def _fake_load(bot_self):
+            bot_self.candles = list(candles or [])
+
+        with patch.object(MABot, "_load_historical_candles", _fake_load), \
+             patch.object(MABot, "start_candle_subscription", return_value=None), \
+             patch.object(MABot, "update_indicators", return_value=None):
+            bot = MABot(
+                refresh_token="dummy_refresh_token_over_20_chars",
+                ticker="SELG",
+                fast_period=9,
+                slow_period=21,
+                interval_minutes=1440,
+                max_position_percent=50.0,
+                trade_mode="long",
+                order_type="limit",
+                clear_console=False,
+                strategies=["macd_hist"],
+                use_ma=False,
+                use_macd=False,
+                use_macd_hist=True,
+                hist_bars_threshold=hist_bars_threshold,
+                use_bias=False,
+                use_candle_subscription=False,
+                candle_timeframe="D",
+                bot_id="test_macd_hist",
+                name="TestMacdHist",
+                workdir=tmpdir,
+                adapter=fake,
+                broker="bcs",
+            )
+        if hist_series is not None:
+            bot.hist_history = list(hist_series)
+        return bot
+
+    @staticmethod
+    def _make_daily_candles(count: int) -> List[Dict[str, Any]]:
+        # Dates well in the past so _get_closed_macd_hist_series treats all bars as closed
+        return [
+            {
+                "time": f"2026-10-{1 + i:02d}T00:00:00Z",
+                "open": 38.0,
+                "high": 38.5,
+                "low": 37.5,
+                "close": 38.0,
+                "volume": 1000,
+            }
+            for i in range(count)
+        ]
+
+    def test_single_bar_signal_below_and_above_zero_and_rearm(self):
+        fake = FakeBrokerAdapter(price=38.0)
+        fake.price_step = 0.01
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_hist_bot(tmpdir, fake, hist_bars_threshold=1)
+
+            # 1) Threshold=1 below zero (red -> pink): BUY strictly on 1st pink bar, None on bars 2..4
+            seq_below = [-0.20, -0.50, -0.40, -0.30, -0.20, -0.10]
+            results = []
+            for idx in range(2, len(seq_below) + 1):
+                bot.hist_history = seq_below[:idx]
+                bot.candles = self._make_daily_candles(idx)
+                results.append(bot.check_signal_macd_hist())
+            # idx=2 (-0.50 red) -> None
+            # idx=3 (-0.40 pink #1) -> BUY
+            # idx=4 (-0.30 pink #2) -> None
+            # idx=5 (-0.20 pink #3) -> None
+            # idx=6 (-0.10 pink #4) -> None
+            self.assertEqual(results, [None, "BUY", None, None, None])
+
+            # 2) Returning to red and changing back to pink rearms BUY on 1st new pink bar
+            seq_rearm = seq_below + [-0.25, -0.15, -0.05]
+            rearm_results = []
+            for idx in range(len(seq_below) + 1, len(seq_rearm) + 1):
+                bot.hist_history = seq_rearm[:idx]
+                bot.candles = self._make_daily_candles(idx)
+                rearm_results.append(bot.check_signal_macd_hist())
+            # -0.25 (red) -> None, -0.15 (pink #1) -> BUY, -0.05 (pink #2) -> None
+            self.assertEqual(rearm_results, [None, "BUY", None])
+
+            # 3) Threshold=3 below zero and above zero (dark_green -> light_green)
+            bot3 = self._create_hist_bot(tmpdir, fake, hist_bars_threshold=3)
+            # Below zero: red (-0.50), then 4 pink bars (-0.40, -0.30, -0.20, -0.10) -> BUY ONLY on 3rd pink bar
+            seq3_buy = [-0.20, -0.50, -0.40, -0.30, -0.20, -0.10]
+            res3_buy = []
+            for idx in range(2, len(seq3_buy) + 1):
+                bot3.hist_history = seq3_buy[:idx]
+                bot3.candles = self._make_daily_candles(idx)
+                res3_buy.append(bot3.check_signal_macd_hist())
+            self.assertEqual(res3_buy, [None, None, None, "BUY", None])
+
+            # Above zero: dark_green (+0.20 -> +0.50), then 4 light_green bars (+0.40, +0.30, +0.20, +0.10)
+            seq3_sell = [0.20, 0.50, 0.40, 0.30, 0.20, 0.10]
+            res3_sell = []
+            for idx in range(2, len(seq3_sell) + 1):
+                bot3.hist_history = seq3_sell[:idx]
+                bot3.candles = self._make_daily_candles(idx)
+                res3_sell.append(bot3.check_signal_macd_hist())
+            self.assertEqual(res3_sell, [None, None, None, "SELL", None])
+
+    def test_zero_crossing_and_flat_bars_do_not_trigger(self):
+        fake = FakeBrokerAdapter(price=38.0)
+        fake.price_step = 0.01
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_hist_bot(tmpdir, fake, hist_bars_threshold=1)
+
+            # Crossing zero upward (-0.10 -> +0.10) and downward (+0.10 -> -0.10) must NOT emit BUY/SELL
+            seq_cross = [-0.30, -0.10, 0.10, 0.30, 0.10, -0.10]
+            bot.hist_history = seq_cross[:3]  # ends at +0.10 (dark_green after negative)
+            bot.candles = self._make_daily_candles(3)
+            self.assertIsNone(bot.check_signal_macd_hist())
+
+            bot.hist_history = seq_cross  # ends at -0.10 (red after positive)
+            bot.candles = self._make_daily_candles(len(seq_cross))
+            self.assertIsNone(bot.check_signal_macd_hist())
+
+            # Flat bars inside deadband (|diff| <= hist_eps) must not trigger or double-increment
+            bot2 = self._create_hist_bot(tmpdir, fake, hist_bars_threshold=2)
+            seq_flat = [-0.20, -0.50, -0.40, -0.40, -0.40, -0.30, -0.20]
+            flat_results = []
+            for idx in range(2, len(seq_flat) + 1):
+                bot2.hist_history = seq_flat[:idx]
+                bot2.candles = self._make_daily_candles(idx)
+                flat_results.append(bot2.check_signal_macd_hist())
+            # -0.50 (red)->None, -0.40 (pink #1)->None, -0.40 (flat)->None, -0.40 (flat)->None,
+            # -0.30 (pink #2 == threshold)->BUY, -0.20 (pink #3)->None
+            self.assertEqual(flat_results, [None, None, None, None, "BUY", None])
+
+    def test_startup_dedup_prevents_retroactive_entry_and_trend_state_matches_color(self):
+        from trading_bot.ma_bot import MABot
+        fake = FakeBrokerAdapter(price=38.0)
+        fake.price_step = 0.01
+        with tempfile.TemporaryDirectory() as tmpdir:
+            candles = self._make_daily_candles(5)
+            # Case A: Bot starts exactly on the 1st pink bar (-0.40 after -0.50)
+            def _fake_load_a(bot_self):
+                bot_self.candles = list(candles)
+
+            def _fake_upd_a(bot_self):
+                bot_self.hist_history = [-0.20, -0.50, -0.40, -0.35, -0.30][:len(candles)]
+                # Make index 4 the 1st pink bar:
+                bot_self.hist_history = [-0.10, -0.20, -0.35, -0.50, -0.30]
+
+            with patch.object(MABot, "_load_historical_candles", _fake_load_a), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", _fake_upd_a):
+                bot_a = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="SELG",
+                    fast_period=9,
+                    slow_period=21,
+                    interval_minutes=1440,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["macd_hist"],
+                    use_ma=False,
+                    use_macd=False,
+                    use_macd_hist=True,
+                    hist_bars_threshold=1,
+                    use_bias=False,
+                    use_candle_subscription=False,
+                    candle_timeframe="D",
+                    bot_id="test_hist_startup_a",
+                    name="TestHistStartupA",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+            # Startup guard consumed the initial closed bar signal so it does not enter retroactively
+            self.assertIsNone(bot_a.check_signal_macd_hist())
+            # Trend state still recognizes the closed bar is 'pink' -> 'BUY' (bullish impulse)
+            self.assertEqual(bot_a.get_trend_state_signal(for_entry=True), "BUY")
+
+            # Case B: Continuing pink streak (e.g. bar #7) -> check_signal_macd_hist() returns None,
+            # and get_trend_state_signal() stays BUY (not falsely SELL)
+            bot_a.candles = self._make_daily_candles(6)
+            bot_a.hist_history = [-0.10, -0.50, -0.40, -0.30, -0.20, -0.10]
+            self.assertIsNone(bot_a.check_signal_macd_hist())
+            self.assertEqual(bot_a.last_color, "pink")
+            self.assertEqual(bot_a.get_trend_state_signal(for_entry=True), "BUY")
+
+            # Continuing light_green streak above zero -> check_signal_macd_hist() returns None, trend state is SELL
+            bot_a.candles = self._make_daily_candles(6)
+            bot_a.hist_history = [0.10, 0.50, 0.40, 0.30, 0.20, 0.10]
+            self.assertIsNone(bot_a.check_signal_macd_hist())
+            self.assertEqual(bot_a.last_color, "light_green")
+            self.assertEqual(bot_a.get_trend_state_signal(), "SELL")
+
+
 if __name__ == "__main__":
     unittest.main()
