@@ -938,5 +938,445 @@ class TestFinamAndLoggingFixes(unittest.TestCase):
                 os.chdir(prev_cwd)
 
 
+class TestP0P1P2BotFixes(unittest.TestCase):
+    def _create_base_bot(self, tmpdir: str, fake: FakeBrokerAdapter, broker: str = "bcs") -> BCSBaseBot:
+        bot = BCSBaseBot(
+            refresh_token="dummy_refresh_token_over_20_chars",
+            order_type="limit",
+            clear_console=False,
+            workdir=tmpdir,
+            adapter=fake,
+            broker=broker,
+        )
+        bot.ticker = "SBER"
+        bot.lot_size = 1
+        bot.price_step = 0.01
+        bot.price_scale = 2
+        bot.cached_price = fake.price
+        return bot
+
+    def _create_ma_bot(self, tmpdir: str, fake: FakeBrokerAdapter, trade_mode: str = "both") -> Any:
+        from trading_bot.ma_bot import MABot
+        with patch.object(MABot, "_load_historical_candles", return_value=None), \
+             patch.object(MABot, "start_candle_subscription", return_value=None):
+            bot = MABot(
+                refresh_token="dummy_refresh_token_over_20_chars",
+                ticker="SBER",
+                fast_period=9,
+                slow_period=21,
+                interval_minutes=15,
+                max_position_percent=50.0,
+                trade_mode=trade_mode,
+                order_type="limit",
+                clear_console=False,
+                strategies=["ma_cross", "macd"],
+                use_ma=True,
+                use_macd=True,
+                adverse_exit_percent=0.7,
+                use_bias=True,
+                use_candle_subscription=False,
+                candle_timeframe="M15",
+                bot_id="test_ma_p012",
+                name="TestMABot",
+                workdir=tmpdir,
+                adapter=fake,
+                broker="bcs",
+            )
+        bot.available_cash = 100000.0
+        bot.free_cash = 100000.0
+        bot.cached_price = fake.price
+        return bot
+
+    def test_p0_partial_fill_timeout_registers_remainder_and_keeps_unconfirmed_cancel(self):
+        import time as _t
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_base_bot(tmpdir, fake)
+            # 1) Opening BUY partially filled 4/10, 125s elapsed -> cancel & register PARTIAL_FILL_REMAINDER for 6 shares
+            bot.position_open = True
+            bot.current_quantity = 4.0
+            bot.average_price = 100.0
+            oid = "cid_partial_buy_1"
+            bot._register_active_order(oid, order_id="exch_pb_1", meta={
+                "side": "buy",
+                "quantity": 10,
+                "orig_quantity": 10,
+                "price": 100.0,
+                "is_short": False,
+                "is_closing": False,
+                "applied_qty": 4.0,
+            })
+            bot._active_order_meta[oid]["partial_fill_at"] = _t.time() - 125.0
+            bot._order_creation_time[oid] = _t.time() - 130.0
+            res_part = OrderResult(
+                success=True,
+                order_id="exch_pb_1",
+                client_order_id=oid,
+                status=OrderStatus.PARTIALLY_FILLED,
+                executed_qty=4.0,
+                avg_price=100.0,
+                broker="bcs",
+            )
+            fake.order_statuses[oid] = res_part
+            fake.order_statuses["exch_pb_1"] = res_part
+            fake.active_orders = [res_part]
+            fake.pos_qty = 4.0
+            fake.pos_avg = 100.0
+
+            bot.reconcile_active_orders(force=True)
+            self.assertNotIn(oid, bot.active_orders)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "PARTIAL_FILL_REMAINDER")
+            self.assertEqual(bot.deferred_order["side"], "buy")
+            self.assertEqual(bot.deferred_order["quantity"], 6)
+            self.assertFalse(bot.deferred_order["is_closing"])
+
+            # 2) If cancel_order fails while order is still active on exchange, do NOT remove from active_orders
+            oid2 = "cid_partial_close_2"
+            bot.deferred_order = None
+            bot.position_open = True
+            bot.current_quantity = 6.0
+            bot._register_active_order(oid2, order_id="exch_pc_2", meta={
+                "side": "sell",
+                "quantity": 6,
+                "orig_quantity": 6,
+                "price": 101.0,
+                "is_short": False,
+                "is_closing": True,
+                "applied_qty": 2.0,
+            })
+            bot._active_order_meta[oid2]["partial_fill_at"] = _t.time() - 125.0
+            bot._order_creation_time[oid2] = _t.time() - 130.0
+            res_part2 = OrderResult(
+                success=True,
+                order_id="exch_pc_2",
+                client_order_id=oid2,
+                status=OrderStatus.PARTIALLY_FILLED,
+                executed_qty=2.0,
+                avg_price=101.0,
+                broker="bcs",
+            )
+            fake.order_statuses[oid2] = res_part2
+            fake.order_statuses["exch_pc_2"] = res_part2
+            fake.active_orders = [res_part2]
+            fake.cancel_succeeds = False
+
+            bot.reconcile_active_orders(force=True)
+            self.assertIn(oid2, bot.active_orders)
+            self.assertIsNone(bot.deferred_order)
+            self.assertFalse(bot._is_order_cancelled_by_bot(oid2, "exch_pc_2"))
+
+    def test_p0_chasing_strict_5_of_5_and_bot_cancel_race_guard(self):
+        import json as _json
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_base_bot(tmpdir, fake)
+            for expected_attempt in range(1, 6):
+                bot._register_deferred_order({"side": "buy", "price": 100.0, "quantity": 5}, reason="LIMIT_CHASE_TIMEOUT")
+                self.assertIsNotNone(bot.deferred_order)
+                self.assertEqual(bot.deferred_order["chases_count"], expected_attempt)
+            # 6th attempt must stop cleanly at 5/5 (never 6/5)
+            bot._register_deferred_order({"side": "buy", "price": 100.0, "quantity": 5}, reason="LIMIT_CHASE_TIMEOUT")
+            self.assertIsNone(bot.deferred_order)
+            self.assertEqual(bot._last_chase_count, 0)
+
+            # Bot cancel race guard: WS status=4 arriving after bot cancel does NOT emit SESSION_END_CANCELLED
+            cid_bot = "cid_bot_cancelled_1"
+            bot._register_active_order(cid_bot, order_id="exch_bc_1", meta={"side": "buy", "quantity": 5, "price": 100.0})
+            bot._mark_order_cancelled_by_bot(cid_bot, "exch_bc_1", meta=bot._active_order_meta[cid_bot])
+            bot._on_orders_message(None, _json.dumps({
+                "clientOrderId": cid_bot,
+                "data": {"orderId": "exch_bc_1", "clientOrderId": cid_bot, "ticker": "SBER", "orderStatus": 4, "orderQuantity": 5, "executedQuantity": 0},
+            }))
+            self.assertIsNone(bot.deferred_order)
+
+            # Exchange-initiated cancel (not cancelled by bot) DOES register SESSION_END_CANCELLED
+            cid_exch = "cid_exch_cancelled_2"
+            bot._register_active_order(cid_exch, order_id="exch_ec_2", meta={"side": "buy", "quantity": 5, "price": 100.0})
+            bot._on_orders_message(None, _json.dumps({
+                "clientOrderId": cid_exch,
+                "data": {"orderId": "exch_ec_2", "clientOrderId": cid_exch, "ticker": "SBER", "orderStatus": "CANCELLED", "orderQuantity": 5, "executedQuantity": 0},
+            }))
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "SESSION_END_CANCELLED")
+
+    def test_p1_tbank_orderbook_parsing_and_planka_freeze(self):
+        import time as _t
+        fake = FakeBrokerAdapter(price=10.50)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_base_bot(tmpdir, fake, broker="tinkoff")
+
+            # 1) Upper Planka: only bids present, asks empty, T-Bank Quotation {units, nano} and 'time' field
+            bot.cached_ask = 10.60
+            bot.cached_spread = 0.20
+            bot._process_orderbook_data({
+                "ticker": "SBER",
+                "time": "2026-11-16T10:00:00Z",
+                "bids": [{"price": {"units": "10", "nano": 500000000}, "quantity": 1200}],
+                "asks": [],
+                "limitUp": {"units": "10", "nano": 500000000},
+                "isConsistent": True,
+            })
+            self.assertEqual(bot.cached_bid, 10.5)
+            self.assertIsNone(bot.cached_ask)
+            self.assertIsNone(bot.cached_spread)
+            self.assertEqual(bot.get_orderbook_planka_state("buy")["state"], "UPPER_PLANKA")
+            self.assertTrue(bot.get_orderbook_planka_state("buy")["blocked"])
+            self.assertFalse(bot.get_orderbook_planka_state("sell")["blocked"])
+
+            # 2) Order Chasing paused on blocked BUY without cancelling or consuming chase attempts
+            oid_buy = "cid_planka_buy"
+            bot._register_active_order(oid_buy, order_id="exch_pb", meta={"side": "buy", "quantity": 5, "price": 10.5})
+            bot._order_creation_time[oid_buy] = _t.time() - 100.0
+            res_new_buy = OrderResult(success=True, order_id="exch_pb", client_order_id=oid_buy, status=OrderStatus.NEW, executed_qty=0.0, avg_price=10.5, broker="tinkoff")
+            fake.order_statuses[oid_buy] = res_new_buy
+            fake.order_statuses["exch_pb"] = res_new_buy
+            bot.reconcile_active_orders(force=True)
+            self.assertIn(oid_buy, bot.active_orders)
+            self.assertEqual(len(fake.cancelled_ids), 0)
+            self.assertIsNone(bot.deferred_order)
+
+            # 3) Lower Planka: only asks present, bids empty -> clears cached_bid, blocks SELL, allows BUY
+            bot._process_orderbook_data({
+                "ticker": "SBER",
+                "time": "2026-11-16T10:01:00Z",
+                "bids": [],
+                "asks": [{"price": {"units": "9", "nano": 800000000}, "quantity": 500}],
+                "limitDown": {"units": "9", "nano": 800000000},
+                "isConsistent": True,
+            })
+            self.assertIsNone(bot.cached_bid)
+            self.assertEqual(bot.cached_ask, 9.8)
+            self.assertIsNone(bot.cached_spread)
+            self.assertEqual(bot.get_orderbook_planka_state("sell")["state"], "LOWER_PLANKA")
+            self.assertTrue(bot.get_orderbook_planka_state("sell")["blocked"])
+            self.assertFalse(bot.get_orderbook_planka_state("buy")["blocked"])
+
+            # 4) Inconsistent / empty book blocks both
+            bot._process_orderbook_data({
+                "ticker": "SBER",
+                "time": "2026-11-16T10:02:00Z",
+                "bids": [{"price": 10.0, "quantity": 10}],
+                "asks": [{"price": 10.1, "quantity": 10}],
+                "isConsistent": False,
+            })
+            self.assertEqual(bot.get_orderbook_planka_state("buy")["state"], "EMPTY_BOOK")
+            self.assertTrue(bot.get_orderbook_planka_state("buy")["blocked"])
+            self.assertTrue(bot.get_orderbook_planka_state("sell")["blocked"])
+
+    def test_p1_post_adverse_bias_evaluation_and_same_bar_state_persistence(self):
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_ma_bot(tmpdir, fake, trade_mode="both")
+            bot.bias_entry_used = True  # Already traded earlier in day
+
+            # 1) Divergent MA (bullish) vs MACD (bearish) -> post-ADVERSE Bias returns None
+            bot.fast_ma, bot.slow_ma = 102.0, 100.0
+            bot.macd_line, bot.signal_line = 0.1, 0.3
+            self.assertIsNone(bot._evaluate_bias_trend_signal())
+
+            # 2) Both align bearish (MA fast < slow and MACD < Signal) -> returns SELL
+            bot.fast_ma, bot.slow_ma = 98.0, 100.0
+            bot.macd_line, bot.signal_line = -0.3, 0.1
+            self.assertEqual(bot._evaluate_bias_trend_signal(), "SELL")
+
+            # 3) Both align bullish -> returns BUY
+            bot.fast_ma, bot.slow_ma = 103.0, 100.0
+            bot.macd_line, bot.signal_line = 0.5, 0.1
+            self.assertEqual(bot._evaluate_bias_trend_signal(), "BUY")
+
+            # 4) Bar guard fields persist and restore across save_state / _load_saved_deferred_order
+            bot._entry_bar_key = "2026-11-16T10:15"
+            bot._adverse_exit_bar_key = "2026-11-16T10:00"
+            bot._post_adverse_bias_pending = True
+            bot.save_state()
+
+            bot2 = self._create_ma_bot(tmpdir, fake, trade_mode="both")
+            self.assertEqual(bot2._entry_bar_key, "2026-11-16T10:15")
+            self.assertEqual(bot2._adverse_exit_bar_key, "2026-11-16T10:00")
+            self.assertTrue(bot2._post_adverse_bias_pending)
+
+    def test_p1_daily_loss_limit_logs_warning_and_p2_execution_ws_instant_fill(self):
+        import json as _json
+        from datetime import timedelta
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_base_bot(tmpdir, fake)
+            bot.daily_loss_date = (datetime.now(timezone.utc) - timedelta(hours=3, minutes=45)).strftime("%Y-%m-%d")
+            bot.daily_loss_limit = 50.0
+            bot.daily_realized_pl = -60.0
+            with self.assertLogs("TradingBot", level="WARNING") as cm:
+                exceeded, msg = bot.check_daily_loss_limit()
+            self.assertTrue(exceeded)
+            self.assertTrue(bot.daily_loss_exceeded)
+            self.assertTrue(any("лимит" in line.lower() for line in cm.output))
+
+            # P2: BCS WS status parser handles both ints and string names
+            self.assertEqual(bot._parse_bcs_ws_order_status(2), 2)
+            self.assertEqual(bot._parse_bcs_ws_order_status("FILLED"), 2)
+            self.assertEqual(bot._parse_bcs_ws_order_status("PARTIALLY_FILLED"), 1)
+            self.assertEqual(bot._parse_bcs_ws_order_status("CANCELLED"), 4)
+
+            # P2: Execution WS full fill immediately removes active order and preserves REVERSE_TO_SHORT deferred order
+            bot.position_open = True
+            bot.current_quantity = 10.0
+            bot.average_price = 100.0
+            cid_close = "cid_close_reverse"
+            bot._register_active_order(cid_close, order_id="exch_cr_1", meta={
+                "side": "sell",
+                "quantity": 10,
+                "price": 101.0,
+                "is_short": False,
+                "is_closing": True,
+            })
+            bot._register_deferred_order({"side": "sell", "price": 101.0, "is_short": True, "is_closing": False}, reason="REVERSE_TO_SHORT")
+
+            with patch.object(bot, "update_balance", return_value=None), \
+                 patch.object(bot, "sync_positions", return_value=True):
+                bot._on_execution_message(None, _json.dumps({
+                    "data": {
+                        "ticker": "SBER",
+                        "clientOrderId": cid_close,
+                        "orderId": "exch_cr_1",
+                        "executionId": "exec_1001",
+                        "side": "2",
+                        "lastQuantity": 10,
+                        "orderQuantity": 10,
+                        "price": 101.0,
+                    }
+                }))
+            self.assertNotIn(cid_close, bot.active_orders)
+            self.assertFalse(bot.position_open)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "REVERSE_TO_SHORT")
+
+    def test_p1_run_loop_bar_guards_anti_drebezg_and_outside_session_loss_limit(self):
+        from datetime import timedelta
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.next_send_behavior = (True, OrderStatus.FILLED, 100.0, None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = self._create_ma_bot(tmpdir, fake, trade_mode="both")
+            bot.use_bias = False
+            bot.daily_loss_date = (datetime.now(timezone.utc) - timedelta(hours=3, minutes=45)).strftime("%Y-%m-%d")
+
+            state = {
+                "bar": "2026-11-16T10:00",
+                "sig": "BUY",
+                "mkt": True,
+                "step": 0,
+            }
+
+            def fake_get_bar():
+                return state["bar"]
+
+            def fake_check_sig():
+                return state["sig"]
+
+            def fake_is_mkt():
+                return state["mkt"]
+
+            def fake_sleep(sec):
+                if sec < 1.0:
+                    return
+                # Emulate instant exchange WS removal of immediately FILLED orders
+                for oid in list(bot.active_orders):
+                    bot._remove_active_order(oid)
+                state["step"] += 1
+                s = state["step"]
+                if s == 1:
+                    # Still on bar T (10:00), position opened on T; return opposite SELL signal -> MUST BE BLOCKED by same_entry_bar!
+                    bot.position_open = True
+                    bot.current_quantity = 500.0
+                    bot.average_price = 100.0
+                    fake.pos_qty = 500.0
+                    fake.pos_avg = 100.0
+                    state["sig"] = "SELL"
+                elif s == 2:
+                    # New bar T+1 (10:15, >120s after entry): close_long + REVERSE_TO_SHORT allowed; simulate pending sell doesn't arm Anti-Drebezg, then close executes
+                    state["bar"] = "2026-11-16T10:15"
+                    state["sig"] = "SELL"
+                    bot._last_entry_trade_ts = 0.0
+                    bot._last_signal_trade_ts = 0.0
+                    bot._last_fill_ts_for_whipsaw = 0.0
+                    bot._last_signals = {"ma_cross": "SELL"}
+                    fake.next_send_behavior = (True, OrderStatus.FILLED, 500.0, None)
+                elif s == 3:
+                    # After close_long on 10:15, position_open=False while deferred_order=REVERSE_TO_SHORT waits -> signal=None triggers deferred open_short
+                    bot.position_open = False
+                    bot.current_quantity = 0.0
+                    fake.pos_qty = 0.0
+                    state["sig"] = None
+                elif s == 4:
+                    # SHORT opened on 10:15 -> now simulate ADVERSE-EXIT against SHORT on 10:15 (+2.0% move against SHORT)
+                    bot.short_position_open = True
+                    bot.short_quantity = 500.0
+                    bot.short_average_price = 100.0
+                    fake.pos_qty = -500.0
+                    fake.price = 102.0
+                    bot.cached_price = 102.0
+                    bot._last_adverse_exit_attempt_ts = 0.0
+                    state["sig"] = None
+                elif s == 5:
+                    # Still on bar 10:15 after ADVERSE-EXIT: closing filled, new BUY crossover MUST BE BLOCKED by same_adverse_bar!
+                    bot.short_position_open = False
+                    bot.short_quantity = 0.0
+                    fake.pos_qty = 0.0
+                    state["sig"] = "BUY"
+                elif s == 6:
+                    # Next bar T+2 (10:30): check_signal() is None, post-adverse Bias evaluates aligned indicators -> opens SELL (SHORT)
+                    state["bar"] = "2026-11-16T10:30"
+                    state["sig"] = None
+                    bot.fast_ma, bot.slow_ma = 99.0, 100.0
+                    bot.macd_line, bot.signal_line = -0.5, 0.0
+                    bot._last_signal_trade_ts = 0.0
+                    bot._last_fill_ts_for_whipsaw = 0.0
+                elif s == 7:
+                    # Also verify P0.3: if a closing order is pending while _close_confirm_signal is set, next loop clears _close_confirm_signal
+                    bot._close_confirm_signal = "BUY"
+                    bot._close_confirm_started_ts = 1.0
+                    bot._register_active_order("cid_pending_close", meta={"side": "buy", "quantity": 100, "price": 102.0, "is_closing": True})
+                    state["mkt"] = True
+                    state["bar"] = "2026-11-16T10:45"
+                    state["sig"] = None
+                elif s == 8:
+                    # _close_confirm_signal must have been cleared because closing order was pending!
+                    self.assertIsNone(bot._close_confirm_signal)
+                    bot._remove_active_order("cid_pending_close")
+                    # Verify SIGNAL_OUTSIDE_SESSION is blocked when daily_loss_exceeded=True
+                    bot.short_position_open = False
+                    bot.short_quantity = 0.0
+                    bot.position_open = False
+                    bot.current_quantity = 0.0
+                    bot.deferred_order = None
+                    bot.daily_loss_limit = 50.0
+                    bot.daily_realized_pl = -100.0
+                    state["mkt"] = False
+                    state["bar"] = "2026-11-16T21:00"
+                    state["sig"] = "BUY"
+                else:
+                    bot.is_active = False
+
+            bot.is_active = True
+            with patch.object(bot, "ensure_valid_token", return_value=True), \
+                 patch.object(bot, "_get_current_bar_key", side_effect=fake_get_bar), \
+                 patch.object(bot, "check_signal", side_effect=fake_check_sig), \
+                 patch.object(bot, "is_market_open", side_effect=fake_is_mkt), \
+                 patch.object(bot, "get_current_price", side_effect=lambda **kw: fake.price), \
+                 patch.object(bot, "sync_positions", return_value=True), \
+                 patch.object(bot, "update_balance", return_value=None), \
+                 patch.object(bot, "_sync_bcs_historical_candles", return_value=None), \
+                 patch("time.sleep", side_effect=fake_sleep):
+                bot.run()
+
+            # Step 0 opened LONG, Step 1 (SELL on same bar 10:00) was blocked, Step 2 closed LONG on 10:15,
+            # Step 3 opened SHORT via REVERSE_TO_SHORT on 10:15, Step 4 triggered ADVERSE-EXIT closing SHORT on 10:15,
+            # Step 5 (BUY on same bar 10:15) was blocked, Step 6 opened SHORT via Post-Adverse Bias on 10:30!
+            sides_orders = [(o["side"], o["quantity"]) for o in fake.sent_orders]
+            # Expect: BUY (open long), SELL (close long), SELL (reverse open short), BUY (adverse exit close short), SELL (post-adverse bias short)
+            self.assertEqual([s for s, _ in sides_orders], ["BUY", "SELL", "SELL", "BUY", "SELL"])
+            # Step 8 (outside session with daily_loss_exceeded) must NOT register deferred opening order
+            self.assertIsNone(bot.deferred_order)
+
+
 if __name__ == "__main__":
     unittest.main()

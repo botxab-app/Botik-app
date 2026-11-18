@@ -127,6 +127,9 @@ class OrderBook:
     asks: List[OrderBookLevel]
     bid_volume: int
     ask_volume: int
+    limit_up: Optional[float] = None
+    limit_down: Optional[float] = None
+    is_consistent: bool = True
     
     def get_spread(self) -> Optional[float]:
         if self.bids and self.asks:
@@ -255,6 +258,9 @@ class BCSBaseBot:
         self.orders_confirmed: Dict[str, bool] = {}
         self._active_order_meta: Dict[str, Dict[str, Any]] = {}
         self._active_order_lock = threading.RLock()
+        self._bot_cancelled_order_ids: set = set()
+        self._last_planka_log: Dict[str, float] = {}
+        self._last_fill_ts_for_whipsaw: float = 0.0
         self.last_api_error: Optional[str] = None
         self.free_cash: Optional[float] = None
         self.free_cash_t0: Optional[float] = None
@@ -1153,9 +1159,10 @@ class BCSBaseBot:
                     or ("REJECTED" if is_rejected else "")
                 ).strip()
                 with self._active_order_lock:
+                    cancelled_by_bot = self._is_order_cancelled_by_bot(req_id, order_id, meta=meta)
                     if meta is not None:
                         meta["status"] = OrderStatus.REJECTED if is_rejected else OrderStatus.CANCELLED
-                        if not is_rejected and not meta.get("cancelled_by_bot"):
+                        if not is_rejected and not cancelled_by_bot:
                             logger.info(
                                 f"🔄 [T-Bank OrdersStream] Заявка {order_id} снята биржей. Регистрация заявки вдогонку..."
                             )
@@ -1502,6 +1509,7 @@ class BCSBaseBot:
             elif is_cancelled or is_rejected:
                 reject_meta_copy = None
                 with self._active_order_lock:
+                    cancelled_by_bot = self._is_order_cancelled_by_bot(cid or tracked_key, order_id, meta=meta)
                     if meta is not None:
                         meta["status"] = OrderStatus.CANCELLED if is_cancelled else OrderStatus.REJECTED
                         if is_rejected and status_desc and self._is_session_or_clearing_error(status_desc):
@@ -1512,7 +1520,7 @@ class BCSBaseBot:
                             self._register_deferred_order(meta, reason="SESSION_CLOSED")
                         elif is_rejected:
                             reject_meta_copy = dict(meta)
-                        elif is_cancelled and not meta.get("cancelled_by_bot"):
+                        elif is_cancelled and not cancelled_by_bot:
                             logger.info(
                                 f"🔄 [Финам OrdersStream] Заявка {order_id} снята биржей ({raw_st}). Регистрация заявки вдогонку..."
                             )
@@ -1785,24 +1793,55 @@ class BCSBaseBot:
             return
 
         def orders_loop():
+            last_err_log = 0.0
+            ws_urls = [
+                "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/transaction/ws",
+                "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/transaction-status",
+            ]
+            url_idx = 0
             while self.is_active:
+                opened_ok = False
                 try:
                     if not self.ensure_valid_token():
                         time_module.sleep(5)
                         continue
-                    ws_url = "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/transaction/ws"
+                    ws_url = ws_urls[url_idx % len(ws_urls)]
                     headers = {'Authorization': f'Bearer {self.access_token}'}
+
+                    def _on_ord_open(w):
+                        nonlocal opened_ok
+                        opened_ok = True
+                        self.orders_stream_connected = True
+                        logger.info(f"✅ [Orders WS БКС] Подключение к потоку статусов заявок установлено ({ws_url})")
+
+                    def _on_ord_error(w, err):
+                        nonlocal last_err_log
+                        self.orders_stream_connected = False
+                        now_e = time_module.time()
+                        if now_e - last_err_log >= 60.0:
+                            last_err_log = now_e
+                            logger.warning(f"⚠️ [Orders WS БКС] Ошибка WebSocket ({ws_url}): {err}")
+
+                    def _on_ord_close(w, c, m):
+                        self.orders_stream_connected = False
+                        logger.debug(f"[Orders WS БКС] Соединение закрыто (code={c}, msg={m})")
+
                     ws = websocket.WebSocketApp(
                         ws_url,
-                        on_open=lambda w: setattr(self, 'orders_stream_connected', True),
+                        on_open=_on_ord_open,
                         on_message=self._on_orders_message,
-                        on_error=lambda w, err: setattr(self, 'orders_stream_connected', False),
-                        on_close=lambda w, c, m: setattr(self, 'orders_stream_connected', False),
+                        on_error=_on_ord_error,
+                        on_close=_on_ord_close,
                         header=headers
                     )
                     ws.run_forever(ping_interval=30, ping_timeout=10)
-                except Exception:
-                    pass
+                except Exception as e:
+                    now_e = time_module.time()
+                    if now_e - last_err_log >= 60.0:
+                        last_err_log = now_e
+                        logger.warning(f"⚠️ [Orders WS БКС] Исключение в потоке статусов заявок: {e}")
+                if not opened_ok:
+                    url_idx += 1
                 time_module.sleep(5)
 
         self.orders_ws_thread = threading.Thread(target=orders_loop, daemon=True)
@@ -1813,6 +1852,7 @@ class BCSBaseBot:
             return
 
         def execution_loop():
+            last_err_log = 0.0
             while self.is_active:
                 try:
                     if not self.ensure_valid_token():
@@ -1820,18 +1860,38 @@ class BCSBaseBot:
                         continue
                     ws_url = "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/execution/ws"
                     headers = {'Authorization': f'Bearer {self.access_token}'}
+
+                    def _on_exec_open(w):
+                        self.execution_stream_connected = True
+                        logger.info("✅ [Execution WS БКС] Подключение к потоку сделок установлено")
+
+                    def _on_exec_error(w, err):
+                        nonlocal last_err_log
+                        self.execution_stream_connected = False
+                        now_e = time_module.time()
+                        if now_e - last_err_log >= 60.0:
+                            last_err_log = now_e
+                            logger.warning(f"⚠️ [Execution WS БКС] Ошибка WebSocket ({ws_url}): {err}")
+
+                    def _on_exec_close(w, c, m):
+                        self.execution_stream_connected = False
+                        logger.debug(f"[Execution WS БКС] Соединение закрыто (code={c}, msg={m})")
+
                     ws = websocket.WebSocketApp(
                         ws_url,
-                        on_open=lambda w: setattr(self, 'execution_stream_connected', True),
+                        on_open=_on_exec_open,
                         on_message=self._on_execution_message,
-                        on_error=lambda w, err: setattr(self, 'execution_stream_connected', False),
-                        on_close=lambda w, c, m: setattr(self, 'execution_stream_connected', False),
+                        on_error=_on_exec_error,
+                        on_close=_on_exec_close,
                         header=headers,
                     )
                     self.execution_ws = ws
                     ws.run_forever(ping_interval=30, ping_timeout=10)
-                except Exception:
-                    pass
+                except Exception as e:
+                    now_e = time_module.time()
+                    if now_e - last_err_log >= 60.0:
+                        last_err_log = now_e
+                        logger.warning(f"⚠️ [Execution WS БКС] Исключение в потоке сделок: {e}")
                 time_module.sleep(5)
 
         self.execution_ws_thread = threading.Thread(target=execution_loop, daemon=True, name="ExecutionWS")
@@ -1861,33 +1921,70 @@ class BCSBaseBot:
 
     def _process_orderbook_data(self, data: Dict[str, Any]) -> None:
         try:
+            def _extract_num_price(raw_val: Any) -> float:
+                if raw_val is None:
+                    return 0.0
+                if isinstance(raw_val, dict):
+                    units = float(raw_val.get('units', 0) or 0)
+                    nano = float(raw_val.get('nano', 0) or 0)
+                    return units + nano / 1e9
+                return float(raw_val or 0.0)
+
             def _parse_levels(raw_levels):
                 res = []
                 for item in raw_levels or []:
                     if isinstance(item, dict):
-                        p = float(item.get('price') or item.get('p') or 0.0)
-                        q = int(item.get('quantity') or item.get('q') or 0)
-                        res.append(OrderBookLevel(price=p, quantity=q))
+                        raw_p = item.get('price') if item.get('price') is not None else item.get('p')
+                        p = _extract_num_price(raw_p)
+                        raw_q = item.get('quantity') if item.get('quantity') is not None else item.get('q')
+                        q = int(float(raw_q or 0))
+                        if p > 0:
+                            res.append(OrderBookLevel(price=p, quantity=q))
                     elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                        res.append(OrderBookLevel(price=float(item[0]), quantity=int(item[1])))
+                        p = _extract_num_price(item[0])
+                        q = int(float(item[1] or 0))
+                        if p > 0:
+                            res.append(OrderBookLevel(price=p, quantity=q))
                     elif isinstance(item, (list, tuple)) and len(item) == 1:
-                        res.append(OrderBookLevel(price=float(item[0]), quantity=0))
+                        p = _extract_num_price(item[0])
+                        if p > 0:
+                            res.append(OrderBookLevel(price=p, quantity=0))
                 return res
 
             parsed_bids = _parse_levels(data.get('bids', []))
             parsed_asks = _parse_levels(data.get('asks', []))
 
+            raw_ts = data.get('dateTime') or data.get('time') or ''
+            if raw_ts:
+                try:
+                    ob_ts = datetime.fromisoformat(str(raw_ts).replace('Z', '+00:00'))
+                except Exception:
+                    ob_ts = datetime.now(timezone.utc)
+            else:
+                ob_ts = datetime.now(timezone.utc)
+
+            limit_up_val = _extract_num_price(data.get('limitUp'))
+            limit_down_val = _extract_num_price(data.get('limitDown'))
+            is_cons = bool(data.get('isConsistent', True))
+
+            bid_vol = int(float(data.get('bidVolume') or sum(l.quantity for l in parsed_bids) or 0))
+            ask_vol = int(float(data.get('askVolume') or sum(l.quantity for l in parsed_asks) or 0))
+
             self.last_order_book = OrderBook(
-                ticker=data['ticker'],
-                class_code=data['classCode'],
-                depth=data.get('depth', 20),
-                timestamp=datetime.fromisoformat(data['dateTime'].replace('Z', '+00:00')),
+                ticker=str(data.get('ticker') or self.ticker or ''),
+                class_code=str(data.get('classCode') or self.class_code or 'TQBR'),
+                depth=int(data.get('depth', 20) or 20),
+                timestamp=ob_ts,
                 bids=parsed_bids,
                 asks=parsed_asks,
-                bid_volume=int(data.get('bidVolume', 0)),
-                ask_volume=int(data.get('askVolume', 0))
+                bid_volume=bid_vol,
+                ask_volume=ask_vol,
+                limit_up=limit_up_val if limit_up_val > 0 else None,
+                limit_down=limit_down_val if limit_down_val > 0 else None,
+                is_consistent=is_cons,
             )
             self.order_book_update_time = time_module.time()
+
             if self.last_order_book.bids and self.last_order_book.asks:
                 self.cached_bid = self.last_order_book.bids[0].price
                 self.cached_ask = self.last_order_book.asks[0].price
@@ -1897,11 +1994,71 @@ class BCSBaseBot:
                         self.cached_price = (self.cached_bid + self.cached_ask) / 2
                         self.last_price_fetch = time_module.time()
             elif self.last_order_book.bids:
+                # В стакане есть только спрос (нет предложений — верхняя планка или пустой ask)
                 self.cached_bid = self.last_order_book.bids[0].price
+                self.cached_ask = None
+                self.cached_spread = None
             elif self.last_order_book.asks:
+                # В стакане есть только предложение (нет спроса — нижняя планка или пустой bid)
                 self.cached_ask = self.last_order_book.asks[0].price
-        except Exception:
-            pass
+                self.cached_bid = None
+                self.cached_spread = None
+            else:
+                # Пустой стакан с обеих сторон
+                self.cached_bid = None
+                self.cached_ask = None
+                self.cached_spread = None
+        except Exception as e:
+            logger.debug(f"[OrderBook] Ошибка разбора стакана: {e}")
+
+    def get_orderbook_planka_state(self, side: Optional[str] = None, max_age: float = 30.0) -> Dict[str, Any]:
+        """
+        Определяет наличие планки (ценового лимита) по актуальному стакану:
+        - UPPER_PLANKA: в стакане есть спрос (bids), но полностью отсутствуют предложения (asks).
+          Блокирует выставление/перестановку BUY; для SELL правило НЕ действует.
+        - LOWER_PLANKA: в стакане есть предложение (asks), но полностью отсутствует спрос (bids).
+          Блокирует выставление/перестановку SELL; для BUY правило НЕ действует.
+        - EMPTY_BOOK: обе стороны стакана пусты или стакан неконсистентен (isConsistent=False).
+        """
+        ob = getattr(self, 'last_order_book', None)
+        ob_ts = float(getattr(self, 'order_book_update_time', 0.0) or 0.0)
+        if ob is None or ob_ts <= 0 or (time_module.time() - ob_ts) > max_age:
+            return {'state': 'NONE', 'blocked': False, 'reason': ''}
+
+        has_bids = bool(ob.bids and ob.bids[0].price > 0)
+        has_asks = bool(ob.asks and ob.asks[0].price > 0)
+        is_consistent = getattr(ob, 'is_consistent', True)
+
+        if not is_consistent or (not has_bids and not has_asks):
+            return {
+                'state': 'EMPTY_BOOK',
+                'blocked': True,
+                'reason': 'пустой или неконсистентный стакан' if not is_consistent else 'в стакане нет заявок ни на покупку, ни на продажу',
+            }
+
+        if has_bids and not has_asks:
+            limit_up = getattr(ob, 'limit_up', None)
+            extra = f" (верхний лимит {limit_up})" if (limit_up and ob.bids[0].price >= limit_up - 1e-9) else ""
+            state = 'UPPER_PLANKA'
+            reason = f"верхняя планка{extra}: в стакане есть только спрос (bid={ob.bids[0].price}), нет цены предложения (asks)"
+        elif has_asks and not has_bids:
+            limit_down = getattr(ob, 'limit_down', None)
+            extra = f" (нижний лимит {limit_down})" if (limit_down and ob.asks[0].price <= limit_down + 1e-9) else ""
+            state = 'LOWER_PLANKA'
+            reason = f"нижняя планка{extra}: в стакане есть только предложение (ask={ob.asks[0].price}), нет цены спроса (bids)"
+        else:
+            return {'state': 'NORMAL', 'blocked': False, 'reason': ''}
+
+        if not side:
+            return {'state': state, 'blocked': False, 'reason': reason}
+
+        side_norm = str(side).strip().lower()
+        is_buy = side_norm in ('buy', 'long', '1')
+        if is_buy and state == 'UPPER_PLANKA':
+            return {'state': state, 'blocked': True, 'reason': reason}
+        if (not is_buy) and state == 'LOWER_PLANKA':
+            return {'state': state, 'blocked': True, 'reason': reason}
+        return {'state': state, 'blocked': False, 'reason': reason}
 
     def _on_ws_open(self, ws):
         self.ws_connected = True
@@ -1950,6 +2107,27 @@ class BCSBaseBot:
                 return True
         return False
 
+    @staticmethod
+    def _parse_bcs_ws_order_status(raw_status: Any) -> int:
+        if raw_status is None:
+            return -1
+        try:
+            return int(raw_status)
+        except (TypeError, ValueError):
+            s = str(raw_status).strip().upper()
+            text_map = {
+                'NEW': 0, 'CREATED': 0, 'ACTIVE': 0,
+                'PARTIALLY_FILLED': 1, 'PARTIALLYFILLED': 1, 'PARTIAL': 1,
+                'FILLED': 2, 'EXECUTED': 2, 'DONE': 2,
+                'CANCELLED': 4, 'CANCELED': 4, 'CANCEL': 4,
+                'REPLACED': 5,
+                'PENDING_CANCEL': 6,
+                'REJECTED': 8, 'FAILED': 8, 'ERROR': 8,
+                'PENDING_REPLACE': 9,
+                'PENDING_NEW': 10, 'PENDING': 10,
+            }
+            return text_map.get(s, -1)
+
     def _on_orders_message(self, ws, message):
         try:
             data = json.loads(message)
@@ -1994,7 +2172,9 @@ class BCSBaseBot:
             if not self._is_same_account(event_account) and not is_own_order:
                 return
 
-            status_code = int(order_data.get('orderStatus', -1))
+            status_code = self._parse_bcs_ws_order_status(
+                order_data.get('orderStatus') if order_data.get('orderStatus') is not None else order_data.get('status')
+            )
             exec_qty = float(order_data.get('executedQuantity', 0) or 0)
             ord_qty = float(order_data.get('orderQuantity', 0) or 0)
             with self.ws_orders_lock:
@@ -2024,11 +2204,13 @@ class BCSBaseBot:
                             time_module.time() - 1.5,
                         )
                 if should_remove:
+                    logger.info(f"⚡ [Orders WS БКС] Ордер {client_order_id} подтвержден как ИСПОЛНЕН (FILLED)")
                     self._remove_active_order(client_order_id)
             elif status_code == 4:
                 with self._active_order_lock:
-                    meta = self._active_order_meta.get(client_order_id)
-                    if meta and not meta.get('cancelled_by_bot') and (ord_qty <= 0 or exec_qty < ord_qty):
+                    meta = self._active_order_meta.get(client_order_id) or getattr(self, '_order_meta_history', {}).get(client_order_id)
+                    cancelled_by_bot = self._is_order_cancelled_by_bot(client_order_id, order_id_val, meta=meta)
+                    if meta and not cancelled_by_bot and (ord_qty <= 0 or exec_qty < ord_qty):
                         logger.info(
                             f"🔄 [Orders WS] Заявка {client_order_id} отменена биржей (конец сессии / снятие). "
                             f"Регистрация отложенной заявки вдогонку..."
@@ -2068,8 +2250,8 @@ class BCSBaseBot:
                         is_limit=(getattr(self, 'order_type', 'limit') == 'limit'),
                     )
                 self._remove_active_order(client_order_id)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Orders WS БКС] Ошибка обработки сообщения: {e}")
 
     def _on_execution_message(self, ws, message):
         try:
@@ -2147,7 +2329,9 @@ class BCSBaseBot:
             exec_p = float(order_data.get('price') or order_data.get('averagePrice') or self.cached_price or 0.0)
             raw_s = str(order_data.get('side') or (meta_for_exec or {}).get('side') or '').strip().lower()
             if raw_s and (raw_last_q is not None or raw_cum_q is not None):
-                delta_pos_qty = 0.0
+                order_fully_filled_via_exec = False
+                order_cap_qty = 0.0
+                new_applied = 0.0
                 with self._active_order_lock:
                     already_applied = max(
                         float((meta_for_exec or {}).get('applied_qty', 0.0) or 0.0),
@@ -2157,6 +2341,7 @@ class BCSBaseBot:
                     order_cap_qty = float(
                         order_data.get('orderQuantity')
                         or order_data.get('quantity')
+                        or (meta_for_exec or {}).get('quantity')
                         or (meta_for_exec or {}).get('qty')
                         or 0.0
                     )
@@ -2180,12 +2365,35 @@ class BCSBaseBot:
                             self._order_pos_applied_qty[client_order_id] = new_applied
                         if order_id:
                             self._order_pos_applied_qty[order_id] = new_applied
+                        if order_cap_qty > 0 and new_applied >= order_cap_qty - 1e-6:
+                            order_fully_filled_via_exec = True
                 if delta_pos_qty > 0:
                     self._apply_local_execution(raw_s, delta_pos_qty, exec_p)
+                if order_fully_filled_via_exec:
+                    with self._active_order_lock:
+                        if meta_for_exec is not None:
+                            meta_for_exec['status'] = OrderStatus.FILLED
+                            if meta_for_exec.get('is_short') and not meta_for_exec.get('is_closing'):
+                                self._short_reject_count = 0
+                        self._last_chase_count = 0
+                        def_ord = getattr(self, 'deferred_order', None)
+                        if not (
+                            meta_for_exec
+                            and meta_for_exec.get('is_closing')
+                            and isinstance(def_ord, dict)
+                            and def_ord.get('reason') in ('REVERSE_TO_LONG', 'REVERSE_TO_SHORT')
+                        ):
+                            self.clear_deferred_order()
+                    for rm_key in (client_order_id, order_id):
+                        if rm_key:
+                            self._remove_active_order(rm_key)
+                    logger.info(
+                        f"⚡ [Execution WS] Ордер {client_order_id or order_id} полностью исполнен ({new_applied:.0f}/{order_cap_qty:.0f} шт.)"
+                    )
             self.update_balance()
             self.sync_positions(force_rest=True)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Execution WS БКС] Ошибка обработки сделки: {e}")
 
     def _on_ws_error(self, ws, error):
         self.ws_connected = False
@@ -2272,6 +2480,7 @@ class BCSBaseBot:
             self._market_reject_count = 0
             logger.info("✅ [Order Mode] Исполнена заявка — счётчик реджектов market-заявок сброшен.")
         self._last_local_fill_ts = time_module.time()
+        self._last_fill_ts_for_whipsaw = self._last_local_fill_ts
         self._zero_pos_confirm_count = 0
         self._zero_pos_first_ts = 0.0
         s_norm = str(side or '').strip().lower()
@@ -3344,6 +3553,10 @@ class BCSBaseBot:
             self.daily_loss_exceeded = True
             self._save_daily_loss_state()
             if not was_exceeded:
+                logger.warning(
+                    f"⛔ [RISK] Превышен суточный лимит потерь ({current_loss:.2f} ₽ / лимит: {self.daily_loss_limit:.2f} ₽). "
+                    f"Новые открывающие сделки заблокированы до следующей торговой сессии (03:45 UTC)."
+                )
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
                     category="risk_alerts",
@@ -3775,29 +3988,86 @@ class BCSBaseBot:
         )
         return any(k in lower for k in keywords)
 
+    def _mark_order_cancelled_by_bot(self, oid: Optional[str], alt_oid: Optional[str] = None, meta: Optional[Dict[str, Any]] = None) -> None:
+        with self._active_order_lock:
+            if not hasattr(self, '_bot_cancelled_order_ids') or self._bot_cancelled_order_ids is None:
+                self._bot_cancelled_order_ids = set()
+            if oid:
+                self._bot_cancelled_order_ids.add(str(oid).strip())
+            if alt_oid:
+                self._bot_cancelled_order_ids.add(str(alt_oid).strip())
+            if isinstance(meta, dict):
+                meta['cancelled_by_bot'] = True
+                m_cid = meta.get('client_order_id')
+                m_oid = meta.get('order_id')
+                if m_cid:
+                    self._bot_cancelled_order_ids.add(str(m_cid).strip())
+                if m_oid:
+                    self._bot_cancelled_order_ids.add(str(m_oid).strip())
+
+    def _unmark_order_cancelled_by_bot(self, oid: Optional[str], alt_oid: Optional[str] = None, meta: Optional[Dict[str, Any]] = None) -> None:
+        with self._active_order_lock:
+            cset = getattr(self, '_bot_cancelled_order_ids', None)
+            if isinstance(cset, set):
+                if oid:
+                    cset.discard(str(oid).strip())
+                if alt_oid:
+                    cset.discard(str(alt_oid).strip())
+                if isinstance(meta, dict):
+                    if meta.get('client_order_id'):
+                        cset.discard(str(meta.get('client_order_id')).strip())
+                    if meta.get('order_id'):
+                        cset.discard(str(meta.get('order_id')).strip())
+            if isinstance(meta, dict):
+                meta['cancelled_by_bot'] = False
+
+    def _is_order_cancelled_by_bot(self, oid: Optional[str] = None, alt_oid: Optional[str] = None, meta: Optional[Dict[str, Any]] = None) -> bool:
+        if isinstance(meta, dict) and meta.get('cancelled_by_bot'):
+            return True
+        cset = getattr(self, '_bot_cancelled_order_ids', None) or set()
+        for key in (
+            oid,
+            alt_oid,
+            meta.get('client_order_id') if isinstance(meta, dict) else None,
+            meta.get('order_id') if isinstance(meta, dict) else None,
+        ):
+            if key and str(key).strip() in cset:
+                return True
+        return False
+
     def _register_deferred_order(self, meta: Dict[str, Any], reason: str) -> None:
         """
         Сохраняет намерение на сделку («заявка вдогонку»), если ордер:
         - был снят биржей в связи с окончанием торговой сессии (SESSION_END_CANCELLED),
         - был отклонен из-за закрытия сессии / клиринга (SESSION_CLOSED),
+        - частично исполнился и требует доисполнения остатка (PARTIAL_FILL_REMAINDER),
         - не исполнился по лимитной цене за отведенный таймаут и требует перестановки (LIMIT_CHASE_TIMEOUT).
         """
         if not meta:
             return
         now = time_module.time()
         prev_def = getattr(self, 'deferred_order', None) or {}
-        chases = int(meta.get('chases_count') or prev_def.get('chases_count') or getattr(self, '_last_chase_count', 0) or 0)
+        if reason == "PARTIAL_FILL_REMAINDER":
+            chases = 0
+            self._last_chase_count = 0
+        else:
+            chases = int(meta.get('chases_count') or prev_def.get('chases_count') or getattr(self, '_last_chase_count', 0) or 0)
         if reason == "LIMIT_CHASE_TIMEOUT":
-            chases += 1
-            self._last_chase_count = chases
-            if chases > 5:
+            if chases >= 5:
                 logger.warning(
                     f"⚠️ [Заявка вдогонку] Достигнут лимит перестановок (5/5) для лимитной заявки {self.ticker}. "
                     f"Дальнейшее преследование цены остановлено."
                 )
                 self.deferred_order = None
                 self._last_chase_count = 0
+                if hasattr(self, 'save_state'):
+                    try:
+                        self.save_state()
+                    except Exception:
+                        pass
                 return
+            chases += 1
+            self._last_chase_count = chases
 
         side_raw = str(meta.get('side') or 'buy').strip().lower()
         side_norm = 'buy' if side_raw in ('buy', 'long', '1') else 'sell'
@@ -3809,6 +4079,7 @@ class BCSBaseBot:
             or 0.0
         )
         orig_created = float(prev_def.get('created_at') or meta.get('registered_at') or now)
+        rem_qty = int(float(meta.get('remaining_quantity') or meta.get('quantity') or 0) or 0)
 
         self.deferred_order = {
             "side": side_norm,
@@ -3820,11 +4091,14 @@ class BCSBaseBot:
             "updated_at": now,
             "chases_count": chases,
         }
+        if rem_qty > 0:
+            self.deferred_order["quantity"] = rem_qty
         scale = getattr(self, 'price_scale', 4) or 4
+        qty_note = f", остаток={rem_qty} шт." if (rem_qty > 0 and reason == "PARTIAL_FILL_REMAINDER") else ""
         logger.info(
             f"📌 [Заявка вдогонку] Сохранена отложенная заявка {side_norm.upper()} "
             f"({'SHORT' if self.deferred_order['is_short'] else ('CLOSE' if self.deferred_order['is_closing'] else 'LONG')}) "
-            f"по {self.ticker}: причина={reason}, цена сигнала={sig_price:.{scale}f} ₽, попытка={chases}/5"
+            f"по {self.ticker}: причина={reason}, цена сигнала={sig_price:.{scale}f} ₽{qty_note}, попытка={chases}/5"
         )
         if hasattr(self, 'save_state'):
             try:
@@ -4045,7 +4319,7 @@ class BCSBaseBot:
                                 is_limit=(self.order_type == "limit"),
                             )
                         elif res.status == OrderStatus.CANCELLED:
-                            if not meta.get('cancelled_by_bot'):
+                            if not self._is_order_cancelled_by_bot(oid, meta.get('order_id'), meta=meta):
                                 logger.info(
                                     f"🔄 [Reconciliation] Заявка {oid} снята биржей (окончание торговой сессии / истечение срока). "
                                     f"Создана отложенная заявка вдогонку."
@@ -4090,8 +4364,21 @@ class BCSBaseBot:
                         else:
                             elapsed = now - partial_start
                             if elapsed >= 120.0:  # 2 минуты таймаут
-                                logger.warning(f"⏱️ [Reconciliation] Таймаут частичного исполнения ордера {oid} ({elapsed:.0f} с). Отмена неисполненного остатка на бирже...")
-                                meta['cancelled_by_bot'] = True
+                                planka = self.get_orderbook_planka_state(meta.get('side'))
+                                if planka.get('blocked'):
+                                    last_p_log = self._last_planka_log.get(str(oid), 0.0)
+                                    if now - last_p_log >= 60.0:
+                                        self._last_planka_log[str(oid)] = now
+                                        logger.info(
+                                            f"⏸️ [Планка] Частично исполненный ордер {oid} оставлен в стакане без снятия остатка: {planka.get('reason')}"
+                                        )
+                                    continue
+
+                                logger.warning(f"⏱️ [Reconciliation] Таймаут частичного исполнения ордера {oid} ({elapsed:.0f} с). Отмена неисполненного остатка на бирже и подготовка доисполнения...")
+                                orig_order_qty = float(meta.get('orig_quantity') or meta.get('quantity') or 0.0)
+                                if orig_order_qty <= float(meta.get('applied_qty') or 0.0):
+                                    orig_order_qty = max(orig_order_qty, float(res.executed_qty or 0.0))
+                                self._mark_order_cancelled_by_bot(oid, res.order_id or meta.get('order_id'), meta=meta)
                                 if float(res.executed_qty or 0.0) > 0:
                                     exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                                     self._update_realized_pl_from_execution(
@@ -4107,22 +4394,66 @@ class BCSBaseBot:
                                         _already_deduped=True,
                                         meta=meta,
                                     )
-                                self.cancel_order(oid)
+                                cancel_ok = self.cancel_order(oid)
+                                if not cancel_ok and oid in self.active_orders and hasattr(self, 'adapter') and self.adapter:
+                                    try:
+                                        alt_oid = meta.get('order_id')
+                                        active_b_orders = self.adapter.get_active_orders(self.ticker)
+                                        b_ids = {str(o.order_id) for o in active_b_orders} | {str(o.client_order_id) for o in active_b_orders}
+                                        if oid in b_ids or (alt_oid and str(alt_oid) in b_ids):
+                                            self._unmark_order_cancelled_by_bot(oid, alt_oid, meta=meta)
+                                            logger.warning(
+                                                f"⚠️ [Reconciliation] Отмена остатка ордера {oid} не подтверждена — ордер ещё активен на бирже. "
+                                                f"Сохраняем отслеживание без дублирования заявки."
+                                            )
+                                            continue
+                                    except Exception:
+                                        pass
                                 self._remove_active_order(oid)
-                                self.sync_positions()
+                                final_exec_qty = float(meta.get('applied_qty') or res.executed_qty or 0.0)
+                                rem_qty = max(0, int(round(orig_order_qty - final_exec_qty)))
+                                self.sync_positions(force_rest=True)
                                 self.update_balance()
+
+                                # Доисполнение неисполненного остатка после таймаута частичного исполнения
+                                if cancel_ok and rem_qty > 0:
+                                    is_cl = bool(meta.get('is_closing', False))
+                                    s_norm = str(meta.get('side') or '').lower()
+                                    is_buy_side = s_norm in ('buy', 'long', '1')
+                                    need_finish_close = is_cl and (
+                                        (not is_buy_side and self.position_open and self.current_quantity > 0)
+                                        or (is_buy_side and self.short_position_open and self.short_quantity > 0)
+                                    )
+                                    lot_sz = max(1, int(getattr(self, 'lot_size', 1) or 1))
+                                    need_finish_entry = (not is_cl) and rem_qty >= lot_sz
+                                    if need_finish_close or need_finish_entry:
+                                        rem_meta = dict(meta)
+                                        rem_meta['remaining_quantity'] = (
+                                            int(self.current_quantity) if (need_finish_close and not is_buy_side)
+                                            else (int(self.short_quantity) if (need_finish_close and is_buy_side) else rem_qty)
+                                        )
+                                        self._register_deferred_order(rem_meta, reason="PARTIAL_FILL_REMAINDER")
                     elif res.status in (OrderStatus.NEW, OrderStatus.PENDING) and self.order_type == "limit":
                         elapsed_new = now - created_at
                         # Если лимитная заявка висит без исполнения более 90 секунд из-за ухода цены или нехватки ликвидности в стакане,
                         # снимаем её и переставляем вдогонку по актуальной цене стакана
                         if elapsed_new >= 90.0:
+                            planka = self.get_orderbook_planka_state(meta.get('side'))
+                            if planka.get('blocked'):
+                                last_p_log = self._last_planka_log.get(str(oid), 0.0)
+                                if now - last_p_log >= 60.0:
+                                    self._last_planka_log[str(oid)] = now
+                                    logger.info(
+                                        f"⏸️ [Планка] Заявка {oid} ({meta.get('side', '').upper()}) оставлена в стакане без перестановки: {planka.get('reason')}"
+                                    )
+                                continue
                             avail, _ = self.is_trading_available(self.ticker)
                             if avail:
                                 logger.info(
                                     f"🏃 [Order Chasing] Лимитная заявка {oid} не исполнилась за {elapsed_new:.0f} с "
                                     f"(нехватка ликвидности на уровне {meta.get('price')}). Перестановка заявки вдогонку по актуальному стакану..."
                                 )
-                                meta['cancelled_by_bot'] = True
+                                self._mark_order_cancelled_by_bot(oid, meta.get('order_id'), meta=meta)
                                 cancelled_ok = self.cancel_order(oid)
                                 if cancelled_ok:
                                     self._remove_active_order(oid)
@@ -4173,7 +4504,7 @@ class BCSBaseBot:
                                         except Exception:
                                             pass
                                     if still_on_exchange:
-                                        meta['cancelled_by_bot'] = False
+                                        self._unmark_order_cancelled_by_bot(oid, meta.get('order_id'), meta=meta)
                                         logger.warning(
                                             f"⚠️ [Order Chasing] Заявка {oid} (order_id={meta.get('order_id')}) всё ещё активна на бирже, "
                                             f"отмена не подтверждена. Повторная заявка НЕ выставляется во избежание дублирования."
@@ -4747,9 +5078,8 @@ class BCSBaseBot:
             return False
         with self._active_order_lock:
             meta = self._active_order_meta.get(client_order_id)
-            if meta is not None:
-                meta['cancelled_by_bot'] = True
             alt_oid = meta.get('order_id') if meta else None
+            self._mark_order_cancelled_by_bot(client_order_id, alt_oid, meta=meta)
 
         # Перед отменой проверяем, не успел ли ордер исполниться (частично или полностью) на бирже
         if hasattr(self, 'adapter') and self.adapter and meta is not None:

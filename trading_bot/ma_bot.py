@@ -182,6 +182,14 @@ class MABot(BCSBaseBot):
         self._close_confirm_started_ts: float = 0.0
         self._last_confirmed_macd_side: Optional[str] = None
         self._prev_loop_market_open: Optional[bool] = None
+        self._prev_loop_bar_key: Optional[str] = None
+        self._entry_bar_key: Optional[str] = None
+        self._adverse_exit_bar_key: Optional[str] = None
+        self._post_adverse_bias_pending: bool = False
+        self._last_adverse_bias_log_ts: float = 0.0
+        self._last_locked_bar_log_ts: float = 0.0
+        self._last_planka_defer_log_ts: float = 0.0
+        self._last_closed_defer_bar_key: Optional[str] = None
         self._state_lock = threading.Lock()
 
         if self.ticker:
@@ -249,6 +257,11 @@ class MABot(BCSBaseBot):
                 self.bias_entry_used = True
             else:
                 self.bias_entry_used = False
+            if m_state.get("entry_bar_key"):
+                self._entry_bar_key = str(m_state.get("entry_bar_key"))
+            if m_state.get("adverse_exit_bar_key"):
+                self._adverse_exit_bar_key = str(m_state.get("adverse_exit_bar_key"))
+            self._post_adverse_bias_pending = bool(m_state.get("post_adverse_bias_pending", False))
             saved_def = m_state.get("deferred_order")
             if isinstance(saved_def, dict) and saved_def.get("side"):
                 created_at = float(saved_def.get("created_at") or 0.0)
@@ -380,6 +393,9 @@ class MABot(BCSBaseBot):
                     "adverse_exit_percent": round(self.adverse_exit_percent, 2),
                     "use_bias": bool(getattr(self, "use_bias", False)),
                     "bias_entry_used": bool(getattr(self, "bias_entry_used", False)),
+                    "entry_bar_key": getattr(self, "_entry_bar_key", None),
+                    "adverse_exit_bar_key": getattr(self, "_adverse_exit_bar_key", None),
+                    "post_adverse_bias_pending": bool(getattr(self, "_post_adverse_bias_pending", False)),
                     "deferred_order": getattr(self, "deferred_order", None)
                 }
             }
@@ -1102,15 +1118,14 @@ class MABot(BCSBaseBot):
         pos_side = None if for_entry else self._get_current_position_side()
         return self.signal_combiner.combine(state_signals, current_position_side=pos_side)
 
-    def check_initial_bias_signal(self) -> Optional[str]:
+    def _evaluate_bias_trend_signal(self) -> Optional[str]:
         """
-        Формирует сигнал входа по текущему направлению тренда (Bias) ТОЛЬКО для первой сделки:
-        - Если включены и MA, и MACD вместе: оба должны показывать бычий тренд (BUY) или оба медвежий тренд (SELL).
-        - Если у пользователя настроен только один трендовый параметр (MA или MACD, либо единственный RSI):
-          дает сигнал на соответствующий тренд (Bullish -> BUY, Bearish -> SELL).
+        Оценивает фактическое направление тренда по правилу Bias:
+        - Если включены и MA, и MACD вместе: оба должны показывать бычий тренд (BUY) или оба медвежий (SELL).
+        - Если настроен один трендовый параметр (MA или MACD, либо единственный RSI):
+          возвращает сигнал по нему (Bullish -> BUY, Bearish -> SELL).
+        Используется как для первой сделки (Bias), так и для повторной оценки на следующей свече после ADVERSE-EXIT.
         """
-        if not getattr(self, 'use_bias', False) or getattr(self, 'bias_entry_used', False):
-            return None
         if self.position_open or self.short_position_open or self.has_pending_orders() or getattr(self, 'deferred_order', None):
             return None
 
@@ -1145,7 +1160,6 @@ class MABot(BCSBaseBot):
         bias_reason = ""
 
         if ma_active and macd_active:
-            # Оба трендовых индикатора (MA и MACD) должны показывать один и тот же тренд
             if ma_dir is not None and ma_dir == macd_dir:
                 bias_sig = ma_dir
                 bias_reason = (
@@ -1161,7 +1175,6 @@ class MABot(BCSBaseBot):
                 bias_sig = macd_dir
                 bias_reason = f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
         elif getattr(self, 'use_rsi', False) and self.rsi_value is not None:
-            # Если настроен только один параметр RSI
             if self.rsi_value <= self.rsi_oversold:
                 bias_sig = 'BUY'
                 bias_reason = f"RSI ({self.rsi_value:.1f} <= {self.rsi_oversold}) -> BULLISH"
@@ -1172,7 +1185,6 @@ class MABot(BCSBaseBot):
         if not bias_sig:
             return None
 
-        # Проверка совместимости с выбранным направлением торговли (trade_mode)
         if bias_sig == 'BUY' and self.trade_mode not in ('long', 'both'):
             return None
         if bias_sig == 'SELL' and (self.trade_mode not in ('short', 'both') or getattr(self, '_short_disabled', False)):
@@ -1180,6 +1192,12 @@ class MABot(BCSBaseBot):
 
         self._last_bias_reason = bias_reason
         return bias_sig
+
+    def check_initial_bias_signal(self) -> Optional[str]:
+        """Формирует сигнал входа по текущему направлению тренда (Bias) для первой сделки."""
+        if not getattr(self, 'use_bias', False) or getattr(self, 'bias_entry_used', False):
+            return None
+        return self._evaluate_bias_trend_signal()
 
     def _is_micro_reversal_on_close(self, close_signal: str) -> bool:
         """
@@ -1252,10 +1270,15 @@ class MABot(BCSBaseBot):
         # Если это заявка на закрытие уже открытой позиции — закрывать нужно в любом случае
         if is_closing:
             if target_sig == "SELL" and self.position_open:
-                return True, "Дозакрытие открытой позиции LONG"
+                attempt_disp = chases if chases > 0 else 1
+                return True, f"Дозакрытие открытой позиции LONG (попытка={attempt_disp}/5)"
             if target_sig == "BUY" and self.short_position_open:
-                return True, "Дозакрытие открытой позиции SHORT"
+                attempt_disp = chases if chases > 0 else 1
+                return True, f"Дозакрытие открытой позиции SHORT (попытка={attempt_disp}/5)"
             return False, "Позиция уже закрыта"
+
+        if self.daily_loss_exceeded:
+            return False, "Превышен суточный лимит потерь"
 
         sig_price = float(deferred.get("signal_price") or 0.0)
         if sig_price > 0:
@@ -1282,7 +1305,8 @@ class MABot(BCSBaseBot):
 
         scale = getattr(self, "price_scale", 4) or 4
         reason_code = deferred.get("reason", "DEFERRED")
-        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} ₽ -> текущая={curr_p:.{scale}f} ₽, попытка={chases + 1}/5"
+        attempt_disp = chases if (reason_code == "LIMIT_CHASE_TIMEOUT" and chases > 0) else min(5, chases + 1)
+        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} ₽ -> текущая={curr_p:.{scale}f} ₽, попытка={attempt_disp}/5"
 
     def get_effective_spread(self) -> float:
         """
@@ -1313,7 +1337,7 @@ class MABot(BCSBaseBot):
         lots = int(target_value // (self.lot_size * price))
         return max(1, lots) * self.lot_size
 
-    def open_long(self, percent: float, limit_price: Optional[float] = None) -> bool:
+    def open_long(self, percent: float, limit_price: Optional[float] = None, explicit_quantity: Optional[int] = None) -> bool:
         if self.has_pending_buy_orders():
             return False
         if self.order_type != "limit":
@@ -1364,7 +1388,12 @@ class MABot(BCSBaseBot):
         else:
             self._last_insufficient_cash_notif = 0.0
 
-        qty = self.calculate_quantity(p, percent)
+        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent)
+        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0:
+            max_affordable_lots = int(cash // (self.lot_size * p))
+            if max_affordable_lots <= 0:
+                return False
+            qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
             return False
         scale = getattr(self, 'price_scale', 2) or 2
@@ -1376,7 +1405,7 @@ class MABot(BCSBaseBot):
             return True
         return False
 
-    def open_short(self, percent: float, limit_price: Optional[float] = None) -> bool:
+    def open_short(self, percent: float, limit_price: Optional[float] = None, explicit_quantity: Optional[int] = None) -> bool:
         if getattr(self, '_short_disabled', False):
             return False
         if self.has_pending_sell_orders():
@@ -1429,7 +1458,12 @@ class MABot(BCSBaseBot):
         else:
             self._last_insufficient_cash_notif = 0.0
 
-        qty = self.calculate_quantity(p, percent)
+        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent)
+        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0:
+            max_affordable_lots = int(cash // (self.lot_size * p))
+            if max_affordable_lots <= 0:
+                return False
+            qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
             return False
         scale = getattr(self, 'price_scale', 2) or 2
@@ -1510,6 +1544,19 @@ class MABot(BCSBaseBot):
                 was_market_open = getattr(self, '_prev_loop_market_open', None)
                 self._prev_loop_market_open = market_open
 
+                curr_bar_key = self._get_current_bar_key()
+                prev_bar_key = getattr(self, '_prev_loop_bar_key', None)
+                if curr_bar_key and prev_bar_key and curr_bar_key != prev_bar_key:
+                    # При переходе на новую свечу сбрасываем устаревшие внутрисвечные защелки от прошлой заблокированной свечи
+                    if (
+                        getattr(self, '_entry_bar_key', None) == prev_bar_key
+                        or getattr(self, '_adverse_exit_bar_key', None) == prev_bar_key
+                    ):
+                        self._latched_ma_signal = None
+                        self._latched_macd_signal = None
+                if curr_bar_key:
+                    self._prev_loop_bar_key = curr_bar_key
+
                 # Для всех боевых брокеров (БКС, Т-Банк, Алор, Финам): повторная синхронизация исторических свечей
                 # раз в 15 минут (900 сек), при открытии торговой сессии и после переподключения потока рыночных данных
                 if getattr(self, "broker_id", "bcs") != "paper" and connection_ready:
@@ -1569,11 +1616,22 @@ class MABot(BCSBaseBot):
                                     self.save_state()
                                     time_module.sleep(2)
                                     continue
+                                planka_exit = self.get_orderbook_planka_state('sell')
+                                if planka_exit.get('blocked'):
+                                    if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                        self._last_planka_defer_log_ts = now_loop
+                                        logger.info(
+                                            f"⏸️ [Планка] Защитный выход ADVERSE-EXIT SELL поставлен в ожидание: {planka_exit.get('reason')}"
+                                        )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 logger.warning(
                                     f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
                                     f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                    f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции!"
+                                    f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции! "
+                                    f"Переоценка направления тренда по правилу Bias на следующей свече."
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
@@ -1586,11 +1644,20 @@ class MABot(BCSBaseBot):
                                     broker=getattr(self, 'broker_name', 'БКС'),
                                     details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                                 )
-                                if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'buy' and not self.deferred_order.get('is_closing'):
+                                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                                 self.cancel_orders_by_side('buy')
                                 if self.close_long():
-                                    self._adverse_exit_block_until['long'] = time_module.time() + 120.0
+                                    self._adverse_exit_bar_key = curr_bar_key
+                                    self._post_adverse_bias_pending = True
+                                    self._entry_bar_key = None
+                                    self._latched_macd_signal = None
+                                    self._latched_ma_signal = None
+                                    self._close_confirm_signal = None
+                                    self._whipsaw_pending_signal = None
+                                    self._adverse_exit_block_until['long'] = (
+                                        time_module.time() + 120.0 if self.interval_minutes <= 1 else 0.0
+                                    )
                                 self.last_signal = 'SELL'
                                 self.save_state()
                                 time_module.sleep(2)
@@ -1608,11 +1675,22 @@ class MABot(BCSBaseBot):
                                     self.save_state()
                                     time_module.sleep(2)
                                     continue
+                                planka_exit = self.get_orderbook_planka_state('buy')
+                                if planka_exit.get('blocked'):
+                                    if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                        self._last_planka_defer_log_ts = now_loop
+                                        logger.info(
+                                            f"⏸️ [Планка] Защитный выход ADVERSE-EXIT BUY поставлен в ожидание: {planka_exit.get('reason')}"
+                                        )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 logger.warning(
                                     f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
                                     f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
-                                    f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции!"
+                                    f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции! "
+                                    f"Переоценка направления тренда по правилу Bias на следующей свече."
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
@@ -1625,42 +1703,93 @@ class MABot(BCSBaseBot):
                                     broker=getattr(self, 'broker_name', 'БКС'),
                                     details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
                                 )
-                                if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side', '')).lower() == 'sell' and not self.deferred_order.get('is_closing'):
+                                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                                 self.cancel_orders_by_side('sell')
                                 if self.close_short():
-                                    self._adverse_exit_block_until['short'] = time_module.time() + 120.0
+                                    self._adverse_exit_bar_key = curr_bar_key
+                                    self._post_adverse_bias_pending = True
+                                    self._entry_bar_key = None
+                                    self._latched_macd_signal = None
+                                    self._latched_ma_signal = None
+                                    self._close_confirm_signal = None
+                                    self._whipsaw_pending_signal = None
+                                    self._adverse_exit_block_until['short'] = (
+                                        time_module.time() + 120.0 if self.interval_minutes <= 1 else 0.0
+                                    )
                                 self.last_signal = 'BUY'
                                 self.save_state()
                                 time_module.sleep(2)
                                 continue
 
                 signal = self.check_signal()
-                is_bias_signal = False
-                if not signal and getattr(self, 'use_bias', False) and not getattr(self, 'bias_entry_used', False):
-                    bias_sig = self.check_initial_bias_signal()
-                    if bias_sig:
-                        signal = bias_sig
-                        is_bias_signal = True
-                        if time_module.time() - getattr(self, '_last_bias_log_ts', 0.0) >= 15.0:
-                            self._last_bias_log_ts = time_module.time()
-                            logger.info(
-                                f"🧭 [Bias 1-я сделка] Активен тренд {bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — "
-                                f"формируем сигнал {bias_sig} на первую сделку!"
-                            )
 
-                # Пункт 4: Защита от закрытия позиции на микро-дребезге (15-секундное подтверждение обратного пересечения,
-                # если позиция только что открыта или спред между MACD и Signal микроскопический).
-                # Защитные выходы ADVERSE-EXIT и BREAKDOWN-CROSS работают независимо и без задержки.
+                # Побарная защита:
+                # 1. На свече, где сработал ADVERSE-EXIT, любые новые входы заблокированы до следующей свечи.
+                # 2. На свече, где уже получен сигнал на открытие позиции, встречный сигнал закрытия/разворота от индикаторов игнорируется (работает только ADVERSE-EXIT).
+                same_adverse_bar = bool(curr_bar_key and getattr(self, '_adverse_exit_bar_key', None) == curr_bar_key)
+                same_entry_bar = bool(curr_bar_key and getattr(self, '_entry_bar_key', None) == curr_bar_key)
+
+                if same_adverse_bar:
+                    self._latched_ma_signal = None
+                    self._latched_macd_signal = None
+                    if signal:
+                        if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
+                            self._last_locked_bar_log_ts = time_module.time()
+                            logger.info(
+                                f"🛡️ [Bar Guard] Сигнал {signal} на свече {curr_bar_key} заблокирован после ADVERSE-EXIT: "
+                                f"ожидаем открытия следующей свечи для оценки тренда."
+                            )
+                        signal = None
+                elif same_entry_bar:
+                    self._latched_ma_signal = None
+                    self._latched_macd_signal = None
+                    if signal:
+                        if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
+                            self._last_locked_bar_log_ts = time_module.time()
+                            logger.info(
+                                f"🛡️ [Bar Guard] Встречный/повторный сигнал {signal} на свече входа ({curr_bar_key}) "
+                                f"проигнорирован (на текущей свече активен только ADVERSE-EXIT)."
+                            )
+                        signal = None
+
+                is_bias_signal = False
+                if not signal and not same_adverse_bar and not same_entry_bar:
+                    if getattr(self, '_post_adverse_bias_pending', False):
+                        if not self.position_open and not self.short_position_open:
+                            post_bias_sig = self._evaluate_bias_trend_signal()
+                            if post_bias_sig:
+                                signal = post_bias_sig
+                                is_bias_signal = True
+                                if time_module.time() - getattr(self, '_last_adverse_bias_log_ts', 0.0) >= 15.0:
+                                    self._last_adverse_bias_log_ts = time_module.time()
+                                    logger.info(
+                                        f"🧭 [Post-Adverse Bias] Новая свеча после ADVERSE-EXIT: индикаторы формируют "
+                                        f"тренд {post_bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — открываем позицию!"
+                                    )
+                    elif getattr(self, 'use_bias', False) and not getattr(self, 'bias_entry_used', False):
+                        bias_sig = self.check_initial_bias_signal()
+                        if bias_sig:
+                            signal = bias_sig
+                            is_bias_signal = True
+                            if time_module.time() - getattr(self, '_last_bias_log_ts', 0.0) >= 15.0:
+                                self._last_bias_log_ts = time_module.time()
+                                logger.info(
+                                    f"🧭 [Bias 1-я сделка] Активен тренд {bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — "
+                                    f"формируем сигнал {bias_sig} на первую сделку!"
+                                )
+
+                # Пункт 4: Защита от закрытия позиции на микро-дребезге (15-секундное подтверждение обратного пересечения).
+                # Не запускается, если на текущей свече запрещен выход по индикаторам (same_entry_bar) или закрывающий ордер уже выставлен.
                 now_confirm = time_module.time()
                 close_confirmed = False
                 pending_close_sig = getattr(self, '_close_confirm_signal', None)
                 if pending_close_sig:
                     still_holding_pos = (
-                        (pending_close_sig == 'SELL' and self.position_open)
-                        or (pending_close_sig == 'BUY' and self.short_position_open)
+                        (pending_close_sig == 'SELL' and self.position_open and not self.has_pending_sell_orders())
+                        or (pending_close_sig == 'BUY' and self.short_position_open and not self.has_pending_buy_orders())
                     )
-                    if not still_holding_pos:
+                    if not still_holding_pos or same_entry_bar or same_adverse_bar:
                         self._close_confirm_signal = None
                         self._close_confirm_started_ts = 0.0
                     else:
@@ -1669,7 +1798,7 @@ class MABot(BCSBaseBot):
                         if trend_now is not None and trend_now != pending_close_sig:
                             logger.info(
                                 f"🧹 [Анти-Дребезг Закрытия] Микро-касание {pending_close_sig} не подтвердилось за {elapsed_confirm:.1f}с "
-                                f"(линии вернулись в {trend_now}, Hist={self.histogram}) — сохраняем открытую позицию!"
+                                f"(линии вернулись в {trend_now}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}) — сохраняем открытую позицию!"
                             )
                             self._close_confirm_signal = None
                             self._close_confirm_started_ts = 0.0
@@ -1677,19 +1806,23 @@ class MABot(BCSBaseBot):
                                 signal = None
                         elif trend_now == pending_close_sig and elapsed_confirm >= 15.0:
                             logger.info(
-                                f"✅ [Анти-Дребезг Закрытия] Разворот линий ({pending_close_sig}) удерживается {elapsed_confirm:.1f}с "
-                                f"(Hist={self.histogram}) — подтверждаем закрытие позиции!"
+                                f"✅ [Анти-Дребезг Закрытия] Разворот ({pending_close_sig}) удерживается {elapsed_confirm:.1f}с "
+                                f"(MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}) — подтверждаем закрытие позиции!"
                             )
                             signal = pending_close_sig
                             close_confirmed = True
                             self._close_confirm_signal = None
                             self._close_confirm_started_ts = 0.0
 
+                has_pending_close = (
+                    (signal == 'SELL' and self.has_pending_sell_orders())
+                    or (signal == 'BUY' and self.has_pending_buy_orders())
+                )
                 is_closing_signal = (
                     (signal == 'SELL' and self.position_open)
                     or (signal == 'BUY' and self.short_position_open)
                 )
-                if is_closing_signal and not close_confirmed and market_open:
+                if is_closing_signal and not close_confirmed and market_open and not has_pending_close and not same_entry_bar:
                     if getattr(self, '_close_confirm_signal', None) == signal:
                         # Таймер подтверждения уже запущен, ждем истечения 15 секунд
                         signal = None
@@ -1698,37 +1831,41 @@ class MABot(BCSBaseBot):
                         self._close_confirm_started_ts = now_confirm
                         since_entry = now_confirm - getattr(self, '_last_entry_trade_ts', 0.0)
                         entry_info = f"{since_entry:.1f}с после входа" if getattr(self, '_last_entry_trade_ts', 0.0) > 0 else "микро-спред"
+                        trig = dict(getattr(self, '_last_signals', None) or {})
                         logger.info(
-                            f"⏳ [Анти-Дребезг Закрытия] Обнаружено обратное касание линий ({signal}, {entry_info}, "
-                            f"Hist={self.histogram}). Ожидаем 15с подтверждения разворота, чтобы исключить ложное закрытие на 1 тике..."
+                            f"⏳ [Анти-Дребезг Закрытия] Обратный сигнал {signal} (источник={trig}, {entry_info}, "
+                            f"MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}). Ожидаем 15с подтверждения разворота..."
                         )
                         signal = None
 
-                # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта
+                # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта (кроме доисполнения PARTIAL_FILL_REMAINDER)
                 if getattr(self, 'deferred_order', None):
                     def_side = str(self.deferred_order.get('side', '')).lower()
                     def_closing = bool(self.deferred_order.get('is_closing', False))
+                    def_reason = str(self.deferred_order.get('reason', '') or '')
                     if not def_closing:
-                        if def_side == 'buy' and self.position_open:
-                            self.clear_deferred_order("Позиция LONG уже открыта")
-                        elif def_side == 'sell' and self.short_position_open:
-                            self.clear_deferred_order("Позиция SHORT уже открыта")
+                        if def_reason != 'PARTIAL_FILL_REMAINDER':
+                            if def_side == 'buy' and self.position_open:
+                                self.clear_deferred_order("Позиция LONG уже открыта")
+                            elif def_side == 'sell' and self.short_position_open:
+                                self.clear_deferred_order("Позиция SHORT уже открыта")
                     else:
                         if def_side == 'sell' and not self.position_open:
                             self.clear_deferred_order("Позиция LONG уже закрыта")
                         elif def_side == 'buy' and not self.short_position_open:
                             self.clear_deferred_order("Позиция SHORT уже закрыта")
 
-                # Если пришел новый противоположный сигнал — сбрасываем устаревшую отложенную заявку
-                if signal and getattr(self, 'deferred_order', None):
+                # Если пришел новый противоположный сигнал на открытом рынке — сбрасываем устаревшую открывающую отложенную заявку
+                if signal and market_open and getattr(self, 'deferred_order', None):
                     def_side = str(self.deferred_order.get('side', '')).lower()
-                    if (signal == 'BUY' and def_side == 'sell') or (signal == 'SELL' and def_side == 'buy'):
+                    if not self.deferred_order.get('is_closing') and ((signal == 'BUY' and def_side == 'sell') or (signal == 'SELL' and def_side == 'buy')):
                         self.clear_deferred_order(f"Разворот сигнала на {signal}")
                         self._last_chase_count = 0
 
-                # Защита: Слом тренда до раскрытия веера (обратное пересечение быстрой и медленной MA)
+                # Защита: Слом тренда до раскрытия веера (обратное пересечение быстрой и медленной MA).
+                # На свече входа и на свече после ADVERSE-EXIT по индикаторам не закрываем (работает только ADVERSE-EXIT).
                 div_res = getattr(self, '_divergence_v2_result', None)
-                if div_res and div_res.get('breakdown_cross') and connection_ready and market_open:
+                if div_res and div_res.get('breakdown_cross') and connection_ready and market_open and not same_entry_bar and not same_adverse_bar:
                     b_side = div_res.get('breakdown_side')
                     if b_side == 'SELL':
                         if self.position_open:
@@ -1737,17 +1874,23 @@ class MABot(BCSBaseBot):
                                 self.save_state()
                                 time_module.sleep(2)
                                 continue
-                            logger.warning(
-                                f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
-                                f"(Fast MA пересекла Slow MA вниз). Отмена встречных BUY-заявок и закрытие LONG!"
-                            )
-                            self.clear_deferred_order("Слом тренда вниз (Breakdown Cross)")
-                            self.cancel_orders_by_side('buy')
-                            self.close_long()
-                            self.last_signal = 'SELL'
-                            self.save_state()
-                            time_module.sleep(2)
-                            continue
+                            planka_bd = self.get_orderbook_planka_state('sell')
+                            if planka_bd.get('blocked'):
+                                if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                    self._last_planka_defer_log_ts = now_loop
+                                    logger.info(f"⏸️ [Планка] Закрытие BREAKDOWN-CROSS SELL приостановлено: {planka_bd.get('reason')}")
+                            else:
+                                logger.warning(
+                                    f"🚨 [BREAKDOWN-CROSS] Слом восходящего тренда до достижения порога раскрытия веера "
+                                    f"(Fast MA пересекла Slow MA вниз). Отмена встречных BUY-заявок и закрытие LONG!"
+                                )
+                                self.clear_deferred_order("Слом тренда вниз (Breakdown Cross)")
+                                self.cancel_orders_by_side('buy')
+                                self.close_long()
+                                self.last_signal = 'SELL'
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                         elif self.has_pending_buy_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вниз: отмена неисполненных лимитных заявок на покупку")
                             self.clear_deferred_order("Слом тренда вниз")
@@ -1759,25 +1902,30 @@ class MABot(BCSBaseBot):
                                 self.save_state()
                                 time_module.sleep(2)
                                 continue
-                            logger.warning(
-                                f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
-                                f"(Fast MA пересекла Slow MA вверх). Отмена встречных SELL-заявок и закрытие SHORT!"
-                            )
-                            self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
-                            self.cancel_orders_by_side('sell')
-                            self.close_short()
-                            self.last_signal = 'BUY'
-                            self.save_state()
-                            time_module.sleep(2)
-                            continue
+                            planka_bd = self.get_orderbook_planka_state('buy')
+                            if planka_bd.get('blocked'):
+                                if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                    self._last_planka_defer_log_ts = now_loop
+                                    logger.info(f"⏸️ [Планка] Закрытие BREAKDOWN-CROSS BUY приостановлено: {planka_bd.get('reason')}")
+                            else:
+                                logger.warning(
+                                    f"🚨 [BREAKDOWN-CROSS] Слом нисходящего тренда до достижения порога раскрытия веера "
+                                    f"(Fast MA пересекла Slow MA вверх). Отмена встречных SELL-заявок и закрытие SHORT!"
+                                )
+                                self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
+                                self.cancel_orders_by_side('sell')
+                                self.close_short()
+                                self.last_signal = 'BUY'
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
                         elif self.has_pending_sell_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вверх: отмена неисполненных лимитных заявок на продажу")
                             self.clear_deferred_order("Слом тренда вверх")
                             self.cancel_orders_by_side('sell')
 
                 # Если сигнал появился во внеторговое время (ночью / в клиринг / до старта сессии),
-                # НЕ отправляем заявки в закрытую биржу (чтобы не ловить REJECTED и не триггерить Circuit Breaker),
-                # а сохраняем отложенную заявку вдогонку до открытия сессии.
+                # НЕ отправляем заявки в закрытую биржу, а сохраняем отложенную заявку вдогонку до открытия сессии.
                 if signal and curr_p and not market_open:
                     need_defer = False
                     is_short_intent = False
@@ -1786,20 +1934,31 @@ class MABot(BCSBaseBot):
                         if self.short_position_open:
                             need_defer = True
                             is_closing_intent = True
-                        elif not self.position_open and self.trade_mode in ('long', 'both'):
+                        elif not self.position_open and self.trade_mode in ('long', 'both') and not self.daily_loss_exceeded:
                             need_defer = True
                     elif signal == 'SELL':
                         if self.position_open:
                             need_defer = True
                             is_closing_intent = True
-                        elif not self.short_position_open and self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False):
+                        elif not self.short_position_open and self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False) and not self.daily_loss_exceeded:
                             need_defer = True
                             is_short_intent = True
 
                     if need_defer:
                         existing_def = getattr(self, 'deferred_order', None)
                         target_side_str = 'buy' if signal == 'BUY' else 'sell'
-                        if not existing_def or existing_def.get('side') != target_side_str:
+                        can_write_def = False
+                        if not existing_def:
+                            can_write_def = True
+                        elif existing_def.get('reason') != 'SIGNAL_OUTSIDE_SESSION' and existing_def.get('side') != target_side_str:
+                            can_write_def = True
+                        elif is_closing_intent and existing_def.get('side') != target_side_str:
+                            can_write_def = True
+                        elif existing_def.get('side') != target_side_str and curr_bar_key and self._last_closed_defer_bar_key != curr_bar_key:
+                            can_write_def = True
+
+                        if can_write_def:
+                            self._last_closed_defer_bar_key = curr_bar_key
                             self._register_deferred_order(
                                 {
                                     'side': target_side_str,
@@ -1818,9 +1977,10 @@ class MABot(BCSBaseBot):
                             self._last_closed_market_warn = time_module.time()
                     signal = None
 
-                # Исполнение отложенной заявки «вдогонку» (после снятия биржей на закрытии вечерней сессии
-                # или при перестановке зависшей лимитной заявки за ценой)
+                # Исполнение отложенной заявки «вдогонку» (после снятия биржей, при таймауте/частичном остатке или перевороте REVERSE_TO_*)
                 is_deferred_execution = False
+                deferred_explicit_qty: Optional[int] = None
+                deferred_reason = ""
                 if (
                     not signal
                     and market_open
@@ -1830,41 +1990,59 @@ class MABot(BCSBaseBot):
                     and not self.has_pending_orders()
                     and time_module.time() >= getattr(self, '_order_retry_cooldown_until', 0.0)
                 ):
-                    valid_def, def_info = self.is_deferred_signal_still_valid(self.deferred_order, curr_p)
-                    if valid_def:
-                        # Для Т-Банка перед выставлением заявки вдогонку проверяем через GetOrders,
-                        # не осталась ли на бирже старая неотмененная заявка, блокирующая средства/бумаги
-                        if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and hasattr(self, 'adapter') and self.adapter:
-                            try:
-                                lingering = self.adapter.get_active_orders(self.ticker)
-                                if lingering:
-                                    for lo in lingering:
-                                        logger.info(
-                                            f"🧹 [Т-Банк GetOrders] Найдена активная заявка {lo.order_id} перед подачей вдогонку — снимаем и обновляем баланс..."
-                                        )
-                                        self.adapter.cancel_order(lo.order_id, client_order_id=lo.client_order_id)
-                                    time_module.sleep(0.5)
-                                    self.update_balance()
-                                    self.sync_positions(force_rest=True)
-                            except Exception as lo_err:
-                                logger.debug(f"[Multik] Ошибка проверки GetOrders перед заявкой вдогонку: {lo_err}")
-
-                        signal = 'BUY' if str(self.deferred_order.get('side')).lower() == 'buy' else 'SELL'
-                        is_deferred_execution = True
-                        logger.info(f"🎯 [Заявка вдогонку] Активация отложенной заявки {signal} по {self.ticker} ({def_info})")
+                    def_side_chk = str(self.deferred_order.get('side') or 'buy').lower()
+                    def_is_closing_chk = bool(self.deferred_order.get('is_closing', False))
+                    def_reason_chk = str(self.deferred_order.get('reason') or '')
+                    def_blocked_by_adverse = bool(same_adverse_bar and not def_is_closing_chk)
+                    if def_blocked_by_adverse:
+                        pass
                     else:
-                        self.clear_deferred_order(def_info)
-                        self._last_chase_count = 0
+                        planka_def = self.get_orderbook_planka_state(def_side_chk)
+                        if planka_def.get('blocked'):
+                            if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                self._last_planka_defer_log_ts = now_loop
+                                logger.info(
+                                    f"⏸️ [Планка] Отложенная заявка {def_side_chk.upper()} по {self.ticker} поставлена на паузу "
+                                    f"(попытки не тратятся): {planka_def.get('reason')}"
+                                )
+                        else:
+                            valid_def, def_info = self.is_deferred_signal_still_valid(self.deferred_order, curr_p)
+                            if valid_def:
+                                if getattr(self, 'broker_id', 'bcs') in ('tinkoff', 'tbank') and hasattr(self, 'adapter') and self.adapter:
+                                    try:
+                                        lingering = self.adapter.get_active_orders(self.ticker)
+                                        if lingering:
+                                            for lo in lingering:
+                                                logger.info(
+                                                    f"🧹 [Т-Банк GetOrders] Найдена активная заявка {lo.order_id} перед подачей вдогонку — снимаем и обновляем баланс..."
+                                                )
+                                                self.adapter.cancel_order(lo.order_id, client_order_id=lo.client_order_id)
+                                            time_module.sleep(0.5)
+                                            self.update_balance()
+                                            self.sync_positions(force_rest=True)
+                                    except Exception as lo_err:
+                                        logger.debug(f"[Multik] Ошибка проверки GetOrders перед заявкой вдогонку: {lo_err}")
 
-                since_last_sig_trade = time_module.time() - getattr(self, '_last_signal_trade_ts', 0.0)
+                                signal = 'BUY' if def_side_chk == 'buy' else 'SELL'
+                                is_deferred_execution = True
+                                deferred_reason = def_reason_chk
+                                if def_reason_chk == 'PARTIAL_FILL_REMAINDER' and self.deferred_order.get('quantity'):
+                                    deferred_explicit_qty = int(self.deferred_order.get('quantity') or 0) or None
+                                logger.info(f"🎯 [Заявка вдогонку] Активация отложенной заявки {signal} по {self.ticker} ({def_info})")
+                            else:
+                                self.clear_deferred_order(def_info)
+                                self._last_chase_count = 0
+
+                last_trade_ref_ts = max(
+                    float(getattr(self, '_last_signal_trade_ts', 0.0) or 0.0),
+                    float(getattr(self, '_last_fill_ts_for_whipsaw', 0.0) or 0.0),
+                )
+                since_last_sig_trade = time_module.time() - last_trade_ref_ts
                 whipsaw_cooldown = min(180.0, max(30.0, float(getattr(self, 'interval_minutes', 15) or 15) * 2.0))
 
-                if signal and curr_p and market_open:
-                    # Анти-дребезг (Anti-Whipsaw Guard): не допускаем мгновенного разворота по индикаторному шуму
-                    # в течение whipsaw_cooldown (30-180с в зависимости от таймфрейма) после предыдущей сделки
-                    # (защитный ADVERSE-EXIT и BREAKDOWN-CROSS работают выше без задержки).
-                    # При этом НЕ теряем сигнал бесследно: сохраняем его в _whipsaw_pending_signal, чтобы по окончании
-                    # cooldown проверить, остались ли линии уверенно разошедшимися, и сформировать сигнал вдогонку.
+                if signal and curr_p and market_open and not same_entry_bar and not same_adverse_bar:
+                    # Анти-дребезг (Anti-Whipsaw Guard): не допускаем мгновенного разворота в течение cooldown
+                    # после фактического входа/сделки, если свеча уже успела смениться быстро (например, на M1).
                     if (
                         not is_deferred_execution
                         and since_last_sig_trade < whipsaw_cooldown
@@ -1879,12 +2057,12 @@ class MABot(BCSBaseBot):
                         )
                         signal = None
 
-                # Если робот вышел из cooldown от пилы, а линии уже уверенно разошлись в сторону сигнала
-                # (было пересечение во время cooldown или после закрытия предыдущей позиции по индикатору),
-                # формируем соответствующий сигнал вдогонку на основе уже разошедшихся линий.
+                # Если робот вышел из cooldown от пилы и текущая свеча не заблокирована
                 if (
                     not signal
                     and not is_deferred_execution
+                    and not same_entry_bar
+                    and not same_adverse_bar
                     and market_open
                     and connection_ready
                     and curr_p
@@ -1910,14 +2088,11 @@ class MABot(BCSBaseBot):
                     )
                     catchup_candidate = None
 
-                    # Для MACD сигнал вдогонку после пилы допускается только если гистограмма вышла
-                    # за пределы удвоенного порога 1-шагового шума (не менее ~3 шагов цены)
                     macd_spread_ok = True
                     if self.use_macd and self.histogram is not None:
                         if abs(float(self.histogram)) <= self._get_macd_step_deadband() * 2.0:
                             macd_spread_ok = False
 
-                    curr_bar_key = self._get_current_bar_key()
                     ind_close_bar_key = getattr(self, '_last_indicator_close_bar_key', None)
 
                     if pending_ws_sig:
@@ -1938,8 +2113,6 @@ class MABot(BCSBaseBot):
                         and macd_spread_ok
                         and (curr_bar_key is None or curr_bar_key != ind_close_bar_key)
                     ):
-                        # После закрытия позиции по сигналу индикатора и смены бара линии уверенно разошлись в обратную сторону,
-                        # но робот оставался вне рынка (например, из-за cooldown или синхронизации свечей)
                         catchup_candidate = trend_state
 
                     if catchup_candidate == 'BUY':
@@ -1953,8 +2126,8 @@ class MABot(BCSBaseBot):
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
                             logger.info(
-                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, линии индикатора уже разошлись в направлении BUY "
-                                f"(MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал BUY вдогонку!"
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, тренд подтвержден в направлении BUY "
+                                f"(MA={self.fast_ma}/{self.slow_ma}, MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал BUY!"
                             )
                         else:
                             self._whipsaw_pending_signal = None
@@ -1974,12 +2147,38 @@ class MABot(BCSBaseBot):
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
                             logger.info(
-                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, линии индикатора уже разошлись в направлении SELL "
-                                f"(MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал SELL вдогонку!"
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, тренд подтвержден в направлении SELL "
+                                f"(MA={self.fast_ma}/{self.slow_ma}, MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал SELL!"
                             )
                         else:
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
+
+                if signal and curr_p and market_open:
+                    sig_side_norm = 'buy' if signal == 'BUY' else 'sell'
+                    planka_now = self.get_orderbook_planka_state(sig_side_norm)
+                    if planka_now.get('blocked'):
+                        if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                            self._last_planka_defer_log_ts = now_loop
+                            logger.info(
+                                f"⏸️ [Планка] Выставление заявки {signal} по {self.ticker} поставлено на паузу: {planka_now.get('reason')}"
+                            )
+                        is_closing_planka = (
+                            (signal == 'SELL' and self.position_open)
+                            or (signal == 'BUY' and self.short_position_open)
+                        )
+                        if is_closing_planka and not getattr(self, 'deferred_order', None):
+                            self._register_deferred_order(
+                                {
+                                    'side': sig_side_norm,
+                                    'price': curr_p,
+                                    'signal_price': curr_p,
+                                    'is_short': False,
+                                    'is_closing': True,
+                                },
+                                reason="PLANKA_WAIT"
+                            )
+                        signal = None
 
                 if signal and curr_p and market_open:
                     if time_module.time() < getattr(self, '_order_retry_cooldown_until', 0.0):
@@ -2005,11 +2204,16 @@ class MABot(BCSBaseBot):
                             )
                             self._last_recovery_warn = time_module.time()
                     elif signal == 'BUY':
+                        is_partial_topup = bool(is_deferred_execution and deferred_reason == 'PARTIAL_FILL_REMAINDER')
                         if self.short_position_open:
                             if self.has_pending_orders():
                                 logger.debug("⏳ Заявка на закрытие SHORT уже выставлена на бирже, ожидаем исполнения...")
                             else:
-                                logger.info(f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.)")
+                                trig_src = dict(getattr(self, '_last_signals', None) or {})
+                                logger.info(
+                                    f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.) "
+                                    f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
+                                )
                                 if self.close_short():
                                     self.last_signal = 'BUY'
                                     self._last_signal_trade_ts = time_module.time()
@@ -2017,11 +2221,10 @@ class MABot(BCSBaseBot):
                                     self._close_confirm_signal = None
                                     self._last_indicator_close_side = 'BUY'
                                     self._last_indicator_close_ts = time_module.time()
-                                    self._last_indicator_close_bar_key = self._get_current_bar_key()
+                                    self._last_indicator_close_bar_key = curr_bar_key
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
-                                    # сразу после подтверждения закрытия SHORT
                                     if self.trade_mode in ('long', 'both') and not self.daily_loss_exceeded:
                                         self._register_deferred_order(
                                             {
@@ -2034,18 +2237,21 @@ class MABot(BCSBaseBot):
                                             reason="REVERSE_TO_LONG"
                                         )
                                 elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                    self.deferred_order['chases_count'] = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                     self._order_retry_cooldown_until = time_module.time() + 30.0
                         else:
-                            # Отменяем старые неисполненные встречные ордера на продажу перед новым входом в лонг
                             if self.has_pending_sell_orders():
                                 logger.info("🔺 Сигнал BUY: отмена неисполненных встречных заявок на продажу при развороте тренда")
                                 self.cancel_orders_by_side('sell')
 
-                            if not self.position_open and not self.short_position_open and self.trade_mode in ('long', 'both'):
+                            can_buy_enter = (
+                                self.trade_mode in ('long', 'both')
+                                and not self.short_position_open
+                                and (not self.position_open or is_partial_topup)
+                            )
+                            if can_buy_enter:
                                 now_entry = time_module.time()
                                 long_block_until = getattr(self, '_adverse_exit_block_until', {}).get('long', 0.0)
-                                if now_entry < long_block_until:
+                                if now_entry < long_block_until and self.interval_minutes <= 1:
                                     rem_sec = long_block_until - now_entry
                                     if now_entry - getattr(self, '_last_adverse_block_log', {}).get('long', 0.0) >= 30.0:
                                         self._last_adverse_block_log['long'] = now_entry
@@ -2063,12 +2269,15 @@ class MABot(BCSBaseBot):
                                 elif self.has_pending_buy_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=False):
-                                    if self.open_long(self.max_position_percent):
+                                    if self.open_long(self.max_position_percent, explicit_quantity=deferred_explicit_qty):
                                         now_open = time_module.time()
                                         self.bias_entry_used = True
                                         self.last_signal = 'BUY'
                                         self._last_signal_trade_ts = now_open
                                         self._last_entry_trade_ts = now_open
+                                        self._entry_bar_key = curr_bar_key
+                                        self._adverse_exit_bar_key = None
+                                        self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
                                         self._last_indicator_close_side = None
@@ -2090,17 +2299,21 @@ class MABot(BCSBaseBot):
                                         new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                         self.deferred_order['chases_count'] = new_chases
                                         self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases >= 5:
-                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {new_chases} попыток")
+                                        if new_chases > 5:
+                                            self.clear_deferred_order("Не удалось выставить заявку вдогонку после 5 попыток")
                                             self._last_chase_count = 0
 
                     elif signal == 'SELL':
+                        is_partial_topup = bool(is_deferred_execution and deferred_reason == 'PARTIAL_FILL_REMAINDER')
                         if self.position_open:
-                            # Закрытие существующего лонга — продажа собственных акций (НЕ является шортом!)
                             if self.has_pending_orders():
                                 logger.debug("⏳ Заявка на закрытие LONG уже выставлена на бирже, ожидаем исполнения...")
                             else:
-                                logger.info(f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.)")
+                                trig_src = dict(getattr(self, '_last_signals', None) or {})
+                                logger.info(
+                                    f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.) "
+                                    f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
+                                )
                                 if self.close_long():
                                     self.last_signal = 'SELL'
                                     self._last_signal_trade_ts = time_module.time()
@@ -2108,11 +2321,10 @@ class MABot(BCSBaseBot):
                                     self._close_confirm_signal = None
                                     self._last_indicator_close_side = 'SELL'
                                     self._last_indicator_close_ts = time_module.time()
-                                    self._last_indicator_close_bar_key = self._get_current_bar_key()
+                                    self._last_indicator_close_bar_key = curr_bar_key
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие LONG выставлен")
                                     # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT
-                                    # сразу после подтверждения закрытия LONG
                                     if self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False) and not self.daily_loss_exceeded:
                                         self._register_deferred_order(
                                             {
@@ -2125,19 +2337,21 @@ class MABot(BCSBaseBot):
                                             reason="REVERSE_TO_SHORT"
                                         )
                                 elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                    self.deferred_order['chases_count'] = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                     self._order_retry_cooldown_until = time_module.time() + 30.0
                         else:
-                            # Отменяем старые неисполненные встречные ордера на покупку при развороте тренда вниз
                             if self.has_pending_buy_orders():
                                 logger.info("🔻 Сигнал SELL: отмена неисполненных встречных заявок на покупку при развороте тренда")
                                 self.cancel_orders_by_side('buy')
 
-                            # Открытие НОВОГО шорта: только если нет открытого лонга и стратегия разрешает шорт
-                            if not self.position_open and not self.short_position_open and self.trade_mode in ('short', 'both'):
+                            can_sell_enter = (
+                                self.trade_mode in ('short', 'both')
+                                and not self.position_open
+                                and (not self.short_position_open or is_partial_topup)
+                            )
+                            if can_sell_enter:
                                 now_entry = time_module.time()
                                 short_block_until = getattr(self, '_adverse_exit_block_until', {}).get('short', 0.0)
-                                if now_entry < short_block_until:
+                                if now_entry < short_block_until and self.interval_minutes <= 1:
                                     rem_sec = short_block_until - now_entry
                                     if now_entry - getattr(self, '_last_adverse_block_log', {}).get('short', 0.0) >= 30.0:
                                         self._last_adverse_block_log['short'] = now_entry
@@ -2162,12 +2376,15 @@ class MABot(BCSBaseBot):
                                 elif self.has_pending_sell_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=True):
-                                    if self.open_short(self.max_position_percent):
+                                    if self.open_short(self.max_position_percent, explicit_quantity=deferred_explicit_qty):
                                         now_open = time_module.time()
                                         self.bias_entry_used = True
                                         self.last_signal = 'SELL'
                                         self._last_signal_trade_ts = now_open
                                         self._last_entry_trade_ts = now_open
+                                        self._entry_bar_key = curr_bar_key
+                                        self._adverse_exit_bar_key = None
+                                        self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
                                         self._last_indicator_close_side = None
@@ -2189,8 +2406,8 @@ class MABot(BCSBaseBot):
                                         new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                         self.deferred_order['chases_count'] = new_chases
                                         self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases >= 5:
-                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {new_chases} попыток")
+                                        if new_chases > 5:
+                                            self.clear_deferred_order("Не удалось выставить заявку вдогонку после 5 попыток")
                                             self._last_chase_count = 0
 
                 self.save_state()

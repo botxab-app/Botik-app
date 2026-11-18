@@ -984,6 +984,21 @@ class TinkoffStreamSubscriber:
         # 3. Стакан котировок (OrderBook)
         if "orderbook" in data:
             ob = data["orderbook"]
+            if isinstance(ob, dict):
+                ob = dict(ob)
+                if not ob.get("ticker"):
+                    uid = str(ob.get("instrumentUid") or "")
+                    figi = str(ob.get("figi") or "")
+                    resolved = (
+                        self._id_to_ticker.get(uid)
+                        or self._id_to_ticker.get(figi)
+                        or (self._subscriptions[0].get("ticker") if self._subscriptions else "")
+                    )
+                    if resolved:
+                        ob["ticker"] = resolved
+                if not ob.get("classCode"):
+                    sub_cls = self._subscriptions[0].get("classCode") if self._subscriptions else ""
+                    ob["classCode"] = sub_cls or "TQBR"
             if self.on_orderbook_update:
                 try:
                     self.on_orderbook_update(ob)
