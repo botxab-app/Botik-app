@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 import contextlib
+import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -1465,8 +1467,18 @@ class TestMacdHistSignalCore(unittest.TestCase):
                 bot.hist_history = seq_rearm[:idx]
                 bot.candles = self._make_daily_candles(idx)
                 rearm_results.append(bot.check_signal_macd_hist())
-            # -0.25 (red) -> None, -0.15 (pink #1) -> BUY, -0.05 (pink #2) -> None
-            self.assertEqual(rearm_results, [None, "BUY", None])
+            # -0.25 (red after pink) -> SELL (symmetric cancellation), -0.15 (pink #1) -> BUY, -0.05 (pink #2) -> None
+            self.assertEqual(rearm_results, ["SELL", "BUY", None])
+
+            # 2b) Symmetric above zero: dark_green after light_green emits BUY cancellation
+            seq_above_cancel = [0.20, 0.50, 0.40, 0.48, 0.55]
+            above_cancel_results = []
+            for idx in range(2, len(seq_above_cancel) + 1):
+                bot.hist_history = seq_above_cancel[:idx]
+                bot.candles = self._make_daily_candles(idx)
+                above_cancel_results.append(bot.check_signal_macd_hist())
+            # 0.50 (dark_green)->None, 0.40 (light_green #1)->SELL, 0.48 (dark_green after light_green #1)->BUY, 0.55 (dark_green #2)->None
+            self.assertEqual(above_cancel_results, [None, "SELL", "BUY", None])
 
             # 3) Threshold=3 below zero and above zero (dark_green -> light_green)
             bot3 = self._create_hist_bot(tmpdir, fake, hist_bars_threshold=3)
@@ -1577,6 +1589,575 @@ class TestMacdHistSignalCore(unittest.TestCase):
             self.assertIsNone(bot_a.check_signal_macd_hist())
             self.assertEqual(bot_a.last_color, "light_green")
             self.assertEqual(bot_a.get_trend_state_signal(), "SELL")
+
+
+class TestProductionAuditFixes(unittest.TestCase):
+    """Comprehensive tests for all production audit fixes across strategies, base_bot, and ma_bot."""
+
+    def _make_candles(self, n, start_ts=1794823200, step_sec=3600, price=100.0):
+        candles = []
+        for i in range(n):
+            ts = start_ts + i * step_sec
+            candles.append({
+                "timestamp": ts,
+                "dateTime": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "open": price,
+                "high": price * 1.01,
+                "low": price * 0.99,
+                "close": price,
+                "volume": 1000,
+            })
+        return candles
+
+    def test_divergence_tracker_price_expansion_threshold_and_no_spam(self):
+        from trading_bot.strategies import DivergenceTrackerPrice
+
+        # HYDR-like low-priced asset (~0.54 RUB, price_step=0.0001), entry_distance=0.001, buffer=0.5%
+        # expansion_threshold should be 0.001 + max(0.54*0.005=0.0027, 0.0003) = 0.0037
+        tracker = DivergenceTrackerPrice(
+            entry_distance=0.001,
+            expansion_buffer_percent=0.5,
+            price_step=0.0001,
+        )
+
+        # 1) Fast crosses below Slow (death cross), slight spread (0.0020 < 0.0037) then narrows to 0.0008:
+        # Must NOT emit a false BUY signal because fan never truly expanded!
+        self.assertIsNone(tracker.update(0.5450, 0.5440)["signal"])  # fast > slow
+        self.assertIsNone(tracker.update(0.5420, 0.5440)["signal"])  # fast < slow, spread=0.0020 (< 0.0037)
+        self.assertIsNone(tracker.update(0.5432, 0.5440)["signal"])  # narrows to 0.0008, still no expansion!
+
+        # 2) Genuine expansion: spread reaches 0.0050 (>= 0.0037)
+        res_exp = tracker.update(0.5390, 0.5440)
+        self.assertIsNone(res_exp["signal"])
+        self.assertTrue(res_exp["fan_expanded"])
+
+        # 3) Convergence below entry_distance (0.0008 <= 0.001) -> emits BUY exactly once
+        self.assertEqual(tracker.update(0.5432, 0.5440)["signal"], "BUY")
+
+        # 4) Subsequent bar stays narrow or slightly widens to 0.0020 (< 0.0037) and narrows again:
+        # Must NOT spam another BUY without a genuine re-expansion >= expansion_threshold!
+        self.assertIsNone(tracker.update(0.5435, 0.5440)["signal"])
+        self.assertIsNone(tracker.update(0.5420, 0.5440)["signal"])  # spread 0.0020 < 0.0037 -> no reset
+        self.assertIsNone(tracker.update(0.5433, 0.5440)["signal"])  # still blocked!
+
+        # 5) Genuine re-expansion >= 0.0037 rearms tracker; next convergence emits BUY again
+        self.assertIsNone(tracker.update(0.5390, 0.5440)["signal"])  # spread 0.0050 >= 0.0037 -> rearmed
+        self.assertEqual(tracker.update(0.5434, 0.5440)["signal"], "BUY")
+
+    def test_adaptive_macd_deadband_for_subpenny_instrument_tgka(self):
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=0.0049)
+        fake.price_step = 0.000002  # TGKA real price step
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="TGKA",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=60,
+                    max_position_percent=50.0,
+                    trade_mode="both",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["macd_hist"],
+                    use_ma=False,
+                    use_macd=False,
+                    use_macd_hist=True,
+                    hist_bars_threshold=1,
+                    use_candle_subscription=False,
+                    candle_timeframe="H1",
+                    bot_id="test_tgka_deadband",
+                    name="TestTGKADeadband",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+            # Previously hardcoded 1e-6 floor blinded TGKA; now deadband scales down proportionally
+            step_db = bot._get_macd_step_deadband()
+            hist_db = bot._get_macd_hist_deadband()
+            self.assertLess(step_db, 1e-6)
+            self.assertLess(hist_db, 5e-7)
+
+            # Verify tiny sub-penny histogram step (-0.000009 -> -0.000008, delta=+1e-6) is detected as pink -> BUY
+            bot.hist_history = [-0.000005, -0.000009, -0.000008]
+            bot.candles = self._make_candles(3, step_sec=3600, price=0.0049)
+            self.assertEqual(bot.check_signal_macd_hist(), "BUY")
+
+    def test_state_json_ticker_and_config_signature_guard(self):
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=0.55)
+        fake.price_step = 0.0001
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Write stale state.json from VTBR with post_adverse_bias_pending=True and deferred_order
+            state_path = os.path.join(tmpdir, "state.json")
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "bot_id": "test_sig_guard",
+                    "ticker": "VTBR",
+                    "post_adverse_bias_pending": True,
+                    "entry_bar_key": "2026-11-24T00:00",
+                    "adverse_exit_bar_key": "2026-11-24T00:00",
+                    "last_entry_trade_ts": time.time(),
+                    "last_adverse_exit_ts": time.time(),
+                    "deferred_order": {
+                        "side": "BUY",
+                        "reason": "SIGNAL_BUY",
+                        "signal_price": 80.0,
+                        "ticker": "VTBR",
+                        "created_at": time.time(),
+                    },
+                }, f)
+
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot_hydr = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="HYDR",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=1440,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["ma_cross"],
+                    use_ma=True,
+                    use_candle_subscription=False,
+                    candle_timeframe="D",
+                    bot_id="test_sig_guard",
+                    name="TestSigGuard",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+
+            # None of VTBR's stale flags must leak into HYDR
+            self.assertFalse(bot_hydr._post_adverse_bias_pending)
+            self.assertIsNone(bot_hydr.deferred_order)
+            self.assertIsNone(bot_hydr._entry_bar_key)
+            self.assertIsNone(bot_hydr._adverse_exit_bar_key)
+            self.assertEqual(bot_hydr._last_entry_trade_ts, 0.0)
+            self.assertEqual(bot_hydr._last_adverse_exit_ts, 0.0)
+
+            # 2) Same ticker HYDR, save state with post_adverse_bias_pending=True, then restart with DIFFERENT strategy
+            bot_hydr._post_adverse_bias_pending = True
+            bot_hydr._last_adverse_exit_ts = time.time()
+            bot_hydr.save_state()
+
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot_hydr_changed = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="HYDR",
+                    fast_period=9,  # changed setting!
+                    slow_period=21,
+                    interval_minutes=1440,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["ma_cross"],
+                    use_ma=True,
+                    use_candle_subscription=False,
+                    candle_timeframe="D",
+                    bot_id="test_sig_guard",
+                    name="TestSigGuard",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+            self.assertFalse(bot_hydr_changed._post_adverse_bias_pending)
+            self.assertEqual(bot_hydr_changed._last_adverse_exit_ts, 0.0)
+
+    def test_large_position_over_100k_aggressive_then_passive_bid_and_ask(self):
+        from trading_bot.ma_bot import MABot
+
+        # Portfolio 500,000 RUB, max_position_percent=50% -> target 250,000 RUB (> 100,000 RUB threshold!)
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.balance_available = 500000.0
+        fake.price_step = 0.01
+        fake.lot_size = 1
+        fake.next_send_behavior = (True, OrderStatus.FILLED, 100.0, None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="SBER",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=60,
+                    max_position_percent=50.0,
+                    trade_mode="both",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["ma_cross"],
+                    use_ma=True,
+                    use_candle_subscription=False,
+                    candle_timeframe="H1",
+                    bot_id="test_large_pos",
+                    name="TestLargePos",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+
+            # Set distinct bid/ask spread in cache: bid=99.90, ask=100.10
+            bot.cached_bid = 99.90
+            bot.cached_ask = 100.10
+            bot.cached_price = 100.00
+            bot.order_book_update_time = time.time()
+
+            # 1) open_long(50.0) with target ~250,000 RUB (2500 shares @ 100 RUB):
+            #    Tranche 1 must be aggressive <= 100,000 RUB (1000 shares @ ask=100.10)
+            #    and queue PASSIVE_ACCUMULATION for remaining shares.
+            with patch.object(bot, "get_current_price", return_value=100.00):
+                ok_long = bot.open_long(50.0)
+            self.assertTrue(ok_long)
+            self.assertEqual(len(fake.sent_orders), 1)
+            tranche1 = fake.sent_orders[0]
+            self.assertEqual(tranche1["side"], "BUY")
+            self.assertLessEqual(tranche1["quantity"], 1000)
+            self.assertAlmostEqual(tranche1["price"], 100.10, places=2)  # aggressive at best ask
+            # Deferred PASSIVE_ACCUMULATION must be preserved
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order.get("reason"), "PASSIVE_ACCUMULATION")
+            self.assertEqual(str(bot.deferred_order.get("side")).lower(), "buy")
+
+            # Simulate Tranche 1 filled in broker portfolio (999 shares @ 100.10 = 100,000 RUB >= 100,000 RUB)
+            fake.pos_qty = float(tranche1["quantity"])
+            fake.pos_avg = 100.10
+            bot.current_quantity = float(tranche1["quantity"])
+            bot.average_price = 100.10
+            bot.position_open = True
+            bot._own_position_confirmed = True
+            for oid in list(bot.active_orders):
+                bot._remove_active_order(oid)
+
+            # 2) Tranche 2: calling open_long(50.0, explicit_quantity=rem, passive_entry=True) when invested >= 100,000 RUB
+            #    must place a PASSIVE limit BUY at best bid (99.90) for remaining ~1498 shares!
+            rem_long = int(bot.deferred_order.get("quantity") or 0)
+            self.assertGreater(rem_long, 1000)
+            with patch.object(bot, "get_current_price", return_value=100.00):
+                ok_long_2 = bot.open_long(50.0, explicit_quantity=rem_long, passive_entry=True)
+            self.assertTrue(ok_long_2)
+            self.assertEqual(len(fake.sent_orders), 2)
+            tranche2 = fake.sent_orders[1]
+            self.assertEqual(tranche2["side"], "BUY")
+            self.assertEqual(tranche2["order_type"], "limit")
+            self.assertAlmostEqual(tranche2["price"], 99.90, places=2)  # passive at best bid!
+            self.assertEqual(tranche2["quantity"], rem_long)
+
+            # 3) Symmetric check for SHORT (> 100,000 RUB):
+            #    Tranche 1 sells aggressively at best bid (99.90), Tranche 2 sells passively at best ask (100.10).
+            fake.pos_qty = 0.0
+            bot.current_quantity = 0.0
+            bot.position_open = False
+            bot.short_position_open = False
+            bot.short_quantity = 0.0
+            bot.clear_deferred_order("test reset")
+            for oid in list(bot.active_orders):
+                bot._remove_active_order(oid)
+            fake.sent_orders.clear()
+
+            with patch.object(bot, "get_current_price", return_value=100.00):
+                ok_short_1 = bot.open_short(50.0)
+            self.assertTrue(ok_short_1)
+            self.assertEqual(len(fake.sent_orders), 1)
+            s_tranche1 = fake.sent_orders[0]
+            self.assertEqual(s_tranche1["side"], "SELL")
+            self.assertLessEqual(s_tranche1["quantity"], 1001)
+            self.assertAlmostEqual(s_tranche1["price"], 99.90, places=2)  # aggressive SELL at best bid
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order.get("reason"), "PASSIVE_ACCUMULATION")
+            self.assertEqual(str(bot.deferred_order.get("side")).lower(), "sell")
+
+            rem_short = int(bot.deferred_order.get("quantity") or 0)
+            self.assertGreater(rem_short, 1000)
+            fake.pos_qty = -float(s_tranche1["quantity"])
+            bot.short_quantity = float(s_tranche1["quantity"])
+            bot.short_average_price = 99.90
+            bot.short_position_open = True
+            for oid in list(bot.active_orders):
+                bot._remove_active_order(oid)
+
+            with patch.object(bot, "get_current_price", return_value=100.00):
+                ok_short_2 = bot.open_short(50.0, explicit_quantity=rem_short, passive_entry=True)
+            self.assertTrue(ok_short_2)
+            self.assertEqual(len(fake.sent_orders), 2)
+            s_tranche2 = fake.sent_orders[1]
+            self.assertEqual(s_tranche2["side"], "SELL")
+            self.assertEqual(s_tranche2["order_type"], "limit")
+            self.assertAlmostEqual(s_tranche2["price"], 100.10, places=2)  # passive SELL at best ask!
+            self.assertEqual(s_tranche2["quantity"], rem_short)
+
+    def test_catchup_signal_requires_closing_indicator_reversal(self):
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.balance_available = 100000.0
+        fake.next_send_behavior = (True, OrderStatus.FILLED, 100.0, None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="SBER",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=60,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["ma_cross", "macd"],
+                    signal_combine_mode="any",
+                    use_ma=True,
+                    use_macd=True,
+                    use_bias=False,
+                    use_candle_subscription=False,
+                    candle_timeframe="H1",
+                    bot_id="test_catchup_rule",
+                    name="TestCatchupRule",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+
+            # Setup: bot holds LONG opened on bar 1; on bar 2 MACD closes LONG while Fast MA is STILL > Slow MA.
+            bot.position_open = True
+            bot.current_quantity = 500.0
+            bot.average_price = 100.0
+            fake.pos_qty = 500.0
+            bot._own_position_confirmed = True
+            bot._entry_bar_key = "2026-11-16T09:00"
+            bot._last_entry_trade_ts = 0.0
+            bot._last_signal_trade_ts = 0.0
+            bot._last_fill_ts_for_whipsaw = 0.0
+
+            # Bar 2 state: Fast MA > Slow MA (MA is still BUY), MACD is BEARISH (SELL)
+            bot.fast_ma = 102.0
+            bot.slow_ma = 100.0
+            bot.macd_line = -0.50
+            bot.signal_line = 0.0
+
+            state = {"step": 0, "bar": "2026-11-16T10:00", "sig": "SELL"}
+            bot._last_signals = {"macd": "SELL"}
+
+            open_calls = []
+            orig_open_long = bot.open_long
+
+            def spy_open_long(*args, **kwargs):
+                open_calls.append(state["step"])
+                return orig_open_long(*args, **kwargs)
+
+            def fake_sleep(sec):
+                if sec < 1.0:
+                    return
+                for oid in list(bot.active_orders):
+                    bot._remove_active_order(oid)
+                state["step"] += 1
+                s = state["step"]
+                if s == 1:
+                    # Step 0 closed LONG via macd on bar 10:00; now next bar 11:00 and flat!
+                    # MA is STILL BUY (102 > 100), MACD is STILL SELL (-0.50 < 0.0) -> catchup MUST NOT fire!
+                    state["bar"] = "2026-11-16T11:00"
+                    bot.position_open = False
+                    bot.current_quantity = 0.0
+                    fake.pos_qty = 0.0
+                    bot._last_signal_trade_ts = 0.0
+                    bot._last_fill_ts_for_whipsaw = 0.0
+                    state["sig"] = None
+                    bot._last_signals = {}
+                elif s == 2:
+                    # Step 2: MACD itself flips back to BUY (+0.60 > 0.0) -> NOW catchup MUST fire!
+                    bot.macd_line = 0.60
+                    bot.signal_line = 0.0
+                    bot._last_signal_trade_ts = 0.0
+                    bot._last_fill_ts_for_whipsaw = 0.0
+                    state["sig"] = None
+                else:
+                    bot.is_active = False
+
+            bot.is_active = True
+            with patch.object(bot, "ensure_valid_token", return_value=True), \
+                 patch.object(bot, "_get_current_bar_key", side_effect=lambda: state["bar"]), \
+                 patch.object(bot, "check_signal", side_effect=lambda: state["sig"]), \
+                 patch.object(bot, "is_market_open", return_value=True), \
+                 patch.object(bot, "get_current_price", return_value=100.0), \
+                 patch.object(bot, "sync_positions", return_value=True), \
+                 patch.object(bot, "update_balance", return_value=None), \
+                 patch.object(bot, "_sync_bcs_historical_candles", return_value=None), \
+                 patch.object(bot, "open_long", side_effect=spy_open_long), \
+                 patch("time.sleep", side_effect=fake_sleep):
+                bot.run()
+
+            # Step 1 (flat, MA still BUY, MACD still SELL) MUST NOT re-enter; Step 2 (MACD reversed to BUY) MUST!
+            self.assertEqual(open_calls, [2])
+
+    def test_daily_timeframe_one_hour_lock_and_intraday_suppressed_close_release(self):
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=100.0)
+        fake.balance_available = 100000.0
+        fake.next_send_behavior = (True, OrderStatus.FILLED, 100.0, None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Part A: Intraday same_entry_bar suppresses SELL, then releases it via [Bar Guard Release] on next bar
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot_h1 = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="SBER",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=60,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["macd"],
+                    use_ma=False,
+                    use_macd=True,
+                    use_bias=False,
+                    use_candle_subscription=False,
+                    candle_timeframe="H1",
+                    bot_id="test_bar_guard_release",
+                    name="TestBarGuardRelease",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+
+            bot_h1.position_open = True
+            bot_h1.current_quantity = 500.0
+            bot_h1.average_price = 100.0
+            fake.pos_qty = 500.0
+            bot_h1._own_position_confirmed = True
+            bot_h1._entry_bar_key = "2026-11-16T10:00"
+            bot_h1._last_entry_trade_ts = time.time()
+            bot_h1.macd_line = -0.50
+            bot_h1.signal_line = 0.0
+            bot_h1._last_signals = {"macd": "SELL"}
+
+            h1_state = {"step": 0, "bar": "2026-11-16T10:00", "sig": "SELL"}
+            close_calls = []
+            orig_close_long = bot_h1.close_long
+
+            def spy_close_long(*args, **kwargs):
+                close_calls.append(h1_state["step"])
+                return orig_close_long(*args, **kwargs)
+
+            def fake_sleep_h1(sec):
+                if sec < 1.0:
+                    return
+                for oid in list(bot_h1.active_orders):
+                    bot_h1._remove_active_order(oid)
+                h1_state["step"] += 1
+                if h1_state["step"] == 1:
+                    # Next bar opens! No fresh crossover (sig=None), only persisted bearish MACD state -> must release!
+                    h1_state["bar"] = "2026-11-16T11:00"
+                    h1_state["sig"] = None
+                    bot_h1._last_entry_trade_ts = 0.0
+                    bot_h1._last_signal_trade_ts = 0.0
+                    bot_h1._last_fill_ts_for_whipsaw = 0.0
+                else:
+                    bot_h1.is_active = False
+
+            bot_h1.is_active = True
+            with patch.object(bot_h1, "ensure_valid_token", return_value=True), \
+                 patch.object(bot_h1, "_get_current_bar_key", side_effect=lambda: h1_state["bar"]), \
+                 patch.object(bot_h1, "check_signal", side_effect=lambda: h1_state["sig"]), \
+                 patch.object(bot_h1, "is_market_open", return_value=True), \
+                 patch.object(bot_h1, "get_current_price", return_value=100.0), \
+                 patch.object(bot_h1, "sync_positions", return_value=True), \
+                 patch.object(bot_h1, "update_balance", return_value=None), \
+                 patch.object(bot_h1, "_sync_bcs_historical_candles", return_value=None), \
+                 patch.object(bot_h1, "close_long", side_effect=spy_close_long), \
+                 patch("time.sleep", side_effect=fake_sleep_h1):
+                bot_h1.run()
+
+            # Step 0 suppressed on entry bar; Step 1 released via [Bar Guard Release] and closed!
+            self.assertEqual(close_calls, [1])
+
+            # Part B: Daily (D) timeframe uses 1-hour (3600s) lock instead of full-day bar lock
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None), \
+                 patch.object(MABot, "update_indicators", return_value=None):
+                bot_d = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="HYDR",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=1440,
+                    max_position_percent=50.0,
+                    trade_mode="long",
+                    order_type="limit",
+                    clear_console=False,
+                    strategies=["macd"],
+                    use_ma=False,
+                    use_macd=True,
+                    use_bias=False,
+                    use_candle_subscription=False,
+                    candle_timeframe="D",
+                    bot_id="test_daily_1h_lock",
+                    name="TestDaily1hLock",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="bcs",
+                )
+
+            bot_d.position_open = True
+            bot_d.current_quantity = 500.0
+            bot_d.average_price = 100.0
+            fake.pos_qty = 500.0
+            bot_d._own_position_confirmed = True
+            bot_d._entry_bar_key = "2026-11-24"  # SAME daily bar!
+            bot_d._last_entry_trade_ts = time.time() - 3700  # > 1 hour ago -> must be UNLOCKED!
+            bot_d._last_signal_trade_ts = 0.0
+            bot_d._last_fill_ts_for_whipsaw = 0.0
+            bot_d.macd_line = -0.50
+            bot_d.signal_line = 0.0
+            bot_d._last_signals = {"macd": "SELL"}
+
+            d_state = {"step": 0}
+            d_close_calls = []
+            orig_d_close_long = bot_d.close_long
+
+            def spy_d_close_long(*args, **kwargs):
+                d_close_calls.append(d_state["step"])
+                return orig_d_close_long(*args, **kwargs)
+
+            def fake_sleep_d(sec):
+                if sec < 1.0:
+                    return
+                d_state["step"] += 1
+                bot_d.is_active = False
+
+            bot_d.is_active = True
+            with patch.object(bot_d, "ensure_valid_token", return_value=True), \
+                 patch.object(bot_d, "_get_current_bar_key", return_value="2026-11-24"), \
+                 patch.object(bot_d, "check_signal", return_value="SELL"), \
+                 patch.object(bot_d, "is_market_open", return_value=True), \
+                 patch.object(bot_d, "get_current_price", return_value=100.0), \
+                 patch.object(bot_d, "sync_positions", return_value=True), \
+                 patch.object(bot_d, "update_balance", return_value=None), \
+                 patch.object(bot_d, "_sync_bcs_historical_candles", return_value=None), \
+                 patch.object(bot_d, "close_long", side_effect=spy_d_close_long), \
+                 patch("time.sleep", side_effect=fake_sleep_d):
+                bot_d.run()
+
+            # Even though it is the SAME daily bar, >1 hour elapsed -> SELL executed on step 0!
+            self.assertEqual(d_close_calls, [0])
 
 
 if __name__ == "__main__":

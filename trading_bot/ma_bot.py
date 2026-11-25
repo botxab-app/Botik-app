@@ -4,6 +4,7 @@
 import os
 import sys
 import json
+import hashlib
 import time as time_module
 import threading
 from typing import Dict, Optional, List, Any, Tuple, Callable
@@ -175,11 +176,16 @@ class MABot(BCSBaseBot):
         self._last_indicator_close_side: Optional[str] = None
         self._last_indicator_close_ts: float = 0.0
         self._last_indicator_close_bar_key: Optional[str] = None
+        self._last_indicator_close_sources: List[str] = []
         self._last_macd_hist_signal_bar_key: Optional[str] = None
         self._last_macd_hist_signal_value: Optional[str] = None
         self._last_entry_trade_ts: float = 0.0
+        self._last_adverse_exit_ts: float = 0.0
         self._close_confirm_signal: Optional[str] = None
         self._close_confirm_started_ts: float = 0.0
+        self._close_confirm_sources: List[str] = []
+        self._entry_bar_suppressed_close_signal: Optional[str] = None
+        self._entry_bar_suppressed_close_sources: List[str] = []
         self._last_confirmed_macd_side: Optional[str] = None
         self._prev_loop_market_open: Optional[bool] = None
         self._prev_loop_bar_key: Optional[str] = None
@@ -196,6 +202,8 @@ class MABot(BCSBaseBot):
             try:
                 info = self.get_instrument_info(self.ticker)
                 if info:
+                    if hasattr(self.divergence_tracker_price, 'set_price_step') and self.price_step:
+                        self.divergence_tracker_price.set_price_step(self.price_step)
                     logger.info(
                         f"📋 [Multik] Параметры инструмента {self.ticker} (TQBR): "
                         f"размер лота = {self.lot_size}, шаг цены = {self.price_step}, шкала = {self.price_scale}, "
@@ -241,6 +249,41 @@ class MABot(BCSBaseBot):
                 self._last_macd_hist_signal_value = init_hist_sig
         self.save_state()
 
+    def _compute_config_signature(self) -> str:
+        """Возвращает стабильный хэш торговых настроек бота для защиты от наследования чужого state.json."""
+        payload = {
+            "ticker": str(getattr(self, "ticker", "") or "").strip().upper(),
+            "broker": str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower(),
+            "account_id": str(getattr(self, "account_id", "") or "").strip(),
+            "trade_mode": str(getattr(self, "trade_mode", "long") or "long").strip().lower(),
+            "order_type": str(getattr(self, "_configured_order_type", getattr(self, "order_type", "market")) or "market").strip().lower(),
+            "timeframe": str(getattr(self, "candle_timeframe", "M5") or "M5").strip().upper(),
+            "strategies": sorted([str(s) for s in (getattr(self, "strategies", None) or [])]),
+            "signal_combine_mode": str(getattr(self, "signal_combine_mode", "any") or "any").strip().lower(),
+            "fast_period": int(getattr(self, "fast_period", 9) or 9),
+            "slow_period": int(getattr(self, "slow_period", 21) or 21),
+            "ma_strategy": str(getattr(self, "ma_strategy", "cross") or "cross").strip().lower(),
+            "divergence_percent": round(float(getattr(self, "divergence_percent", 0.5) or 0.5), 6),
+            "divergence_entry_distance": round(float(getattr(self, "divergence_entry_distance", 0.01) or 0.01), 6),
+            "use_ma": bool(getattr(self, "use_ma", True)),
+            "use_macd": bool(getattr(self, "use_macd", False)),
+            "macd_fast": int(getattr(self, "macd_fast", 12) or 12),
+            "macd_slow": int(getattr(self, "macd_slow", 26) or 26),
+            "macd_signal": int(getattr(self, "macd_signal", 9) or 9),
+            "use_macd_hist": bool(getattr(self, "use_macd_hist", False)),
+            "hist_bars_threshold": int(getattr(self, "hist_bars_threshold", 3) or 3),
+            "use_rsi": bool(getattr(self, "use_rsi", False)),
+            "rsi_period": int(getattr(self, "rsi_period", 14) or 14),
+            "rsi_overbought": float(getattr(self, "rsi_overbought", 70) or 70),
+            "rsi_oversold": float(getattr(self, "rsi_oversold", 30) or 30),
+            "max_position_percent": round(float(getattr(self, "max_position_percent", 50.0) or 50.0), 4),
+            "adverse_exit_percent": round(float(getattr(self, "adverse_exit_percent", 0.7) or 0.7), 4),
+            "use_bias": bool(getattr(self, "use_bias", False)),
+            "strategy_weights": {str(k): float(v) for k, v in sorted((getattr(self, "strategy_weights", None) or {}).items())},
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def _load_saved_deferred_order(self) -> None:
         """Восстанавливает отложенную заявку вдогонку и статус первой сделки Bias из state.json после перезапуска процесса."""
         workdir_state = os.path.join(self.workdir, "state.json")
@@ -249,7 +292,39 @@ class MABot(BCSBaseBot):
         try:
             with open(workdir_state, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            saved_ticker = str(data.get("ticker") or "").strip().upper()
+            cur_ticker = str(getattr(self, "ticker", "") or "").strip().upper()
+            if saved_ticker and cur_ticker and saved_ticker != cur_ticker:
+                logger.info(
+                    f"🧹 [Multik] Обнаружена смена тикера в state.json ({saved_ticker} -> {cur_ticker}). "
+                    f"Устаревшие флаги, отложенные заявки и счетчики сброшены."
+                )
+                self.bias_entry_used = bool(self.position_open or self.short_position_open)
+                self._entry_bar_key = None
+                self._adverse_exit_bar_key = None
+                self._post_adverse_bias_pending = False
+                self._last_entry_trade_ts = 0.0
+                self._last_adverse_exit_ts = 0.0
+                self.deferred_order = None
+                return
+
             m_state = data.get("multik_state") or {}
+            saved_sig = m_state.get("config_signature")
+            cur_sig = self._compute_config_signature()
+            if saved_sig and str(saved_sig) != cur_sig:
+                logger.info(
+                    f"🧹 [Multik] Обнаружено изменение настроек бота ({saved_sig} -> {cur_sig}). "
+                    f"Устаревшие сигнальные флаги и отложенная заявка сброшены."
+                )
+                self.bias_entry_used = bool(self.position_open or self.short_position_open)
+                self._entry_bar_key = None
+                self._adverse_exit_bar_key = None
+                self._post_adverse_bias_pending = False
+                self._last_entry_trade_ts = 0.0
+                self._last_adverse_exit_ts = 0.0
+                self.deferred_order = None
+                return
+
             saved_trades = max(
                 int(data.get("trades_count") or 0),
                 int(data.get("cycles_completed") or 0),
@@ -263,6 +338,10 @@ class MABot(BCSBaseBot):
                 self._entry_bar_key = str(m_state.get("entry_bar_key"))
             if m_state.get("adverse_exit_bar_key"):
                 self._adverse_exit_bar_key = str(m_state.get("adverse_exit_bar_key"))
+            if m_state.get("last_entry_trade_ts"):
+                self._last_entry_trade_ts = float(m_state.get("last_entry_trade_ts") or 0.0)
+            if m_state.get("last_adverse_exit_ts"):
+                self._last_adverse_exit_ts = float(m_state.get("last_adverse_exit_ts") or 0.0)
             self._post_adverse_bias_pending = bool(m_state.get("post_adverse_bias_pending", False))
             saved_def = m_state.get("deferred_order")
             if isinstance(saved_def, dict) and saved_def.get("side"):
@@ -397,7 +476,10 @@ class MABot(BCSBaseBot):
                     "bias_entry_used": bool(getattr(self, "bias_entry_used", False)),
                     "entry_bar_key": getattr(self, "_entry_bar_key", None),
                     "adverse_exit_bar_key": getattr(self, "_adverse_exit_bar_key", None),
+                    "last_entry_trade_ts": float(getattr(self, "_last_entry_trade_ts", 0.0) or 0.0),
+                    "last_adverse_exit_ts": float(getattr(self, "_last_adverse_exit_ts", 0.0) or 0.0),
                     "post_adverse_bias_pending": bool(getattr(self, "_post_adverse_bias_pending", False)),
+                    "config_signature": self._compute_config_signature(),
                     "deferred_order": getattr(self, "deferred_order", None)
                 }
             }
@@ -441,7 +523,7 @@ class MABot(BCSBaseBot):
         k_s = 2.0 / (slow_p + 1.0)
         k_sig = 2.0 / (sig_p + 1.0)
         one_step_hist = step * abs(k_f - k_s) * (1.0 - k_sig)
-        return max(one_step_hist * 1.5, 1e-6)
+        return max(one_step_hist * 1.5, step * 0.05, 1e-9)
 
     def _load_historical_candles(self) -> bool:
         # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
@@ -932,7 +1014,7 @@ class MABot(BCSBaseBot):
         Минимально значимый шаг изменения столбца гистограммы MACD.
         Фильтрует микро-колебания меньше ~0.75 от эффекта 1 шага цены.
         """
-        return max(self._get_macd_step_deadband() * 0.5, 1e-6)
+        return max(self._get_macd_step_deadband() * 0.5, 1e-9)
 
     def _get_closed_macd_hist_series(self) -> Tuple[List[float], Optional[str]]:
         """
@@ -968,18 +1050,25 @@ class MABot(BCSBaseBot):
         Разбирает закрытую серию гистограммы MACD на 4 цвета:
         - < 0: 'red' (снижение, diff < -hist_eps) и 'pink' (рост, diff > hist_eps)
         - > 0: 'dark_green' (рост, diff > hist_eps) и 'light_green' (снижение, diff < -hist_eps)
-        Единичный сигнал формируется строго на одном баре, на котором счётчик
-        после смены цвета достигает threshold:
-        - pink_after_red_count == threshold -> 'BUY'
-        - light_green_after_dark_green_count == threshold -> 'SELL'
+        Симметричный единичный сигнал формируется строго на одном баре, когда счётчик после смены цвета достигает threshold:
+        - ниже 0:
+            * pink после red (затухание падения) -> 'BUY'
+            * red после pink (возобновление падения / отмена отскока) -> 'SELL'
+        - выше 0:
+            * light_green после dark_green (затухание роста) -> 'SELL'
+            * dark_green после light_green (возобновление роста / отмена отката) -> 'BUY'
         На последующих барах той же серии возвращается None до новой смены цвета.
         Пересечение нулевой линии само по себе сигналом не является.
         """
         colors: List[str] = []
         seen_red = False
+        seen_pink = False
         seen_dark_green = False
+        seen_light_green = False
         pink_count = 0
+        red_after_pink_count = 0
         light_green_count = 0
+        dark_green_after_light_green_count = 0
         last_color: Optional[str] = None
         last_signal: Optional[str] = None
 
@@ -991,13 +1080,23 @@ class MABot(BCSBaseBot):
 
             if curr_v < 0:
                 seen_dark_green = False
+                seen_light_green = False
                 light_green_count = 0
+                dark_green_after_light_green_count = 0
                 if diff < -hist_eps:
                     last_color = 'red'
                     seen_red = True
                     pink_count = 0
+                    if seen_pink:
+                        red_after_pink_count += 1
+                        if red_after_pink_count == threshold:
+                            bar_sig = 'SELL'
+                    else:
+                        red_after_pink_count = 0
                 elif diff > hist_eps:
                     last_color = 'pink'
+                    seen_pink = True
+                    red_after_pink_count = 0
                     if seen_red:
                         pink_count += 1
                         if pink_count == threshold:
@@ -1011,13 +1110,23 @@ class MABot(BCSBaseBot):
                     colors.append(last_color)
             elif curr_v > 0:
                 seen_red = False
+                seen_pink = False
                 pink_count = 0
+                red_after_pink_count = 0
                 if diff > hist_eps:
                     last_color = 'dark_green'
                     seen_dark_green = True
                     light_green_count = 0
+                    if seen_light_green:
+                        dark_green_after_light_green_count += 1
+                        if dark_green_after_light_green_count == threshold:
+                            bar_sig = 'BUY'
+                    else:
+                        dark_green_after_light_green_count = 0
                 elif diff < -hist_eps:
                     last_color = 'light_green'
+                    seen_light_green = True
+                    dark_green_after_light_green_count = 0
                     if seen_dark_green:
                         light_green_count += 1
                         if light_green_count == threshold:
@@ -1031,9 +1140,13 @@ class MABot(BCSBaseBot):
                     colors.append(last_color)
             else:
                 seen_red = False
+                seen_pink = False
                 seen_dark_green = False
+                seen_light_green = False
                 pink_count = 0
+                red_after_pink_count = 0
                 light_green_count = 0
+                dark_green_after_light_green_count = 0
                 last_color = None
 
             last_signal = bar_sig
@@ -1042,7 +1155,9 @@ class MABot(BCSBaseBot):
             'colors': colors,
             'last_color': last_color,
             'pink_after_red_count': pink_count,
+            'red_after_pink_count': red_after_pink_count,
             'light_green_after_dark_green_count': light_green_count,
+            'dark_green_after_light_green_count': dark_green_after_light_green_count,
             'signal': last_signal,
         }
 
@@ -1145,15 +1260,8 @@ class MABot(BCSBaseBot):
             current_position_side=self._get_current_position_side()
         )
 
-    def get_trend_state_signal(self, for_entry: bool = False) -> Optional[str]:
-        """
-        Оценивает текущую фазу (состояние) тренда по активным индикаторам (в отличие от одномоментного пересечения).
-        Используется для проверки актуальности отложенной заявки («вдогонку») на открытии новой сессии,
-        подтверждения закрытия позиции в Анти-Дребезге или при перестановке лимитной заявки.
-        При конфликте BUY и SELL в режиме ANY:
-        - если позиция открыта (и for_entry=False), приоритет отдается сигналу закрытия текущей позиции;
-        - если позиции нет (или for_entry=True), возвращается None (NONE).
-        """
+    def get_strategy_trend_states(self) -> Dict[str, Optional[str]]:
+        """Возвращает текущую фазу тренда по каждой активной стратегии отдельно."""
         state_signals: Dict[str, Optional[str]] = {}
         for strategy in self.strategies:
             st_sig = None
@@ -1190,7 +1298,18 @@ class MABot(BCSBaseBot):
                         st_sig = 'SELL'
             if st_sig:
                 state_signals[strategy] = st_sig
+        return state_signals
 
+    def get_trend_state_signal(self, for_entry: bool = False) -> Optional[str]:
+        """
+        Оценивает текущую фазу (состояние) тренда по активным индикаторам (в отличие от одномоментного пересечения).
+        Используется для проверки актуальности отложенной заявки («вдогонку») на открытии новой сессии,
+        подтверждения закрытия позиции в Анти-Дребезге или при перестановке лимитной заявки.
+        При конфликте BUY и SELL в режиме ANY:
+        - если позиция открыта (и for_entry=False), приоритет отдается сигналу закрытия текущей позиции;
+        - если позиции нет (или for_entry=True), возвращается None (NONE).
+        """
+        state_signals = self.get_strategy_trend_states()
         pos_side = None if for_entry else self._get_current_position_side()
         return self.signal_combiner.combine(state_signals, current_position_side=pos_side)
 
@@ -1335,9 +1454,11 @@ class MABot(BCSBaseBot):
         if (now - created_at) > 64800.0:
             return False, "Истек срок ожидания отложенной заявки (>18 ч)"
 
+        is_passive_def = bool(deferred.get("passive_entry") or deferred.get("reason") == "PASSIVE_ACCUMULATION")
+        max_chases = 20 if is_passive_def else 5
         chases = int(deferred.get("chases_count") or 0)
-        if chases > 5:
-            return False, f"Превышен лимит попыток перестановки ({chases}/5)"
+        if chases > max_chases:
+            return False, f"Превышен лимит попыток перестановки ({chases}/{max_chases})"
 
         side = str(deferred.get("side") or "buy").lower()
         target_sig = "BUY" if side in ("buy", "long", "1") else "SELL"
@@ -1347,10 +1468,10 @@ class MABot(BCSBaseBot):
         if is_closing:
             if target_sig == "SELL" and self.position_open:
                 attempt_disp = chases if chases > 0 else 1
-                return True, f"Дозакрытие открытой позиции LONG (попытка={attempt_disp}/5)"
+                return True, f"Дозакрытие открытой позиции LONG (попытка={attempt_disp}/{max_chases})"
             if target_sig == "BUY" and self.short_position_open:
                 attempt_disp = chases if chases > 0 else 1
-                return True, f"Дозакрытие открытой позиции SHORT (попытка={attempt_disp}/5)"
+                return True, f"Дозакрытие открытой позиции SHORT (попытка={attempt_disp}/{max_chases})"
             return False, "Позиция уже закрыта"
 
         if self.daily_loss_exceeded:
@@ -1381,8 +1502,8 @@ class MABot(BCSBaseBot):
 
         scale = getattr(self, "price_scale", 4) or 4
         reason_code = deferred.get("reason", "DEFERRED")
-        attempt_disp = chases if (reason_code == "LIMIT_CHASE_TIMEOUT" and chases > 0) else min(5, chases + 1)
-        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} ₽ -> текущая={curr_p:.{scale}f} ₽, попытка={attempt_disp}/5"
+        attempt_disp = chases if (reason_code in ("LIMIT_CHASE_TIMEOUT", "PASSIVE_ACCUMULATION") and chases > 0) else min(max_chases, chases + 1)
+        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} ₽ -> текущая={curr_p:.{scale}f} ₽, попытка={attempt_disp}/{max_chases}"
 
     def get_effective_spread(self) -> float:
         """
@@ -1413,10 +1534,25 @@ class MABot(BCSBaseBot):
         lots = int(target_value // (self.lot_size * price))
         return max(1, lots) * self.lot_size
 
-    def open_long(self, percent: float, limit_price: Optional[float] = None, explicit_quantity: Optional[int] = None) -> bool:
+    def open_long(
+        self,
+        percent: float,
+        limit_price: Optional[float] = None,
+        explicit_quantity: Optional[int] = None,
+        passive_entry: bool = False,
+    ) -> bool:
         if self.has_pending_buy_orders():
             return False
-        if self.order_type != "limit":
+        threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
+        ref_pos_p = float(self.average_price or self.cached_price or 0.0)
+        current_invested_rub = (
+            float(self.current_quantity or 0.0) * ref_pos_p
+            if (self.position_open and self.current_quantity > 0 and ref_pos_p > 0)
+            else 0.0
+        )
+        use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
+
+        if self.order_type != "limit" and not use_passive:
             spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
             if not spread_ok:
                 now_sp = time_module.time()
@@ -1428,8 +1564,10 @@ class MABot(BCSBaseBot):
                     )
                 return False
         self.cancel_orders_by_side('sell')
-        if self.order_type == "limit":
-            p = self.get_execution_limit_price('buy', explicit_limit_price=limit_price)
+        if use_passive:
+            p = self.get_execution_limit_price('buy', explicit_limit_price=limit_price, passive=True)
+        elif self.order_type == "limit":
+            p = self.get_execution_limit_price('buy', explicit_limit_price=limit_price, passive=False)
         else:
             raw_p = limit_price or self.get_current_price()
             p = self.adjust_price_to_step(raw_p, side='buy') if (raw_p and raw_p > 0) else None
@@ -1472,21 +1610,75 @@ class MABot(BCSBaseBot):
             qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
             return False
+
+        # Двухфазный набор для больших сумм (> 100 000 ₽):
+        # 1) Первые до 100 000 ₽ набираем агрессивно по цене наилучшего предложения (Ask / market).
+        # 2) Весь остаток свыше 100 000 ₽ ставим в очередь PASSIVE_ACCUMULATION для добора лимиткой по цене спроса (Bid).
+        passive_remainder_qty = 0
+        if not use_passive and (current_invested_rub + qty * p) > threshold_rub:
+            rem_aggr_rub = max(0.0, threshold_rub - current_invested_rub)
+            aggr_lots = int(rem_aggr_rub // (self.lot_size * p))
+            aggr_qty = max(self.lot_size, aggr_lots * self.lot_size)
+            if aggr_qty < qty:
+                passive_remainder_qty = ((qty - aggr_qty) // self.lot_size) * self.lot_size
+                if passive_remainder_qty >= self.lot_size:
+                    qty = aggr_qty
+
         scale = getattr(self, 'price_scale', 2) or 2
-        logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
-        success = self.execute_trade('buy', qty, is_short=False, limit_price=p)
+        if use_passive:
+            logger.info(
+                f"🔺 [Multik] Пассивный добор LONG по цене спроса (Bid): {qty} шт. по цене {p:.{scale}f} ₽ "
+                f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
+            )
+            success = self.execute_trade('buy', qty, is_short=False, limit_price=p, passive_entry=True, force_limit=True)
+        else:
+            logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+            success = self.execute_trade('buy', qty, is_short=False, limit_price=p, passive_entry=False)
+
         if success:
+            if passive_remainder_qty >= self.lot_size:
+                logger.info(
+                    f"💰 [Large Order >100k ₽] LONG разбит: агрессивный транш {qty} шт. (~{qty * p:,.0f} ₽) по предложению, "
+                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * p:,.0f} ₽) переведён в пассивный добор по спросу (Bid)."
+                )
+                self._register_deferred_order(
+                    {
+                        'side': 'buy',
+                        'price': p,
+                        'signal_price': p,
+                        'is_short': False,
+                        'is_closing': False,
+                        'passive_entry': True,
+                        'remaining_quantity': passive_remainder_qty,
+                    },
+                    reason="PASSIVE_ACCUMULATION",
+                )
             # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
             return True
         return False
 
-    def open_short(self, percent: float, limit_price: Optional[float] = None, explicit_quantity: Optional[int] = None) -> bool:
+    def open_short(
+        self,
+        percent: float,
+        limit_price: Optional[float] = None,
+        explicit_quantity: Optional[int] = None,
+        passive_entry: bool = False,
+    ) -> bool:
         if getattr(self, '_short_disabled', False):
             return False
         if self.has_pending_sell_orders():
             return False
-        if self.order_type != "limit":
+        threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
+        ref_pos_p = float(self.short_average_price or self.cached_price or 0.0)
+        current_invested_rub = (
+            float(self.short_quantity or 0.0) * ref_pos_p
+            if (self.short_position_open and self.short_quantity > 0 and ref_pos_p > 0)
+            else 0.0
+        )
+        use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
+
+        if self.order_type != "limit" and not use_passive:
             spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
             if not spread_ok:
                 now_sp = time_module.time()
@@ -1498,8 +1690,10 @@ class MABot(BCSBaseBot):
                     )
                 return False
         self.cancel_orders_by_side('buy')
-        if self.order_type == "limit":
-            p = self.get_execution_limit_price('sell', explicit_limit_price=limit_price)
+        if use_passive:
+            p = self.get_execution_limit_price('sell', explicit_limit_price=limit_price, passive=True)
+        elif self.order_type == "limit":
+            p = self.get_execution_limit_price('sell', explicit_limit_price=limit_price, passive=False)
         else:
             raw_p = limit_price or self.get_current_price()
             p = self.adjust_price_to_step(raw_p, side='sell') if (raw_p and raw_p > 0) else None
@@ -1542,10 +1736,49 @@ class MABot(BCSBaseBot):
             qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
             return False
+
+        # Двухфазный набор для больших сумм (> 100 000 ₽):
+        # 1) Первые до 100 000 ₽ набираем агрессивно по встречной ликвидности (Bid / market).
+        # 2) Весь остаток свыше 100 000 ₽ ставим в очередь PASSIVE_ACCUMULATION для пассивного добора лимиткой по Ask.
+        passive_remainder_qty = 0
+        if not use_passive and (current_invested_rub + qty * p) > threshold_rub:
+            rem_aggr_rub = max(0.0, threshold_rub - current_invested_rub)
+            aggr_lots = int(rem_aggr_rub // (self.lot_size * p))
+            aggr_qty = max(self.lot_size, aggr_lots * self.lot_size)
+            if aggr_qty < qty:
+                passive_remainder_qty = ((qty - aggr_qty) // self.lot_size) * self.lot_size
+                if passive_remainder_qty >= self.lot_size:
+                    qty = aggr_qty
+
         scale = getattr(self, 'price_scale', 2) or 2
-        logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
-        success = self.execute_trade('sell', qty, is_short=True, limit_price=p)
+        if use_passive:
+            logger.info(
+                f"🔻 [Multik] Пассивный добор SHORT по цене предложения (Ask): {qty} шт. по цене {p:.{scale}f} ₽ "
+                f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
+            )
+            success = self.execute_trade('sell', qty, is_short=True, limit_price=p, passive_entry=True, force_limit=True)
+        else:
+            logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+            success = self.execute_trade('sell', qty, is_short=True, limit_price=p, passive_entry=False)
+
         if success:
+            if passive_remainder_qty >= self.lot_size:
+                logger.info(
+                    f"💰 [Large Order >100k ₽] SHORT разбит: агрессивный транш {qty} шт. (~{qty * p:,.0f} ₽) по встречной цене, "
+                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * p:,.0f} ₽) переведён в пассивный добор по Ask."
+                )
+                self._register_deferred_order(
+                    {
+                        'side': 'sell',
+                        'price': p,
+                        'signal_price': p,
+                        'is_short': True,
+                        'is_closing': False,
+                        'passive_entry': True,
+                        'remaining_quantity': passive_remainder_qty,
+                    },
+                    reason="PASSIVE_ACCUMULATION",
+                )
             # Позиция фиксируется строго при подтверждении исполнения (FILLED) через sync_positions
             self.save_state()
             return True
@@ -1724,15 +1957,21 @@ class MABot(BCSBaseBot):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                                 self.cancel_orders_by_side('buy')
                                 if self.close_long():
+                                    now_adv = time_module.time()
                                     self._adverse_exit_bar_key = curr_bar_key
+                                    self._last_adverse_exit_ts = now_adv
                                     self._post_adverse_bias_pending = True
                                     self._entry_bar_key = None
+                                    self._last_entry_trade_ts = 0.0
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
                                     self._latched_macd_signal = None
                                     self._latched_ma_signal = None
                                     self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
                                     self._whipsaw_pending_signal = None
                                     self._adverse_exit_block_until['long'] = (
-                                        time_module.time() + 120.0 if self.interval_minutes <= 1 else 0.0
+                                        now_adv + 120.0 if self.interval_minutes <= 1 else 0.0
                                     )
                                 self.last_signal = 'SELL'
                                 self.save_state()
@@ -1783,15 +2022,21 @@ class MABot(BCSBaseBot):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                                 self.cancel_orders_by_side('sell')
                                 if self.close_short():
+                                    now_adv = time_module.time()
                                     self._adverse_exit_bar_key = curr_bar_key
+                                    self._last_adverse_exit_ts = now_adv
                                     self._post_adverse_bias_pending = True
                                     self._entry_bar_key = None
+                                    self._last_entry_trade_ts = 0.0
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
                                     self._latched_macd_signal = None
                                     self._latched_ma_signal = None
                                     self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
                                     self._whipsaw_pending_signal = None
                                     self._adverse_exit_block_until['short'] = (
-                                        time_module.time() + 120.0 if self.interval_minutes <= 1 else 0.0
+                                        now_adv + 120.0 if self.interval_minutes <= 1 else 0.0
                                     )
                                 self.last_signal = 'BUY'
                                 self.save_state()
@@ -1800,11 +2045,22 @@ class MABot(BCSBaseBot):
 
                 signal = self.check_signal()
 
-                # Побарная защита:
-                # 1. На свече, где сработал ADVERSE-EXIT, любые новые входы заблокированы до следующей свечи.
-                # 2. На свече, где уже получен сигнал на открытие позиции, встречный сигнал закрытия/разворота от индикаторов игнорируется (работает только ADVERSE-EXIT).
-                same_adverse_bar = bool(curr_bar_key and getattr(self, '_adverse_exit_bar_key', None) == curr_bar_key)
-                same_entry_bar = bool(curr_bar_key and getattr(self, '_entry_bar_key', None) == curr_bar_key)
+                # Побарная защита (для дневного таймфрейма D — блокировка на 1 час вместо целых суток):
+                # 1. После ADVERSE-EXIT новые входы заблокированы до следующей свечи (или на 1 час для таймфрейма D).
+                # 2. После входа в позицию встречный сигнал закрытия/разворота от индикаторов игнорируется на текущей свече
+                #    (или в течение 1 часа для таймфрейма D), но запоминается для немедленной проверки после снятия блокировки.
+                is_daily_tf = (
+                    str(getattr(self, 'candle_timeframe', '') or '').strip().upper() == 'D'
+                    or int(getattr(self, 'interval_minutes', 0) or 0) >= 1440
+                )
+                if is_daily_tf:
+                    last_adv_ts = float(getattr(self, '_last_adverse_exit_ts', 0.0) or 0.0)
+                    last_ent_ts = float(getattr(self, '_last_entry_trade_ts', 0.0) or 0.0)
+                    same_adverse_bar = bool(last_adv_ts > 0.0 and (now_loop - last_adv_ts) < 3600.0)
+                    same_entry_bar = bool(last_ent_ts > 0.0 and (now_loop - last_ent_ts) < 3600.0)
+                else:
+                    same_adverse_bar = bool(curr_bar_key and getattr(self, '_adverse_exit_bar_key', None) == curr_bar_key)
+                    same_entry_bar = bool(curr_bar_key and getattr(self, '_entry_bar_key', None) == curr_bar_key)
 
                 if same_adverse_bar:
                     self._latched_ma_signal = None
@@ -1812,22 +2068,77 @@ class MABot(BCSBaseBot):
                     if signal:
                         if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
                             self._last_locked_bar_log_ts = time_module.time()
-                            logger.info(
-                                f"🛡️ [Bar Guard] Сигнал {signal} на свече {curr_bar_key} заблокирован после ADVERSE-EXIT: "
-                                f"ожидаем открытия следующей свечи для оценки тренда."
-                            )
+                            if is_daily_tf:
+                                rem_min = max(1, int(round((3600.0 - (now_loop - float(getattr(self, '_last_adverse_exit_ts', 0.0) or 0.0))) / 60.0)))
+                                logger.info(
+                                    f"🛡️ [Bar Guard D] Сигнал {signal} временно заблокирован после ADVERSE-EXIT "
+                                    f"(таймфрейм D: осталось ~{rem_min} мин из 60 мин)."
+                                )
+                            else:
+                                logger.info(
+                                    f"🛡️ [Bar Guard] Сигнал {signal} на свече {curr_bar_key} заблокирован после ADVERSE-EXIT: "
+                                    f"ожидаем открытия следующей свечи для оценки тренда."
+                                )
                         signal = None
                 elif same_entry_bar:
                     self._latched_ma_signal = None
                     self._latched_macd_signal = None
                     if signal:
+                        is_opp_close_on_entry = (
+                            (signal == 'SELL' and self.position_open)
+                            or (signal == 'BUY' and self.short_position_open)
+                        )
+                        if is_opp_close_on_entry:
+                            self._entry_bar_suppressed_close_signal = signal
+                            self._entry_bar_suppressed_close_sources = [
+                                k for k, v in (getattr(self, '_last_signals', None) or {}).items() if v == signal
+                            ]
                         if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
                             self._last_locked_bar_log_ts = time_module.time()
-                            logger.info(
-                                f"🛡️ [Bar Guard] Встречный/повторный сигнал {signal} на свече входа ({curr_bar_key}) "
-                                f"проигнорирован (на текущей свече активен только ADVERSE-EXIT)."
-                            )
+                            if is_daily_tf:
+                                rem_min = max(1, int(round((3600.0 - (now_loop - float(getattr(self, '_last_entry_trade_ts', 0.0) or 0.0))) / 60.0)))
+                                logger.info(
+                                    f"🛡️ [Bar Guard D] Встречный/повторный сигнал {signal} временно заблокирован после сделки "
+                                    f"(таймфрейм D: осталось ~{rem_min} мин из 60 мин; активен только ADVERSE-EXIT)."
+                                )
+                            else:
+                                logger.info(
+                                    f"🛡️ [Bar Guard] Встречный/повторный сигнал {signal} на свече входа ({curr_bar_key}) "
+                                    f"проигнорирован (на текущей свече активен только ADVERSE-EXIT)."
+                                )
                         signal = None
+
+                # Если на свече входа (или во время 1-часовой блокировки на D) был подавлен разворотный сигнал закрытия,
+                # то сразу после снятия блокировки проверяем, сохранился ли разворот — чтобы не потерять пересечение!
+                sup_close_sig = getattr(self, '_entry_bar_suppressed_close_signal', None)
+                if sup_close_sig and not same_entry_bar and not same_adverse_bar:
+                    still_open_for_sup = (
+                        (sup_close_sig == 'SELL' and self.position_open)
+                        or (sup_close_sig == 'BUY' and self.short_position_open)
+                    )
+                    if not still_open_for_sup:
+                        self._entry_bar_suppressed_close_signal = None
+                        self._entry_bar_suppressed_close_sources = []
+                    elif not signal:
+                        strat_states_sup = self.get_strategy_trend_states()
+                        trend_sup = self.get_trend_state_signal(for_entry=False)
+                        sup_sources = list(getattr(self, '_entry_bar_suppressed_close_sources', None) or [])
+                        confirmed_sup_srcs = [s for s in sup_sources if strat_states_sup.get(s) == sup_close_sig]
+                        if trend_sup == sup_close_sig or confirmed_sup_srcs:
+                            signal = sup_close_sig
+                            if confirmed_sup_srcs:
+                                self._last_signals = {s: sup_close_sig for s in confirmed_sup_srcs}
+                            else:
+                                self._last_signals = {k: v for k, v in strat_states_sup.items() if v == sup_close_sig}
+                            logger.info(
+                                f"🔄 [Bar Guard Release] После снятия блокировки свечи входа подтверждён подавленный разворот {sup_close_sig} "
+                                f"(источник={self._last_signals}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}) — закрываем позицию!"
+                            )
+                        self._entry_bar_suppressed_close_signal = None
+                        self._entry_bar_suppressed_close_sources = []
+                    else:
+                        self._entry_bar_suppressed_close_signal = None
+                        self._entry_bar_suppressed_close_sources = []
 
                 is_bias_signal = False
                 if not signal and not same_adverse_bar and not same_entry_bar:
@@ -1840,7 +2151,7 @@ class MABot(BCSBaseBot):
                                 if time_module.time() - getattr(self, '_last_adverse_bias_log_ts', 0.0) >= 15.0:
                                     self._last_adverse_bias_log_ts = time_module.time()
                                     logger.info(
-                                        f"🧭 [Post-Adverse Bias] Новая свеча после ADVERSE-EXIT: индикаторы формируют "
+                                        f"🧭 [Post-Adverse Bias] {'Спустя 1 час' if is_daily_tf else 'Новая свеча'} после ADVERSE-EXIT: индикаторы формируют "
                                         f"тренд {post_bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — открываем позицию!"
                                     )
                     elif getattr(self, 'use_bias', False) and not getattr(self, 'bias_entry_used', False):
@@ -1868,6 +2179,7 @@ class MABot(BCSBaseBot):
                     if not still_holding_pos or same_entry_bar or same_adverse_bar:
                         self._close_confirm_signal = None
                         self._close_confirm_started_ts = 0.0
+                        self._close_confirm_sources = []
                     else:
                         trend_now = self.get_trend_state_signal()
                         elapsed_confirm = now_confirm - getattr(self, '_close_confirm_started_ts', 0.0)
@@ -1878,17 +2190,22 @@ class MABot(BCSBaseBot):
                             )
                             self._close_confirm_signal = None
                             self._close_confirm_started_ts = 0.0
+                            self._close_confirm_sources = []
                             if signal == trend_now:
                                 signal = None
                         elif trend_now == pending_close_sig and elapsed_confirm >= 15.0:
+                            confirmed_srcs = list(getattr(self, '_close_confirm_sources', None) or [])
+                            if confirmed_srcs:
+                                self._last_signals = {k: pending_close_sig for k in confirmed_srcs}
                             logger.info(
                                 f"✅ [Анти-Дребезг Закрытия] Разворот ({pending_close_sig}) удерживается {elapsed_confirm:.1f}с "
-                                f"(MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}) — подтверждаем закрытие позиции!"
+                                f"(источник={self._last_signals}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}) — подтверждаем закрытие позиции!"
                             )
                             signal = pending_close_sig
                             close_confirmed = True
                             self._close_confirm_signal = None
                             self._close_confirm_started_ts = 0.0
+                            self._close_confirm_sources = []
 
                 has_pending_close = (
                     (signal == 'SELL' and self.has_pending_sell_orders())
@@ -1905,22 +2222,23 @@ class MABot(BCSBaseBot):
                     elif self._is_micro_reversal_on_close(signal):
                         self._close_confirm_signal = signal
                         self._close_confirm_started_ts = now_confirm
+                        trig = dict(getattr(self, '_last_signals', None) or {})
+                        self._close_confirm_sources = [k for k, v in trig.items() if v == signal]
                         since_entry = now_confirm - getattr(self, '_last_entry_trade_ts', 0.0)
                         entry_info = f"{since_entry:.1f}с после входа" if getattr(self, '_last_entry_trade_ts', 0.0) > 0 else "микро-спред"
-                        trig = dict(getattr(self, '_last_signals', None) or {})
                         logger.info(
                             f"⏳ [Анти-Дребезг Закрытия] Обратный сигнал {signal} (источник={trig}, {entry_info}, "
                             f"MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}). Ожидаем 15с подтверждения разворота..."
                         )
                         signal = None
 
-                # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта (кроме доисполнения PARTIAL_FILL_REMAINDER)
+                # Автоматическая очистка отложенной заявки, если целевая позиция уже открыта (кроме доисполнения PARTIAL_FILL_REMAINDER и PASSIVE_ACCUMULATION)
                 if getattr(self, 'deferred_order', None):
                     def_side = str(self.deferred_order.get('side', '')).lower()
                     def_closing = bool(self.deferred_order.get('is_closing', False))
                     def_reason = str(self.deferred_order.get('reason', '') or '')
                     if not def_closing:
-                        if def_reason != 'PARTIAL_FILL_REMAINDER':
+                        if def_reason not in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'):
                             if def_side == 'buy' and self.position_open:
                                 self.clear_deferred_order("Позиция LONG уже открыта")
                             elif def_side == 'sell' and self.short_position_open:
@@ -2102,7 +2420,7 @@ class MABot(BCSBaseBot):
                                 signal = 'BUY' if def_side_chk == 'buy' else 'SELL'
                                 is_deferred_execution = True
                                 deferred_reason = def_reason_chk
-                                if def_reason_chk == 'PARTIAL_FILL_REMAINDER' and self.deferred_order.get('quantity'):
+                                if def_reason_chk in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION') and self.deferred_order.get('quantity'):
                                     deferred_explicit_qty = int(self.deferred_order.get('quantity') or 0) or None
                                 logger.info(f"🎯 [Заявка вдогонку] Активация отложенной заявки {signal} по {self.ticker} ({def_info})")
                             else:
@@ -2157,8 +2475,10 @@ class MABot(BCSBaseBot):
                     ind_close_age = now_ws - getattr(self, '_last_indicator_close_ts', 0.0)
                     if ind_close_side and ind_close_age > 1800.0:
                         self._last_indicator_close_side = None
+                        self._last_indicator_close_sources = []
                         ind_close_side = None
 
+                    strat_states_ws = self.get_strategy_trend_states()
                     trend_state = self.get_trend_state_signal(
                         for_entry=not (self.position_open or self.short_position_open)
                     )
@@ -2184,12 +2504,29 @@ class MABot(BCSBaseBot):
                         ind_close_side
                         and not self.position_open
                         and not self.short_position_open
-                        and trend_state
-                        and trend_state != ind_close_side
-                        and macd_spread_ok
                         and (curr_bar_key is None or curr_bar_key != ind_close_bar_key)
                     ):
-                        catchup_candidate = trend_state
+                        # [Сигнал вдогонку] после закрытия позиции по индикатору:
+                        # срабатывает ТОЛЬКО если развернулся обратно именно тот индикатор (или все индикаторы),
+                        # который только что закрыл позицию, а не из-за более медленного индикатора, который еще не успел пересечься.
+                        target_reentry = 'BUY' if ind_close_side == 'SELL' else 'SELL'
+                        close_sources = list(getattr(self, '_last_indicator_close_sources', None) or [])
+                        closing_indicator_reversed = False
+                        if close_sources:
+                            all_closed_flipped = all(
+                                strat_states_ws.get(src) == target_reentry for src in close_sources
+                            )
+                            macd_ok_for_src = macd_spread_ok if ('macd' in close_sources) else True
+                            if all_closed_flipped and macd_ok_for_src:
+                                closing_indicator_reversed = True
+                        else:
+                            # Fallback, если источник закрытия не был зафиксирован: требуем единогласия всех активных индикаторов
+                            active_vals = [v for v in strat_states_ws.values() if v is not None]
+                            if active_vals and all(v == target_reentry for v in active_vals) and macd_spread_ok:
+                                closing_indicator_reversed = True
+
+                        if closing_indicator_reversed:
+                            catchup_candidate = target_reentry
 
                     if catchup_candidate == 'BUY':
                         can_catchup_buy = (
@@ -2201,13 +2538,15 @@ class MABot(BCSBaseBot):
                             is_deferred_execution = True
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
+                            self._last_indicator_close_sources = []
                             logger.info(
-                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, тренд подтвержден в направлении BUY "
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, закрывший индикатор развернулся в BUY "
                                 f"(MA={self.fast_ma}/{self.slow_ma}, MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал BUY!"
                             )
                         else:
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
+                            self._last_indicator_close_sources = []
                     elif catchup_candidate == 'SELL':
                         can_catchup_sell = (
                             self.position_open
@@ -2222,13 +2561,15 @@ class MABot(BCSBaseBot):
                             is_deferred_execution = True
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
+                            self._last_indicator_close_sources = []
                             logger.info(
-                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, тренд подтвержден в направлении SELL "
+                                f"🎯 [Сигнал вдогонку] Защита от пилы завершена, закрывший индикатор развернулся в SELL "
                                 f"(MA={self.fast_ma}/{self.slow_ma}, MACD={self.macd_line}, Signal={self.signal_line}, Hist={self.histogram}) — формируем сигнал SELL!"
                             )
                         else:
                             self._whipsaw_pending_signal = None
                             self._last_indicator_close_side = None
+                            self._last_indicator_close_sources = []
 
                 if signal and curr_p and market_open:
                     sig_side_norm = 'buy' if signal == 'BUY' else 'sell'
@@ -2280,12 +2621,20 @@ class MABot(BCSBaseBot):
                             )
                             self._last_recovery_warn = time_module.time()
                     elif signal == 'BUY':
-                        is_partial_topup = bool(is_deferred_execution and deferred_reason == 'PARTIAL_FILL_REMAINDER')
+                        is_partial_topup = bool(is_deferred_execution and deferred_reason in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'))
+                        is_passive_topup = bool(
+                            is_deferred_execution
+                            and (
+                                deferred_reason == 'PASSIVE_ACCUMULATION'
+                                or bool((getattr(self, 'deferred_order', None) or {}).get('passive_entry', False))
+                            )
+                        )
                         if self.short_position_open:
                             if self.has_pending_orders():
                                 logger.debug("⏳ Заявка на закрытие SHORT уже выставлена на бирже, ожидаем исполнения...")
                             else:
                                 trig_src = dict(getattr(self, '_last_signals', None) or {})
+                                close_src_keys = [k for k, v in trig_src.items() if v == 'BUY']
                                 logger.info(
                                     f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.) "
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
@@ -2295,7 +2644,11 @@ class MABot(BCSBaseBot):
                                     self._last_signal_trade_ts = time_module.time()
                                     self._whipsaw_pending_signal = None
                                     self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
                                     self._last_indicator_close_side = 'BUY'
+                                    self._last_indicator_close_sources = close_src_keys
                                     self._last_indicator_close_ts = time_module.time()
                                     self._last_indicator_close_bar_key = curr_bar_key
                                     if is_deferred_execution:
@@ -2345,21 +2698,32 @@ class MABot(BCSBaseBot):
                                 elif self.has_pending_buy_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в LONG уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=False):
-                                    if self.open_long(self.max_position_percent, explicit_quantity=deferred_explicit_qty):
+                                    if self.open_long(
+                                        self.max_position_percent,
+                                        explicit_quantity=deferred_explicit_qty,
+                                        passive_entry=is_passive_topup,
+                                    ):
                                         now_open = time_module.time()
                                         self.bias_entry_used = True
                                         self.last_signal = 'BUY'
                                         self._last_signal_trade_ts = now_open
-                                        self._last_entry_trade_ts = now_open
-                                        self._entry_bar_key = curr_bar_key
+                                        if not is_partial_topup or not getattr(self, '_last_entry_trade_ts', 0.0):
+                                            self._last_entry_trade_ts = now_open
+                                            self._entry_bar_key = curr_bar_key
                                         self._adverse_exit_bar_key = None
+                                        self._last_adverse_exit_ts = 0.0
                                         self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
+                                        self._close_confirm_sources = []
                                         self._last_indicator_close_side = None
+                                        self._last_indicator_close_sources = []
                                         self._last_indicator_close_bar_key = None
-                                        if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'buy':
-                                            self.deferred_order = None
+                                        cur_def = getattr(self, 'deferred_order', None)
+                                        if cur_def and str(cur_def.get('side')).lower() == 'buy':
+                                            # Не стираем только что созданный 1-м траншем PASSIVE_ACCUMULATION для 2-го пассивного транша
+                                            if is_deferred_execution or cur_def.get('reason') != 'PASSIVE_ACCUMULATION':
+                                                self.deferred_order = None
                                         emit_trading_event(
                                             bot_id=getattr(self, 'bot_id', self.ticker),
                                             category="trades",
@@ -2372,20 +2736,29 @@ class MABot(BCSBaseBot):
                                             details={"signal": "BUY", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
                                     elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        max_ch = 20 if is_passive_topup else 5
                                         new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                         self.deferred_order['chases_count'] = new_chases
                                         self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases > 5:
-                                            self.clear_deferred_order("Не удалось выставить заявку вдогонку после 5 попыток")
+                                        if new_chases > max_ch:
+                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
                                             self._last_chase_count = 0
 
                     elif signal == 'SELL':
-                        is_partial_topup = bool(is_deferred_execution and deferred_reason == 'PARTIAL_FILL_REMAINDER')
+                        is_partial_topup = bool(is_deferred_execution and deferred_reason in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'))
+                        is_passive_topup = bool(
+                            is_deferred_execution
+                            and (
+                                deferred_reason == 'PASSIVE_ACCUMULATION'
+                                or bool((getattr(self, 'deferred_order', None) or {}).get('passive_entry', False))
+                            )
+                        )
                         if self.position_open:
                             if self.has_pending_orders():
                                 logger.debug("⏳ Заявка на закрытие LONG уже выставлена на бирже, ожидаем исполнения...")
                             else:
                                 trig_src = dict(getattr(self, '_last_signals', None) or {})
+                                close_src_keys = [k for k, v in trig_src.items() if v == 'SELL']
                                 logger.info(
                                     f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.) "
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
@@ -2395,7 +2768,11 @@ class MABot(BCSBaseBot):
                                     self._last_signal_trade_ts = time_module.time()
                                     self._whipsaw_pending_signal = None
                                     self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
                                     self._last_indicator_close_side = 'SELL'
+                                    self._last_indicator_close_sources = close_src_keys
                                     self._last_indicator_close_ts = time_module.time()
                                     self._last_indicator_close_bar_key = curr_bar_key
                                     if is_deferred_execution:
@@ -2452,21 +2829,31 @@ class MABot(BCSBaseBot):
                                 elif self.has_pending_sell_orders():
                                     logger.debug("⏳ Лимитная заявка на вход в SHORT уже выставлена на бирже, ожидаем исполнения...")
                                 elif self.can_open_new_position(is_short=True):
-                                    if self.open_short(self.max_position_percent, explicit_quantity=deferred_explicit_qty):
+                                    if self.open_short(
+                                        self.max_position_percent,
+                                        explicit_quantity=deferred_explicit_qty,
+                                        passive_entry=is_passive_topup,
+                                    ):
                                         now_open = time_module.time()
                                         self.bias_entry_used = True
                                         self.last_signal = 'SELL'
                                         self._last_signal_trade_ts = now_open
-                                        self._last_entry_trade_ts = now_open
-                                        self._entry_bar_key = curr_bar_key
+                                        if not is_partial_topup or not getattr(self, '_last_entry_trade_ts', 0.0):
+                                            self._last_entry_trade_ts = now_open
+                                            self._entry_bar_key = curr_bar_key
                                         self._adverse_exit_bar_key = None
+                                        self._last_adverse_exit_ts = 0.0
                                         self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None
                                         self._close_confirm_signal = None
+                                        self._close_confirm_sources = []
                                         self._last_indicator_close_side = None
+                                        self._last_indicator_close_sources = []
                                         self._last_indicator_close_bar_key = None
-                                        if getattr(self, 'deferred_order', None) and str(self.deferred_order.get('side')).lower() == 'sell':
-                                            self.deferred_order = None
+                                        cur_def = getattr(self, 'deferred_order', None)
+                                        if cur_def and str(cur_def.get('side')).lower() == 'sell':
+                                            if is_deferred_execution or cur_def.get('reason') != 'PASSIVE_ACCUMULATION':
+                                                self.deferred_order = None
                                         emit_trading_event(
                                             bot_id=getattr(self, 'bot_id', self.ticker),
                                             category="trades",
@@ -2479,11 +2866,12 @@ class MABot(BCSBaseBot):
                                             details={"signal": "SELL", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
                                     elif is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        max_ch = 20 if is_passive_topup else 5
                                         new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                         self.deferred_order['chases_count'] = new_chases
                                         self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases > 5:
-                                            self.clear_deferred_order("Не удалось выставить заявку вдогонку после 5 попыток")
+                                        if new_chases > max_ch:
+                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
                                             self._last_chase_count = 0
 
                 self.save_state()

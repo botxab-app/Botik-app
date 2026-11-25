@@ -718,7 +718,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
 
     if (user?.id) {
       try {
-        userStore.addOrUpdateBot(user.id, {
+        const saveRes = userStore.addOrUpdateBot(user.id, {
           id: botId,
           ...body,
           userId: user.id,
@@ -726,6 +726,9 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
           ticker: body.ticker || 'SBER',
           name: body.name || `Робот ${body.ticker || 'SBER'}`
         });
+        if (saveRes.settingsChanged) {
+          botProcessManager.clearLogs(botId);
+        }
       } catch (_) {}
     }
 
@@ -1014,10 +1017,18 @@ apiRouter.post('/config/sync', (req: Request, res: Response) => {
       : caller.user.id;
 
     if (configData) {
-      userStore.saveUserData(targetUserId, {
-        bots: configData.bots,
-        globalRefreshToken: configData.refresh_token
-      });
+      userStore.saveUserData(
+        targetUserId,
+        {
+          bots: configData.bots,
+          globalRefreshToken: configData.refresh_token
+        },
+        {
+          onBotSettingsChanged: (changedBotId) => {
+            botProcessManager.clearLogs(changedBotId);
+          }
+        }
+      );
     }
 
     res.json({ success: true, message: 'Файл long_bot_config.json сохранен на диске' });
@@ -1109,11 +1120,19 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
 
     const identifier = (caller.user.role === 'admin' && target) ? target : caller.user.id;
 
-    const updated = userStore.saveUserData(identifier, {
-      bots,
-      globalRefreshToken,
-      customPresets
-    });
+    const updated = userStore.saveUserData(
+      identifier,
+      {
+        bots,
+        globalRefreshToken,
+        customPresets
+      },
+      {
+        onBotSettingsChanged: (changedBotId) => {
+          botProcessManager.clearLogs(changedBotId);
+        }
+      }
+    );
 
     if (!updated) {
       return res.status(401).json({ success: false, error: 'Пользователь не найден. Пожалуйста, выполните вход' });
@@ -1180,6 +1199,9 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
     const result = userStore.addOrUpdateBot(userId, botConfig);
     if (!result.success) {
       return res.status(400).json(result);
+    }
+    if (result.settingsChanged && result.bot?.id) {
+      botProcessManager.clearLogs(String(result.bot.id));
     }
 
     // Sync to long_bot_config.json

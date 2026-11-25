@@ -136,12 +136,12 @@ class DivergenceTrackerPrice:
     и детектирование слома тренда (обратное пересечение MA до раскрытия веера).
     """
     
-    def __init__(self, entry_distance: float = 0.01, expansion_buffer_percent: float = 0.5):
-        self.entry_distance = max(0.001, float(entry_distance))
+    def __init__(self, entry_distance: float = 0.01, expansion_buffer_percent: float = 0.5, price_step: float = 0.0):
+        self.entry_distance = max(0.000001, float(entry_distance))
         self.expansion_buffer_percent = max(0.0, float(expansion_buffer_percent))
-        # Порог раскрытия веера: спред обязан превысить divergence-distance минимум на expansion_buffer_percent,
-        # прежде чем начнется отслеживание конвергенции для выхода.
-        self.expansion_threshold = self.entry_distance * (1.0 + self.expansion_buffer_percent / 100.0)
+        self.price_step = max(0.0, float(price_step or 0.0))
+        # Базовый порог раскрытия веера до получения цен MA (в update() пересчитывается от цены актива)
+        self.expansion_threshold = self._compute_expansion_threshold(ref_price=0.0)
         self.fan_expanded = False
         self.last_cross_side = None
         self.max_spread = None
@@ -151,6 +151,27 @@ class DivergenceTrackerPrice:
         self.last_signal = None
         self.last_fast_ma = None
         self.last_slow_ma = None
+
+    def set_price_step(self, price_step: float) -> None:
+        self.price_step = max(0.0, float(price_step or 0.0))
+        ref_p = 0.0
+        if self.last_fast_ma is not None and self.last_slow_ma is not None:
+            ref_p = (abs(float(self.last_fast_ma)) + abs(float(self.last_slow_ma))) / 2.0
+        self.expansion_threshold = self._compute_expansion_threshold(ref_price=ref_p)
+
+    def _compute_expansion_threshold(self, ref_price: float = 0.0) -> float:
+        """
+        Порог раскрытия веера: спред обязан превысить entry_distance на значимую величину
+        (divergence_percent от цены актива, и не менее 25% от entry_distance и 3 шагов цены),
+        чтобы не воспринимать микро-колебания сразу после пересечения MA как раскрытие веера.
+        """
+        pct_buffer = (
+            float(ref_price) * (self.expansion_buffer_percent / 100.0)
+            if (self.expansion_buffer_percent > 0.0 and ref_price > 0.0)
+            else 0.0
+        )
+        min_buffer = max(self.price_step * 3.0, self.entry_distance * 0.25)
+        return self.entry_distance + max(pct_buffer, min_buffer)
         
     def update(self, fast_ma: float, slow_ma: float) -> Dict[str, Any]:
         if fast_ma is None or slow_ma is None:
@@ -170,6 +191,8 @@ class DivergenceTrackerPrice:
                 'entry_threshold': self.entry_distance
             }
         
+        ref_price = (abs(float(fast_ma)) + abs(float(slow_ma))) / 2.0
+        self.expansion_threshold = self._compute_expansion_threshold(ref_price=ref_price)
         current_spread = abs(fast_ma - slow_ma)
         self.spread_history.append(current_spread)
         fast_above = fast_ma > slow_ma
@@ -192,6 +215,7 @@ class DivergenceTrackerPrice:
                 self.max_spread = current_spread
                 self.signal_generated = False
                 self.entry_zone_active = False
+                self.last_signal = None
             elif prev_fast_above and not fast_above:
                 # Быстрая пересекла медленную сверху вниз (Death Cross)
                 if self.last_cross_side == 'above' and not self.fan_expanded:
@@ -203,6 +227,7 @@ class DivergenceTrackerPrice:
                 self.max_spread = current_spread
                 self.signal_generated = False
                 self.entry_zone_active = False
+                self.last_signal = None
         else:
             self.last_cross_side = 'above' if fast_above else 'below'
         
@@ -225,9 +250,12 @@ class DivergenceTrackerPrice:
         
         if self.max_spread is None or current_spread > self.max_spread:
             self.max_spread = current_spread
-            self.signal_generated = False
-            self.entry_zone_active = False
-            self.last_signal = None
+            # Сбрасываем signal_generated ТОЛЬКО если спред действительно вышел за expansion_threshold
+            # (новое полноценное раскрытие веера), а не на микро-тиках внутри зоны входа
+            if current_spread >= self.expansion_threshold:
+                self.signal_generated = False
+                self.entry_zone_active = False
+                self.last_signal = None
         
         signal = None
         distance_to_cross = current_spread
@@ -246,8 +274,9 @@ class DivergenceTrackerPrice:
                     self.signal_generated = True
                     self.last_signal = 'BUY'
         else:
-            if phase == 'diverging' and self.fan_expanded:
-                self.entry_zone_active = False
+            self.entry_zone_active = False
+            # Повторно взводим сигнал только если спред снова полноценно раскрылся за expansion_threshold
+            if phase == 'diverging' and self.fan_expanded and current_spread >= self.expansion_threshold:
                 self.signal_generated = False
         
         self.last_fast_ma = fast_ma

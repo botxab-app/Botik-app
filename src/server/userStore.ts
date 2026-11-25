@@ -1154,7 +1154,7 @@ class UserStore {
     }
   }
 
-  public async syncBotToPostgres(userId: string, bot: any): Promise<void> {
+  public async syncBotToPostgres(userId: string, bot: any, forceReplaceState = false): Promise<void> {
     if (!isPostgresConfigured()) return;
     try {
       const botId = String(bot.id);
@@ -1164,6 +1164,9 @@ class UserStore {
       const updatedAt = bot.updatedAt ? new Date(bot.updatedAt) : new Date();
 
       const botState = bot.state || {};
+      const stateUpdateSql = forceReplaceState
+        ? 'state = EXCLUDED.state,'
+        : "state = CASE WHEN EXCLUDED.state != '{}'::jsonb THEN EXCLUDED.state ELSE bots.state END,";
 
       await query(
         `INSERT INTO bots (id, user_id, name, ticker, config, state, created_at, updated_at)
@@ -1172,7 +1175,7 @@ class UserStore {
            name = EXCLUDED.name,
            ticker = EXCLUDED.ticker,
            config = EXCLUDED.config,
-           state = CASE WHEN EXCLUDED.state != '{}'::jsonb THEN EXCLUDED.state ELSE bots.state END,
+           ${stateUpdateSql}
            updated_at = EXCLUDED.updated_at`,
         [
           botId,
@@ -1836,7 +1839,170 @@ class UserStore {
     return merged;
   }
 
-  public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; error?: string } {
+  /**
+   * Computes a deterministic JSON signature of all trading settings of a bot
+   * (excluding UI metadata like name/notes/color/updatedAt/state/tokens).
+   * Used to detect when a user changes ANY trading setting so state & logs are cleanly reset.
+   */
+  public computeBotTradingSettingsSignature(bot: any): string {
+    if (!bot || typeof bot !== 'object') return '';
+    const botType = String(bot.botType || 'antigeil').trim().toLowerCase();
+    const strategies: string[] = Array.isArray(bot.strategies)
+      ? Array.from(new Set<string>(bot.strategies.map((s: any) => String(s).trim().toLowerCase()).filter(Boolean))).sort()
+      : [];
+    const rawWeights = bot.strategyWeights && typeof bot.strategyWeights === 'object' ? bot.strategyWeights : {};
+    const sortedWeights: Record<string, number> = {};
+    for (const k of Object.keys(rawWeights).sort()) {
+      const val = Number(rawWeights[k]);
+      if (!isNaN(val)) sortedWeights[k] = val;
+    }
+
+    const num = (v: any, fallback: number | null = null): number | null => {
+      if (v === undefined || v === null || v === '') return fallback;
+      const n = Number(v);
+      return isNaN(n) ? fallback : n;
+    };
+
+    const sigObj: Record<string, any> = {
+      botType,
+      ticker: String(bot.ticker || 'SBER').trim().toUpperCase(),
+      broker: String(bot.broker || 'bcs').trim().toLowerCase(),
+      brokerAccountId: String(bot.brokerAccountId || bot.accountId || '').trim(),
+      keyId: String(bot.keyId || '').trim(),
+      orderType: bot.orderType === 'limit' ? 'limit' : 'market',
+      openTestPosition: Boolean(bot.openTestPosition),
+    };
+
+    if (botType === 'multik') {
+      Object.assign(sigObj, {
+        tradeMode: String(bot.tradeMode || 'both').trim().toLowerCase(),
+        timeframe: String(bot.timeframe || 'H1').trim().toUpperCase(),
+        strategies,
+        signalCombineMode: String(bot.signalCombineMode || 'any').trim().toLowerCase(),
+        strategyWeights: sortedWeights,
+        useMa: bot.useMa !== undefined ? Boolean(bot.useMa) : strategies.some((s) => s.startsWith('ma_')),
+        fastPeriod: num(bot.fastPeriod, 5),
+        slowPeriod: num(bot.slowPeriod, 13),
+        maStrategy: String(bot.maStrategy || 'crossover').trim().toLowerCase(),
+        divergencePercent: num(bot.divergencePercent, 2.0),
+        divergenceEntryDistance: num(bot.divergenceEntryDistance, 0.5),
+        useMacd: bot.useMacd !== undefined ? Boolean(bot.useMacd) : strategies.includes('macd'),
+        macdFast: num(bot.macdFast, 8),
+        macdSlow: num(bot.macdSlow, 18),
+        macdSignal: num(bot.macdSignal, 5),
+        useMacdHist: bot.useMacdHist !== undefined ? Boolean(bot.useMacdHist) : strategies.includes('macd_hist'),
+        histBarsThreshold: num(bot.histBarsThreshold, 1),
+        useRsi: bot.useRsi !== undefined ? Boolean(bot.useRsi) : strategies.includes('rsi'),
+        rsiPeriod: num(bot.rsiPeriod, 14),
+        rsiOverbought: num(bot.rsiOverbought, 70),
+        rsiOversold: num(bot.rsiOversold, 30),
+        maxPositionPercent: num(bot.maxPositionPercent, 90),
+        dailyLossLimit: num(bot.dailyLossLimit, 5),
+        adverseExitPercent: num(bot.adverseExitPercent, 0),
+        useBias: Boolean(bot.useBias),
+      });
+    } else {
+      Object.assign(sigObj, {
+        E: num(bot.E, 50000),
+        C: num(bot.C, 0.8),
+        P: num(bot.P, 1.5),
+        Z: num(bot.Z, 0.8),
+        startAmountM: num(bot.startAmountM, 0),
+        startLots: num(bot.startLots, 0),
+      });
+    }
+
+    return JSON.stringify(sigObj);
+  }
+
+  /**
+   * Resets bot disk state and log files when trading settings change.
+   * If ticker/broker/account/botType did NOT change and an open position exists in state.json,
+   * preserves only the open position tracking fields while wiping all signal/bar/adverse-bias flags.
+   * Otherwise performs a full reset of state.json and auxiliary state files.
+   * Always clears bot.log and legacy logs/bot_<id>.log.
+   */
+  public resetBotStateAndLogsOnConfigChange(botId: string, identityChanged: boolean): Record<string, any> {
+    const workdir = path.join(process.cwd(), 'bot_data', botId);
+    const statePath = path.join(workdir, 'state.json');
+
+    // 1. Always clear disk log files on any trading config change
+    const logFiles = [
+      path.join(workdir, 'bot.log'),
+      path.join(process.cwd(), 'logs', `bot_${botId}.log`),
+    ];
+    for (const lp of logFiles) {
+      try {
+        if (fs.existsSync(lp)) {
+          fs.writeFileSync(lp, '', { encoding: 'utf-8', mode: 0o600 });
+        }
+      } catch (_) {}
+    }
+
+    // 2. Check if we should preserve an active open position (same ticker/broker/account/botType)
+    if (!identityChanged && fs.existsSync(statePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+        if (parsed && typeof parsed === 'object' && Boolean(parsed.position_open) && Number(parsed.current_quantity || 0) > 0) {
+          const preservedState: Record<string, any> = {
+            bot_id: parsed.bot_id || botId,
+            ticker: parsed.ticker,
+            bot_type: parsed.bot_type,
+            position_open: true,
+            current_quantity: Number(parsed.current_quantity || 0),
+            average_price: Number(parsed.average_price || 0),
+            current_invested: Number(parsed.current_invested || 0),
+            own_position_confirmed: Boolean(parsed.own_position_confirmed),
+            position_side: parsed.position_side || parsed.multik_state?.position_side || 'LONG',
+            deferred_order: null,
+            post_adverse_bias_pending: false,
+            entry_bar_key: null,
+            adverse_exit_bar_key: null,
+            last_entry_trade_ts: 0,
+            last_adverse_exit_ts: 0,
+            config_signature: null,
+            updated_at: new Date().toISOString(),
+          };
+          if (parsed.multik_state && typeof parsed.multik_state === 'object') {
+            preservedState.multik_state = {
+              position_side: parsed.multik_state.position_side || parsed.position_side || 'LONG',
+              own_position_confirmed: Boolean(parsed.multik_state.own_position_confirmed ?? parsed.own_position_confirmed),
+              post_adverse_bias_pending: false,
+              entry_bar_key: null,
+              adverse_exit_bar_key: null,
+              last_entry_trade_ts: 0,
+              last_adverse_exit_ts: 0,
+            };
+          }
+          fs.writeFileSync(statePath, JSON.stringify(preservedState, null, 2), { encoding: 'utf-8', mode: 0o600 });
+          console.log(`[UserStore] Config changed for ${botId} (open position preserved, signal flags & logs cleared).`);
+          return preservedState;
+        }
+      } catch (_) {}
+    }
+
+    // 3. Full state reset (identity changed OR no open position)
+    const stateFilesToRemove = [
+      statePath,
+      path.join(workdir, 'realized_pl_state.json'),
+      path.join(workdir, 'daily_loss_limit_state.json'),
+      path.join(workdir, 'total_pnl_state.json'),
+      path.join(workdir, 'position_risk_state.json'),
+      path.join(process.cwd(), 'state', `bot_${botId}_state.json`),
+    ];
+    for (const sf of stateFilesToRemove) {
+      try {
+        if (fs.existsSync(sf)) {
+          fs.unlinkSync(sf);
+        }
+      } catch (_) {}
+    }
+
+    console.log(`[UserStore] Config changed for ${botId} (identityChanged=${identityChanged}): state.json, aux states & logs cleared.`);
+    return {};
+  }
+
+  public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; settingsChanged?: boolean; error?: string } {
     const cleanIdentifier = (identifier || '').trim();
     if (!cleanIdentifier) {
       return { success: false, error: 'Идентификатор пользователя не указан', bots: [] };
@@ -1857,6 +2023,7 @@ class UserStore {
 
     const existingIdx = currentBots.findIndex((b) => b.id === botId);
     const existingBot = existingIdx !== -1 ? currentBots[existingIdx] : {};
+    const beforeNormalized = existingIdx !== -1 ? this.mergeBotConfigPreservingDefined({}, existingBot, botId) : null;
     const mergedBot = this.mergeBotConfigPreservingDefined(existingBot, botConfig, botId);
 
     const sanitizedBot = {
@@ -1877,6 +2044,22 @@ class UserStore {
       createdAt: existingIdx !== -1 && currentBots[existingIdx].createdAt ? currentBots[existingIdx].createdAt : new Date().toISOString(),
       autoRestart: mergedBot.autoRestart !== false
     };
+
+    let settingsChanged = false;
+    if (existingIdx !== -1 && beforeNormalized) {
+      const prevSig = this.computeBotTradingSettingsSignature(beforeNormalized);
+      const nextSig = this.computeBotTradingSettingsSignature(sanitizedBot);
+      if (prevSig !== nextSig) {
+        settingsChanged = true;
+        const identityChanged =
+          String(beforeNormalized.ticker || '').trim().toUpperCase() !== sanitizedBot.ticker ||
+          String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(sanitizedBot.broker || 'bcs').trim().toLowerCase() ||
+          String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(sanitizedBot.brokerAccountId || sanitizedBot.accountId || '').trim() ||
+          String(beforeNormalized.keyId || '').trim() !== String(sanitizedBot.keyId || '').trim() ||
+          String(beforeNormalized.botType || 'antigeil').trim().toLowerCase() !== String(sanitizedBot.botType || 'antigeil').trim().toLowerCase();
+        sanitizedBot.state = this.resetBotStateAndLogsOnConfigChange(botId, identityChanged);
+      }
+    }
 
     if (existingIdx !== -1) {
       currentBots[existingIdx] = sanitizedBot;
@@ -1900,7 +2083,7 @@ class UserStore {
     } catch (_) {}
 
     // Direct PostgreSQL persistence
-    this.syncBotToPostgres(users[idx].id, sanitizedBot).catch((err) => {
+    this.syncBotToPostgres(users[idx].id, sanitizedBot, settingsChanged).catch((err) => {
       console.error(`[UserStore] Ошибка сохранения бота в PostgreSQL (${sanitizedBot.id}):`, err.message);
     });
     this.syncUserToPostgres(users[idx]).catch(() => {});
@@ -1908,7 +2091,8 @@ class UserStore {
     return {
       success: true,
       bot: sanitizedBot,
-      bots: currentBots
+      bots: currentBots,
+      settingsChanged
     };
   }
 
@@ -1950,24 +2134,51 @@ class UserStore {
     };
   }
 
-  public saveUserData(identifier: string, data: { bots?: any[]; globalRefreshToken?: string; brokerTokens?: Record<string, string>; customPresets?: any[] }): StoredUser | null {
+  public saveUserData(
+    identifier: string,
+    data: { bots?: any[]; globalRefreshToken?: string; brokerTokens?: Record<string, string>; customPresets?: any[] },
+    options?: { onBotSettingsChanged?: (botId: string, identityChanged: boolean) => void }
+  ): StoredUser | null {
     const users = this.getUsers();
     const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
     if (idx === -1) {
       return null;
     }
 
+    const changedBotIds = new Set<string>();
+
     if (Array.isArray(data.bots)) {
       const existingBotsList: any[] = Array.isArray(users[idx].bots) ? users[idx].bots : [];
       users[idx].bots = data.bots.map((b: any) => {
         if (!b || typeof b !== 'object') return b;
-        const existingBot = existingBotsList.find((eb: any) => eb && eb.id === b.id) || {};
-        const merged = this.mergeBotConfigPreservingDefined(existingBot, b, b.id);
+        const existingBot = existingBotsList.find((eb: any) => eb && eb.id === b.id);
+        const beforeNormalized = existingBot ? this.mergeBotConfigPreservingDefined({}, existingBot, b.id) : null;
+        const merged = this.mergeBotConfigPreservingDefined(existingBot || {}, b, b.id);
         if (merged.botType === 'multik' && merged.E !== 0) {
           merged.E = 0;
         }
         merged.userId = users[idx].id;
         merged.userEmail = users[idx].email;
+
+        if (existingBot && beforeNormalized && b.id) {
+          const prevSig = this.computeBotTradingSettingsSignature(beforeNormalized);
+          const nextSig = this.computeBotTradingSettingsSignature(merged);
+          if (prevSig !== nextSig) {
+            const identityChanged =
+              String(beforeNormalized.ticker || '').trim().toUpperCase() !== String(merged.ticker || '').trim().toUpperCase() ||
+              String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(merged.broker || 'bcs').trim().toLowerCase() ||
+              String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(merged.brokerAccountId || merged.accountId || '').trim() ||
+              String(beforeNormalized.keyId || '').trim() !== String(merged.keyId || '').trim() ||
+              String(beforeNormalized.botType || 'antigeil').trim().toLowerCase() !== String(merged.botType || 'antigeil').trim().toLowerCase();
+            merged.state = this.resetBotStateAndLogsOnConfigChange(String(b.id), identityChanged);
+            changedBotIds.add(String(b.id));
+            if (options?.onBotSettingsChanged) {
+              try {
+                options.onBotSettingsChanged(String(b.id), identityChanged);
+              } catch (_) {}
+            }
+          }
+        }
         return merged;
       });
 
@@ -2033,10 +2244,10 @@ class UserStore {
     this.syncUserToPostgres(users[idx]).catch((err) => {
       console.error(`[UserStore] Ошибка сохранения данных пользователя в PostgreSQL:`, err.message);
     });
-    if (Array.isArray(data.bots)) {
-      for (const b of data.bots) {
+    if (Array.isArray(users[idx].bots)) {
+      for (const b of users[idx].bots) {
         if (b && b.id) {
-          this.syncBotToPostgres(users[idx].id, b).catch(() => {});
+          this.syncBotToPostgres(users[idx].id, b, changedBotIds.has(String(b.id))).catch(() => {});
         }
       }
     }
