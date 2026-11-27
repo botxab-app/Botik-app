@@ -78,6 +78,9 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     rsiValue !== null
   );
   const useBias = Boolean(config.useBias ?? multikState.use_bias);
+  const useTrailingStop = Boolean(config.useTrailingStop ?? multikState.use_trailing_stop);
+  const useBreakeven = Boolean(config.useBreakeven ?? multikState.use_breakeven);
+  const breakevenPercent = Number(multikState.breakeven_percent ?? config.breakevenPercent ?? 1.5);
 
   const hasLiveIndicatorData = fastMa !== null || slowMa !== null || macdLine !== null || rsiValue !== null;
 
@@ -301,7 +304,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         <div className="space-y-1.5 text-xs">
           <div className="flex justify-between items-center text-gray-500 dark:text-slate-400">
             <span>Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{activeInvested.toFixed(0)} ₽</strong></span>
-            <span className="text-[11px]">Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</strong></span>
+            <span className="text-[11px]">
+              Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{useTrailingStop ? ' (Трейлинг)' : ''}</strong>
+              {useBreakeven && (
+                <> • Breakeven: <strong className="text-emerald-600 dark:text-emerald-400 font-mono">+{breakevenPercent}%</strong></>
+              )}
+            </span>
           </div>
           <div className="flex items-center justify-between text-[11px] text-gray-400 dark:text-slate-400 pt-0.5">
             <span>Стратегии: <strong className="text-gray-700 dark:text-slate-300">{config.strategies?.join(', ') || 'MA Cross'}</strong></span>
@@ -363,7 +371,17 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             <Zap className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 fill-current" />
             <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap justify-end">
+            {useTrailingStop && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300" title="Трейлинг защитного стопа ADVERSE-EXIT за пиком цены">
+                TRAIL
+              </span>
+            )}
+            {useBreakeven && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300" title={`Защита накопленной прибыли (Breakeven): +${breakevenPercent}%`}>
+                BE +{breakevenPercent}%
+              </span>
+            )}
             {useBias && (
               <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300" title="Вход по текущему тренду (Bias) для первой сделки">
                 BIAS

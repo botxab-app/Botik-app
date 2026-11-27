@@ -188,6 +188,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [adverseExitPercent, setAdverseExitPercent] = useState<number>(
     initialConfig?.adverseExitPercent ?? liveMultikState?.adverse_exit_percent ?? 0.7
   );
+  const [useTrailingStop, setUseTrailingStop] = useState<boolean>(
+    initialConfig?.useTrailingStop ?? liveMultikState?.use_trailing_stop ?? false
+  );
+  const [useBreakeven, setUseBreakeven] = useState<boolean>(
+    initialConfig?.useBreakeven ?? liveMultikState?.use_breakeven ?? false
+  );
+  const [breakevenPercent, setBreakevenPercent] = useState<number>(
+    initialConfig?.breakevenPercent ?? liveMultikState?.breakeven_percent ?? 1.5
+  );
   const [useBias, setUseBias] = useState<boolean>(
     initialConfig?.useBias ?? liveMultikState?.use_bias ?? false
   );
@@ -681,6 +690,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         maxPositionPercent,
         dailyLossLimit,
         adverseExitPercent,
+        useTrailingStop,
+        useBreakeven,
+        breakevenPercent,
         useBias,
         openTestPosition
       } : {})
@@ -1460,6 +1472,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setDailyLossLimit={setDailyLossLimit}
             adverseExitPercent={adverseExitPercent}
             setAdverseExitPercent={setAdverseExitPercent}
+            useTrailingStop={useTrailingStop}
+            setUseTrailingStop={setUseTrailingStop}
+            useBreakeven={useBreakeven}
+            setUseBreakeven={setUseBreakeven}
+            breakevenPercent={breakevenPercent}
+            setBreakevenPercent={setBreakevenPercent}
             useBias={useBias}
             setUseBias={setUseBias}
             openTestPosition={openTestPosition}
@@ -2009,6 +2027,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {useBias && (
                       <span className="ml-2 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-semibold text-[10px]">
                         Bias (1-я сделка)
+                      </span>
+                    )}
+                    {useTrailingStop && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-semibold text-[10px]">
+                        Трейлинг ({adverseExitPercent}%)
+                      </span>
+                    )}
+                    {useBreakeven && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
+                        Breakeven (+{breakevenPercent}%)
                       </span>
                     )}
                   </span>

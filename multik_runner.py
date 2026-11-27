@@ -50,6 +50,9 @@ def main():
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
     parser.add_argument("--adverse-exit-percent", type=float, default=0.7, help="Порог защитного выхода против тренда в процентах")
+    parser.add_argument("--use-trailing-stop", action="store_true", help="Подтягивать порог защитного выхода (Трейлинг) за максимальной ценой в сделке")
+    parser.add_argument("--use-breakeven", action="store_true", help="Включить защиту накопленной прибыли (Breakeven) внутри тренда")
+    parser.add_argument("--breakeven-percent", type=float, default=1.5, help="Порог фиксации накопленной прибыли (Breakeven) в процентах (0.1 - 100)")
     parser.add_argument("--use-bias", action="store_true", help="Вход по текущему направлению тренда (Bias) только для первой сделки")
     parser.add_argument("--open-test-position", action="store_true")
     parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
@@ -162,6 +165,9 @@ def main():
         macd_signal=args.macd_signal,
         hist_bars_threshold=args.hist_bars_threshold,
         adverse_exit_percent=args.adverse_exit_percent,
+        use_trailing_stop=args.use_trailing_stop,
+        use_breakeven=args.use_breakeven,
+        breakeven_percent=args.breakeven_percent,
         use_bias=args.use_bias,
         use_rsi=args.use_rsi or any("rsi" in s for s in strategy_list),
         rsi_period=args.rsi_period,

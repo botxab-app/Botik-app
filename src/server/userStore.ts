@@ -1810,6 +1810,9 @@ class UserStore {
       if (multikStateFallback.max_position_percent !== undefined) stateRecovered.maxPositionPercent = multikStateFallback.max_position_percent;
       if (multikStateFallback.daily_loss_limit !== undefined) stateRecovered.dailyLossLimit = multikStateFallback.daily_loss_limit;
       if (multikStateFallback.adverse_exit_percent !== undefined) stateRecovered.adverseExitPercent = multikStateFallback.adverse_exit_percent;
+      if (multikStateFallback.use_trailing_stop !== undefined) stateRecovered.useTrailingStop = Boolean(multikStateFallback.use_trailing_stop);
+      if (multikStateFallback.use_breakeven !== undefined) stateRecovered.useBreakeven = Boolean(multikStateFallback.use_breakeven);
+      if (multikStateFallback.breakeven_percent !== undefined) stateRecovered.breakevenPercent = multikStateFallback.breakeven_percent;
       if (multikStateFallback.use_bias !== undefined) stateRecovered.useBias = Boolean(multikStateFallback.use_bias);
     }
 
@@ -1899,6 +1902,9 @@ class UserStore {
         maxPositionPercent: num(bot.maxPositionPercent, 90),
         dailyLossLimit: num(bot.dailyLossLimit, 5),
         adverseExitPercent: num(bot.adverseExitPercent, 0),
+        useTrailingStop: Boolean(bot.useTrailingStop),
+        useBreakeven: Boolean(bot.useBreakeven),
+        breakevenPercent: num(bot.breakevenPercent, 1.5),
         useBias: Boolean(bot.useBias),
       });
     } else {
@@ -1958,6 +1964,8 @@ class UserStore {
             post_adverse_bias_pending: false,
             entry_bar_key: null,
             adverse_exit_bar_key: null,
+            adverse_exit_locked_side: null,
+            peak_position_price: null,
             last_entry_trade_ts: 0,
             last_adverse_exit_ts: 0,
             config_signature: null,
@@ -1970,6 +1978,8 @@ class UserStore {
               post_adverse_bias_pending: false,
               entry_bar_key: null,
               adverse_exit_bar_key: null,
+              adverse_exit_locked_side: null,
+              peak_position_price: null,
               last_entry_trade_ts: 0,
               last_adverse_exit_ts: 0,
             };

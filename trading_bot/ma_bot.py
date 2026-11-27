@@ -69,6 +69,9 @@ class MABot(BCSBaseBot):
                  macd_fast: int = 12, macd_slow: int = 26, macd_signal: int = 9,
                  hist_bars_threshold: int = 3,
                  adverse_exit_percent: float = 0.7,
+                 use_trailing_stop: bool = False,
+                 use_breakeven: bool = False,
+                 breakeven_percent: float = 1.5,
                  use_bias: bool = False,
                  use_rsi: bool = False,
                  rsi_period: int = 14,
@@ -164,6 +167,11 @@ class MABot(BCSBaseBot):
         self.signal_counter = 0
         self.required_confirmations = 1
         self.adverse_exit_percent = max(0.0, float(adverse_exit_percent))
+        self.use_trailing_stop = bool(use_trailing_stop)
+        self.use_breakeven = bool(use_breakeven)
+        self.breakeven_percent = max(0.1, min(100.0, float(breakeven_percent if breakeven_percent is not None else 1.5)))
+        self._peak_position_price: Optional[float] = None
+        self._adverse_exit_locked_side: Optional[str] = None
         self._adverse_exit_block_until: Dict[str, float] = {'long': 0.0, 'short': 0.0}
         self._last_adverse_block_log: Dict[str, float] = {'long': 0.0, 'short': 0.0}
         self.pending_signal = None
@@ -278,6 +286,9 @@ class MABot(BCSBaseBot):
             "rsi_oversold": float(getattr(self, "rsi_oversold", 30) or 30),
             "max_position_percent": round(float(getattr(self, "max_position_percent", 50.0) or 50.0), 4),
             "adverse_exit_percent": round(float(getattr(self, "adverse_exit_percent", 0.7) or 0.7), 4),
+            "use_trailing_stop": bool(getattr(self, "use_trailing_stop", False)),
+            "use_breakeven": bool(getattr(self, "use_breakeven", False)),
+            "breakeven_percent": round(float(getattr(self, "breakeven_percent", 1.5) or 1.5), 4),
             "use_bias": bool(getattr(self, "use_bias", False)),
             "strategy_weights": {str(k): float(v) for k, v in sorted((getattr(self, "strategy_weights", None) or {}).items())},
         }
@@ -302,6 +313,8 @@ class MABot(BCSBaseBot):
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
                 self._entry_bar_key = None
                 self._adverse_exit_bar_key = None
+                self._adverse_exit_locked_side = None
+                self._peak_position_price = None
                 self._post_adverse_bias_pending = False
                 self._last_entry_trade_ts = 0.0
                 self._last_adverse_exit_ts = 0.0
@@ -319,6 +332,8 @@ class MABot(BCSBaseBot):
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
                 self._entry_bar_key = None
                 self._adverse_exit_bar_key = None
+                self._adverse_exit_locked_side = None
+                self._peak_position_price = None
                 self._post_adverse_bias_pending = False
                 self._last_entry_trade_ts = 0.0
                 self._last_adverse_exit_ts = 0.0
@@ -338,6 +353,15 @@ class MABot(BCSBaseBot):
                 self._entry_bar_key = str(m_state.get("entry_bar_key"))
             if m_state.get("adverse_exit_bar_key"):
                 self._adverse_exit_bar_key = str(m_state.get("adverse_exit_bar_key"))
+            if m_state.get("adverse_exit_locked_side"):
+                self._adverse_exit_locked_side = str(m_state.get("adverse_exit_locked_side"))
+            if m_state.get("peak_position_price") and (self.position_open or self.short_position_open):
+                try:
+                    p_val = float(m_state.get("peak_position_price") or 0.0)
+                    if p_val > 0:
+                        self._peak_position_price = p_val
+                except Exception:
+                    pass
             if m_state.get("last_entry_trade_ts"):
                 self._last_entry_trade_ts = float(m_state.get("last_entry_trade_ts") or 0.0)
             if m_state.get("last_adverse_exit_ts"):
@@ -472,6 +496,11 @@ class MABot(BCSBaseBot):
                     "daily_loss_limit": self.daily_loss_limit,
                     "daily_loss_exceeded": bool(self.daily_loss_exceeded),
                     "adverse_exit_percent": round(self.adverse_exit_percent, 2),
+                    "use_trailing_stop": bool(getattr(self, "use_trailing_stop", False)),
+                    "use_breakeven": bool(getattr(self, "use_breakeven", False)),
+                    "breakeven_percent": round(float(getattr(self, "breakeven_percent", 1.5) or 1.5), 2),
+                    "peak_position_price": round(float(self._peak_position_price), eff_scale) if getattr(self, "_peak_position_price", None) else None,
+                    "adverse_exit_locked_side": getattr(self, "_adverse_exit_locked_side", None),
                     "use_bias": bool(getattr(self, "use_bias", False)),
                     "bias_entry_used": bool(getattr(self, "bias_entry_used", False)),
                     "entry_bar_key": getattr(self, "_entry_bar_key", None),
@@ -1815,6 +1844,8 @@ class MABot(BCSBaseBot):
         logger.info(
             f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}"
             + (f", Bias (1-я сделка): ВКЛ" if getattr(self, 'use_bias', False) else "")
+            + (f", Защита (Adverse Exit): {self.adverse_exit_percent:.2f}%{' + Трейлинг' if getattr(self, 'use_trailing_stop', False) else ''}")
+            + (f", Фиксация прибыли (Breakeven): {self.breakeven_percent:.2f}%" if getattr(self, 'use_breakeven', False) else "")
         )
         if self.use_candle_subscription and getattr(self, "broker_id", "bcs") in ("bcs", "tinkoff", "tbank", "alor", "finam"):
             self.start_candle_subscription(
@@ -1863,6 +1894,18 @@ class MABot(BCSBaseBot):
                     ):
                         self._latched_ma_signal = None
                         self._latched_macd_signal = None
+                    # Снимаем побарную блокировку повторного входа в ту же сторону после ADVERSE-EXIT при открытии новой свечи
+                    if getattr(self, '_adverse_exit_bar_key', None) and getattr(self, '_adverse_exit_bar_key', None) != curr_bar_key:
+                        if getattr(self, '_adverse_exit_locked_side', None):
+                            logger.info(
+                                f"🔓 [Bar Guard] Открылась новая свеча ({curr_bar_key}): блокировка направления "
+                                f"{self._adverse_exit_locked_side} после ADVERSE-EXIT снята."
+                            )
+                        self._adverse_exit_locked_side = None
+                        self._adverse_exit_bar_key = None
+                elif curr_bar_key and getattr(self, '_adverse_exit_bar_key', None) and getattr(self, '_adverse_exit_bar_key', None) != curr_bar_key:
+                    self._adverse_exit_locked_side = None
+                    self._adverse_exit_bar_key = None
                 if curr_bar_key:
                     self._prev_loop_bar_key = curr_bar_key
 
@@ -1894,8 +1937,15 @@ class MABot(BCSBaseBot):
                     except Exception as sync_err:
                         logger.debug(f"[Multik] Ошибка периодической сверки портфеля: {sync_err}")
 
-                # Защита от резкого движения цены против тренда (по умолчанию 0.7% отклонения вместо 3 спредов)
+                # Сброс пика цены при отсутствии открытой позиции
+                if not self.position_open and not self.short_position_open:
+                    self._peak_position_price = None
+
+                # Защита накопленной прибыли (Breakeven / Тейк-профит внутри тренда) и Защита от разворота (ADVERSE-EXIT / Трейлинг)
                 adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
+                use_trailing = bool(getattr(self, 'use_trailing_stop', False))
+                use_breakeven = bool(getattr(self, 'use_breakeven', False))
+                breakeven_threshold_pct = max(0.1, min(100.0, float(getattr(self, 'breakeven_percent', 1.5) or 1.5)))
                 if curr_p and connection_ready and market_open:
                     # Проверка адекватности котировки и спреда стакана относительно последней свечи (защита от неликвидного стакана / аукциона)
                     price_sane = True
@@ -1914,8 +1964,80 @@ class MABot(BCSBaseBot):
 
                     if price_sane and not has_deferred_closing and not adverse_cooldown_active:
                         if self.position_open and self.average_price > 0:
-                            loss_delta = self.average_price - curr_p
-                            loss_pct = (loss_delta / self.average_price) * 100.0
+                            # Отслеживаем максимальную достигнутую цену в сделке LONG (движется только вверх)
+                            prev_peak = getattr(self, '_peak_position_price', None)
+                            if prev_peak is None or prev_peak < self.average_price:
+                                self._peak_position_price = max(self.average_price, curr_p)
+                            elif curr_p > prev_peak:
+                                self._peak_position_price = curr_p
+                            peak_p = float(self._peak_position_price or self.average_price)
+
+                            # 1. Проверка фиксации накопленной прибыли (Breakeven): от 0.1% до 100%, без кулдауна и без блокировки стороны
+                            gain_pct = ((curr_p - self.average_price) / self.average_price) * 100.0
+                            if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                                if self.has_pending_sell_orders():
+                                    logger.debug(
+                                        f"⏳ [BREAKEVEN] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
+                                        f"ожидаем исполнения..."
+                                    )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                planka_be = self.get_orderbook_planka_state('sell')
+                                if planka_be.get('blocked'):
+                                    if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                        self._last_planka_defer_log_ts = now_loop
+                                        logger.info(
+                                            f"⏸️ [Планка] Выход по защите прибыли BREAKEVEN SELL поставлен в ожидание: {planka_be.get('reason')}"
+                                        )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                self._last_adverse_exit_attempt_ts = now_loop
+                                logger.info(
+                                    f"🎯 [BREAKEVEN] Достигнута цель защиты прибыли LONG +{gain_pct:.2f}% "
+                                    f"(порог: +{breakeven_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"Фиксируем прибыль внутри тренда! Повторный вход по Post-Adverse Bias разрешен без кулдауна в любом направлении."
+                                )
+                                emit_trading_event(
+                                    bot_id=getattr(self, 'bot_id', self.ticker),
+                                    category="trades",
+                                    severity="info",
+                                    title=f"🎯 {getattr(self, 'name', self.ticker)}: Фиксация прибыли (Breakeven +{gain_pct:.2f}%)",
+                                    message=f"Достигнут порог защиты прибыли LONG +{gain_pct:.2f}% (цель: +{breakeven_threshold_pct:.2f}%). Закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    ticker=self.ticker,
+                                    bot_name=getattr(self, 'name', self.ticker),
+                                    broker=getattr(self, 'broker_name', 'БКС'),
+                                    details={"gainPercent": gain_pct, "threshold": breakeven_threshold_pct, "price": curr_p}
+                                )
+                                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                                    self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по LONG")
+                                self.cancel_orders_by_side('buy')
+                                if self.close_long():
+                                    self._peak_position_price = None
+                                    self._adverse_exit_bar_key = None
+                                    self._last_adverse_exit_ts = 0.0
+                                    self._adverse_exit_locked_side = None
+                                    self._post_adverse_bias_pending = True
+                                    self._entry_bar_key = None
+                                    self._last_entry_trade_ts = 0.0
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
+                                    self._latched_macd_signal = None
+                                    self._latched_ma_signal = None
+                                    self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
+                                    self._whipsaw_pending_signal = None
+                                    self._adverse_exit_block_until['long'] = 0.0
+                                self.last_signal = 'SELL'
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
+
+                            # 2. Проверка ADVERSE-EXIT (статического от цены входа ИЛИ динамического Трейлинга от максимума цены peak_p)
+                            ref_stop_base = peak_p if use_trailing else self.average_price
+                            loss_delta = ref_stop_base - curr_p
+                            loss_pct = (loss_delta / ref_stop_base) * 100.0 if ref_stop_base > 0 else 0.0
                             if loss_pct >= adverse_threshold_pct and loss_pct <= 25.0:
                                 if self.has_pending_sell_orders():
                                     logger.debug(
@@ -1936,30 +2058,38 @@ class MABot(BCSBaseBot):
                                     time_module.sleep(2)
                                     continue
                                 self._last_adverse_exit_attempt_ts = now_loop
+                                peak_gain_pct = ((peak_p - self.average_price) / self.average_price) * 100.0
+                                trailing_note = (
+                                    f" [Трейлинг от пика {peak_p:.4f} ₽ (+{peak_gain_pct:.2f}% от входа {self.average_price:.4f} ₽)]"
+                                    if use_trailing and peak_p > self.average_price
+                                    else ""
+                                )
                                 logger.warning(
-                                    f"🚨 [ADVERSE-EXIT] Отклонение цены против LONG на {loss_pct:.2f}% "
-                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"🚨 [ADVERSE-EXIT{' ТРЕЙЛИНГ' if use_trailing else ''}] Отклонение цены против LONG на {loss_pct:.2f}% "
+                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.average_price:.4f} ₽, пик: {peak_p:.4f} ₽, текущая: {curr_p:.4f} ₽){trailing_note}. "
                                     f"Отмена встречных BUY-заявок и защитное закрытие LONG позиции! "
-                                    f"Переоценка направления тренда по правилу Bias на следующей свече."
+                                    f"Повторный вход в LONG заблокирован до открытия следующей свечи (разрешен только разворот в SHORT)."
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
                                     category="risk_alerts",
                                     severity="warn",
-                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
-                                    message=f"Отклонение цены против позиции LONG на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: {'Трейлинг-стоп' if use_trailing else 'Защитный выход'} (Adverse Exit)",
+                                    message=f"Отклонение цены против позиции LONG на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%){trailing_note}. Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
                                     ticker=self.ticker,
                                     bot_name=getattr(self, 'name', self.ticker),
                                     broker=getattr(self, 'broker_name', 'БКС'),
-                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
+                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p, "peakPrice": peak_p, "trailing": use_trailing}
                                 )
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                                 self.cancel_orders_by_side('buy')
                                 if self.close_long():
                                     now_adv = time_module.time()
+                                    self._peak_position_price = None
                                     self._adverse_exit_bar_key = curr_bar_key
                                     self._last_adverse_exit_ts = now_adv
+                                    self._adverse_exit_locked_side = 'BUY'
                                     self._post_adverse_bias_pending = True
                                     self._entry_bar_key = None
                                     self._last_entry_trade_ts = 0.0
@@ -1979,8 +2109,80 @@ class MABot(BCSBaseBot):
                                 continue
 
                         elif self.short_position_open and self.short_average_price > 0:
-                            loss_delta = curr_p - self.short_average_price
-                            loss_pct = (loss_delta / self.short_average_price) * 100.0
+                            # Отслеживаем минимальную достигнутую цену в сделке SHORT (движется только вниз)
+                            prev_peak = getattr(self, '_peak_position_price', None)
+                            if prev_peak is None or prev_peak > self.short_average_price or prev_peak <= 0:
+                                self._peak_position_price = min(self.short_average_price, curr_p)
+                            elif curr_p < prev_peak:
+                                self._peak_position_price = curr_p
+                            peak_p = float(self._peak_position_price or self.short_average_price)
+
+                            # 1. Проверка фиксации накопленной прибыли (Breakeven): от 0.1% до 100%, без кулдауна и без блокировки стороны
+                            gain_pct = ((self.short_average_price - curr_p) / self.short_average_price) * 100.0
+                            if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                                if self.has_pending_buy_orders():
+                                    logger.debug(
+                                        f"⏳ [BREAKEVEN] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
+                                        f"ожидаем исполнения..."
+                                    )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                planka_be = self.get_orderbook_planka_state('buy')
+                                if planka_be.get('blocked'):
+                                    if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                        self._last_planka_defer_log_ts = now_loop
+                                        logger.info(
+                                            f"⏸️ [Планка] Выход по защите прибыли BREAKEVEN BUY поставлен в ожидание: {planka_be.get('reason')}"
+                                        )
+                                    self.save_state()
+                                    time_module.sleep(2)
+                                    continue
+                                self._last_adverse_exit_attempt_ts = now_loop
+                                logger.info(
+                                    f"🎯 [BREAKEVEN] Достигнута цель защиты прибыли SHORT +{gain_pct:.2f}% "
+                                    f"(порог: +{breakeven_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"Фиксируем прибыль внутри тренда! Повторный вход по Post-Adverse Bias разрешен без кулдауна в любом направлении."
+                                )
+                                emit_trading_event(
+                                    bot_id=getattr(self, 'bot_id', self.ticker),
+                                    category="trades",
+                                    severity="info",
+                                    title=f"🎯 {getattr(self, 'name', self.ticker)}: Фиксация прибыли (Breakeven +{gain_pct:.2f}%)",
+                                    message=f"Достигнут порог защиты прибыли SHORT +{gain_pct:.2f}% (цель: +{breakeven_threshold_pct:.2f}%). Закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    ticker=self.ticker,
+                                    bot_name=getattr(self, 'name', self.ticker),
+                                    broker=getattr(self, 'broker_name', 'БКС'),
+                                    details={"gainPercent": gain_pct, "threshold": breakeven_threshold_pct, "price": curr_p}
+                                )
+                                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                                    self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по SHORT")
+                                self.cancel_orders_by_side('sell')
+                                if self.close_short():
+                                    self._peak_position_price = None
+                                    self._adverse_exit_bar_key = None
+                                    self._last_adverse_exit_ts = 0.0
+                                    self._adverse_exit_locked_side = None
+                                    self._post_adverse_bias_pending = True
+                                    self._entry_bar_key = None
+                                    self._last_entry_trade_ts = 0.0
+                                    self._entry_bar_suppressed_close_signal = None
+                                    self._entry_bar_suppressed_close_sources = []
+                                    self._latched_macd_signal = None
+                                    self._latched_ma_signal = None
+                                    self._close_confirm_signal = None
+                                    self._close_confirm_sources = []
+                                    self._whipsaw_pending_signal = None
+                                    self._adverse_exit_block_until['short'] = 0.0
+                                self.last_signal = 'BUY'
+                                self.save_state()
+                                time_module.sleep(2)
+                                continue
+
+                            # 2. Проверка ADVERSE-EXIT (статического от цены входа ИЛИ динамического Трейлинга от минимума цены peak_p)
+                            ref_stop_base = peak_p if use_trailing else self.short_average_price
+                            loss_delta = curr_p - ref_stop_base
+                            loss_pct = (loss_delta / ref_stop_base) * 100.0 if ref_stop_base > 0 else 0.0
                             if loss_pct >= adverse_threshold_pct and loss_pct <= 25.0:
                                 if self.has_pending_buy_orders():
                                     logger.debug(
@@ -2001,30 +2203,38 @@ class MABot(BCSBaseBot):
                                     time_module.sleep(2)
                                     continue
                                 self._last_adverse_exit_attempt_ts = now_loop
+                                peak_gain_pct = ((self.short_average_price - peak_p) / self.short_average_price) * 100.0
+                                trailing_note = (
+                                    f" [Трейлинг от минимума {peak_p:.4f} ₽ (+{peak_gain_pct:.2f}% от входа {self.short_average_price:.4f} ₽)]"
+                                    if use_trailing and peak_p < self.short_average_price
+                                    else ""
+                                )
                                 logger.warning(
-                                    f"🚨 [ADVERSE-EXIT] Отклонение цены против SHORT на {loss_pct:.2f}% "
-                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, текущая: {curr_p:.4f} ₽). "
+                                    f"🚨 [ADVERSE-EXIT{' ТРЕЙЛИНГ' if use_trailing else ''}] Отклонение цены против SHORT на {loss_pct:.2f}% "
+                                    f"(порог: {adverse_threshold_pct:.2f}%, вход: {self.short_average_price:.4f} ₽, минимум: {peak_p:.4f} ₽, текущая: {curr_p:.4f} ₽){trailing_note}. "
                                     f"Отмена встречных SELL-заявок и защитное закрытие SHORT позиции! "
-                                    f"Переоценка направления тренда по правилу Bias на следующей свече."
+                                    f"Повторный вход в SHORT заблокирован до открытия следующей свечи (разрешен только разворот в LONG)."
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
                                     category="risk_alerts",
                                     severity="warn",
-                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: Защитный выход (Adverse Exit)",
-                                    message=f"Отклонение цены против позиции SHORT на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%). Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
+                                    title=f"🚨 {getattr(self, 'name', self.ticker)}: {'Трейлинг-стоп' if use_trailing else 'Защитный выход'} (Adverse Exit)",
+                                    message=f"Отклонение цены против позиции SHORT на {loss_pct:.2f}% (порог: {adverse_threshold_pct:.2f}%){trailing_note}. Защитное закрытие позиции по цене {curr_p:.4f} ₽.",
                                     ticker=self.ticker,
                                     bot_name=getattr(self, 'name', self.ticker),
                                     broker=getattr(self, 'broker_name', 'БКС'),
-                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p}
+                                    details={"lossPercent": loss_pct, "threshold": adverse_threshold_pct, "price": curr_p, "peakPrice": peak_p, "trailing": use_trailing}
                                 )
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                                 self.cancel_orders_by_side('sell')
                                 if self.close_short():
                                     now_adv = time_module.time()
+                                    self._peak_position_price = None
                                     self._adverse_exit_bar_key = curr_bar_key
                                     self._last_adverse_exit_ts = now_adv
+                                    self._adverse_exit_locked_side = 'SELL'
                                     self._post_adverse_bias_pending = True
                                     self._entry_bar_key = None
                                     self._last_entry_trade_ts = 0.0
@@ -2140,20 +2350,47 @@ class MABot(BCSBaseBot):
                         self._entry_bar_suppressed_close_signal = None
                         self._entry_bar_suppressed_close_sources = []
 
+                # Если после ADVERSE-EXIT (или Трейлинга) активна блокировка стороны до открытия следующей свечи,
+                # блокируем также любой обычный сигнал входа в ту же самую сторону на текущей свече
+                locked_side = getattr(self, '_adverse_exit_locked_side', None)
+                locked_bar_key = getattr(self, '_adverse_exit_bar_key', None)
+                is_same_side_locked_on_bar = bool(
+                    locked_side
+                    and (not locked_bar_key or not curr_bar_key or curr_bar_key == locked_bar_key)
+                )
+                if signal and is_same_side_locked_on_bar and signal == locked_side and not self.position_open and not self.short_position_open:
+                    if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
+                        self._last_locked_bar_log_ts = time_module.time()
+                        logger.info(
+                            f"🛡️ [Post-Adverse Lock] Повторный вход в {signal} на текущей свече ({curr_bar_key}) заблокирован "
+                            f"после ADVERSE-EXIT до открытия новой свечи (разрешен только разворот в противоположную сторону)."
+                        )
+                    signal = None
+
                 is_bias_signal = False
                 if not signal and not same_adverse_bar and not same_entry_bar:
                     if getattr(self, '_post_adverse_bias_pending', False):
                         if not self.position_open and not self.short_position_open:
                             post_bias_sig = self._evaluate_bias_trend_signal()
                             if post_bias_sig:
-                                signal = post_bias_sig
-                                is_bias_signal = True
-                                if time_module.time() - getattr(self, '_last_adverse_bias_log_ts', 0.0) >= 15.0:
-                                    self._last_adverse_bias_log_ts = time_module.time()
-                                    logger.info(
-                                        f"🧭 [Post-Adverse Bias] {'Спустя 1 час' if is_daily_tf else 'Новая свеча'} после ADVERSE-EXIT: индикаторы формируют "
-                                        f"тренд {post_bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — открываем позицию!"
-                                    )
+                                if is_same_side_locked_on_bar and post_bias_sig == locked_side:
+                                    if time_module.time() - getattr(self, '_last_adverse_bias_log_ts', 0.0) >= 60.0:
+                                        self._last_adverse_bias_log_ts = time_module.time()
+                                        logger.info(
+                                            f"🛡️ [Post-Adverse Bias] Индикаторы показывают прежнее направление {post_bias_sig} "
+                                            f"({getattr(self, '_last_bias_reason', 'Bias')}), но повторный вход в {locked_side} "
+                                            f"заблокирован до открытия новой свечи (на текущей свече {curr_bar_key} разрешен только противоположный вход)."
+                                        )
+                                else:
+                                    signal = post_bias_sig
+                                    is_bias_signal = True
+                                    if time_module.time() - getattr(self, '_last_adverse_bias_log_ts', 0.0) >= 15.0:
+                                        self._last_adverse_bias_log_ts = time_module.time()
+                                        exit_context = "после ADVERSE-EXIT" if locked_side else "после фиксации прибыли (Breakeven)"
+                                        logger.info(
+                                            f"🧭 [Post-Adverse Bias] {exit_context}: индикаторы формируют "
+                                            f"тренд {post_bias_sig} ({getattr(self, '_last_bias_reason', 'Bias')}) — открываем позицию!"
+                                        )
                     elif getattr(self, 'use_bias', False) and not getattr(self, 'bias_entry_used', False):
                         bias_sig = self.check_initial_bias_signal()
                         if bias_sig:
@@ -2309,6 +2546,7 @@ class MABot(BCSBaseBot):
                                 self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
                                 self.cancel_orders_by_side('sell')
                                 self.close_short()
+                                self._peak_position_price = None
                                 self.last_signal = 'BUY'
                                 self.save_state()
                                 time_module.sleep(2)
@@ -2439,6 +2677,7 @@ class MABot(BCSBaseBot):
                     # после фактического входа/сделки, если свеча уже успела смениться быстро (например, на M1).
                     if (
                         not is_deferred_execution
+                        and not is_bias_signal
                         and since_last_sig_trade < whipsaw_cooldown
                         and getattr(self, 'last_signal', None)
                         and signal != getattr(self, 'last_signal', None)
@@ -2640,6 +2879,7 @@ class MABot(BCSBaseBot):
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
                                 )
                                 if self.close_short():
+                                    self._peak_position_price = None
                                     self.last_signal = 'BUY'
                                     self._last_signal_trade_ts = time_module.time()
                                     self._whipsaw_pending_signal = None
@@ -2710,7 +2950,9 @@ class MABot(BCSBaseBot):
                                         if not is_partial_topup or not getattr(self, '_last_entry_trade_ts', 0.0):
                                             self._last_entry_trade_ts = now_open
                                             self._entry_bar_key = curr_bar_key
+                                            self._peak_position_price = curr_p
                                         self._adverse_exit_bar_key = None
+                                        self._adverse_exit_locked_side = None
                                         self._last_adverse_exit_ts = 0.0
                                         self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None
@@ -2764,6 +3006,7 @@ class MABot(BCSBaseBot):
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
                                 )
                                 if self.close_long():
+                                    self._peak_position_price = None
                                     self.last_signal = 'SELL'
                                     self._last_signal_trade_ts = time_module.time()
                                     self._whipsaw_pending_signal = None
@@ -2841,7 +3084,9 @@ class MABot(BCSBaseBot):
                                         if not is_partial_topup or not getattr(self, '_last_entry_trade_ts', 0.0):
                                             self._last_entry_trade_ts = now_open
                                             self._entry_bar_key = curr_bar_key
+                                            self._peak_position_price = curr_p
                                         self._adverse_exit_bar_key = None
+                                        self._adverse_exit_locked_side = None
                                         self._last_adverse_exit_ts = 0.0
                                         self._post_adverse_bias_pending = False
                                         self._whipsaw_pending_signal = None

@@ -486,13 +486,24 @@ export const BotCard: React.FC<BotCardProps> = ({
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">Защита позиции:</span>
-                    <span className="font-mono text-rose-600 dark:text-rose-300">{multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%</span>
+                    <span className="font-mono text-rose-600 dark:text-rose-300">
+                      {multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%
+                      {(multikState?.use_trailing_stop ?? config.useTrailingStop) ? ' (Трейлинг)' : ''}
+                    </span>
                   </div>
-                  {(multikState?.daily_loss_limit || config.dailyLossLimitRub) ? (
+                  {(multikState?.use_breakeven ?? config.useBreakeven) ? (
+                    <div className="flex justify-between items-center">
+                      <span className="text-gray-500 dark:text-slate-400">Защита прибыли (BE):</span>
+                      <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                        +{multikState?.breakeven_percent ?? config.breakevenPercent ?? 1.5}%
+                      </span>
+                    </div>
+                  ) : null}
+                  {(multikState?.daily_loss_limit || (config as any).dailyLossLimitRub || config.dailyLossLimit) ? (
                     <div className="flex justify-between items-center">
                       <span className="text-gray-500 dark:text-slate-400">Лимит потерь дня:</span>
                       <span className="font-mono text-rose-600 dark:text-rose-300">
-                        -{multikState?.daily_loss_limit ?? config.dailyLossLimitRub} ₽
+                        -{multikState?.daily_loss_limit ?? (config as any).dailyLossLimitRub ?? config.dailyLossLimit} ₽
                       </span>
                     </div>
                   ) : null}

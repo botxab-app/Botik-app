@@ -70,6 +70,12 @@ interface MultikStepProps {
   setDailyLossLimit: (v: number) => void;
   adverseExitPercent?: number;
   setAdverseExitPercent?: (v: number) => void;
+  useTrailingStop?: boolean;
+  setUseTrailingStop?: (v: boolean) => void;
+  useBreakeven?: boolean;
+  setUseBreakeven?: (v: boolean) => void;
+  breakevenPercent?: number;
+  setBreakevenPercent?: (v: number) => void;
   useBias?: boolean;
   setUseBias?: (v: boolean) => void;
   openTestPosition: boolean;
@@ -650,7 +656,9 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
 
 export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
-  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' | 'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' |
+  'useTrailingStop' | 'setUseTrailingStop' | 'useBreakeven' | 'setUseBreakeven' | 'breakevenPercent' | 'setBreakevenPercent' |
+  'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
   strategies = [],
   strategyWeights = {},
   setStrategyWeights,
@@ -662,6 +670,12 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setDailyLossLimit,
   adverseExitPercent = 0.7,
   setAdverseExitPercent,
+  useTrailingStop = false,
+  setUseTrailingStop,
+  useBreakeven = false,
+  setUseBreakeven,
+  breakevenPercent = 1.5,
+  setBreakevenPercent,
   useBias = false,
   setUseBias,
   openTestPosition,
@@ -920,15 +934,101 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           <input
             type="number"
             min={0.1}
-            max={10.0}
+            max={100.0}
             step={0.1}
             value={adverseExitPercent}
-            onChange={(e) => setAdverseExitPercent?.(Math.max(0.1, parseFloat(e.target.value) || 0.7))}
+            onChange={(e) => setAdverseExitPercent?.(Math.min(100.0, Math.max(0.1, parseFloat(e.target.value) || 0.7)))}
             className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
           />
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
-            Стоп-выход при развороте (0.7% для LKOH, SBER и волатильных акций).
+            Порог защитного стоп-выхода ADVERSE-EXIT (после срабатывания блокирует повторный вход в ту же сторону до новой свечи).
           </p>
+        </div>
+      </div>
+
+      {/* Trailing Stop & Breakeven Profit Protection */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {/* Trailing Stop */}
+        <div className={`p-4 rounded-2xl border transition-all ${
+          useTrailingStop
+            ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-700 shadow-2xs'
+            : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700'
+        }`}>
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-gray-900 dark:text-white">
+                  Трейлинг ADVERSE-EXIT
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-indigo-100 dark:bg-indigo-900/70 text-indigo-700 dark:text-indigo-300">
+                  Стоп за пиком
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed">
+                Подтягивает порог защитного выхода ({adverseExitPercent}%) вслед за лучшей достигнутой ценой в сделке только в сторону уменьшения риска. При закрытии по Трейлингу включаются кулдаун и блокировка повторного входа в ту же сторону до открытия новой свечи.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(useTrailingStop)}
+              onChange={(e) => setUseTrailingStop?.(e.target.checked)}
+              className="w-5 h-5 mt-0.5 accent-indigo-600 rounded cursor-pointer shrink-0"
+            />
+          </div>
+        </div>
+
+        {/* Breakeven / Intra-trend Take-Profit */}
+        <div className={`p-4 rounded-2xl border transition-all space-y-3 ${
+          useBreakeven
+            ? 'bg-emerald-50/70 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 shadow-2xs'
+            : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700'
+        }`}>
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-gray-900 dark:text-white">
+                  Защита накопленной прибыли (Breakeven)
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-emerald-100 dark:bg-emerald-900/70 text-emerald-700 dark:text-emerald-300">
+                  0.1% – 100%
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed">
+                Фиксирует прибыль внутри тренда при достижении заданного % (эффективно в боковике 1–2%). Выход по Breakeven работает <strong>без кулдауна</strong> и позволяет дальше заходить в любом направлении по Post-Adverse Bias.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(useBreakeven)}
+              onChange={(e) => setUseBreakeven?.(e.target.checked)}
+              className="w-5 h-5 mt-0.5 accent-emerald-600 rounded cursor-pointer shrink-0"
+            />
+          </div>
+
+          {useBreakeven && (
+            <div className="pt-2 border-t border-emerald-200/60 dark:border-emerald-800/60 flex items-center justify-between gap-3">
+              <label className="text-xs font-semibold text-gray-700 dark:text-slate-300">
+                Порог фиксации прибыли (%):
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0.1}
+                  max={100.0}
+                  step={0.1}
+                  value={breakevenPercent}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val)) {
+                      setBreakevenPercent?.(Math.min(100.0, Math.max(0.1, val)));
+                    }
+                  }}
+                  className="w-28 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-sm font-bold font-mono text-emerald-700 dark:text-emerald-300 text-right"
+                />
+                <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400">%</span>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

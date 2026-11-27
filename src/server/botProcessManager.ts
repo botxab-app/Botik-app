@@ -88,6 +88,9 @@ export interface ActiveBotConfig {
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number;
+  useTrailingStop?: boolean;
+  useBreakeven?: boolean;
+  breakevenPercent?: number;
   useBias?: boolean;
   openTestPosition?: boolean;
   [key: string]: any;
@@ -978,6 +981,7 @@ class BotProcessManager {
           '--max-pos', String(config.maxPositionPercent ?? 50.0),
           '--daily-loss', String(config.dailyLossLimit ?? 0.0),
           '--adverse-exit-percent', String(config.adverseExitPercent ?? 0.7),
+          '--breakeven-percent', String(config.breakevenPercent ?? 1.5),
           '--broker', broker,
         ];
 
@@ -995,6 +999,8 @@ class BotProcessManager {
         if (config.strategyWeights && Object.keys(config.strategyWeights).length > 0) {
           args.push('--strategy-weights', JSON.stringify(config.strategyWeights));
         }
+        if (config.useTrailingStop) args.push('--use-trailing-stop');
+        if (config.useBreakeven) args.push('--use-breakeven');
         if (config.useBias) args.push('--use-bias');
         if (config.openTestPosition) args.push('--open-test-position');
       } else {

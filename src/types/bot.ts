@@ -105,6 +105,9 @@ export interface BotConfig {
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number; // Порог защитного выхода против тренда (%, по умолчанию 0.7%)
+  useTrailingStop?: boolean; // Подтягивание ADVERSE-EXIT за максимальной ценой в сделке (Трейлинг)
+  useBreakeven?: boolean; // Защита накопленной прибыли внутри тренда (Breakeven / Тейк-профит)
+  breakevenPercent?: number; // Порог закрытия в прибыль по Breakeven (0.1% - 100%, по умолчанию 1.5%)
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
   strategyWeights?: Record<string, number>;
@@ -212,6 +215,9 @@ export interface PresetConfig {
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number;
+  useTrailingStop?: boolean;
+  useBreakeven?: boolean;
+  breakevenPercent?: number;
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
   strategyWeights?: Record<string, number>;
