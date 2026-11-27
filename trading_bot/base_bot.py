@@ -1016,6 +1016,7 @@ class BCSBaseBot:
 
             raw_st = str(order_state.get("executionReportStatus") or "")
             lot_size = int(order_state.get("lotSize") or getattr(self, "lot_size", 1) or 1)
+            lots_req = int(order_state.get("lotsRequested", 0) or 0)
             lots_exec = int(order_state.get("lotsExecuted", 0) or 0)
             exec_qty = float(lots_exec * lot_size)
 
@@ -1170,7 +1171,7 @@ class BCSBaseBot:
                 if reject_meta_copy is not None:
                     self._handle_sync_order_reject(
                         side=str(reject_meta_copy.get("side") or ("buy" if side_code == "1" else "sell")),
-                        qty=int(reject_meta_copy.get("quantity") or (lots_req * lot_sz) or 1),
+                        qty=int(reject_meta_copy.get("quantity") or (lots_req * lot_size) or 1),
                         price=reject_meta_copy.get("price") or avg_price or self.cached_price,
                         is_short=bool(reject_meta_copy.get("is_short", False)),
                         is_closing=bool(reject_meta_copy.get("is_closing", False)),
@@ -3065,15 +3066,15 @@ class BCSBaseBot:
             self._save_realized_pl_state()
 
             # Синхронно корректируем daily_loss_limit_state.json, если искажение произошло сегодня
-            if os.path.exists(self.daily_loss_state_file):
+            if os.path.exists(self.daily_loss_limit_file):
                 try:
-                    with open(self.daily_loss_state_file, 'r', encoding='utf-8') as df:
+                    with open(self.daily_loss_limit_file, 'r', encoding='utf-8') as df:
                         ddata = json.load(df)
                     cur_daily = float(ddata.get('daily_realized_pl', 0.0) or 0.0)
                     if abs(cur_daily - old_pl) < 5000.0 or cur_daily > abs(removed_pl) * 0.5:
                         ddata['daily_realized_pl'] = round(cur_daily - removed_pl, 4)
                         self.daily_realized_pl = ddata['daily_realized_pl']
-                        with open(self.daily_loss_state_file, 'w', encoding='utf-8') as df:
+                        with open(self.daily_loss_limit_file, 'w', encoding='utf-8') as df:
                             json.dump(ddata, df, ensure_ascii=False, indent=2)
                 except Exception:
                     pass

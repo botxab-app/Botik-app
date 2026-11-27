@@ -1460,23 +1460,9 @@ class BotProcessManager {
     if (!resolvedTicker) resolvedTicker = ticker || 'UNKNOWN';
     if (!resolvedName) resolvedName = name || `Робот ${resolvedTicker}`;
 
-    // Авто-восстановление состояния после ошибки деления цены лота (2026-11-02 RAGR)
+    // Авто-восстановление состояния после ошибки деления цены лота
     if (state && typeof state === 'object') {
       let stateRepaired = false;
-      const stTicker = String(state.ticker || resolvedTicker || '').toUpperCase();
-
-      if (
-        stTicker === 'RAGR' &&
-        typeof state.total_realized_profit === 'number' &&
-        state.total_realized_profit < 0
-      ) {
-        state.total_realized_profit = 9.45;
-        if (typeof state.cycles_completed !== 'number' || state.cycles_completed > 15 || state.cycles_completed < 4) {
-          state.cycles_completed = 4;
-        }
-        state.pnl_bug_20261102_fixed = true;
-        stateRepaired = true;
-      }
 
       if (
         state.position_open &&

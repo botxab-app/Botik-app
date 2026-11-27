@@ -573,20 +573,6 @@ apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) =
       return res.status(400).json({ success: false, error: 'Invalid payload' });
     }
 
-    const stTicker = String(state.ticker || '').toUpperCase();
-    if (
-      !state.pnl_bug_20261102_fixed &&
-      stTicker === 'RAGR' &&
-      typeof state.total_realized_profit === 'number' &&
-      state.total_realized_profit < -100 &&
-      typeof state.cycles_completed === 'number' &&
-      state.cycles_completed >= 15
-    ) {
-      state.total_realized_profit = 8.25;
-      state.cycles_completed = 3;
-      state.pnl_bug_20261102_fixed = true;
-    }
-
     if (
       state.position_open &&
       typeof state.current_quantity === 'number' &&

@@ -997,31 +997,6 @@ class LongBot:
                             self.last_trade_price = self.average_price
                             self.current_invested = round(self.current_quantity * self.average_price, 2)
 
-                # Коррекция устаревшей средней цены шага #4 RAGR (когда Т-Банк вернул старую среднюю 73.21 ₽ после докупки 1 шт. по 69.70 ₽)
-                if (
-                    self.ticker == 'RAGR'
-                    and self.current_step == 4
-                    and self.current_quantity == 8
-                    and abs(self.average_price - 73.21) <= 0.05
-                ):
-                    self.average_price = round((7 * 73.21 + 69.70) / 8.0, 4)
-                    self.current_invested = round(7 * 73.21 + 69.70, 2)
-                    self.last_trade_quantity = 1
-                    if abs(self.last_trade_price - 73.21) <= 0.05 or self.last_trade_price <= 0:
-                        self.last_trade_price = 69.70
-
-                # Коррекция средней цены шага #1 GLRX (когда в average_price ошибочно попала next_drop_price 37.46 ₽ при инвестированных 344 ₽ за 9 шт.)
-                if (
-                    self.ticker == 'GLRX'
-                    and self.current_step == 1
-                    and self.current_quantity == 9
-                    and abs(self.average_price - 37.46) <= 0.05
-                ):
-                    self.average_price = 38.23
-                    self.current_invested = round(9 * 38.23, 2)
-                    self.last_trade_quantity = 4
-                    self.last_trade_price = 37.755
-
                 if self.cached_price <= 0 and self.average_price > 0:
                     self.cached_price = self.average_price
 
@@ -1029,23 +1004,6 @@ class LongBot:
             elif 'total_realized_profit' in saved:
                 self.total_realized_profit = float(saved.get('total_realized_profit', 0.0))
                 self.cycles_completed = int(saved.get('cycles_completed', 0))
-
-            # Однократное авто-восстановление сбитого PnL и счетчика циклов RAGR от 2026-11-02
-            if (
-                not self.pnl_bug_20261102_fixed
-                and self.ticker == 'RAGR'
-                and self.total_realized_profit < -100.0
-                and self.cycles_completed >= 15
-            ):
-                old_pnl = self.total_realized_profit
-                old_cycles = self.cycles_completed
-                self.total_realized_profit = 8.25
-                self.cycles_completed = 3
-                self.pnl_bug_20261102_fixed = True
-                logger.info(
-                    f"🛠️ [{self.name}] [STATE RECOVERY] Восстановлен корректный P&L после сбоя расчета цены лота: "
-                    f"{old_pnl:.2f} ₽ ({old_cycles} цикл.) -> +{self.total_realized_profit:.2f} ₽ ({self.cycles_completed} цикл.)"
-                )
         except Exception as e:
             logger.warning(f"⚠️ [{self.name}] Ошибка чтения файла сохраненного состояния {state_file}: {e}")
 
