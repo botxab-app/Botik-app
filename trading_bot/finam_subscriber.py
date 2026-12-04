@@ -552,7 +552,13 @@ class FinamStreamSubscriber:
                                 # Используем mid-price стакана только при узком спреде (<= 2%) и наличии эталонной цены
                                 if (ask_p - bid_p) / bid_p <= 0.02:
                                     mid_p = (bid_p + ask_p) / 2.0
-                                    ref_p = self._last_price or (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                                    q_tkr = str(getattr(q, "symbol", "") or (symbols[0] if symbols else "")).split("@")[0].strip().upper()
+                                    ad_ref = (
+                                        self.adapter.get_cached_stream_price(q_tkr, max_age=3600.0)
+                                        if (self.adapter and hasattr(self.adapter, "get_cached_stream_price"))
+                                        else (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                                    )
+                                    ref_p = self._last_price or ad_ref
                                     if not ref_p or ref_p <= 0 or abs(mid_p - ref_p) / ref_p <= 0.05:
                                         price = mid_p
                             if price > 0:
@@ -941,7 +947,13 @@ class FinamStreamSubscriber:
                     if price <= 0 and bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
                         if (ask_p - bid_p) / bid_p <= 0.02:
                             mid_p = (bid_p + ask_p) / 2.0
-                            ref_p = self._last_price or (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                            q_tkr = str(q.get("symbol") or payload.get("symbol") or "").split("@")[0].strip().upper()
+                            ad_ref = (
+                                self.adapter.get_cached_stream_price(q_tkr, max_age=3600.0)
+                                if (self.adapter and hasattr(self.adapter, "get_cached_stream_price"))
+                                else (getattr(self.adapter, "_cached_stream_price", None) if self.adapter else None)
+                            )
+                            ref_p = self._last_price or ad_ref
                             if not ref_p or ref_p <= 0 or abs(mid_p - ref_p) / ref_p <= 0.05:
                                 price = mid_p
                     if price > 0:

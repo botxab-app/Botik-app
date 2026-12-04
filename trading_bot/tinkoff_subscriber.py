@@ -951,7 +951,7 @@ class TinkoffStreamSubscriber:
                 self.last_price = c
                 self.last_update_time = time.time()
                 if self.adapter and hasattr(self.adapter, "update_cached_stream_price"):
-                    self.adapter.update_cached_stream_price(c)
+                    self.adapter.update_cached_stream_price(c, ticker=ticker)
 
             if self.on_candle_update:
                 try:
@@ -970,10 +970,18 @@ class TinkoffStreamSubscriber:
             lp = data["lastPrice"]
             p = quotation_to_float(lp.get("price"))
             if p > 0:
+                lp_uid = str(lp.get("instrumentUid") or "")
+                lp_figi = str(lp.get("figi") or "")
+                lp_ticker = (
+                    str(lp.get("ticker") or "").strip().upper()
+                    or self._id_to_ticker.get(lp_uid)
+                    or self._id_to_ticker.get(lp_figi)
+                    or (self._subscriptions[0].get("ticker") if self._subscriptions else "")
+                )
                 self.last_price = p
                 self.last_update_time = time.time()
                 if self.adapter and hasattr(self.adapter, "update_cached_stream_price"):
-                    self.adapter.update_cached_stream_price(p)
+                    self.adapter.update_cached_stream_price(p, ticker=lp_ticker)
                 if self.on_price_update:
                     try:
                         self.on_price_update(p)

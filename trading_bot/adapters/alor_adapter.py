@@ -7,6 +7,7 @@ Alor Open API v2 Adapter
 
 import json
 import logging
+import threading
 import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -57,8 +58,19 @@ class AlorAdapter(BaseExchangeAdapter):
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
         self.stream_subscriber: Optional[Any] = None
+        self._price_cache_lock = threading.Lock()
+        self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
+
+        self._portfolio_cache_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
+        self._balance_cache: Optional[AccountBalance] = None
+        self._balance_cache_time: float = 0.0
+        self._positions_cache: Optional[List[Position]] = None
+        self._positions_cache_time: float = 0.0
+
+    PORTFOLIO_CACHE_TTL = 2.5
 
     @property
     def broker_id(self) -> str:
@@ -74,20 +86,24 @@ class AlorAdapter(BaseExchangeAdapter):
         now = time_module.time()
         if self.jwt_token and now < self.jwt_expiry - 60:
             return True
-        try:
-            url = f"{self.OAUTH_URL}?token={self.refresh_token}"
-            resp = requests.post(url, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                self.jwt_token = data.get("AccessToken")
-                self.jwt_expiry = now + 1800  # 30 min JWT lifetime
-                logger.info(f"🔑 [Алор Adapter] Авторизация успешна (JWT получен)")
+        with self._auth_lock:
+            now = time_module.time()
+            if self.jwt_token and now < self.jwt_expiry - 60:
                 return True
-            else:
-                logger.error(f"[Алор Adapter] Ошибка обновления JWT: {resp.text[:200]}")
-        except Exception as e:
-            logger.error(f"[Алор Adapter] Сетевая ошибка авторизации: {e}")
-        return False
+            try:
+                url = f"{self.OAUTH_URL}?token={self.refresh_token}"
+                resp = requests.post(url, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    self.jwt_token = data.get("AccessToken")
+                    self.jwt_expiry = now + 1800  # 30 min JWT lifetime
+                    logger.info(f"🔑 [Алор Adapter] Авторизация успешна (JWT получен)")
+                    return True
+                else:
+                    logger.error(f"[Алор Adapter] Ошибка обновления JWT: {resp.text[:200]}")
+            except Exception as e:
+                logger.error(f"[Алор Adapter] Сетевая ошибка авторизации: {e}")
+            return False
 
     def get_jwt_token(self) -> Optional[str]:
         """Возвращает актуальный JWT токен, при необходимости обновляя его."""
@@ -95,11 +111,44 @@ class AlorAdapter(BaseExchangeAdapter):
             return self.jwt_token
         return None
 
-    def update_cached_stream_price(self, price: float):
-        """Обновляет тиковую цену, полученную из WebSocket стрима."""
-        if price and price > 0:
-            self._cached_stream_price = price
-            self._cached_stream_price_time = time_module.time()
+    def update_cached_stream_price(self, price: float, ticker: Optional[str] = None):
+        """Обновляет тиковую цену, полученную из WebSocket стрима (с изоляцией по тикеру)."""
+        if not price or price <= 0:
+            return
+        now = time_module.time()
+        val = float(price)
+        clean = (ticker or "").strip().upper()
+        with self._price_cache_lock:
+            self._cached_stream_price_time = now
+            if clean:
+                self._cached_stream_prices_by_ticker[clean] = (val, now)
+                if len(self._cached_stream_prices_by_ticker) > 1:
+                    self._cached_stream_price = None
+                else:
+                    self._cached_stream_price = val
+            elif not self._cached_stream_prices_by_ticker:
+                self._cached_stream_price = val
+
+    def get_cached_stream_price(self, ticker: Optional[str] = None, max_age: float = 15.0) -> Optional[float]:
+        """Возвращает свежую потоковую цену строго для указанного тикера."""
+        now = time_module.time()
+        clean = (ticker or "").strip().upper()
+        with self._price_cache_lock:
+            if clean:
+                rec = self._cached_stream_prices_by_ticker.get(clean)
+                if rec and rec[0] > 0 and (now - rec[1]) <= max_age:
+                    return rec[0]
+                if self._cached_stream_prices_by_ticker:
+                    return None
+            if self._cached_stream_price and self._cached_stream_price > 0 and (now - self._cached_stream_price_time) <= max_age:
+                return self._cached_stream_price
+        return None
+
+    def invalidate_portfolio_cache(self) -> None:
+        """Сбрасывает TTL-кэш баланса и позиций."""
+        with self._portfolio_cache_lock:
+            self._balance_cache_time = 0.0
+            self._positions_cache_time = 0.0
 
     def _headers(self, req_id: Optional[str] = None) -> Dict[str, str]:
         headers = {
@@ -111,6 +160,14 @@ class AlorAdapter(BaseExchangeAdapter):
         return headers
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not force_refresh:
+            with self._portfolio_cache_lock:
+                if (
+                    self._balance_cache is not None
+                    and (time_module.time() - self._balance_cache_time) < self.PORTFOLIO_CACHE_TTL
+                ):
+                    return self._balance_cache
+
         if not self.authenticate() or not self.portfolio:
             return None
         try:
@@ -128,7 +185,7 @@ class AlorAdapter(BaseExchangeAdapter):
                 )
                 raw_free = data.get("freeMoney") or data.get("moneyFree")
                 free_money = float(raw_free) if raw_free is not None and float(raw_free) > 0 else buying_power
-                return AccountBalance(
+                bal = AccountBalance(
                     currency="RUB",
                     available=free_money,
                     blocked=max(0.0, buying_power - free_money),
@@ -136,6 +193,10 @@ class AlorAdapter(BaseExchangeAdapter):
                     settle_terms={"T1": free_money},
                     broker=self._broker_id
                 )
+                with self._portfolio_cache_lock:
+                    self._balance_cache = bal
+                    self._balance_cache_time = time_module.time()
+                return bal
             else:
                 logger.warning(f"[Алор Adapter] Ответ баланса HTTP {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
@@ -151,6 +212,14 @@ class AlorAdapter(BaseExchangeAdapter):
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not force_refresh:
+            with self._portfolio_cache_lock:
+                if (
+                    self._positions_cache is not None
+                    and (time_module.time() - self._positions_cache_time) < self.PORTFOLIO_CACHE_TTL
+                ):
+                    return list(self._positions_cache)
+
         if not self.authenticate() or not self.portfolio:
             return []
         try:
@@ -176,6 +245,9 @@ class AlorAdapter(BaseExchangeAdapter):
                         currency="RUB",
                         broker=self._broker_id
                     ))
+                with self._portfolio_cache_lock:
+                    self._positions_cache = list(positions)
+                    self._positions_cache_time = time_module.time()
                 return positions
         except Exception as e:
             logger.error(f"[Алор Adapter] Ошибка получения позиций: {e}")
@@ -210,11 +282,10 @@ class AlorAdapter(BaseExchangeAdapter):
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
-        # 1. Если подключен WebSocket стрим, используем свежую тиковую цену
-        now = time_module.time()
-        if self._cached_stream_price and self._cached_stream_price > 0:
-            if (now - self._cached_stream_price_time) < 15:
-                return self._cached_stream_price
+        # 1. Если подключен WebSocket стрим, используем свежую тиковую цену строго по тикеру
+        cached = self.get_cached_stream_price(clean, max_age=15.0)
+        if cached and cached > 0:
+            return cached
 
         # 2. Опрашиваем Alor Securities REST API (в реальном времени при наличии JWT)
         if self.authenticate():

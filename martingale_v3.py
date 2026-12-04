@@ -663,8 +663,13 @@ class BcsMarketDataWsClient:
 
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
 class LongBot:
-    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None):
+    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None, user_id: Optional[str] = None):
         self.bot_id = bot_id or config.get('id', str(uuid.uuid4())[:8])
+        self.user_id: Optional[str] = (
+            str(user_id or config.get('userId') or config.get('user_id') or '').strip()
+            or os.environ.get('USER_ID', '').strip()
+            or None
+        )
         self.name = config.get('name', f"Робот {config.get('ticker', 'TQBR')}")
         self.ticker = config.get('ticker', 'SBER')
         # ВСЕГДА используем TQBR (primaryBoard игнорируется согласно требованиям):
@@ -812,7 +817,7 @@ class LongBot:
                             self.price_source = "finam_ws"
                             self._stream_price_update_time = time_module.time()
                             if hasattr(self.adapter, "update_cached_stream_price"):
-                                self.adapter.update_cached_stream_price(p)
+                                self.adapter.update_cached_stream_price(p, ticker=self.ticker)
 
                     self.finam_ws_client = FinamStreamSubscriber(
                         token_provider=token_provider,
@@ -841,7 +846,7 @@ class LongBot:
                             self.price_source = "tbank_ws"
                             self._stream_price_update_time = time_module.time()
                             if hasattr(self.adapter, "update_cached_stream_price"):
-                                self.adapter.update_cached_stream_price(p)
+                                self.adapter.update_cached_stream_price(p, ticker=self.ticker)
 
                     self.tinkoff_ws_client = TinkoffStreamSubscriber(
                         token=token,
@@ -1533,6 +1538,7 @@ class LongBot:
                 )
                 emit_trading_event(
                     bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"🔄 {self.name}: Переключение на лимитные заявки",
@@ -1881,6 +1887,7 @@ class LongBot:
                     self._last_low_balance_notif = now
                     emit_trading_event(
                         bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                         category="risk_alerts",
                         severity="warn",
                         title=f"⚠️ {self.name}: Недостаточно средств",
@@ -1914,6 +1921,7 @@ class LongBot:
                 self._last_low_balance_notif = now
                 emit_trading_event(
                     bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {self.name}: Недостаточно средств",
@@ -1967,6 +1975,7 @@ class LongBot:
         if is_auth_error or self.network_error_count in (3, 5):
             emit_trading_event(
                 bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                 category="broker",
                 severity="error" if is_auth_error else "warn",
                 title=f"⚠️ {self.name}: Сбой шлюза {broker_title}",
@@ -2066,6 +2075,7 @@ class LongBot:
             )
             emit_trading_event(
                 bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                 category="risk_alerts",
                 severity="error",
                 title=f"⛔ {self.name}: Превышен бюджет кошелька E",
@@ -2137,6 +2147,7 @@ class LongBot:
                         self._last_qual_notif = now
                         emit_trading_event(
                             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                             category="risk_alerts",
                             severity="error",
                             title=f"⛔ {self.name}: Требуется тестирование / квалификация",
@@ -2162,6 +2173,7 @@ class LongBot:
                         self._last_reject_notif = now
                         emit_trading_event(
                             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                             category="risk_alerts",
                             severity="warn",
                             title=f"⚠️ {self.name}: Заявка отклонена брокером",
@@ -2263,6 +2275,7 @@ class LongBot:
         )
         emit_trading_event(
             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
             category="trades",
             severity="info",
             title=f"🛒 {self.name}: Старт цикла #{self.cycles_completed + 1}",
@@ -2347,6 +2360,7 @@ class LongBot:
         )
         emit_trading_event(
             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
             category="trades",
             severity="info",
             title=f"⚡ {self.name}: Усреднение шаг #{self.current_step}",
@@ -2428,6 +2442,7 @@ class LongBot:
             )
             emit_trading_event(
                 bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                 category="take_profit",
                 severity="success",
                 title=f"🎯 {self.name}: Тейк-профит исполнен!",
@@ -2671,6 +2686,7 @@ class LongBot:
                 self._last_budget_limit_notif = now
                 emit_trading_event(
                     bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {self.name}: Достигнут лимит кошелька E",
@@ -2782,6 +2798,7 @@ class LongBot:
                         self._last_qual_notif = now
                         emit_trading_event(
                             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                             category="risk_alerts",
                             severity="error",
                             title=f"⛔ {self.name}: Требуется тестирование / квалификация",
@@ -2806,6 +2823,7 @@ class LongBot:
                         self._last_reject_notif = now
                         emit_trading_event(
                             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
                             category="risk_alerts",
                             severity="warn",
                             title=f"⚠️ {self.name}: Заявка усреднения отклонена",
@@ -2956,6 +2974,7 @@ class LongBot:
         )
         emit_trading_event(
             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
             category="trades",
             severity="info",
             title=f"⚡ {self.name}: Усреднение шаг #{self.current_step}",
@@ -3119,6 +3138,7 @@ class LongBot:
         )
         emit_trading_event(
             bot_id=self.bot_id,
+            user_id=getattr(self, 'user_id', None),
             category="take_profit",
             severity="success",
             title=f"🎯 {self.name}: Тейк-профит исполнен!",

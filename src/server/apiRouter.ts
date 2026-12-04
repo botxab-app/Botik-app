@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { botProcessManager } from './botProcessManager';
+import { shardHostManager, verifyInternalApiSecret } from './shardHostManager';
 import { userStore } from './userStore';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
@@ -621,7 +622,7 @@ apiRouter.get('/internal/bots/:id/state', async (req: Request, res: Response) =>
 });
 
 // 3. Start bot process
-apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
+apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -718,7 +719,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
       } catch (_) {}
     }
 
-    const result = botProcessManager.startBot({
+    const result = await botProcessManager.startBot({
       id: botId,
       ...body,
       userId: user?.id,
@@ -744,7 +745,7 @@ apiRouter.post('/bots/:id/start', (req: Request, res: Response) => {
 });
 
 // 4. Stop bot process
-apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
+apiRouter.post('/bots/:id/stop', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -767,7 +768,7 @@ apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
       }
     }
 
-    const result = botProcessManager.stopBot(botId);
+    const result = await botProcessManager.stopBot(botId);
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -775,7 +776,7 @@ apiRouter.post('/bots/:id/stop', (req: Request, res: Response) => {
 });
 
 // 5. Start all bots
-apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
+apiRouter.post('/bots/start-all', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -843,7 +844,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
         continue;
       }
 
-      const resStart = botProcessManager.startBot({
+      const resStart = await botProcessManager.startBot({
         ...b,
         id: b.id,
         userId: user?.id,
@@ -874,7 +875,7 @@ apiRouter.post('/bots/start-all', (req: Request, res: Response) => {
 });
 
 // 6. Stop all bots (scoped to caller unless admin)
-apiRouter.post('/bots/stop-all', (req: Request, res: Response) => {
+apiRouter.post('/bots/stop-all', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -882,7 +883,7 @@ apiRouter.post('/bots/stop-all', (req: Request, res: Response) => {
     }
 
     if (caller.user.role === 'admin') {
-      const result = botProcessManager.stopAll();
+      const result = await botProcessManager.stopAll();
       return res.json({ success: true, ...result, message: `[Администратор] Остановлено ${result.count} процессов роботов.` });
     }
 
@@ -890,8 +891,8 @@ apiRouter.post('/bots/stop-all', (req: Request, res: Response) => {
     let count = 0;
     for (const b of userBots) {
       if (b && b.id) {
-        const stopped = botProcessManager.stopBot(b.id);
-        if (stopped) count++;
+        const stopped = await botProcessManager.stopBot(b.id);
+        if (stopped?.success) count++;
       }
     }
     res.json({ success: true, count, message: `Остановлено ваших роботов: ${count}.` });
@@ -1224,7 +1225,7 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
 });
 
 // 9e. Delete single Bot for Registered User
-apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
+apiRouter.delete('/user/bots/:id', async (req: Request, res: Response) => {
   try {
     const botId = req.params.id;
     const caller = resolveCallerUser(req);
@@ -1251,7 +1252,7 @@ apiRouter.delete('/user/bots/:id', (req: Request, res: Response) => {
     }
 
     // Stop background process if active and remove isolated bot secrets
-    botProcessManager.stopBot(botId);
+    await botProcessManager.stopBot(botId);
     botProcessManager.deleteBotData(botId);
 
     const result = userStore.deleteBot(userId, botId);
@@ -2216,6 +2217,7 @@ apiRouter.get('/admin/overview', (req: Request, res: Response) => {
           totalCpuPercent: fleetResourceUsage.totalCpuPercent,
           totalRamMb: fleetResourceUsage.totalRamMb,
         },
+        shards: shardHostManager.getShardsSummary(),
         system: {
           osType: os.type(),
           platform: os.platform(),
@@ -2260,7 +2262,12 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
       const bots = Array.isArray(u.bots) ? u.bots : [];
       for (const bot of bots) {
         const live = activeFleetMap.get(bot.id) || botProcessManager.getBotProcessStatus(bot.id, bot.ticker, bot.name);
-        const isRunning = live.isRunning || (live.pid && botProcessManager.isPidAlive(live.pid));
+        const isRunning = Boolean(
+          activeFleetMap.has(bot.id) ||
+          live.isRunning ||
+          live.status === 'running' ||
+          (live.pid && !shardHostManager.isShardPid(live.pid) && botProcessManager.isPidAlive(live.pid))
+        );
 
         const resources = isRunning && live.pid
           ? (live.cpuPercent !== undefined ? { cpuPercent: live.cpuPercent, memoryRssMb: live.memoryRssMb } : botProcessManager.getProcessResourceUsage(live.pid))
@@ -2421,12 +2428,12 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
 });
 
 // 28. Admin: Stop specific bot
-apiRouter.post('/admin/fleet/:id/stop', (req: Request, res: Response) => {
+apiRouter.post('/admin/fleet/:id/stop', async (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
 
   try {
     const botId = req.params.id;
-    const result = botProcessManager.stopBot(botId);
+    const result = await botProcessManager.stopBot(botId);
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2451,7 +2458,7 @@ apiRouter.post('/admin/fleet/clean-ghosts', async (req: Request, res: Response) 
 });
 
 // 29. Admin: Restart specific bot
-apiRouter.post('/admin/fleet/:id/start', (req: Request, res: Response) => {
+apiRouter.post('/admin/fleet/:id/start', async (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
 
   try {
@@ -2473,7 +2480,7 @@ apiRouter.post('/admin/fleet/:id/start', (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Конфигурация робота не найдена' });
     }
 
-    const result = botProcessManager.startBot({
+    const result = await botProcessManager.startBot({
       ...foundBot,
       token: foundToken
     });
@@ -2484,11 +2491,11 @@ apiRouter.post('/admin/fleet/:id/start', (req: Request, res: Response) => {
 });
 
 // 30. Admin: Emergency Stop ALL running bots
-apiRouter.post('/admin/fleet/emergency-stop', (req: Request, res: Response) => {
+apiRouter.post('/admin/fleet/emergency-stop', async (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
 
   try {
-    const result = botProcessManager.stopAll();
+    const result = await botProcessManager.stopAll();
     res.json({
       success: true,
       message: `Аварийная остановка выполнена. Остановлено процессов: ${result.count}`,
@@ -2587,7 +2594,7 @@ apiRouter.delete('/admin/users/:id', async (req: Request, res: Response) => {
     if (user && Array.isArray(user.bots)) {
       for (const b of user.bots) {
         if (b && b.id) {
-          botProcessManager.stopBot(b.id);
+          await botProcessManager.stopBot(b.id);
           botProcessManager.deleteBotData(b.id);
         }
       }
@@ -3442,8 +3449,7 @@ apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
     const isLocal = rawIp.includes('127.0.0.1') || rawIp.includes('::1') || rawIp.includes('localhost') || !rawIp;
 
     const secret = req.headers['x-internal-secret'];
-    const expectedSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
-    const isSecretValid = secret === expectedSecret;
+    const isSecretValid = verifyInternalApiSecret(secret);
 
     if (!isLocal && !isSecretValid) {
       return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });

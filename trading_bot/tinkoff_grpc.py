@@ -203,6 +203,21 @@ SUBSCRIPTION_INTERVAL_ENUM_MAP = {
     "SUBSCRIPTION_INTERVAL_4_HOUR": 11,
 }
 
+# Enum: SubscriptionStatus (MarketDataStreamService, marketdata.proto)
+SUBSCRIPTION_STATUS_ENUM_MAP = {
+    0: "SUBSCRIPTION_STATUS_UNSPECIFIED",
+    1: "SUBSCRIPTION_STATUS_SUCCESS",
+    2: "SUBSCRIPTION_STATUS_INSTRUMENT_NOT_FOUND",
+    3: "SUBSCRIPTION_STATUS_SUBSCRIPTION_ACTION_IS_INVALID",
+    4: "SUBSCRIPTION_STATUS_DEPTH_IS_INVALID",
+    5: "SUBSCRIPTION_STATUS_INTERVAL_IS_INVALID",
+    6: "SUBSCRIPTION_STATUS_LIMIT_IS_EXCEEDED",
+    7: "SUBSCRIPTION_STATUS_INTERNAL_ERROR",
+    8: "SUBSCRIPTION_STATUS_TOO_MANY_REQUESTS",
+    9: "SUBSCRIPTION_STATUS_SUBSCRIPTION_NOT_FOUND",
+    10: "SUBSCRIPTION_STATUS_SOURCE_IS_INVALID",
+}
+
 
 # =====================================================================
 # 2. ТОЧНАЯ КОНВЕРТАЦИЯ QUOTATION / MONEYVALUE (UNITS & NANO)
@@ -1197,6 +1212,54 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
     f = _parse_proto_fields(buf)
     out: Dict[str, Any] = {}
 
+    def _sub_status(sf_item: Dict[int, List[Tuple[int, Any]]], field_num: int) -> str:
+        code = _get_int32(sf_item, field_num, 0)
+        return SUBSCRIPTION_STATUS_ENUM_MAP.get(code, f"SUBSCRIPTION_STATUS_{code}")
+
+    # 1: SubscribeCandlesResponse
+    sc_buf = _get_bytes(f, 1)
+    if sc_buf is not None:
+        sf = _parse_proto_fields(sc_buf)
+        subs = []
+        for sub_buf in _get_bytes_list(sf, 2):
+            x = _parse_proto_fields(sub_buf)
+            subs.append({
+                "figi": _get_str(x, 1),
+                "interval": _get_int32(x, 2, 0),
+                "subscriptionStatus": _sub_status(x, 3),
+                "instrumentUid": _get_str(x, 4),
+                "streamId": _get_str(x, 6),
+                "subscriptionId": _get_str(x, 7),
+                "ticker": _get_str(x, 10),
+                "classCode": _get_str(x, 11),
+            })
+        out["subscribeCandlesResponse"] = {
+            "trackingId": _get_str(sf, 1),
+            "candlesSubscriptions": subs,
+        }
+
+    # 2: SubscribeOrderBookResponse
+    sob_buf = _get_bytes(f, 2)
+    if sob_buf is not None:
+        sf = _parse_proto_fields(sob_buf)
+        subs = []
+        for sub_buf in _get_bytes_list(sf, 2):
+            x = _parse_proto_fields(sub_buf)
+            subs.append({
+                "figi": _get_str(x, 1),
+                "depth": _get_int32(x, 2, 0),
+                "subscriptionStatus": _sub_status(x, 3),
+                "instrumentUid": _get_str(x, 4),
+                "streamId": _get_str(x, 5),
+                "subscriptionId": _get_str(x, 6),
+                "ticker": _get_str(x, 9),
+                "classCode": _get_str(x, 10),
+            })
+        out["subscribeOrderBookResponse"] = {
+            "trackingId": _get_str(sf, 1),
+            "orderBookSubscriptions": subs,
+        }
+
     # 5: Candle
     c_buf = _get_bytes(f, 5)
     if c_buf is not None:
@@ -1229,6 +1292,27 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
         pf = _parse_proto_fields(ping_buf)
         out["ping"] = {"time": decode_timestamp_iso(_get_bytes(pf, 1))}
 
+    # 10: SubscribeLastPriceResponse
+    slp_buf = _get_bytes(f, 10)
+    if slp_buf is not None:
+        sf = _parse_proto_fields(slp_buf)
+        subs = []
+        for sub_buf in _get_bytes_list(sf, 2):
+            x = _parse_proto_fields(sub_buf)
+            subs.append({
+                "figi": _get_str(x, 1),
+                "subscriptionStatus": _sub_status(x, 2),
+                "instrumentUid": _get_str(x, 3),
+                "streamId": _get_str(x, 4),
+                "subscriptionId": _get_str(x, 5),
+                "ticker": _get_str(x, 7),
+                "classCode": _get_str(x, 8),
+            })
+        out["subscribeLastPriceResponse"] = {
+            "trackingId": _get_str(sf, 1),
+            "lastPriceSubscriptions": subs,
+        }
+
     # 11: LastPrice
     lp_buf = _get_bytes(f, 11)
     if lp_buf is not None:
@@ -1243,6 +1327,10 @@ def decode_market_data_stream_resp(buf: bytes) -> Dict[str, Any]:
         }
 
     return out
+
+
+# Флаг нативной поддержки декодирования статусов подписок (поля 1, 2, 10)
+_host_sub_status = True
 
 
 # =====================================================================

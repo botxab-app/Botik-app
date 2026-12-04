@@ -5,6 +5,7 @@ import sys
 import io
 import os
 import logging
+import threading
 from logging.handlers import RotatingFileHandler
 from builtins import isinstance
 import re
@@ -353,6 +354,9 @@ def remove_all_emoji(text: str) -> str:
     return emoji_pattern.sub('', text)
 
 
+BOT_EVENT_CTX = threading.local()
+
+
 def emit_trading_event(bot_id: str = "", category: str = "trades", severity: str = "info",
                        title: str = "", message: str = "", ticker: str = "",
                        bot_name: str = "", broker: str = "", details: dict = None,
@@ -361,9 +365,8 @@ def emit_trading_event(bot_id: str = "", category: str = "trades", severity: str
     Асинхронно отправляет торговое событие в диспетчер уведомлений Node.js.
     Выполняется в фоновом потоке, не блокируя торговый цикл.
     """
-    import threading
-    effective_bot_id = str(bot_id or os.environ.get("BOT_ID") or ticker or "").strip()
-    effective_user_id = str(user_id or os.environ.get("USER_ID") or "").strip()
+    effective_bot_id = str(bot_id or getattr(BOT_EVENT_CTX, "bot_id", None) or os.environ.get("BOT_ID") or ticker or "").strip()
+    effective_user_id = str(user_id or getattr(BOT_EVENT_CTX, "user_id", None) or os.environ.get("USER_ID") or "").strip()
 
     def _send():
         try:

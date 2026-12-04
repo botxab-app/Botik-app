@@ -158,9 +158,11 @@ class BCSBaseBot:
         workdir: str = ".",
         adapter: Optional[BaseExchangeAdapter] = None,
         broker: str = "bcs",
-        account_id: Optional[str] = None
+        account_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ):
         self.workdir = workdir
+        self.user_id: Optional[str] = (str(user_id).strip() if user_id else None) or (os.environ.get("USER_ID", "").strip() or None)
         self.refresh_token = refresh_token
         self.order_type = order_type
         self.clear_console = clear_console
@@ -802,6 +804,27 @@ class BCSBaseBot:
         return None
 
     def get_access_token(self) -> bool:
+        # В режиме общего адаптера БКС используем единый потокобезопасный BcsAdapter.get_valid_token(),
+        # чтобы исключить конкурентные запросы refresh_token к Keycloak БКС от нескольких роботов счёта.
+        if (
+            getattr(self, "broker_id", "bcs") == "bcs"
+            and getattr(self, "adapter", None) is not None
+            and hasattr(self.adapter, "get_valid_token")
+        ):
+            try:
+                tok = self.adapter.get_valid_token()
+                if tok:
+                    self.access_token = tok
+                    exp_ts = float(getattr(self.adapter, "token_expiry", 0) or 0)
+                    now_ts = time_module.time()
+                    if exp_ts > now_ts + 60:
+                        self.token_expiry = datetime.fromtimestamp(exp_ts - 60, tz=timezone.utc)
+                    else:
+                        self.token_expiry = datetime.now(timezone.utc) + timedelta(minutes=15)
+                    return True
+            except Exception:
+                pass
+
         auth_url = f"{self.base_url}/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
         for attempt in range(3):
             try:
@@ -932,7 +955,7 @@ class BCSBaseBot:
             self.cached_price = price
             self.last_price_fetch = time_module.time()
             if hasattr(self, 'adapter') and hasattr(self.adapter, 'update_cached_stream_price'):
-                self.adapter.update_cached_stream_price(price)
+                self.adapter.update_cached_stream_price(price, ticker=self.ticker)
 
     def _on_candle_update(self, candle):
         if self.last_candle_callback:
@@ -3433,6 +3456,7 @@ class BCSBaseBot:
                 if pl > 0:
                     emit_trading_event(
                         bot_id=bot_id_val,
+                        user_id=getattr(self, 'user_id', None),
                         category="take_profit",
                         severity="success",
                         title=f"🎯 {bot_name_val}: Фиксация прибыли",
@@ -3450,6 +3474,7 @@ class BCSBaseBot:
                 else:
                     emit_trading_event(
                         bot_id=bot_id_val,
+                        user_id=getattr(self, 'user_id', None),
                         category="trades",
                         severity="info",
                         title=f"📤 {bot_name_val}: Закрытие позиции",
@@ -3546,6 +3571,7 @@ class BCSBaseBot:
                 )
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="error",
                     title=f"⛔ {getattr(self, 'name', self.ticker)}: Превышен суточный лимит потерь",
@@ -4801,6 +4827,7 @@ class BCSBaseBot:
                 )
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"🔄 {getattr(self, 'name', self.ticker)}: Переход на лимитные заявки",
@@ -4847,6 +4874,7 @@ class BCSBaseBot:
                 self._last_order_qual_err_notif = now_ts
                 emit_trading_event(
                     bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="error",
                     title=f"⛔ {bot_name_val}: Требуется тестирование / квалификация",
@@ -4865,6 +4893,7 @@ class BCSBaseBot:
                 self._last_order_funds_err_notif = now_ts
                 emit_trading_event(
                     bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {bot_name_val}: Недостаточно средств",
@@ -4888,6 +4917,7 @@ class BCSBaseBot:
                 )
                 emit_trading_event(
                     bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⛔ {bot_name_val}: Открытие SHORT заблокировано брокером",
@@ -4904,6 +4934,7 @@ class BCSBaseBot:
                 self._last_order_reject_notif = now_ts
                 emit_trading_event(
                     bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {bot_name_val}: Заявка SHORT отклонена брокером",
@@ -4922,6 +4953,7 @@ class BCSBaseBot:
                 self._last_order_reject_notif = now_ts
                 emit_trading_event(
                     bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {bot_name_val}: Заявка отклонена брокером",

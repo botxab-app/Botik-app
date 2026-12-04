@@ -4,6 +4,12 @@ import path from 'path';
 import { decryptSensitive, encryptSensitive } from './cryptoService';
 import { userStore } from './userStore';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
+import {
+  shardHostManager,
+  computeClientKey,
+  getInternalApiSecret,
+  BotRunnerMode,
+} from './shardHostManager';
 
 export interface BotProcessInfo {
   botId: string;
@@ -17,6 +23,8 @@ export interface BotProcessInfo {
   logsCount: number;
   cpuPercent?: number;
   memoryRssMb?: number;
+  shardIndex?: number;
+  executionMode?: BotRunnerMode;
   state?: {
     position_open: boolean;
     current_step: number;
@@ -104,6 +112,9 @@ export interface ActiveBotRecord {
   name?: string;
   config?: ActiveBotConfig;
   desiredState?: 'running' | 'stopped';
+  executionMode?: BotRunnerMode;
+  shardIndex?: number;
+  clientKey?: string;
 }
 
 interface ProcessItem {
@@ -112,6 +123,9 @@ interface ProcessItem {
   startedAt: Date;
   config?: ActiveBotConfig;
   desiredState?: 'running' | 'stopped';
+  executionMode?: BotRunnerMode;
+  shardIndex?: number;
+  clientKey?: string;
 }
 
 interface CrashStat {
@@ -153,68 +167,150 @@ class BotProcessManager {
     // Реконсилиация запущенных ботов при перезапуске сервера (Zero-Downtime recovery & Auto-recovery)
     this.recoverRunningBots();
 
-    // Фоновый Watchdog супервизор: проверка жизнеспособности PID каждые 20 секунд
+    // Фоновый Watchdog супервизор: проверка жизнеспособности PID и шардов каждые 15 секунд
     const watchdogInterval = setInterval(() => {
-      this.checkAndRecoverDeadProcesses();
-    }, 20000);
+      this.checkAndRecoverDeadProcesses().catch((err) => {
+        console.warn('[BotProcessManager:Watchdog] Ошибка цикла проверки:', err?.message || err);
+      });
+    }, 15000);
     if (typeof watchdogInterval.unref === 'function') {
       watchdogInterval.unref();
     }
   }
 
   /**
-   * Watchdog: проверяет процессы, которые должны работать (desiredState === 'running').
-   * Если PID перестал отвечать (падение, OOM killer ОС), супервизор отправляет алерт и перезапускает робота.
+   * Watchdog: проверяет процессы и шарды, которые должны работать (desiredState === 'running').
+   * Если PID или шард перестал отвечать (падение, OOM killer ОС), супервизор отправляет алерт и перезапускает робота.
    */
-  private checkAndRecoverDeadProcesses() {
+  private async checkAndRecoverDeadProcesses() {
+    // 1. В шард-режиме обновляем снимки состояния всех активных robot_host.py шардов
+    let deadShardIndices: number[] = [];
+    let robotsByBotId = new Map<string, { shardIndex: number; pid: number; info: any }>();
+    const hasShardedBots = Array.from(this.processes.values()).some((p) => p.executionMode === 'sharded');
+
+    if (shardHostManager.isShardedMode() || hasShardedBots) {
+      try {
+        const snap = await shardHostManager.refreshAllShards();
+        deadShardIndices = snap.deadShardIndices;
+        robotsByBotId = snap.robotsByBotId;
+      } catch (_) {}
+    }
+
     for (const [botId, item] of Array.from(this.processes.entries())) {
-      if (item.desiredState === 'running' && item.pid) {
-        if (!this.isPidAlive(item.pid)) {
-          console.warn(`[BotProcessManager:Watchdog] Обнаружено падение процесса бота ${botId} (PID: ${item.pid})`);
+      if (item.desiredState !== 'running') continue;
+
+      if (item.executionMode === 'sharded') {
+        const shardDead =
+          (typeof item.shardIndex === 'number' && deadShardIndices.includes(item.shardIndex)) ||
+          !this.isPidAlive(item.pid);
+
+        if (shardDead) {
+          console.warn(
+            `[BotProcessManager:Watchdog] Шард #${item.shardIndex ?? '?'} (PID: ${item.pid}) для бота ${botId} недоступен — автовосстановление`
+          );
           this.processes.delete(botId);
           this.saveActiveBots();
           userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
-
-          const cfg = this.resolveFullBotConfig(botId, item.config);
-          const stats = this.crashStats.get(botId) || { count: 0, lastCrash: 0 };
-          stats.count += 1;
-          stats.lastCrash = Date.now();
-          this.crashStats.set(botId, stats);
-
-          // Отправляем алерт об аварийном сбое
-          notificationDispatcher.emitEvent({
-            botId,
-            userId: (cfg as any)?.userId,
-            botName: cfg?.name || `Робот ${botId}`,
-            ticker: cfg?.ticker || 'MOEX',
-            broker: cfg?.broker,
-            category: 'system',
-            severity: 'error',
-            title: `⚠️ Аварийное завершение процесса: ${cfg?.name || botId}`,
-            message: `Фоновый процесс Python (PID: ${item.pid}) неожиданно прекратил работу. Супервизор инициировал автовосстановление (попытка #${stats.count}).`,
-            details: {
-              lastPid: item.pid,
-              attempt: stats.count
-            }
-          }).catch(() => {});
-
-          // Автоперезапуск бота
-          if (cfg && cfg.id) {
-            const broker = cfg.broker || 'bcs';
-            const userId = (cfg as any)?.userId;
-            const keyId = cfg.keyId;
-            const token = this.getAvailableToken(botId, broker, userId, keyId);
-            if (token || broker === 'paper') {
-              const delay = Math.min(60000, 3000 * Math.pow(2, Math.min(stats.count - 1, 4)));
-              setTimeout(() => {
-                this.startBot({
-                  ...cfg,
-                  token
-                });
-              }, delay);
-            }
-          }
+          this.scheduleBotRecovery(botId, item, `Шард-хост #${item.shardIndex ?? '?'} (PID: ${item.pid}) неожиданно прекратил работу.`);
+          continue;
         }
+
+        const live = robotsByBotId.get(botId);
+        if (live) {
+          if (live.pid && live.pid !== item.pid) {
+            item.pid = live.pid;
+            this.saveActiveBots();
+          }
+          if (live.info?.status === 'failed') {
+            console.error(
+              `[BotProcessManager:Watchdog] Бот ${botId} остановлен шардом #${live.shardIndex} после превышения лимита перезапусков: ${live.info.last_error || ''}`
+            );
+            this.processes.delete(botId);
+            this.saveActiveBots();
+            userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
+            const cfg = this.resolveFullBotConfig(botId, item.config);
+            this.appendLog(
+              botId,
+              `[ERROR] Робот остановлен шардом #${live.shardIndex} после серии ошибок: ${live.info.last_error || 'неизвестная ошибка'}`
+            );
+            notificationDispatcher.emitEvent({
+              botId,
+              userId: (cfg as any)?.userId,
+              botName: cfg?.name || `Робот ${botId}`,
+              ticker: cfg?.ticker || 'MOEX',
+              broker: cfg?.broker,
+              category: 'system',
+              severity: 'error',
+              title: `❌ Робот остановлен после серии сбоев: ${cfg?.name || botId}`,
+              message: live.info.last_error || 'Превышен лимит автоматических перезапусков внутри шарда.',
+              details: { shard: live.shardIndex, lastError: live.info.last_error }
+            }).catch(() => {});
+          }
+        } else if (Date.now() - item.startedAt.getTime() > 15000 && robotsByBotId.size > 0) {
+          // Шард жив, но поток бота исчез из списка активных (не штатная остановка)
+          console.warn(`[BotProcessManager:Watchdog] Бот ${botId} отсутствует в живом шарде #${item.shardIndex ?? '?'} — перезапуск`);
+          this.processes.delete(botId);
+          this.saveActiveBots();
+          this.scheduleBotRecovery(botId, item, `Поток робота ${botId} завершился внутри шард-хоста.`);
+        }
+        continue;
+      }
+
+      // 2. Legacy 1-process-per-bot watchdog
+      if (item.pid && !this.isPidAlive(item.pid)) {
+        console.warn(`[BotProcessManager:Watchdog] Обнаружено падение процесса бота ${botId} (PID: ${item.pid})`);
+        this.processes.delete(botId);
+        this.saveActiveBots();
+        userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
+        this.scheduleBotRecovery(
+          botId,
+          item,
+          `Фоновый процесс Python (PID: ${item.pid}) неожиданно прекратил работу.`
+        );
+      }
+    }
+  }
+
+  private scheduleBotRecovery(botId: string, item: ProcessItem, reasonMessage: string) {
+    const cfg = this.resolveFullBotConfig(botId, item.config);
+    const stats = this.crashStats.get(botId) || { count: 0, lastCrash: 0 };
+    stats.count += 1;
+    stats.lastCrash = Date.now();
+    this.crashStats.set(botId, stats);
+
+    notificationDispatcher.emitEvent({
+      botId,
+      userId: (cfg as any)?.userId,
+      botName: cfg?.name || `Робот ${botId}`,
+      ticker: cfg?.ticker || 'MOEX',
+      broker: cfg?.broker,
+      category: 'system',
+      severity: 'error',
+      title: `⚠️ Аварийное завершение процесса: ${cfg?.name || botId}`,
+      message: `${reasonMessage} Супервизор инициировал автовосстановление (попытка #${stats.count}).`,
+      details: {
+        lastPid: item.pid,
+        attempt: stats.count
+      }
+    }).catch(() => {});
+
+    if (cfg && cfg.id) {
+      const broker = cfg.broker || 'bcs';
+      const userId = (cfg as any)?.userId;
+      const keyId = cfg.keyId;
+      const token = this.getAvailableToken(botId, broker, userId, keyId);
+      if (token || broker === 'paper') {
+        const delay = Math.min(60000, 3000 * Math.pow(2, Math.min(stats.count - 1, 4)));
+        if (stats.timer) clearTimeout(stats.timer);
+        stats.timer = setTimeout(() => {
+          this.startBot({
+            ...cfg,
+            token
+          }).catch((e) => {
+            console.error(`[BotProcessManager:Watchdog] Ошибка автоперезапуска ${botId}:`, e?.message || e);
+          });
+        }, delay);
+        this.crashStats.set(botId, stats);
       }
     }
   }
@@ -223,7 +319,15 @@ class BotProcessManager {
    * Возвращает путь к изолированному рабочему каталогу робота (Идея №4: workdir sandbox)
    */
   public getBotWorkdir(botId: string): string {
-    const workdir = path.join(process.cwd(), 'bot_data', botId);
+    const safeBotId = String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!safeBotId || safeBotId === '.' || safeBotId === '..') {
+      throw new Error('Некорректный идентификатор робота');
+    }
+    const baseDir = path.resolve(process.cwd(), 'bot_data');
+    const workdir = path.resolve(baseDir, safeBotId);
+    if (!workdir.startsWith(baseDir + path.sep)) {
+      throw new Error('Недопустимый путь рабочего каталога робота');
+    }
     if (!fs.existsSync(workdir)) {
       try {
         fs.mkdirSync(workdir, { recursive: true, mode: 0o700 });
@@ -330,9 +434,10 @@ class BotProcessManager {
 
 
   /**
-   * Проверяет живой ли процесс ОС по PID и принадлежит ли он торговому роботу Python
+   * Проверяет живой ли процесс ОС по PID и принадлежит ли он торговому роботу Python или шард-хосту
    */
   public isPidAlive(pid: number): boolean {
+    if (!pid || pid <= 0) return false;
     try {
       // Отправка сигнала 0 проверяет существование процесса без его остановки
       process.kill(pid, 0);
@@ -343,7 +448,12 @@ class BotProcessManager {
         if (fs.existsSync(cmdlinePath)) {
           try {
             const cmd = fs.readFileSync(cmdlinePath, 'utf-8');
-            return cmd.includes('multik_runner.py') || cmd.includes('martingale_v3.py') || cmd.includes('python');
+            return (
+              cmd.includes('robot_host.py') ||
+              cmd.includes('multik_runner.py') ||
+              cmd.includes('martingale_v3.py') ||
+              cmd.includes('python')
+            );
           } catch (_) {}
         }
       }
@@ -499,60 +609,75 @@ class BotProcessManager {
    * либо автоматически запускает ботов после полной перезагрузки операционной системы.
    */
   private recoverRunningBots() {
+    const pendingShardedRecords: ActiveBotRecord[] = [];
+
     try {
-      if (!fs.existsSync(this.activeBotsFilePath)) return;
+      if (fs.existsSync(this.activeBotsFilePath)) {
+        const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
+        const records: ActiveBotRecord[] = JSON.parse(raw);
 
-      const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
-      const records: ActiveBotRecord[] = JSON.parse(raw);
+        for (const record of records) {
+          const fullConfig = this.resolveFullBotConfig(record.botId, record.config);
+          const isRecordSharded =
+            record.executionMode === 'sharded' ||
+            (record.pid ? shardHostManager.isShardPid(record.pid) : false);
 
-      for (const record of records) {
-        const fullConfig = this.resolveFullBotConfig(record.botId, record.config);
-        if (record.pid && this.isPidAlive(record.pid)) {
-          // 1. ZERO-DOWNTIME RECOVERY: Процесс Python пережил рестарт Node.js (например, pm2 restart botik)
-          this.processes.set(record.botId, {
-            pid: record.pid,
-            startedAt: new Date(record.startedAt || Date.now()),
-            config: fullConfig,
-            desiredState: 'running'
-          });
-          this.appendLog(
-            record.botId,
-            `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
-          );
-        } else if (record.desiredState === 'running' && fullConfig && fullConfig.id) {
-          // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
-          const broker = fullConfig.broker || 'bcs';
-          const userId = (fullConfig as any).userId;
-          const keyId = fullConfig.keyId;
-          const token = this.getAvailableToken(record.botId, broker, userId, keyId);
-          if (token || broker === 'paper') {
-            console.log(`[BotProcessManager] Автозапуск робота ${record.botId} (${broker}) после перезагрузки системы...`);
-            setTimeout(() => {
-              this.startBot({
-                ...fullConfig,
-                token
-              });
-              this.appendLog(
-                record.botId,
-                `🚀 [Автозапуск] Сервер был перезагружен. Робот ${fullConfig.name || record.name || record.botId} автоматически перезапущен (Auto-recovery on boot).`
-              );
-            }, 1500);
-          } else {
+          if (isRecordSharded) {
+            if (record.desiredState === 'running') {
+              pendingShardedRecords.push({ ...record, config: fullConfig });
+            }
+            continue;
+          }
+
+          if (record.pid && this.isPidAlive(record.pid)) {
+            // 1. ZERO-DOWNTIME RECOVERY (legacy): Процесс Python пережил рестарт Node.js
+            this.processes.set(record.botId, {
+              pid: record.pid,
+              startedAt: new Date(record.startedAt || Date.now()),
+              config: fullConfig,
+              desiredState: 'running',
+              executionMode: 'legacy',
+            });
             this.appendLog(
               record.botId,
-              `⚠️ [Автозапуск] Сервер перезагружен, но токен ${broker.toUpperCase()} не найден для робота ${record.botId}. Требуется ручной запуск.`
+              `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
             );
+          } else if (record.desiredState === 'running' && fullConfig && fullConfig.id) {
+            // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
+            const broker = fullConfig.broker || 'bcs';
+            const userId = (fullConfig as any).userId;
+            const keyId = fullConfig.keyId;
+            const token = this.getAvailableToken(record.botId, broker, userId, keyId);
+            if (token || broker === 'paper') {
+              console.log(`[BotProcessManager] Автозапуск робота ${record.botId} (${broker}) после перезагрузки системы...`);
+              setTimeout(() => {
+                this.startBot({
+                  ...fullConfig,
+                  token
+                }).then((res) => {
+                  if (res.success) {
+                    this.appendLog(
+                      record.botId,
+                      `🚀 [Автозапуск] Сервер был перезагружен. Робот ${fullConfig.name || record.name || record.botId} автоматически перезапущен (Auto-recovery on boot).`
+                    );
+                  }
+                }).catch(() => {});
+              }, 1500);
+            } else {
+              this.appendLog(
+                record.botId,
+                `⚠️ [Автозапуск] Сервер перезагружен, но токен ${broker.toUpperCase()} не найден для робота ${record.botId}. Требуется ручной запуск.`
+              );
+            }
           }
         }
       }
-
-      this.saveActiveBots();
     } catch (e) {
       console.error('[BotProcessManager] Ошибка восстановления активных ботов:', e);
     }
 
-    // 3. WORKDIR SCAN: Дополнительно сканируем каталог bot_data/*/bot.pid
-    // Если процесс запущен в изолированном каталоге, но отсутствовал в active_bots.json
+    // 3. WORKDIR SCAN (legacy): Дополнительно сканируем каталог bot_data/*/bot.pid
+    // Пропускаем PID принадлежащие шард-хостам robot_host.py
     try {
       const botDataDir = path.join(process.cwd(), 'bot_data');
       if (fs.existsSync(botDataDir)) {
@@ -565,6 +690,10 @@ class BotProcessManager {
             try {
               const pidStr = fs.readFileSync(pidPath, 'utf-8').trim();
               const p = parseInt(pidStr, 10);
+              if (p && shardHostManager.isShardPid(p)) {
+                try { fs.unlinkSync(pidPath); } catch (_) {}
+                continue;
+              }
               if (p && this.isPidAlive(p)) {
                 const cfg = this.resolveFullBotConfig(bId);
                 const statePath = path.join(botDataDir, bId, 'state.json');
@@ -579,7 +708,8 @@ class BotProcessManager {
                   pid: p,
                   startedAt: startedDate,
                   config: cfg,
-                  desiredState: 'running'
+                  desiredState: 'running',
+                  executionMode: 'legacy',
                 });
                 discoveredCount++;
                 this.appendLog(
@@ -587,7 +717,6 @@ class BotProcessManager {
                   `🔄 [Workdir] Обнаружен активный процесс робота в ${pidPath} (PID: ${p}). Сервер восстановил подключение.`
                 );
 
-                // Auto-heal into userStore and PostgreSQL
                 try {
                   const botExists = userStore.findBotById(bId);
                   if (!botExists && cfg && cfg.id) {
@@ -604,7 +733,6 @@ class BotProcessManager {
                   userStore.updateBotStatusInPostgres(bId, 'running', p).catch(() => {});
                 } catch (_) {}
               } else if (p && !this.isPidAlive(p)) {
-                // Очищаем устаревший PID-файл мертвого процесса
                 try {
                   fs.unlinkSync(pidPath);
                 } catch (_) {}
@@ -619,6 +747,72 @@ class BotProcessManager {
     } catch (e) {
       console.error('[BotProcessManager] Ошибка сканирования workdir каталогов:', e);
     }
+
+    // 4. SHARDED ZERO-DOWNTIME RECOVERY: Асинхронное переподключение к живым robot_host.py шардам
+    this.recoverShardedBotsAsync(pendingShardedRecords).catch((err) => {
+      console.error('[BotProcessManager] Ошибка восстановления шард-хостов:', err?.message || err);
+    });
+  }
+
+  private async recoverShardedBotsAsync(pendingRecords: ActiveBotRecord[]): Promise<void> {
+    const discovered = await shardHostManager.discoverExistingShards();
+    const attachedIds = new Set<string>();
+
+    for (const item of discovered) {
+      const shardPid = item.record.pid;
+      for (const robot of item.status.robots || []) {
+        if (!robot?.botId || robot.status === 'stopped' || robot.status === 'failed') continue;
+        const prevRec = pendingRecords.find((r) => r.botId === robot.botId);
+        const fullConfig = this.resolveFullBotConfig(robot.botId, prevRec?.config);
+        const startedAt = robot.started_at
+          ? new Date(robot.started_at * 1000)
+          : new Date(prevRec?.startedAt || Date.now());
+
+        this.processes.set(robot.botId, {
+          pid: shardPid,
+          startedAt,
+          config: fullConfig,
+          desiredState: 'running',
+          executionMode: 'sharded',
+          shardIndex: item.shardIndex,
+          clientKey: robot.client || prevRec?.clientKey,
+        });
+        attachedIds.add(robot.botId);
+        userStore.updateBotStatusInPostgres(robot.botId, 'running', shardPid).catch(() => {});
+        this.appendLog(
+          robot.botId,
+          `🔄 [Система] Сервер переподключился к работающему роботу в шард-хосте #${item.shardIndex} (PID: ${shardPid}). Торговля не прерывалась.`
+        );
+      }
+    }
+
+    // Автозапуск роботов, которые были активны в шардах до перезагрузки ОС
+    for (const rec of pendingRecords) {
+      if (attachedIds.has(rec.botId) || this.processes.has(rec.botId)) continue;
+      const fullConfig = this.resolveFullBotConfig(rec.botId, rec.config);
+      if (!fullConfig || !fullConfig.id) continue;
+      const broker = fullConfig.broker || 'bcs';
+      const userId = (fullConfig as any).userId;
+      const keyId = fullConfig.keyId;
+      const token = this.getAvailableToken(rec.botId, broker, userId, keyId);
+      if (token || broker === 'paper') {
+        console.log(`[BotProcessManager] Автовосстановление шард-робота ${rec.botId} (${broker}) после перезагрузки...`);
+        const res = await this.startBot({ ...fullConfig, token });
+        if (res.success) {
+          this.appendLog(
+            rec.botId,
+            `🚀 [Автозапуск] Робот ${fullConfig.name || rec.name || rec.botId} автоматически восстановлен в шард-хосте.`
+          );
+        }
+      } else {
+        this.appendLog(
+          rec.botId,
+          `⚠️ [Автозапуск] Сервер перезагружен, но токен ${broker.toUpperCase()} не найден для робота ${rec.botId}. Требуется ручной запуск.`
+        );
+      }
+    }
+
+    this.saveActiveBots();
   }
 
   /**
@@ -635,7 +829,10 @@ class BotProcessManager {
           ticker: item.config?.ticker,
           name: item.config?.name,
           config: item.config,
-          desiredState: item.desiredState || 'running'
+          desiredState: item.desiredState || 'running',
+          executionMode: item.executionMode || 'legacy',
+          shardIndex: item.shardIndex,
+          clientKey: item.clientKey,
         });
       }
       fs.writeFileSync(this.activeBotsFilePath, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
@@ -674,6 +871,8 @@ class BotProcessManager {
       nodeVersion: process.version,
       platform: process.platform,
       activeProcessesCount: this.processes.size,
+      runnerMode: shardHostManager.runnerMode,
+      shards: shardHostManager.getShardsSummary(),
       serverUptime: process.uptime(),
       memoryUsage: process.memoryUsage(),
       timestamp: new Date().toISOString()
@@ -833,7 +1032,7 @@ class BotProcessManager {
     }
   }
 
-  public startBot(config: ActiveBotConfig & { token?: string }): { success: boolean; pid?: number; message: string } {
+  public async startBot(config: ActiveBotConfig & { token?: string }): Promise<{ success: boolean; pid?: number; message: string }> {
     const botId = config.id;
 
     if (this.processes.has(botId)) {
@@ -947,7 +1146,120 @@ class BotProcessManager {
 
       const activeAccountId = effectiveAccountId || config.brokerAccountId || '';
 
-      // Build safe CLI arguments based on bot type
+      // Сохраняем 100% параметров конфигурации (включая Multik/MACD), исключая только секретный токен
+      const safeConfig: ActiveBotConfig = {
+        ...config,
+        brokerAccountId: activeAccountId || config.brokerAccountId,
+        userId: ownerId || (config as any).userId,
+        userEmail: (config as any).userEmail
+      };
+      delete (safeConfig as any).token;
+      delete (safeConfig as any).refreshToken;
+
+      // =========================================================================
+      // SHARDED MODE: запуск робота внутри общего шард-хоста robot_host.py
+      // с мультиплексированием gRPC стримов Т-Банка и общим адаптером на счет
+      // =========================================================================
+      if (shardHostManager.isShardedMode()) {
+        // Удаляем возможный устаревший bot.pid из legacy-режима, чтобы не перепутать с PID шарда
+        try {
+          const stalePidPath = this.getBotPidPath(botId);
+          if (fs.existsSync(stalePidPath)) fs.unlinkSync(stalePidPath);
+        } catch (_) {}
+
+        const clientKey = computeClientKey({
+          userId: ownerId || (config as any).userId,
+          broker,
+          accountId: activeAccountId,
+          keyId: config.keyId,
+          token: effectiveToken,
+        });
+        const shardIndex = shardHostManager.resolveShardIndex(clientKey);
+
+        this.appendLog(
+          botId,
+          `Запуск робота в шард-хосте #${shardIndex} (broker=${broker}, ticker=${config.ticker || 'SBER'}, type=${config.botType || 'antigeil'})`
+        );
+
+        const shardRes = await shardHostManager.startBotOnShard(shardIndex, {
+          config: {
+            ...safeConfig,
+            id: botId,
+            broker,
+            brokerAccountId: activeAccountId,
+            userId: ownerId || (config as any).userId || 'user-admin-kravkin',
+          },
+          token: effectiveToken,
+          workdir,
+          clientKey,
+          restart: false,
+        });
+
+        if (!shardRes.success || !shardRes.pid) {
+          this.appendLog(botId, `[ERROR] Ошибка запуска в шарде #${shardIndex}: ${shardRes.message}`);
+          return {
+            success: false,
+            message: shardRes.message,
+          };
+        }
+
+        const shardPid = shardRes.pid;
+        this.processes.set(botId, {
+          pid: shardPid,
+          startedAt: new Date(),
+          config: safeConfig,
+          desiredState: 'running',
+          executionMode: 'sharded',
+          shardIndex,
+          clientKey,
+        });
+        this.saveActiveBots();
+        userStore.updateBotStatusInPostgres(botId, 'running', shardPid).catch(() => {});
+
+        const isAutoRestart = (this.crashStats.get(botId)?.count || 0) > 0;
+        notificationDispatcher.emitEvent({
+          botId,
+          userId: ownerId || (config as any).userId,
+          botName: config.name || `Робот ${config.ticker || botId}`,
+          ticker: config.ticker || 'MOEX',
+          broker,
+          category: 'system',
+          severity: isAutoRestart ? 'warn' : 'info',
+          title: isAutoRestart
+            ? `🔄 Авторестарт робота: ${config.name || config.ticker || botId}`
+            : `🚀 Запуск робота: ${config.name || config.ticker || botId}`,
+          message: isAutoRestart
+            ? `Робот успешно перезапущен в шард-хосте #${shardIndex} на брокере ${broker.toUpperCase()} (PID: ${shardPid}).`
+            : `Робот успешно запущен в шард-хосте #${shardIndex} на брокере ${broker.toUpperCase()} (PID: ${shardPid}).`,
+          details: {
+            broker: broker.toUpperCase(),
+            pid: shardPid,
+            shard: shardIndex,
+            timeframe: config.timeframe || 'M5',
+            isAutoRestart,
+          }
+        }).catch(() => {});
+
+        const stabilityTimer = setTimeout(() => {
+          const cur = this.processes.get(botId);
+          if (cur && cur.executionMode === 'sharded' && this.isPidAlive(cur.pid)) {
+            this.crashStats.delete(botId);
+          }
+        }, 60000);
+        if (typeof stabilityTimer.unref === 'function') {
+          stabilityTimer.unref();
+        }
+
+        return {
+          success: true,
+          pid: shardPid,
+          message: shardRes.message,
+        };
+      }
+
+      // =========================================================================
+      // LEGACY MODE (BOT_RUNNER_MODE=legacy): 1 отдельный Python процесс на бота
+      // =========================================================================
       let args: string[] = [];
 
       if (config.botType === 'multik') {
@@ -1041,7 +1353,7 @@ class BotProcessManager {
         'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'
       ];
       const currentPort = process.env.PORT || '3000';
-      const internalSecret = process.env.INTERNAL_API_SECRET || 'botik_local_secret_2026';
+      const internalSecret = getInternalApiSecret();
       const ownerUserId = (config as any).userId || (config as any).ownerId || 'user-admin-kravkin';
       const rootDir = process.cwd();
       const pythonPaths = [rootDir, path.join(rootDir, 'trading_bot')];
@@ -1115,20 +1427,13 @@ class BotProcessManager {
       // Отвязываем процесс от event-loop Node.js, чтобы перезапуск Node/PM2 не блокировался
       pyProcess.unref();
 
-      // Сохраняем 100% параметров конфигурации (включая Multik/MACD), исключая только секретный токен
-      const safeConfig: ActiveBotConfig = {
-        ...config,
-        userId: (config as any).userId,
-        userEmail: (config as any).userEmail
-      };
-      delete (safeConfig as any).token;
-
       this.processes.set(botId, {
         process: pyProcess,
         pid,
         startedAt: new Date(),
         config: safeConfig,
-        desiredState: 'running'
+        desiredState: 'running',
+        executionMode: 'legacy',
       });
       this.saveActiveBots();
       userStore.updateBotStatusInPostgres(botId, 'running', pid).catch(() => {});
@@ -1217,7 +1522,7 @@ class BotProcessManager {
               this.startBot({
                 ...configSnapshot,
                 token
-              });
+              }).catch(() => {});
             }
           }, delayMs);
 
@@ -1245,7 +1550,7 @@ class BotProcessManager {
     }
   }
 
-  public stopBot(botId: string): { success: boolean; message: string } {
+  public async stopBot(botId: string): Promise<{ success: boolean; message: string }> {
     // Отменяем любые запланированные автоперезапуски от Supervisor
     const crash = this.crashStats.get(botId);
     if (crash?.timer) {
@@ -1255,6 +1560,8 @@ class BotProcessManager {
 
     let pid: number | null = null;
     let procItem: ProcessItem | undefined = this.processes.get(botId);
+    let executionMode: BotRunnerMode | undefined = procItem?.executionMode;
+    let shardIndex: number | undefined = procItem?.shardIndex;
 
     if (procItem) {
       pid = procItem.pid;
@@ -1263,18 +1570,24 @@ class BotProcessManager {
         const raw = fs.readFileSync(this.activeBotsFilePath, 'utf-8');
         const records: ActiveBotRecord[] = JSON.parse(raw);
         const rec = records.find((r) => r.botId === botId);
-        if (rec && rec.pid) pid = rec.pid;
+        if (rec) {
+          if (rec.pid) pid = rec.pid;
+          executionMode = rec.executionMode;
+          shardIndex = rec.shardIndex;
+        }
       } catch (_) {}
     }
 
-    // Если PID еще не найден, проверяем bot.pid в изолированном workdir
-    if (!pid) {
+    // Если PID еще не найден, проверяем bot.pid в изолированном workdir (только для legacy)
+    if (!pid && executionMode !== 'sharded') {
       const pidPath = this.getBotPidPath(botId);
       if (fs.existsSync(pidPath)) {
         try {
           const stored = fs.readFileSync(pidPath, 'utf-8').trim();
           const p = parseInt(stored, 10);
-          if (p && this.isPidAlive(p)) pid = p;
+          if (p && this.isPidAlive(p) && !shardHostManager.isShardPid(p)) {
+            pid = p;
+          }
         } catch (_) {}
       }
     }
@@ -1284,7 +1597,7 @@ class BotProcessManager {
     this.saveActiveBots();
     userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
 
-    // Удаляем PID lock-файл
+    // Удаляем PID lock-файл (если был)
     try {
       const pidPath = this.getBotPidPath(botId);
       if (fs.existsSync(pidPath)) {
@@ -1292,7 +1605,25 @@ class BotProcessManager {
       }
     } catch (_) {}
 
-    if (pid && this.isPidAlive(pid)) {
+    // 1. SHARDED BOT: останавливаем ТОЛЬКО поток этого робота по локальному HTTP API.
+    // НИКОГДА не отправляем SIGTERM на PID шард-хоста, чтобы не затронуть остальных роботов!
+    const isShardedBot =
+      executionMode === 'sharded' ||
+      typeof shardIndex === 'number' ||
+      (pid !== null && shardHostManager.isShardPid(pid));
+
+    if (isShardedBot) {
+      this.appendLog(botId, `🛑 Остановка робота в шард-хосте #${shardIndex ?? '?'}...`);
+      if (typeof shardIndex === 'number') {
+        const res = await shardHostManager.stopBotOnShard(shardIndex, botId, 5.0);
+        return { success: true, message: res.message };
+      }
+      await shardHostManager.stopBotAcrossAllShards(botId, 5.0);
+      return { success: true, message: `Робот ${botId} остановлен в шард-хосте.` };
+    }
+
+    // 2. LEGACY PROCESS: отправляем SIGTERM только выделенному процессу робота
+    if (pid && this.isPidAlive(pid) && !shardHostManager.isShardPid(pid)) {
       this.appendLog(botId, `Отправка сигнала SIGTERM процессу PID: ${pid}`);
 
       if (procItem && procItem.process) {
@@ -1302,7 +1633,7 @@ class BotProcessManager {
       }
 
       setTimeout(() => {
-        if (pid && this.isPidAlive(pid)) {
+        if (pid && this.isPidAlive(pid) && !shardHostManager.isShardPid(pid)) {
           try {
             process.kill(pid, 'SIGKILL');
           } catch (_) {}
@@ -1310,6 +1641,14 @@ class BotProcessManager {
       }, 3000);
 
       return { success: true, message: `Процесс робота ${botId} (PID: ${pid}) остановлен.` };
+    }
+
+    // Если бот мог остаться в живом шарде без записи в processes — страхуемся
+    if (shardHostManager.isShardedMode()) {
+      const fallback = await shardHostManager.stopBotAcrossAllShards(botId, 3.0);
+      if (fallback.found) {
+        return { success: true, message: `Робот ${botId} остановлен в шард-хосте.` };
+      }
     }
 
     return { success: true, message: `Робот ${botId} не запущен.` };
@@ -1353,7 +1692,8 @@ class BotProcessManager {
           userStore.updateBotStateInPostgres(botId, state).catch(() => {});
         }
         // Если в state есть PID и процесс живой в ОС, но не числился в processes Map
-        if (!isRunning && state.pid && this.isPidAlive(state.pid)) {
+        // Пропускаем PID шард-хостов: остановленный бот в живом шарде не должен "оживать"
+        if (!isRunning && state.pid && !shardHostManager.isShardPid(state.pid) && this.isPidAlive(state.pid)) {
           isRunning = true;
           pid = state.pid;
           const resolvedCfg = this.resolveFullBotConfig(botId, item?.config);
@@ -1361,7 +1701,8 @@ class BotProcessManager {
             pid: state.pid,
             startedAt: new Date(state.updated_at || Date.now()),
             config: resolvedCfg,
-            desiredState: 'running'
+            desiredState: 'running',
+            executionMode: 'legacy',
           });
           this.saveActiveBots();
         }
@@ -1410,14 +1751,14 @@ class BotProcessManager {
       } catch (_) {}
     }
 
-    // Если процесс все еще не распознан, проверяем изолированный bot.pid
+    // Если процесс все еще не распознан, проверяем изолированный bot.pid (только для legacy)
     if (!isRunning) {
       const pidPath = this.getBotPidPath(botId);
       if (fs.existsSync(pidPath)) {
         try {
           const stored = fs.readFileSync(pidPath, 'utf-8').trim();
           const p = parseInt(stored, 10);
-          if (p && this.isPidAlive(p)) {
+          if (p && !shardHostManager.isShardPid(p) && this.isPidAlive(p)) {
             isRunning = true;
             pid = p;
             const resolvedCfg = this.resolveFullBotConfig(botId, item?.config);
@@ -1425,7 +1766,8 @@ class BotProcessManager {
               pid: p,
               startedAt: new Date(state?.updated_at || Date.now()),
               config: resolvedCfg,
-              desiredState: 'running'
+              desiredState: 'running',
+              executionMode: 'legacy',
             });
             this.saveActiveBots();
           }
@@ -1611,12 +1953,14 @@ class BotProcessManager {
       botId,
       ticker: resolvedTicker,
       name: resolvedName,
-      pid: pid || (state?.pid || null),
+      pid: isRunning ? pid : null,
       status: isRunning ? 'running' : 'stopped',
       startedAt,
       uptimeSeconds,
       lastLog,
       logsCount: botLogs.length,
+      shardIndex: isRunning ? item?.shardIndex : undefined,
+      executionMode: isRunning ? (item?.executionMode || 'legacy') : undefined,
       state
     };
   }
@@ -1699,17 +2043,18 @@ class BotProcessManager {
   }
 
   /**
-   * Возвращает суммарное потребление ресурсов всеми активными роботами
+   * Возвращает суммарное потребление ресурсов всеми активными роботами (без двойного счёта RAM шардов)
    */
   public getFleetResourceUsage(): { totalCpuPercent: number; totalRamMb: number; activeBotsCount: number } {
     let totalCpuPercent = 0;
     let totalRamMb = 0;
-    let activeBotsCount = 0;
+    let aliveBotsCount = 0;
 
     const activePids = new Set<number>();
     for (const item of this.processes.values()) {
       if (item.pid && this.isPidAlive(item.pid)) {
         activePids.add(item.pid);
+        aliveBotsCount++;
       }
     }
 
@@ -1733,7 +2078,6 @@ class BotProcessManager {
             const rssKb = parseFloat(parts[2]) || 0;
             totalCpuPercent += cpu;
             totalRamMb += rssKb / 1024;
-            activeBotsCount++;
           }
         }
       }
@@ -1742,14 +2086,13 @@ class BotProcessManager {
         const usage = this.getProcessResourceUsage(pid);
         totalCpuPercent += usage.cpuPercent;
         totalRamMb += usage.memoryRssMb;
-        activeBotsCount++;
       }
     }
 
     return {
       totalCpuPercent: Math.round(totalCpuPercent * 10) / 10,
       totalRamMb: Math.round(totalRamMb * 10) / 10,
-      activeBotsCount: activePids.size
+      activeBotsCount: aliveBotsCount
     };
   }
 
@@ -1763,20 +2106,24 @@ class BotProcessManager {
     lastLog: string;
     cpuPercent: number;
     memoryRssMb: number;
+    shardIndex?: number;
+    executionMode?: BotRunnerMode;
     state?: any;
   }> {
     const activeEntries: Array<{ botId: string; pid: number; startedAt: Date }> = [];
+    const botsPerPid = new Map<number, number>();
     for (const [botId, item] of Array.from(this.processes.entries())) {
       if (this.isPidAlive(item.pid)) {
         activeEntries.push({ botId, pid: item.pid, startedAt: item.startedAt });
+        botsPerPid.set(item.pid, (botsPerPid.get(item.pid) || 0) + 1);
       }
     }
 
-    // Собираем метрики ресурсов (CPU, RSS) пачкой
+    // Собираем метрики ресурсов (CPU, RSS) пачкой по уникальным PID
     const resourceMap = new Map<number, { cpuPercent: number; memoryRssMb: number }>();
-    if (activeEntries.length > 0) {
+    if (botsPerPid.size > 0) {
       try {
-        const pidsStr = activeEntries.map(e => e.pid).join(',');
+        const pidsStr = Array.from(botsPerPid.keys()).join(',');
         const out = execSync(`ps -p ${pidsStr} -o pid,%cpu,rss --no-headers`, {
           encoding: 'utf-8',
           timeout: 1500
@@ -1803,7 +2150,10 @@ class BotProcessManager {
     for (const entry of activeEntries) {
       const item = this.processes.get(entry.botId);
       const status = this.getBotProcessStatus(entry.botId, item?.config?.ticker, item?.config?.name);
-      const res = resourceMap.get(entry.pid) || this.getProcessResourceUsage(entry.pid);
+      const rawRes = resourceMap.get(entry.pid) || this.getProcessResourceUsage(entry.pid);
+      const sharedCount = Math.max(1, botsPerPid.get(entry.pid) || 1);
+      const cpuShare = Math.round((rawRes.cpuPercent / sharedCount) * 10) / 10;
+      const ramShare = Math.round((rawRes.memoryRssMb / sharedCount) * 10) / 10;
       fleet.push({
         botId: entry.botId,
         pid: entry.pid,
@@ -1812,8 +2162,10 @@ class BotProcessManager {
         ticker: status.ticker || item?.config?.ticker || (status.state as any)?.ticker || 'UNKNOWN',
         name: status.name || item?.config?.name || (status.state as any)?.name || entry.botId,
         lastLog: status.lastLog || '',
-        cpuPercent: res.cpuPercent,
-        memoryRssMb: res.memoryRssMb,
+        cpuPercent: cpuShare,
+        memoryRssMb: ramShare,
+        shardIndex: item?.shardIndex,
+        executionMode: item?.executionMode || 'legacy',
         state: status.state,
         config: item?.config
       });
@@ -1821,12 +2173,38 @@ class BotProcessManager {
     return fleet;
   }
 
-  public stopAll(): { count: number } {
-    let count = 0;
-    for (const botId of Array.from(this.processes.keys())) {
-      this.stopBot(botId);
-      count++;
+  public async stopAll(): Promise<{ count: number }> {
+    const entries = Array.from(this.processes.entries());
+    let count = entries.length;
+
+    // Отменяем все таймеры автоперезапуска
+    for (const [botId, crash] of Array.from(this.crashStats.entries())) {
+      if (crash?.timer) clearTimeout(crash.timer);
+      this.crashStats.delete(botId);
     }
+
+    const legacyBotIds: string[] = [];
+    let hasSharded = false;
+    for (const [botId, item] of entries) {
+      if (item.executionMode === 'sharded' || shardHostManager.isShardPid(item.pid)) {
+        hasSharded = true;
+        this.processes.delete(botId);
+        userStore.updateBotStatusInPostgres(botId, 'stopped', null).catch(() => {});
+      } else {
+        legacyBotIds.push(botId);
+      }
+    }
+
+    if (hasSharded || shardHostManager.isShardedMode()) {
+      const shardStopped = await shardHostManager.stopAllBotsAcrossShards(15.0);
+      if (shardStopped > count) count = shardStopped;
+    }
+
+    for (const botId of legacyBotIds) {
+      await this.stopBot(botId);
+    }
+
+    this.saveActiveBots();
     return { count };
   }
 }

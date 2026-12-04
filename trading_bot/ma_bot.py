@@ -83,7 +83,8 @@ class MABot(BCSBaseBot):
                  workdir: str = ".",
                  adapter: Optional[Any] = None,
                  broker: str = "bcs",
-                 account_id: Optional[str] = None):
+                 account_id: Optional[str] = None,
+                 user_id: Optional[str] = None):
         super().__init__(
             refresh_token,
             order_type=order_type,
@@ -91,7 +92,8 @@ class MABot(BCSBaseBot):
             workdir=workdir,
             adapter=adapter,
             broker=broker,
-            account_id=account_id
+            account_id=account_id,
+            user_id=user_id,
         )
 
         self.bot_id = bot_id or ticker
@@ -1618,6 +1620,7 @@ class MABot(BCSBaseBot):
                 self._last_insufficient_cash_notif = now
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
@@ -1744,6 +1747,7 @@ class MABot(BCSBaseBot):
                 self._last_insufficient_cash_notif = now
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
+                    user_id=getattr(self, 'user_id', None),
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
@@ -1824,6 +1828,7 @@ class MABot(BCSBaseBot):
                 self._enter_recovery_mode("Ошибка авторизации токена БКС")
                 emit_trading_event(
                     bot_id=getattr(self, 'bot_id', self.ticker),
+                    user_id=getattr(self, 'user_id', None),
                     category="broker",
                     severity="error",
                     title=f"⚠️ {getattr(self, 'name', self.ticker)}: Ошибка токена БКС",
@@ -2001,6 +2006,7 @@ class MABot(BCSBaseBot):
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
+                                    user_id=getattr(self, 'user_id', None),
                                     category="trades",
                                     severity="info",
                                     title=f"🎯 {getattr(self, 'name', self.ticker)}: Фиксация прибыли (Breakeven +{gain_pct:.2f}%)",
@@ -2072,6 +2078,7 @@ class MABot(BCSBaseBot):
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
+                                    user_id=getattr(self, 'user_id', None),
                                     category="risk_alerts",
                                     severity="warn",
                                     title=f"🚨 {getattr(self, 'name', self.ticker)}: {'Трейлинг-стоп' if use_trailing else 'Защитный выход'} (Adverse Exit)",
@@ -2146,6 +2153,7 @@ class MABot(BCSBaseBot):
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
+                                    user_id=getattr(self, 'user_id', None),
                                     category="trades",
                                     severity="info",
                                     title=f"🎯 {getattr(self, 'name', self.ticker)}: Фиксация прибыли (Breakeven +{gain_pct:.2f}%)",
@@ -2217,6 +2225,7 @@ class MABot(BCSBaseBot):
                                 )
                                 emit_trading_event(
                                     bot_id=getattr(self, 'bot_id', self.ticker),
+                                    user_id=getattr(self, 'user_id', None),
                                     category="risk_alerts",
                                     severity="warn",
                                     title=f"🚨 {getattr(self, 'name', self.ticker)}: {'Трейлинг-стоп' if use_trailing else 'Защитный выход'} (Adverse Exit)",
@@ -2968,6 +2977,7 @@ class MABot(BCSBaseBot):
                                                 self.deferred_order = None
                                         emit_trading_event(
                                             bot_id=getattr(self, 'bot_id', self.ticker),
+                                            user_id=getattr(self, 'user_id', None),
                                             category="trades",
                                             severity="info",
                                             title=f"🔺 {getattr(self, 'name', self.ticker)}: {'Заявка вдогонку BUY' if is_deferred_execution else 'Сигнал BUY'}",
@@ -3101,6 +3111,7 @@ class MABot(BCSBaseBot):
                                                 self.deferred_order = None
                                         emit_trading_event(
                                             bot_id=getattr(self, 'bot_id', self.ticker),
+                                            user_id=getattr(self, 'user_id', None),
                                             category="trades",
                                             severity="info",
                                             title=f"🔻 {getattr(self, 'name', self.ticker)}: {'Заявка вдогонку SELL (Шорт)' if is_deferred_execution else 'Сигнал SELL (Шорт)'}",

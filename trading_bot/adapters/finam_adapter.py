@@ -358,6 +358,7 @@ class FinamAdapter(BaseExchangeAdapter):
         self._order_trades_cache: Dict[str, Dict[str, Any]] = {}
 
         # Кэш состояния счёта и позиций из gRPC стрима SubscribeAccount + защита от отключения Transaq (-2007)
+        self._auth_lock = threading.RLock()
         self._account_cache_lock = threading.Lock()
         self._cached_account_balance: Optional[AccountBalance] = None
         self._cached_account_positions: Optional[List[Position]] = None
@@ -369,6 +370,8 @@ class FinamAdapter(BaseExchangeAdapter):
         retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._price_cache_lock = threading.Lock()
+        self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
@@ -635,57 +638,58 @@ class FinamAdapter(BaseExchangeAdapter):
         if not GRPC_AVAILABLE or not self.api_token or self.api_token.startswith("ey"):
             return False
 
-        now = time_module.time()
-        if self._use_grpc and self._grpc_client is not None and not force:
-            try:
-                tok = self._grpc_client.get_token()
-                if tok:
-                    self.jwt_token = tok
-                    return True
-            except Exception:
-                self._use_grpc = False
-
-        if not force and (now - self._last_grpc_attempt_time < self.GRPC_FAILBACK_INTERVAL):
-            return False
-
-        self._last_grpc_attempt_time = now
-        was_fallback = not self._use_grpc and self._auth_verified
-        try:
-            if self._grpc_client is not None:
+        with self._auth_lock:
+            now = time_module.time()
+            if self._use_grpc and self._grpc_client is not None and not force:
                 try:
-                    self._grpc_client.close()
+                    tok = self._grpc_client.get_token()
+                    if tok:
+                        self.jwt_token = tok
+                        return True
                 except Exception:
-                    pass
+                    self._use_grpc = False
+
+            if not force and (now - self._last_grpc_attempt_time < self.GRPC_FAILBACK_INTERVAL):
+                return False
+
+            self._last_grpc_attempt_time = now
+            was_fallback = not self._use_grpc and self._auth_verified
+            try:
+                if self._grpc_client is not None:
+                    try:
+                        self._grpc_client.close()
+                    except Exception:
+                        pass
+                    self._grpc_client = None
+
+                client = FinamClient(secret=self.api_token)
+                tok = client.get_token()
+                if tok:
+                    self._grpc_client = client
+                    self._use_grpc = True
+                    self.jwt_token = tok
+                    self.jwt_expiry = _extract_jwt_expiry(tok)
+                    self._auth_verified = True
+                    if was_fallback:
+                        logger.info("🔄 [Финам gRPC Failback] Ведущий gRPC-канал FinamClient успешно восстановлен!")
+                    else:
+                        logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
+
+                    try:
+                        det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
+                        raw_accs = getattr(det, "account_ids", []) or []
+                        acc_list = [str(a).strip() for a in raw_accs if str(a).strip()]
+                        self._match_or_select_account_id(acc_list)
+                    except Exception as det_err:
+                        logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
+
+                    self.sync_server_clock()
+                    return True
+            except Exception as grpc_err:
+                logger.debug(f"[Финам gRPC Probe] Канал gRPC пока недоступен: {grpc_err}")
+                self._use_grpc = False
                 self._grpc_client = None
-
-            client = FinamClient(secret=self.api_token)
-            tok = client.get_token()
-            if tok:
-                self._grpc_client = client
-                self._use_grpc = True
-                self.jwt_token = tok
-                self.jwt_expiry = _extract_jwt_expiry(tok)
-                self._auth_verified = True
-                if was_fallback:
-                    logger.info("🔄 [Финам gRPC Failback] Ведущий gRPC-канал FinamClient успешно восстановлен!")
-                else:
-                    logger.info("🟢 [Финам gRPC] Успешная аутентификация через официальный finam-sdk (gRPC)!")
-
-                try:
-                    det = client.auth.TokenDetails(TokenDetailsRequest(token=tok))
-                    raw_accs = getattr(det, "account_ids", []) or []
-                    acc_list = [str(a).strip() for a in raw_accs if str(a).strip()]
-                    self._match_or_select_account_id(acc_list)
-                except Exception as det_err:
-                    logger.debug(f"[Финам gRPC] Запрос TokenDetails: {det_err}")
-
-                self.sync_server_clock()
-                return True
-        except Exception as grpc_err:
-            logger.debug(f"[Финам gRPC Probe] Канал gRPC пока недоступен: {grpc_err}")
-            self._use_grpc = False
-            self._grpc_client = None
-        return False
+            return False
 
     def get_jwt_token(self, force: bool = False) -> Optional[str]:
         """Возвращает актуальный JWT токен, при необходимости обновляя его."""
@@ -700,11 +704,38 @@ class FinamAdapter(BaseExchangeAdapter):
             return self.jwt_token
         return None
 
-    def update_cached_stream_price(self, price: float) -> None:
-        """Обновляет тиковую цену, полученную из gRPC / WebSocket стрима Финам."""
-        if price and price > 0:
-            self._cached_stream_price = price
-            self._cached_stream_price_time = time_module.time()
+    def update_cached_stream_price(self, price: float, ticker: Optional[str] = None) -> None:
+        """Обновляет тиковую цену, полученную из gRPC / WebSocket стрима Финам (с изоляцией по тикеру)."""
+        if not price or price <= 0:
+            return
+        now = time_module.time()
+        val = float(price)
+        clean = (ticker or "").split("@")[0].strip().upper()
+        with self._price_cache_lock:
+            self._cached_stream_price_time = now
+            if clean:
+                self._cached_stream_prices_by_ticker[clean] = (val, now)
+                if len(self._cached_stream_prices_by_ticker) > 1:
+                    self._cached_stream_price = None
+                else:
+                    self._cached_stream_price = val
+            elif not self._cached_stream_prices_by_ticker:
+                self._cached_stream_price = val
+
+    def get_cached_stream_price(self, ticker: Optional[str] = None, max_age: float = 2.0) -> Optional[float]:
+        """Возвращает свежую потоковую цену строго для указанного тикера."""
+        now = time_module.time()
+        clean = (ticker or "").split("@")[0].strip().upper()
+        with self._price_cache_lock:
+            if clean:
+                rec = self._cached_stream_prices_by_ticker.get(clean)
+                if rec and rec[0] > 0 and (now - rec[1]) <= max_age:
+                    return rec[0]
+                if self._cached_stream_prices_by_ticker:
+                    return None
+            if self._cached_stream_price and self._cached_stream_price > 0 and (now - self._cached_stream_price_time) <= max_age:
+                return self._cached_stream_price
+        return None
 
     def _reset_session(self) -> None:
         """Пересоздает HTTP сессию requests для сброса разорванных сокетов Envoy."""
@@ -751,73 +782,74 @@ class FinamAdapter(BaseExchangeAdapter):
             logger.error("❌ [Финам Adapter] API токен / Secret Key не указан!")
             return False
 
-        # Шаг 1: Пробуем ведущий gRPC клиент finam-sdk (или восстанавливаем его по таймеру Failback)
-        if GRPC_AVAILABLE and not self.api_token.startswith("ey"):
-            if self._use_grpc and self._grpc_client is not None and not force:
-                try:
-                    tok = self._grpc_client.get_token()
-                    if tok:
-                        self.jwt_token = tok
-                        self._auth_verified = True
-                        return True
-                except Exception:
-                    self._use_grpc = False
+        with self._auth_lock:
+            # Шаг 1: Пробуем ведущий gRPC клиент finam-sdk (или восстанавливаем его по таймеру Failback)
+            if GRPC_AVAILABLE and not self.api_token.startswith("ey"):
+                if self._use_grpc and self._grpc_client is not None and not force:
+                    try:
+                        tok = self._grpc_client.get_token()
+                        if tok:
+                            self.jwt_token = tok
+                            self._auth_verified = True
+                            return True
+                    except Exception:
+                        self._use_grpc = False
 
-            if self.probe_or_restore_grpc(force=force or not self._auth_verified):
+                if self.probe_or_restore_grpc(force=force or not self._auth_verified):
+                    return True
+                if not self._auth_verified:
+                    logger.warning("⚠️ [Финам Adapter] Не удалось подключиться через gRPC. Переход на временный REST fallback...")
+
+            # Шаг 2: Резервный REST API fallback
+            now = time_module.time()
+            if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
+                if now - self.last_clock_sync_time >= 300:
+                    self.sync_server_clock()
                 return True
-            if not self._auth_verified:
-                logger.warning("⚠️ [Финам Adapter] Не удалось подключиться через gRPC. Переход на временный REST fallback...")
 
-        # Шаг 2: Резервный REST API fallback
-        now = time_module.time()
-        if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
-            if now - self.last_clock_sync_time >= 300:
+            if self.api_token.startswith("ey"):
+                self.jwt_token = self.api_token
+                self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
+                self._auth_verified = True
+                exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
+                logger.info(f"🔑 [Финам Adapter] Использован прямой JWT токен Финам (действителен до {exp_str})")
+                self._fetch_account_details_if_needed()
                 self.sync_server_clock()
-            return True
+                return True
 
-        if self.api_token.startswith("ey"):
-            self.jwt_token = self.api_token
-            self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
-            self._auth_verified = True
-            exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
-            logger.info(f"🔑 [Финам Adapter] Использован прямой JWT токен Финам (действителен до {exp_str})")
-            self._fetch_account_details_if_needed()
-            self.sync_server_clock()
-            return True
+            try:
+                url = f"{self.BASE_URL}/sessions"
+                payload = {"secret": self.api_token}
+                resp = self.session.post(
+                    url,
+                    json=payload,
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    timeout=10
+                )
 
-        try:
-            url = f"{self.BASE_URL}/sessions"
-            payload = {"secret": self.api_token}
-            resp = self.session.post(
-                url,
-                json=payload,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                timeout=10
-            )
+                if resp.status_code == 200:
+                    raw_text = resp.text.strip()
+                    if raw_text:
+                        data = resp.json()
+                        token = data.get("token")
+                        if token:
+                            self.jwt_token = str(token).strip()
+                            self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
+                            self._auth_verified = True
+                            exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
+                            logger.info(f"🟢 [Финам REST] Сессионный JWT токен получен (действует до {exp_str})")
+                            self._fetch_account_details_if_needed()
+                            self.sync_server_clock()
+                            return True
 
-            if resp.status_code == 200:
-                raw_text = resp.text.strip()
-                if raw_text:
-                    data = resp.json()
-                    token = data.get("token")
-                    if token:
-                        self.jwt_token = str(token).strip()
-                        self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
-                        self._auth_verified = True
-                        exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
-                        logger.info(f"🟢 [Финам REST] Сессионный JWT токен получен (действует до {exp_str})")
-                        self._fetch_account_details_if_needed()
-                        self.sync_server_clock()
-                        return True
+                err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
+                logger.error(f"❌ [Финам REST] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
+            except Exception as e:
+                logger.error(f"❌ [Финам REST] Исключение при подключении к sessions: {e}")
 
-            err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
-            logger.error(f"❌ [Финам REST] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
-        except Exception as e:
-            logger.error(f"❌ [Финам REST] Исключение при подключении к sessions: {e}")
-
-        self.jwt_token = None
-        self._auth_verified = False
-        return False
+            self.jwt_token = None
+            self._auth_verified = False
+            return False
 
     def _fetch_account_details_if_needed(self) -> None:
         """Запрашивает детали сессии для проверки и автоопределения торгового счета через REST."""
@@ -1305,19 +1337,24 @@ class FinamAdapter(BaseExchangeAdapter):
         self._ticker_info_cache[clean] = default_info
         return default_info
 
-    def invalidate_price_cache(self) -> None:
+    def invalidate_price_cache(self, ticker: Optional[str] = None) -> None:
         """Сбрасывает кэш последней цены стрима (вызывается сразу после выставления/исполнения ордера)."""
-        self._cached_stream_price_time = 0.0
+        clean = (ticker or "").split("@")[0].strip().upper()
+        with self._price_cache_lock:
+            if clean:
+                self._cached_stream_prices_by_ticker.pop(clean, None)
+            else:
+                self._cached_stream_prices_by_ticker.clear()
+                self._cached_stream_price_time = 0.0
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.split("@")[0].strip().upper()
         symbol = f"{clean}@MISX"
 
-        # 0. Приоритетный источник: мгновенная цена из стрима Финам (TTL 2.0 сек для защиты от устаревшей цены после сделок)
-        now = time_module.time()
-        if self._cached_stream_price and self._cached_stream_price > 0:
-            if (now - self._cached_stream_price_time) <= 2.0:
-                return self._cached_stream_price
+        # 0. Приоритетный источник: мгновенная цена из стрима Финам строго по тикеру (TTL 2.0 сек)
+        cached_fresh = self.get_cached_stream_price(clean, max_age=2.0)
+        if cached_fresh and cached_fresh > 0:
+            return cached_fresh
 
         # 1. Попытка через gRPC MarketDataService.LastQuote
         if self._use_grpc and self._grpc_client:
@@ -1326,7 +1363,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 if q_resp and q_resp.quote:
                     p = _proto_decimal_to_float(q_resp.quote.last) or _proto_decimal_to_float(q_resp.quote.close)
                     if p > 0:
-                        self.update_cached_stream_price(p)
+                        self.update_cached_stream_price(p, ticker=clean)
                         return p
                     b = _proto_decimal_to_float(q_resp.quote.bid)
                     a = _proto_decimal_to_float(q_resp.quote.ask)
@@ -1334,7 +1371,8 @@ class FinamAdapter(BaseExchangeAdapter):
                     # Никогда не берем одиночный bid или ask при пустом стакане (защита от планок в неторговое время).
                     if b > 0 and a > 0 and a >= b and ((a - b) / b) <= 0.02:
                         mid = (b + a) / 2.0
-                        if not self._cached_stream_price or abs(mid - self._cached_stream_price) / self._cached_stream_price <= 0.10:
+                        ref_p = self.get_cached_stream_price(clean, max_age=3600.0)
+                        if not ref_p or abs(mid - ref_p) / ref_p <= 0.10:
                             return mid
             except Exception as e:
                 logger.debug(f"[Финам gRPC] LastQuote error for {symbol}: {e}")
@@ -1940,13 +1978,11 @@ class FinamAdapter(BaseExchangeAdapter):
         avg_p = trade_avg_price
         if avg_p <= 0 and ord_msg and getattr(ord_msg, "limit_price", None):
             avg_p = _proto_decimal_to_float(ord_msg.limit_price, 0.0)
-        if (
-            avg_p <= 0
-            and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED)
-            and self._cached_stream_price
-            and (time_module.time() - self._cached_stream_price_time) <= 2.0
-        ):
-            avg_p = float(self._cached_stream_price)
+        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
+            sym_ticker = str(getattr(ord_msg, "symbol", "") or "").split("@")[0].strip().upper() if ord_msg else ""
+            cached_exec_p = self.get_cached_stream_price(sym_ticker or None, max_age=2.0)
+            if cached_exec_p and cached_exec_p > 0:
+                avg_p = float(cached_exec_p)
 
         err_desc = _extract_order_state_error(state)
         res = OrderResult(
@@ -2075,8 +2111,11 @@ class FinamAdapter(BaseExchangeAdapter):
             trade_avg_p
             or _to_decimal(data.get("average_price") or data.get("price") or ord_nested.get("limit_price") or 0.0)
         )
-        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and self._cached_stream_price:
-            avg_p = float(self._cached_stream_price)
+        if avg_p <= 0 and status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
+            sym_ticker = str(data.get("symbol") or ord_nested.get("symbol") or "").split("@")[0].strip().upper()
+            cached_exec_p = self.get_cached_stream_price(sym_ticker or None, max_age=15.0)
+            if cached_exec_p and cached_exec_p > 0:
+                avg_p = float(cached_exec_p)
 
         err_desc = str(
             data.get("status_description")

@@ -1,0 +1,83 @@
+{
+  "robots_path": ".",
+  "share_adapter_per_client": true,
+  "tbank_hub": {
+    "enabled": true,
+    "token_file": "secrets/market-data-readonly.token",
+    "max_subscriptions_per_stream": 250,
+    "dispatch_workers": 8,
+    "dispatch_max_queue": 20000
+  },
+  "start_rate_per_sec": 5,
+  "start_max_concurrent": 10,
+  "restart_backoff_sec": 15,
+  "max_restarts_per_hour": 6,
+  "max_robots_per_client": 10,
+  "status_interval_sec": 30,
+  "shutdown_timeout_sec": 75,
+  "clients": [
+    {
+      "id": "client-001",
+      "broker": "tbank",
+      "account_id": "2000000001",
+      "token_env": "TOKEN_CLIENT_001",
+      "robots": [
+        {
+          "id": "client-001-ma-sber",
+          "type": "ma",
+          "ticker": "SBER",
+          "params": {
+            "candle_timeframe": "M15",
+            "strategies": [
+              "ma_cross",
+              "macd"
+            ],
+            "signal_combine_mode": "any",
+            "fast_period": 9,
+            "slow_period": 21,
+            "trade_mode": "long",
+            "order_type": "limit",
+            "max_position_percent": 30,
+            "adverse_exit_percent": 0.7,
+            "use_trailing_stop": true,
+            "daily_loss_limit_rub": 3000
+          }
+        },
+        {
+          "id": "client-001-mg-gazp",
+          "type": "martingale",
+          "ticker": "GAZP",
+          "params": {
+            "E": 50000,
+            "P": 1.0,
+            "Z": 0.8,
+            "C": 0.8,
+            "orderType": "limit",
+            "maxStartPriceDeviation": 0.005,
+            "startOrderTimeout": 30
+          }
+        }
+      ]
+    },
+    {
+      "id": "client-002",
+      "broker": "tbank",
+      "account_id": "2000000002",
+      "token_file": "secrets/client-002.token",
+      "robots": [
+        {
+          "id": "client-002-mg-lkoh",
+          "type": "martingale",
+          "ticker": "LKOH",
+          "params": {
+            "E": 100000,
+            "P": 1.5,
+            "Z": 1.0,
+            "C": 0.8,
+            "orderType": "market"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -81,7 +81,7 @@ const runSubscriptionCheck = async () => {
       if (prevRole === 'pro' && Array.isArray(expiredUser.bots)) {
         for (const b of expiredUser.bots) {
           if (b && b.botType === 'multik') {
-            botProcessManager.stopBot(b.id);
+            await botProcessManager.stopBot(b.id);
           }
         }
       }

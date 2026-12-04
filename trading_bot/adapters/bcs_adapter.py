@@ -234,6 +234,29 @@ class BcsAdapter(BaseExchangeAdapter):
         self.session.mount("https://", retries)
 
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._price_cache_lock = threading.Lock()
+        self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
+
+    def update_cached_stream_price(self, price: float, ticker: Optional[str] = None) -> None:
+        """Обновляет потоковую цену БКС строго для указанного тикера."""
+        if not price or price <= 0:
+            return
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return
+        with self._price_cache_lock:
+            self._cached_stream_prices_by_ticker[clean] = (float(price), time_module.time())
+
+    def get_cached_stream_price(self, ticker: Optional[str] = None, max_age: float = 15.0) -> Optional[float]:
+        """Возвращает свежую потоковую цену БКС строго для указанного тикера."""
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return None
+        with self._price_cache_lock:
+            rec = self._cached_stream_prices_by_ticker.get(clean)
+            if rec and rec[0] > 0 and (time_module.time() - rec[1]) <= max_age:
+                return rec[0]
+        return None
 
     @property
     def broker_id(self) -> str:

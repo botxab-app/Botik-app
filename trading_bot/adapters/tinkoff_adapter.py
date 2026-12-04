@@ -13,6 +13,7 @@ T-Bank (T-Invest API v1 / v2) Hybrid Adapter
 import json
 import logging
 import math
+import threading
 import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta, time as dt_time
@@ -195,10 +196,19 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._id_to_ticker: Dict[str, str] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
 
-        # Кэш потоковой цены из TinkoffStreamSubscriber
+        # Кэш потоковой цены из TinkoffStreamSubscriber (изолирован по тикерам для общего адаптера)
+        self._price_cache_lock = threading.Lock()
+        self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
+
+        # Потокобезопасный TTL-кэш портфеля и баланса (снижает нагрузку при нескольких роботах на одном счете)
+        self._portfolio_cache_lock = threading.Lock()
+        self._balance_cache: Optional[AccountBalance] = None
+        self._balance_cache_time: float = 0.0
+        self._positions_cache: Optional[List[Position]] = None
+        self._positions_cache_time: float = 0.0
 
         self._auth_verified: bool = False
         self._last_grpc_attempt_time: float = 0.0
@@ -208,6 +218,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._weekend_flag_cache: Dict[str, bool] = {}
 
     GRPC_FAILBACK_INTERVAL = 60.0
+    PORTFOLIO_CACHE_TTL = 2.5
 
     @property
     def broker_id(self) -> str:
@@ -298,11 +309,46 @@ class TinkoffAdapter(BaseExchangeAdapter):
             self._broker_name = "Т-Банк (T-Invest API v2)"
         return False
 
-    def update_cached_stream_price(self, price: float):
-        """Обновляет мгновенную цену из gRPC/WS потока MarketDataStream."""
-        if price and price > 0:
-            self._cached_stream_price = float(price)
-            self._cached_stream_price_time = time_module.time()
+    def update_cached_stream_price(self, price: float, ticker: Optional[str] = None):
+        """Обновляет мгновенную цену из gRPC/WS потока MarketDataStream (с изоляцией по тикеру)."""
+        if not price or price <= 0:
+            return
+        now = time_module.time()
+        val = float(price)
+        clean = (ticker or "").strip().upper()
+        with self._price_cache_lock:
+            self._cached_stream_price_time = now
+            if clean:
+                self._cached_stream_prices_by_ticker[clean] = (val, now)
+                # Если адаптер используется несколькими тикерами, сбрасываем общий скалярный кэш
+                if len(self._cached_stream_prices_by_ticker) > 1:
+                    self._cached_stream_price = None
+                else:
+                    self._cached_stream_price = val
+            elif not self._cached_stream_prices_by_ticker:
+                # Обратная совместимость для одиночных вызовов без указания тикера
+                self._cached_stream_price = val
+
+    def get_cached_stream_price(self, ticker: Optional[str] = None, max_age: float = 15.0) -> Optional[float]:
+        """Возвращает свежую потоковую цену строго для указанного тикера."""
+        now = time_module.time()
+        clean = (ticker or "").strip().upper()
+        with self._price_cache_lock:
+            if clean:
+                rec = self._cached_stream_prices_by_ticker.get(clean)
+                if rec and rec[0] > 0 and (now - rec[1]) <= max_age:
+                    return rec[0]
+                if self._cached_stream_prices_by_ticker:
+                    return None
+            if self._cached_stream_price and self._cached_stream_price > 0 and (now - self._cached_stream_price_time) <= max_age:
+                return self._cached_stream_price
+        return None
+
+    def invalidate_portfolio_cache(self) -> None:
+        """Сбрасывает TTL-кэш баланса и позиций."""
+        with self._portfolio_cache_lock:
+            self._balance_cache_time = 0.0
+            self._positions_cache_time = 0.0
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -510,6 +556,14 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return self._figi_cache.get(clean) or iid
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        if not force_refresh:
+            with self._portfolio_cache_lock:
+                if (
+                    self._balance_cache is not None
+                    and (time_module.time() - self._balance_cache_time) < self.PORTFOLIO_CACHE_TTL
+                ):
+                    return self._balance_cache
+
         if not self.authenticate() or not self.account_id:
             return None
         try:
@@ -534,7 +588,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 if str(b.get("currency", "")).upper() == "RUB":
                     blocked_val += quotation_to_float(b)
 
-            return AccountBalance(
+            bal = AccountBalance(
                 currency="RUB",
                 available=max(0.0, rub_val - blocked_val),
                 blocked=blocked_val,
@@ -542,6 +596,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 settle_terms={"T1": rub_val, "T365": max(0.0, rub_val - blocked_val)},
                 broker=self._broker_id,
             )
+            with self._portfolio_cache_lock:
+                self._balance_cache = bal
+                self._balance_cache_time = time_module.time()
+            return bal
         except Exception as e:
             logger.error(f"[Т-Банк Adapter] Ошибка получения баланса: {e}")
         return None
@@ -557,6 +615,14 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        if not force_refresh:
+            with self._portfolio_cache_lock:
+                if (
+                    self._positions_cache is not None
+                    and (time_module.time() - self._positions_cache_time) < self.PORTFOLIO_CACHE_TTL
+                ):
+                    return list(self._positions_cache)
+
         if not self.authenticate() or not self.account_id:
             return []
         try:
@@ -601,6 +667,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         broker=self._broker_id,
                     )
                 )
+            with self._portfolio_cache_lock:
+                self._positions_cache = list(positions)
+                self._positions_cache_time = time_module.time()
             return positions
         except Exception as e:
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
@@ -623,10 +692,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = (ticker or "").strip().upper()
 
-        # 1. Мгновенная цена из активного gRPC / WebSocket потока MarketDataStream (если свежее 15с)
-        now = time_module.time()
-        if self._cached_stream_price and self._cached_stream_price > 0 and (now - self._cached_stream_price_time) <= 15.0:
-            return self._cached_stream_price
+        # 1. Мгновенная цена из активного gRPC / WebSocket потока MarketDataStream строго по тикеру (если свежее 15с)
+        cached = self.get_cached_stream_price(clean, max_age=15.0)
+        if cached and cached > 0:
+            return cached
 
         instrument_id = self.resolve_instrument_id(clean)
         figi = self._figi_cache.get(clean) or instrument_id
