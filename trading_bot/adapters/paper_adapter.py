@@ -7,6 +7,7 @@ Paper Simulation Adapter
 
 import json
 import os
+import threading
 import time as time_module
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -21,6 +22,7 @@ except ImportError:
 
 from .base import (
     BaseExchangeAdapter,
+    MSK_TZ,
     OrderSide,
     OrderType,
     OrderStatus,
@@ -36,17 +38,21 @@ from .base import (
 
 
 class PaperAdapter(BaseExchangeAdapter):
+    PRICE_CACHE_TTL = 2.0
+
     def __init__(self, initial_balance: float = 100000.0, workdir: str = "."):
         self._broker_id = "paper"
         self._broker_name = "Симулятор торгов (MOEX ISS Demo)"
         self.workdir = workdir
         self.state_file = os.path.join(self.workdir, "paper_portfolio.json")
         self.session = requests.Session()
+        self._lock = threading.RLock()
 
         self.cash = float(initial_balance)
         self.positions: Dict[str, Dict[str, float]] = {}  # ticker -> {'qty': float, 'avg_price': float}
         self.orders: Dict[str, OrderResult] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._price_cache: Dict[str, Tuple[float, float]] = {}
 
         self._load_state()
 
@@ -61,48 +67,66 @@ class PaperAdapter(BaseExchangeAdapter):
     def authenticate(self) -> bool:
         return True
 
+    def invalidate_price_cache(self, ticker: Optional[str] = None) -> None:
+        with self._lock:
+            if ticker:
+                self._price_cache.pop(ticker.strip().upper(), None)
+            else:
+                self._price_cache.clear()
+
     def _load_state(self):
         try:
             if os.path.exists(self.state_file):
                 with open(self.state_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                with self._lock:
                     self.cash = float(data.get('cash', self.cash))
-                    self.positions = data.get('positions', {})
+                    raw_positions = data.get('positions', {})
+                    self.positions = raw_positions if isinstance(raw_positions, dict) else {}
         except Exception:
             pass
 
     def _save_state(self):
         try:
             os.makedirs(self.workdir, exist_ok=True)
-            with open(self.state_file, 'w', encoding='utf-8') as f:
-                json.dump({
+            with self._lock:
+                payload = {
                     'cash': round(self.cash, 2),
-                    'positions': self.positions,
-                    'updated_at': datetime.now().isoformat()
-                }, f, indent=2)
+                    'positions': {k: dict(v) for k, v in self.positions.items()},
+                    'updated_at': datetime.now(timezone.utc).isoformat()
+                }
+            tmp_file = f"{self.state_file}.tmp"
+            with open(tmp_file, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_file, self.state_file)
         except Exception:
             pass
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+        with self._lock:
+            cash_val = float(self.cash)
         return AccountBalance(
             currency="RUB",
-            available=self.cash,
+            available=cash_val,
             blocked=0.0,
-            total=self.cash,
-            settle_terms={"T0": self.cash, "T1": self.cash, "T365": self.cash},
+            total=cash_val,
+            settle_terms={"T0": cash_val, "T1": cash_val, "T365": cash_val},
             broker=self._broker_id
         )
 
     def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
         clean = ticker.strip().upper()
-        pos = self.positions.get(clean)
-        if pos:
-            return float(pos.get('qty', 0.0)), float(pos.get('avg_price', 0.0))
+        with self._lock:
+            pos = self.positions.get(clean)
+            if pos:
+                return float(pos.get('qty', 0.0)), float(pos.get('avg_price', 0.0))
         return 0.0, 0.0
 
     def get_positions(self, force_refresh: bool = False) -> List[Position]:
+        with self._lock:
+            snapshot = [(t, dict(d)) for t, d in self.positions.items()]
         result = []
-        for ticker, data in self.positions.items():
+        for ticker, data in snapshot:
             qty = float(data.get('qty', 0.0))
             if abs(qty) > 0.0001:
                 cur_price = self.get_ticker_price(ticker) or float(data.get('avg_price', 0.0))
@@ -121,12 +145,14 @@ class PaperAdapter(BaseExchangeAdapter):
 
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
-        if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
+        with self._lock:
+            cached = self._ticker_info_cache.get(clean)
+            if cached is not None:
+                return cached
 
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
-            resp = self.session.get(url, timeout=5)
+            resp = self.session.get(url, params={'iss.meta': 'off', 'iss.only': 'securities'}, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
                 sec = data.get('securities', {}).get('data', [])
@@ -142,62 +168,242 @@ class PaperAdapter(BaseExchangeAdapter):
                         class_code="TQBR",
                         name=str(row.get('SECNAME') or clean)
                     )
-                    self._ticker_info_cache[clean] = info
+                    with self._lock:
+                        self._ticker_info_cache[clean] = info
                     return info
         except Exception:
             pass
 
         default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
-        self._ticker_info_cache[clean] = default_info
+        with self._lock:
+            self._ticker_info_cache[clean] = default_info
         return default_info
 
     def get_ticker_price(self, ticker: str) -> Optional[float]:
         clean = ticker.strip().upper()
+        now_ts = time_module.time()
+        with self._lock:
+            cached = self._price_cache.get(clean)
+            if cached and cached[0] > 0 and (now_ts - cached[1]) < self.PRICE_CACHE_TTL:
+                return cached[0]
+
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
-            resp = self.session.get(url, timeout=5)
+            resp = self.session.get(url, params={'iss.meta': 'off'}, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
+                price: Optional[float] = None
+
                 md = data.get('marketdata', {}).get('data', [])
-                cols = data.get('marketdata', {}).get('columns', [])
-                if md and cols:
-                    row = dict(zip(cols, md[0]))
-                    price = row.get('LAST') or row.get('LCURRENTPRICE') or row.get('MARKETPRICE')
-                    if price and float(price) > 0:
-                        return float(price)
+                md_cols = data.get('marketdata', {}).get('columns', [])
+                if md and md_cols:
+                    row = dict(zip(md_cols, md[0]))
+                    for field in ('LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN'):
+                        raw_val = row.get(field)
+                        if raw_val is not None:
+                            try:
+                                fval = float(raw_val)
+                                if fval > 0:
+                                    price = fval
+                                    break
+                            except (TypeError, ValueError):
+                                pass
+
+                if price is None:
+                    sec = data.get('securities', {}).get('data', [])
+                    sec_cols = data.get('securities', {}).get('columns', [])
+                    if sec and sec_cols:
+                        row = dict(zip(sec_cols, sec[0]))
+                        for field in ('PREVPRICE', 'PREVWAPRICE', 'PREVLEGALCLOSEPRICE'):
+                            raw_val = row.get(field)
+                            if raw_val is not None:
+                                try:
+                                    fval = float(raw_val)
+                                    if fval > 0:
+                                        price = fval
+                                        break
+                                except (TypeError, ValueError):
+                                    pass
+
+                if price is not None and price > 0:
+                    with self._lock:
+                        self._price_cache[clean] = (price, time_module.time())
+                    return price
         except Exception:
             pass
+
+        with self._lock:
+            cached = self._price_cache.get(clean)
+            if cached and cached[0] > 0:
+                return cached[0]
         return None
+
+    @staticmethod
+    def _resolve_iss_interval(interval_minutes: int) -> Tuple[int, int]:
+        """Возвращает (базовый_интервал_MOEX_ISS, целевой_интервал_агрегации_в_минутах)."""
+        mins = max(1, int(interval_minutes or 5))
+        if mins <= 1:
+            return 1, 1
+        if mins < 10:
+            return 1, mins
+        if mins == 10:
+            return 10, 10
+        if mins < 60:
+            return (10, mins) if mins % 10 == 0 else (1, mins)
+        if mins < 1440:
+            return (60, mins) if mins % 60 == 0 else (10, mins)
+        return 24, 1440
+
+    @staticmethod
+    def _parse_moex_begin_utc(raw_begin: Any) -> Optional[datetime]:
+        """Парсит MOEX ISS begin (московское время UTC+3) и переводит в UTC."""
+        if not raw_begin:
+            return None
+        s = str(raw_begin).strip()
+        if not s:
+            return None
+        try:
+            iso = s.replace(" ", "T")
+            dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=MSK_TZ)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(s[:19], fmt).replace(tzinfo=MSK_TZ)
+                return dt.astimezone(timezone.utc)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _bucket_dt_utc(dt_utc: datetime, agg_minutes: int) -> datetime:
+        """Округляет UTC-метку к началу свечного интервала (совпадает с MABot._get_current_bucket_time)."""
+        if agg_minutes >= 1440:
+            return dt_utc
+        if agg_minutes >= 60:
+            bucket_hours = max(1, agg_minutes // 60)
+            h = (dt_utc.hour // bucket_hours) * bucket_hours
+            return dt_utc.replace(hour=h, minute=0, second=0, microsecond=0)
+        m = (dt_utc.minute // agg_minutes) * agg_minutes
+        return dt_utc.replace(minute=m, second=0, microsecond=0)
+
+    def _fetch_iss_candles_window(
+        self,
+        clean: str,
+        base_interval: int,
+        agg_minutes: int,
+        calendar_days: int,
+        max_pages: int = 30,
+    ) -> List[Dict[str, Any]]:
+        url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+        from_str = (datetime.now(MSK_TZ) - timedelta(days=calendar_days)).strftime("%Y-%m-%d")
+
+        raw_rows: List[Tuple[datetime, float, float, float, float, int]] = []
+        start = 0
+        for _ in range(max_pages):
+            resp = self.session.get(
+                url,
+                params={
+                    'interval': base_interval,
+                    'from': from_str,
+                    'start': start,
+                    'iss.meta': 'off',
+                    'iss.only': 'candles',
+                },
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+            cd = data.get('candles', {}).get('data', [])
+            cols = data.get('candles', {}).get('columns', [])
+            if not cd or not cols:
+                break
+            col_idx = {name: i for i, name in enumerate(cols)}
+            i_begin = col_idx.get('begin')
+            i_open = col_idx.get('open')
+            i_high = col_idx.get('high')
+            i_low = col_idx.get('low')
+            i_close = col_idx.get('close')
+            i_vol = col_idx.get('volume')
+            if None in (i_begin, i_open, i_high, i_low, i_close):
+                break
+
+            for row in cd:
+                dt_utc = self._parse_moex_begin_utc(row[i_begin])
+                if dt_utc is None:
+                    continue
+                try:
+                    c_val = float(row[i_close] or 0.0)
+                    if c_val <= 0:
+                        continue
+                    o_val = float(row[i_open] or c_val)
+                    h_val = float(row[i_high] or max(o_val, c_val))
+                    l_val = float(row[i_low] or min(o_val, c_val))
+                    v_val = int(float(row[i_vol] or 0)) if i_vol is not None else 0
+                except (TypeError, ValueError):
+                    continue
+                raw_rows.append((dt_utc, o_val, h_val, l_val, c_val, v_val))
+
+            if len(cd) < 500:
+                break
+            start += len(cd)
+
+        if not raw_rows:
+            return []
+
+        raw_rows.sort(key=lambda r: r[0])
+
+        # Агрегация базовых баров MOEX ISS в целевой таймфрейм в UTC
+        aggregated: Dict[datetime, Dict[str, Any]] = {}
+        for dt_utc, o_val, h_val, l_val, c_val, v_val in raw_rows:
+            bucket_dt = self._bucket_dt_utc(dt_utc, agg_minutes)
+            existing = aggregated.get(bucket_dt)
+            if existing is None:
+                aggregated[bucket_dt] = {
+                    'time': bucket_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    'open': o_val,
+                    'high': h_val,
+                    'low': l_val,
+                    'close': c_val,
+                    'volume': v_val,
+                }
+            else:
+                if h_val > existing['high']:
+                    existing['high'] = h_val
+                if l_val < existing['low']:
+                    existing['low'] = l_val
+                existing['close'] = c_val
+                existing['volume'] += v_val
+
+        bars = [aggregated[k] for k in sorted(aggregated.keys())]
+        return bars
 
     def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
-        # MOEX ISS intervals: 1=1m, 10=10m, 60=1h, 24=1d, 7=1w, 31=1m
-        interval_code = 1 if interval_minutes <= 1 else (10 if interval_minutes <= 10 else (24 if interval_minutes >= 1440 else 60))
-        end_date = datetime.now(timezone.utc)
-        start_date = end_date - timedelta(minutes=count * interval_minutes + 1440)
-        from_str = start_date.strftime("%Y-%m-%d")
+        req_count = max(1, int(count or 100))
+        base_interval, agg_minutes = self._resolve_iss_interval(interval_minutes)
+
+        needed_mins = req_count * agg_minutes
+        if agg_minutes >= 1440:
+            calendar_days = max(20, int(req_count * 1.65) + 14)
+        elif base_interval >= 60:
+            calendar_days = max(12, int((needed_mins / 600.0 + 1.0) * 1.6) + 7)
+        elif base_interval >= 10:
+            calendar_days = max(10, int((needed_mins / 600.0 + 1.0) * 1.6) + 5)
+        else:
+            calendar_days = max(4, int((needed_mins / 720.0 + 1.0) * 1.55) + 3)
+
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
-            resp = self.session.get(url, params={'interval': interval_code, 'from': from_str}, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                cd = data.get('candles', {}).get('data', [])
-                cols = data.get('candles', {}).get('columns', [])
-                if cd and cols:
-                    bars = []
-                    for row in cd:
-                        d = dict(zip(cols, row))
-                        bars.append({
-                            'time': d.get('begin'),
-                            'open': float(d.get('open', 0)),
-                            'high': float(d.get('high', 0)),
-                            'low': float(d.get('low', 0)),
-                            'close': float(d.get('close', 0)),
-                            'volume': int(d.get('volume', 0))
-                        })
-                    if bars:
-                        bars.sort(key=lambda b: str(b.get('time') or ''))
-                        return bars[-count:] if len(bars) > count else bars
+            bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days)
+            # Запасная догрузка на случай длинных праздничных выходных на MOEX
+            if len(bars) < min(req_count, 30):
+                bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days + 12)
+            if bars:
+                return bars[-req_count:] if len(bars) > req_count else bars
         except Exception:
             pass
         return None
@@ -248,82 +454,113 @@ class PaperAdapter(BaseExchangeAdapter):
         adj_qty = adjust_quantity_to_lot(quantity, lot_sz)
         adj_price = adjust_price_to_step_decimal(price, step, scale) if price and price > 0 else price
 
-        cid = client_order_id or str(uuid.uuid4())
-        oid = f"sim_{int(time_module.time()*1000)}"
+        cid = (client_order_id or "").strip() or str(uuid.uuid4())
+        oid = f"sim_{int(time_module.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        raw_meta = {
+            "ticker": clean,
+            "side": side.value,
+            "order_type": order_type.value,
+            "price": adj_price,
+            "quantity": adj_qty,
+        }
 
         cost = adj_qty * adj_price
         commission = cost * 0.0004  # 0.04% commission simulation
 
-        if side.is_buy():
-            if self.cash < cost + commission:
-                res = OrderResult(
-                    success=False,
-                    order_id=oid,
-                    client_order_id=cid,
-                    status=OrderStatus.REJECTED,
-                    error_message=f"Недостаточно виртуальных средств: требуется {cost+commission:.2f} ₽, доступно {self.cash:.2f} ₽",
-                    broker=self._broker_id
-                )
-                self.orders[cid] = res
-                return res
+        with self._lock:
+            if side.is_buy():
+                if self.cash < cost + commission:
+                    res = OrderResult(
+                        success=False,
+                        order_id=oid,
+                        client_order_id=cid,
+                        status=OrderStatus.REJECTED,
+                        error_message=f"Недостаточно виртуальных средств: требуется {cost+commission:.2f} ₽, доступно {self.cash:.2f} ₽",
+                        raw_data=raw_meta,
+                        broker=self._broker_id
+                    )
+                    self.orders[cid] = res
+                    self.orders[oid] = res
+                    return res
 
-            self.cash -= (cost + commission)
-            pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
-            current_qty = pos['qty']
-            if current_qty >= 0:
-                new_qty = current_qty + adj_qty
-                new_avg = ((current_qty * pos['avg_price']) + (adj_qty * adj_price)) / new_qty if new_qty > 0 else 0.0
+                self.cash -= (cost + commission)
+                pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
+                current_qty = float(pos.get('qty', 0.0))
+                current_avg = float(pos.get('avg_price', 0.0))
+                if current_qty >= 0:
+                    new_qty = current_qty + adj_qty
+                    new_avg = ((current_qty * current_avg) + (adj_qty * adj_price)) / new_qty if new_qty > 0 else 0.0
+                else:
+                    new_qty = current_qty + adj_qty
+                    new_avg = current_avg if new_qty < 0 else (adj_price if new_qty > 0 else 0.0)
+
+                self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
             else:
-                new_qty = current_qty + adj_qty
-                new_avg = pos['avg_price'] if new_qty < 0 else (adj_price if new_qty > 0 else 0.0)
+                self.cash += (cost - commission)
+                pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
+                current_qty = float(pos.get('qty', 0.0))
+                current_avg = float(pos.get('avg_price', 0.0))
+                if current_qty <= 0:
+                    new_qty = current_qty - adj_qty
+                    new_avg = ((abs(current_qty) * current_avg) + (adj_qty * adj_price)) / abs(new_qty) if abs(new_qty) > 0 else 0.0
+                else:
+                    new_qty = current_qty - adj_qty
+                    new_avg = current_avg if new_qty > 0 else (adj_price if new_qty < 0 else 0.0)
 
-            self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
-        else:
-            self.cash += (cost - commission)
-            pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0})
-            current_qty = pos['qty']
-            if current_qty <= 0:
-                new_qty = current_qty - adj_qty
-                new_avg = ((abs(current_qty) * pos['avg_price']) + (adj_qty * adj_price)) / abs(new_qty) if abs(new_qty) > 0 else 0.0
-            else:
-                new_qty = current_qty - adj_qty
-                new_avg = pos['avg_price'] if new_qty > 0 else (adj_price if new_qty < 0 else 0.0)
+                self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
 
-            self.positions[clean] = {'qty': new_qty, 'avg_price': new_avg}
+            res = OrderResult(
+                success=True,
+                order_id=oid,
+                client_order_id=cid,
+                status=OrderStatus.FILLED,
+                executed_qty=float(adj_qty),
+                avg_price=adj_price,
+                commission=commission,
+                raw_data=raw_meta,
+                broker=self._broker_id
+            )
+            self.orders[cid] = res
+            self.orders[oid] = res
 
         self._save_state()
-
-        res = OrderResult(
-            success=True,
-            order_id=oid,
-            client_order_id=cid,
-            status=OrderStatus.FILLED,
-            executed_qty=float(adj_qty),
-            avg_price=adj_price,
-            commission=commission,
-            broker=self._broker_id
-        )
-        self.orders[cid] = res
         return res
 
     def cancel_order(self, order_id: str) -> bool:
-        if order_id in self.orders:
-            self.orders[order_id].status = OrderStatus.CANCELLED
-            return True
+        key = (order_id or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            ord_res = self.orders.get(key)
+            if ord_res is not None:
+                ord_res.status = OrderStatus.CANCELLED
+                return True
         return False
 
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
-        key = client_order_id or order_id
-        return self.orders.get(key)
+        cid = (client_order_id or "").strip()
+        oid = (order_id or "").strip()
+        with self._lock:
+            if cid and cid in self.orders:
+                return self.orders[cid]
+            if oid and oid in self.orders:
+                return self.orders[oid]
+        return None
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         clean = (ticker or "").strip().upper()
-        res = []
-        for ord_res in self.orders.values():
-            if ord_res.is_active:
-                if clean and ord_res.raw_data and str(ord_res.raw_data.get("ticker") or "").upper() != clean:
+        res: List[OrderResult] = []
+        seen: set = set()
+        with self._lock:
+            for ord_res in self.orders.values():
+                obj_id = id(ord_res)
+                if obj_id in seen:
                     continue
-                res.append(ord_res)
+                seen.add(obj_id)
+                if ord_res.is_active:
+                    if clean and ord_res.raw_data and str(ord_res.raw_data.get("ticker") or "").upper() != clean:
+                        continue
+                    res.append(ord_res)
         return res
 
     def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:

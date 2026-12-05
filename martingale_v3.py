@@ -786,7 +786,9 @@ class LongBot:
         if self.adapter:
             auth_ok = self.adapter.authenticate()
             if auth_ok:
-                logger.info(f"🟢 [{self.name}] БРОКЕРСКАЯ ОБЕРТКА '{self.adapter.broker_name}' АВТОРИЗОВАНА (LIVE)")
+                is_paper_adapter = getattr(self.adapter, "broker_id", "") == "paper"
+                mode_tag = "PAPER" if is_paper_adapter else "LIVE"
+                logger.info(f"🟢 [{self.name}] БРОКЕРСКАЯ ОБЕРТКА '{self.adapter.broker_name}' АВТОРИЗОВАНА ({mode_tag})")
                 bal = self.adapter.get_balance(force_refresh=True)
                 if bal is not None:
                     self.free_cash = bal.available
@@ -878,7 +880,13 @@ class LongBot:
             self.preflight_passed = True
 
         broker_title = self.adapter.broker_name if self.adapter else "СЕРВЕРНЫЙ СИМУЛЯТОР"
-        logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={'LIVE (' + broker_title + ')' if not self.paper_mode else 'СЕРВЕРНЫЙ СИМУЛЯТОР'}")
+        is_paper_adapter = bool(self.adapter and getattr(self.adapter, "broker_id", "") == "paper")
+        mode_desc = (
+            "СИМУЛЯТОР (PaperAdapter / MOEX ISS)"
+            if is_paper_adapter
+            else ("LIVE (" + broker_title + ")" if not self.paper_mode else "СЕРВЕРНЫЙ СИМУЛЯТОР")
+        )
+        logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={mode_desc}")
         self._last_memory_trim_time = time_module.time()
         release_unused_memory()
 
@@ -3270,7 +3278,7 @@ class LongBot:
                 "network_error_count": getattr(self, 'network_error_count', 0),
                 "broker": getattr(self, 'broker', 'bcs'),
                 "broker_name": self.adapter.broker_name if self.adapter else "БКС Мир Инвестиций",
-                "is_live_broker": bool(not self.paper_mode and self.adapter),
+                "is_live_broker": bool(not self.paper_mode and self.adapter and getattr(self.adapter, "broker_id", "") != "paper"),
                 "market_status": getattr(self, '_last_schedule_reason', ""),
                 "preflight_passed": getattr(self, 'preflight_passed', True),
                 "pnl_bug_20261102_fixed": bool(getattr(self, 'pnl_bug_20261102_fixed', False)),

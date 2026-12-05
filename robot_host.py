@@ -230,6 +230,8 @@ def resolve_token(client: Dict[str, Any], base_dir: str) -> str:
         return tok
     if client.get("token") is not None:
         return str(client["token"]).strip()
+    if str(client.get("broker") or "").strip().lower() in ("paper", "simulation", "demo"):
+        return ""
     raise ConfigError("не задан token_env / token_file / token")
 
 
@@ -1544,7 +1546,7 @@ def build_runners(
                 log.error(f"[{cid}/{rid}] робот пропущен: id уже используется")
                 continue
             ticker = str(r["ticker"]).strip().upper()
-            if ticker in tickers_on_account:
+            if ctx.broker not in ("paper", "simulation", "demo") and ticker in tickers_on_account:
                 log.error(
                     f"[{cid}/{rid}] робот пропущен: тикер {ticker} на этом счёте уже торгует "
                     f"робот {tickers_on_account[ticker]}"
@@ -1555,7 +1557,8 @@ def build_runners(
             except ConfigError as e:
                 log.error(f"[{cid}/{rid}] робот пропущен: {e}")
                 continue
-            tickers_on_account[ticker] = rid
+            if ctx.broker not in ("paper", "simulation", "demo"):
+                tickers_on_account[ticker] = rid
             seen_robot_ids.add(rid)
             runners.append(runner)
     return runners

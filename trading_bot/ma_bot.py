@@ -590,16 +590,14 @@ class MABot(BCSBaseBot):
     def _sync_bcs_historical_candles(self, reason: str = "periodic_15m") -> bool:
         """
         Периодическая (раз в 15 минут, при открытии сессии и после переподключения потока)
-        синхронизация исторических свечей для всех боевых брокеров (БКС, Т-Банк, Алор, Финам).
+        синхронизация исторических свечей для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper/MOEX ISS).
         Устраняет накопленное отклонение EMA/MACD/RSI без перезапуска робота и атомарно очищает
         возможные фантомные бары на стыках сессий / клирингах.
         """
-        if getattr(self, "broker_id", "bcs") == "paper":
-            return False
         broker_id_val = getattr(self, "broker_id", "bcs")
         broker_label = getattr(self, "broker_name", None) or (
             "Т-Банк" if broker_id_val in ("tinkoff", "tbank")
-            else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else "БКС"))
+            else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else ("Paper (MOEX ISS)" if broker_id_val == "paper" else "БКС")))
         )
         try:
             required_candles = 300
@@ -1914,9 +1912,9 @@ class MABot(BCSBaseBot):
                 if curr_bar_key:
                     self._prev_loop_bar_key = curr_bar_key
 
-                # Для всех боевых брокеров (БКС, Т-Банк, Алор, Финам): повторная синхронизация исторических свечей
+                # Для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper): повторная синхронизация исторических свечей
                 # раз в 15 минут (900 сек), при открытии торговой сессии и после переподключения потока рыночных данных
-                if getattr(self, "broker_id", "bcs") != "paper" and connection_ready:
+                if connection_ready:
                     sub_obj = getattr(self, 'candle_subscriber', None) or getattr(getattr(self, 'adapter', None), 'stream_subscriber', None)
                     ws_recon_ts = float(getattr(sub_obj, 'last_reconnect_ts', 0.0) or 0.0)
                     if ws_recon_ts > 0.0:
