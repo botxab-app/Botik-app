@@ -29,7 +29,8 @@ import {
   EyeOff,
   Lock,
   Crown,
-  RefreshCw
+  RefreshCw,
+  FlaskConical
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
@@ -39,6 +40,7 @@ import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
 import { botApiService, BotProcessStatus } from '../../services/botApiService';
+import { BacktestModal } from '../Modals/BacktestModal';
 import { 
   MultikStep2ModeTimeframe, 
   MultikStep3Indicators, 
@@ -203,6 +205,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [openTestPosition, setOpenTestPosition] = useState<boolean>(
     initialConfig?.openTestPosition ?? false
   );
+  const [showBacktestModal, setShowBacktestModal] = useState<boolean>(false);
 
   // Form state
   const [ticker, setTicker] = useState<string>(initialConfig?.ticker || 'SBER');
@@ -705,6 +708,52 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     }
   };
 
+  const buildDraftConfigForBacktest = (): Partial<BotConfig> => ({
+    name: name.trim() || `Бэктест ${ticker}`,
+    ticker,
+    botType,
+    broker: tradingMode === 'simulation' ? 'paper' : broker,
+    E,
+    C,
+    P,
+    Z,
+    orderType,
+    ...(initialConfig?.startAmountM !== undefined ? { startAmountM: initialConfig.startAmountM } : {}),
+    ...(initialConfig?.startLots !== undefined ? { startLots: initialConfig.startLots } : {}),
+    ...(botType === 'multik'
+      ? {
+          tradeMode,
+          timeframe: timeframe as any,
+          strategies,
+          strategyWeights,
+          signalCombineMode,
+          useMa,
+          fastPeriod,
+          slowPeriod,
+          maStrategy,
+          divergencePercent,
+          divergenceEntryDistance,
+          useMacd,
+          macdFast,
+          macdSlow,
+          macdSignal,
+          useMacdHist,
+          histBarsThreshold,
+          useRsi,
+          rsiPeriod,
+          rsiOverbought,
+          rsiOversold,
+          maxPositionPercent,
+          dailyLossLimit,
+          adverseExitPercent,
+          useTrailingStop,
+          useBreakeven,
+          breakevenPercent,
+          useBias,
+        }
+      : {}),
+  });
+
   const stepTitles = botType === 'multik' ? [
     { num: 1, title: 'Акция', desc: 'Выбор тикера' },
     { num: 2, title: 'Режим & ТФ', desc: 'Long/Short/Both' },
@@ -761,12 +810,25 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               )}
             </p>
           </div>
-          <button
-            onClick={onCancel}
-            className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
-          >
-            Отмена
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {currentStep > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowBacktestModal(true)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:text-indigo-700 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800/70 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer whitespace-nowrap"
+                title="Проверить текущие параметры стратегии на истории рынка"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span>Бэктест</span>
+              </button>
+            )}
+            <button
+              onClick={onCancel}
+              className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
+            >
+              Отмена
+            </button>
+          </div>
         </div>
 
         {/* STEPPER BAR (Only when robot type chosen) */}
@@ -2067,6 +2129,26 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             )}
 
+            {/* Pre-launch Historical Backtest Prompt */}
+            <div className="p-3.5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-gray-700 dark:text-slate-300">
+                <strong className="text-gray-900 dark:text-white block">
+                  Проверьте стратегию на истории до запуска
+                </strong>
+                <span>
+                  Доступны 3 режима точности: по минутным свечам, с учётом спреда/ликвидности и по реальным биржевым сделкам.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBacktestModal(true)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700/70 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FlaskConical className="w-4 h-4" />
+                <span>Запустить бэктест</span>
+              </button>
+            </div>
+
             {/* Actions: Start now, Save or Restart */}
             {isBotRunning ? (
               <div className="pt-2 space-y-3">
@@ -2210,6 +2292,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         )}
 
       </div>
+
+      <BacktestModal
+        isOpen={showBacktestModal}
+        onClose={() => setShowBacktestModal(false)}
+        config={buildDraftConfigForBacktest()}
+      />
     </div>
   );
 };

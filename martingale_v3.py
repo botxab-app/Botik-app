@@ -663,7 +663,16 @@ class BcsMarketDataWsClient:
 
 # ====================== ТОРГОВЫЙ КЛАСС РОБОТА ======================
 class LongBot:
-    def __init__(self, config: Dict, token: Optional[str] = None, bot_id: Optional[str] = None, workdir: Optional[str] = None, user_id: Optional[str] = None):
+    def __init__(
+        self,
+        config: Dict,
+        token: Optional[str] = None,
+        bot_id: Optional[str] = None,
+        workdir: Optional[str] = None,
+        user_id: Optional[str] = None,
+        adapter: Optional[Any] = None,
+        backtest_mode: bool = False,
+    ):
         self.bot_id = bot_id or config.get('id', str(uuid.uuid4())[:8])
         self.user_id: Optional[str] = (
             str(user_id or config.get('userId') or config.get('user_id') or '').strip()
@@ -685,23 +694,31 @@ class LongBot:
         self._last_session_key: Optional[str] = None
         self.order_type: str = self._configured_order_type
         self.refresh_token = (token or config.get('token', '')).strip()
+        self.backtest_mode: bool = bool(
+            backtest_mode
+            or config.get('backtest_mode')
+            or str(config.get('broker', '')).strip().lower() == 'backtest'
+            or (adapter is not None and getattr(adapter, 'broker_id', '') == 'backtest')
+        )
+        self._backtest_trades: List[Dict[str, Any]] = []
 
         # Изолированный рабочий каталог робота (Идея №4: workdir sandbox)
         self.workdir = (workdir or config.get('workdir', '')).strip()
         if not self.workdir:
             self.workdir = os.path.join(os.getcwd(), 'bot_data', self.bot_id)
-        try:
-            os.makedirs(self.workdir, mode=0o700, exist_ok=True)
+        if not self.backtest_mode:
             try:
-                os.chmod(self.workdir, 0o700)
-            except Exception:
-                pass
-        except Exception as e:
-            logger.warning(f"⚠️ [{self.name}] Ошибка создания каталога workdir {self.workdir}: {e}")
+                os.makedirs(self.workdir, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(self.workdir, 0o700)
+                except Exception:
+                    pass
+            except Exception as e:
+                logger.warning(f"⚠️ [{self.name}] Ошибка создания каталога workdir {self.workdir}: {e}")
 
-        # Гарантия взаимного исключения: захват bot.pid с проверкой живого процесса в ОС
-        self._acquire_pid_lock()
-        atexit.register(self._release_pid_lock)
+            # Гарантия взаимного исключения: захват bot.pid с проверкой живого процесса в ОС
+            self._acquire_pid_lock()
+            atexit.register(self._release_pid_lock)
 
         self.lot_size = 1
         self.price_step = 0.01
@@ -763,14 +780,15 @@ class LongBot:
         self._last_schedule_reason = ""
 
         # 1. Восстанавливаем сохраненное локальное состояние (накопленный профит, история шагов)
-        self._restore_saved_state()
+        if not self.backtest_mode:
+            self._restore_saved_state()
 
         # 2. Инициализация брокерской обертки (ExchangeAdapterFactory)
         self.broker = str(config.get('broker', 'bcs')).strip().lower()
         self.account_id = str(config.get('accountId') or config.get('brokerAccountId') or '').strip()
-        self.adapter = None
+        self.adapter = adapter
 
-        if HAS_EXCHANGE_ADAPTER:
+        if self.adapter is None and HAS_EXCHANGE_ADAPTER:
             try:
                 self.adapter = ExchangeAdapterFactory.create(
                     broker=self.broker,
@@ -888,7 +906,8 @@ class LongBot:
         )
         logger.info(f"[{self.name}] Инициализирован в {self.workdir}: Тикер={self.ticker}, Бюджет={self.E:,.0f} ₽, Шаг P=-{self.P}%, Профит Z=+{self.Z}%, Режим={mode_desc}")
         self._last_memory_trim_time = time_module.time()
-        release_unused_memory()
+        if not self.backtest_mode:
+            release_unused_memory()
 
     def _is_pid_alive(self, pid: int) -> bool:
         try:
@@ -1189,6 +1208,20 @@ class LongBot:
         target_id = order_id or client_order_id
         broker_name = self.adapter.broker_name if self.adapter else "БКС"
 
+        if getattr(self, 'backtest_mode', False):
+            st_now = self._broker_get_order_status(target_id)
+            if st_now:
+                code = int(st_now.get("status_code", 0) or 0)
+                eqty = int(float(st_now.get("executedQuantity", 0.0) or 0.0))
+                eavg = float(st_now.get("averagePrice", 0.0) or 0.0) or initial_price
+                if code == 2 or (eqty > 0 and eqty >= quantity):
+                    return True, (eqty or quantity), eavg, "filled"
+                if eqty > 0:
+                    self._broker_cancel_order(target_id)
+                    return True, eqty, eavg, "partially_filled"
+            self._broker_cancel_order(target_id)
+            return False, 0, initial_price, "backtest_limit_not_filled"
+
         while time_module.time() < deadline:
             time_module.sleep(poll_interval)
 
@@ -1275,7 +1308,7 @@ class LongBot:
         Бот НЕ имеет права начинать цикл или совершать сделки, пока реальный портфель 
         и позиция не будут гарантированно подтверждены брокером.
         """
-        if self.paper_mode or not self.adapter:
+        if getattr(self, 'backtest_mode', False) or self.paper_mode or not self.adapter:
             self.preflight_passed = True
             return True
 
@@ -1574,6 +1607,12 @@ class LongBot:
         cfg_type = getattr(self, '_configured_order_type', 'market') or 'market'
         cls_code = str(getattr(self, 'class_code', 'TQBR') or 'TQBR')
 
+        if getattr(self, 'backtest_mode', False) and self.adapter is not None and hasattr(self.adapter, 'get_trading_availability'):
+            avail_obj = self.adapter.get_trading_availability(self.ticker, order_type=cfg_type)
+            self._sync_session_order_mode(avail_obj)
+            eff_avail = bool(avail_obj.limit_available) if self.effective_order_type() == 'limit' else bool(avail_obj.market_available)
+            return eff_avail, str(avail_obj.reason or '')
+
         # 1. Ночной технологический блок (21:00–03:00 UTC / 00:00–06:00 МСК) и ночное окно МСК (23:50–06:50) -> без REST
         win_key, _, lim_win, win_label = classify_moex_msk_window(now_utc)
         if self._is_rest_night_blocked(now_utc) or not lim_win:
@@ -1760,6 +1799,14 @@ class LongBot:
         2. Источник котировок адаптера (если разрешены REST-запросы).
         3. Fallback: MOEX ISS TQBR (если разрешены REST-запросы).
         """
+        if getattr(self, 'backtest_mode', False) and self.adapter:
+            ad_price = self.adapter.get_ticker_price(self.ticker)
+            if ad_price and ad_price > 0:
+                self.cached_price = ad_price
+                self.price_source = "backtest_adapter"
+                return ad_price
+            return self.cached_price if self.cached_price > 0 else None
+
         now = time_module.time()
         if (
             self.bcs_ws_client
@@ -2238,7 +2285,8 @@ class LongBot:
                         )
                         self.pending_start_client_order_id = None
                         self._reset_network_failure()
-                        self.next_order_retry_time = now + 15.0
+                        retry_wait = 1.0 if (getattr(self, 'backtest_mode', False) and reason == "backtest_limit_not_filled") else 15.0
+                        self.next_order_retry_time = now + retry_wait
                         self.save_state()
                         return
 
@@ -2851,13 +2899,18 @@ class LongBot:
 
             # Короткий опрос мгновенного исполнения (без перестановки цены)
             if not exec_info or exec_info.get("status_code", 0) == 0:
-                poll_deadline = time_module.time() + 1.4
-                while time_module.time() < poll_deadline:
-                    time_module.sleep(0.35)
+                if getattr(self, 'backtest_mode', False):
                     st_chk = self._broker_get_order_status(str(order_id) or cid)
                     if st_chk and st_chk.get("status_code") in (1, 2, 4, 5, 8):
                         exec_info = st_chk
-                        break
+                else:
+                    poll_deadline = time_module.time() + 1.4
+                    while time_module.time() < poll_deadline:
+                        time_module.sleep(0.35)
+                        st_chk = self._broker_get_order_status(str(order_id) or cid)
+                        if st_chk and st_chk.get("status_code") in (1, 2, 4, 5, 8):
+                            exec_info = st_chk
+                            break
 
             st_code = int((exec_info or {}).get("status_code", 0) or 0)
             if st_code == 2:
@@ -3067,13 +3120,18 @@ class LongBot:
 
             # Короткий опрос мгновенного исполнения
             if not exec_info or exec_info.get("status_code", 0) == 0:
-                poll_deadline = time_module.time() + 1.4
-                while time_module.time() < poll_deadline:
-                    time_module.sleep(0.35)
+                if getattr(self, 'backtest_mode', False):
                     st_chk = self._broker_get_order_status(str(order_id) or tp_cid)
                     if st_chk and st_chk.get("status_code") in (1, 2, 4, 5, 8):
                         exec_info = st_chk
-                        break
+                else:
+                    poll_deadline = time_module.time() + 1.4
+                    while time_module.time() < poll_deadline:
+                        time_module.sleep(0.35)
+                        st_chk = self._broker_get_order_status(str(order_id) or tp_cid)
+                        if st_chk and st_chk.get("status_code") in (1, 2, 4, 5, 8):
+                            exec_info = st_chk
+                            break
 
             st_code = int((exec_info or {}).get("status_code", 0) or 0)
             if st_code == 2:
@@ -3193,17 +3251,6 @@ class LongBot:
     ):
         """Сохраняет детальную запись о совершенной сделке в локальный файл workdir/trades_history.json"""
         try:
-            hist_path = os.path.join(self.workdir, "trades_history.json")
-            history = []
-            if os.path.exists(hist_path):
-                try:
-                    with open(hist_path, "r", encoding="utf-8") as f:
-                        loaded = json.load(f)
-                        if isinstance(loaded, list):
-                            history = loaded
-                except Exception:
-                    history = []
-
             now_iso = datetime.now(timezone.utc).isoformat()
             self.last_trade_at = now_iso
             rec = {
@@ -3226,6 +3273,21 @@ class LongBot:
                 "orderId": str(order_id) if order_id else None,
                 "createdAt": now_iso,
             }
+            if hasattr(self, "_backtest_trades") and isinstance(self._backtest_trades, list):
+                self._backtest_trades.append(rec)
+            if getattr(self, 'backtest_mode', False):
+                return
+
+            hist_path = os.path.join(self.workdir, "trades_history.json")
+            history = []
+            if os.path.exists(hist_path):
+                try:
+                    with open(hist_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, list):
+                            history = loaded
+                except Exception:
+                    history = []
             history.append(rec)
             if len(history) > 1000:
                 history = history[-1000:]
@@ -3235,6 +3297,8 @@ class LongBot:
             logger.debug(f"[{self.name}] Ошибка записи в trades_history.json: {e}")
 
     def save_state(self):
+        if getattr(self, 'backtest_mode', False):
+            return
         workdir_state = os.path.join(self.workdir, "state.json")
         legacy_state = f"state/bot_{self.bot_id}_state.json"
         try:
@@ -3342,10 +3406,11 @@ class LongBot:
                 return 10.0
 
         # Периодический возврат неиспользуемых страниц кучи ОС (раз в 15 минут)
-        now_tick = time_module.time()
-        if now_tick - getattr(self, '_last_memory_trim_time', 0.0) >= 900.0:
-            self._last_memory_trim_time = now_tick
-            release_unused_memory()
+        if not getattr(self, 'backtest_mode', False):
+            now_tick = time_module.time()
+            if now_tick - getattr(self, '_last_memory_trim_time', 0.0) >= 900.0:
+                self._last_memory_trim_time = now_tick
+                release_unused_memory()
 
         # 1. Проверка часов работы биржи ПЕРЕД любыми сетевыми запросами цены
         is_market_open, schedule_reason = self.check_schedule()

@@ -1,4 +1,5 @@
 import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
+import { BacktestCapabilities, BacktestReport, BacktestRunRequest } from '../types/backtest';
 
 export interface ServerSystemInfo {
   nodeVersion: string;
@@ -656,6 +657,53 @@ export const botApiService = {
     } catch (e) {
       console.warn('API /api/statistics error:', e);
       return null;
+    }
+  },
+
+  async getBacktestCapabilities(): Promise<BacktestCapabilities | null> {
+    try {
+      const res = await fetch('/api/backtest/capabilities', {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json.success ? json.data : null;
+    } catch (e) {
+      console.warn('API /api/backtest/capabilities error:', e);
+      return null;
+    }
+  },
+
+  async runBacktest(
+    payload: BacktestRunRequest,
+    signal?: AbortSignal
+  ): Promise<{ success: boolean; data?: BacktestReport; error?: string; code?: string }> {
+    try {
+      const res = await fetch('/api/backtest/run', {
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+        signal
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          error: json?.error || `Ошибка сервера (${res.status})`,
+          code: json?.code
+        };
+      }
+      return {
+        success: true,
+        data: json.data as BacktestReport
+      };
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+      }
+      return { success: false, error: e?.message || 'Сетевая ошибка при запуске бэктеста' };
     }
   }
 };

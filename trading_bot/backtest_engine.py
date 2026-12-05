@@ -1,0 +1,1053 @@
+# -*- coding: utf-8 -*-
+"""
+trading_bot/backtest_engine.py
+Исторический движок бэктестирования для стратегий Botik:
+  - 'antigeil' (LongBot — мартингейл / сетка усреднений из martingale_v3.py)
+  - 'multik'   (MABot — MA Cross / MA Divergence / MACD / MACD Histogram / RSI из trading_bot/ma_bot.py)
+
+Поддерживает 3 режима исполнения:
+  1. 'm1_fast'      — быстрый прогон по минутным свечам OHLC (O -> L/H -> H/L -> C).
+  2. 'm1_liquidity' — гибридный прогон по внутриминутным микро-тикам (спред, комиссии, ликвидность, частичные исполнения).
+  3. 'ticks_real'   — точный пошаговый прогон по реальным биржевым сделкам (AllTrades) с fallback на M1 микро-тики.
+
+Изолирован от боевых файлов (bot_data/*/state.json), сетевых уведомлений (Telegram/Push) и реальных счетов брокеров.
+"""
+
+from __future__ import annotations
+
+import argparse
+import builtins
+import json
+import logging
+import os
+import sys
+import time as time_module
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from .adapters.backtest_adapter import (
+        BROKER_DEFAULT_COMMISSION,
+        BacktestExchangeAdapter,
+    )
+    from .adapters.base import TickerInfo
+    from .backtest_data import (
+        BacktestDataProvider,
+        BacktestTick,
+        DEFAULT_CACHE_DIR,
+        HistoricalDataset,
+        parse_utc_datetime,
+    )
+    from .candle_store import calculate_sma_series
+    from .common import logger as _bot_logger
+except ImportError:
+    from trading_bot.adapters.backtest_adapter import (
+        BROKER_DEFAULT_COMMISSION,
+        BacktestExchangeAdapter,
+    )
+    from trading_bot.adapters.base import TickerInfo
+    from trading_bot.backtest_data import (
+        BacktestDataProvider,
+        BacktestTick,
+        DEFAULT_CACHE_DIR,
+        HistoricalDataset,
+        parse_utc_datetime,
+    )
+    from trading_bot.candle_store import calculate_sma_series
+    from trading_bot.common import logger as _bot_logger
+
+
+_REAL_DATETIME = datetime
+_REAL_TIME_FN = time_module.time
+_REAL_SLEEP_FN = time_module.sleep
+
+
+class SimulatedClockContext:
+    """
+    Контекстный менеджер виртуального времени и изоляции уведомлений для бэктеста.
+    Синхронно подменяет time.time, time.sleep, datetime.now/utcnow и emit_trading_event
+    в модулях торговых ботов и гарантированно восстанавливает оригиналы при выходе.
+    """
+
+    def __init__(self, initial_dt_utc: Optional[datetime] = None):
+        dt = initial_dt_utc or _REAL_DATETIME(2026, 1, 1, 7, 0, 0, tzinfo=timezone.utc)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        self.ts: float = float(dt.timestamp())
+        self._saved_modules_dt: List[Tuple[Any, str, Any]] = []
+        self._saved_emit: List[Tuple[Any, str, Any]] = []
+        self._saved_log_levels: List[Tuple[logging.Logger, int]] = []
+        self._active = False
+
+    def set_dt(self, dt_utc: datetime) -> None:
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        else:
+            dt_utc = dt_utc.astimezone(timezone.utc)
+        self.ts = float(dt_utc.timestamp())
+
+    def set_ts_ms(self, ts_ms: int) -> None:
+        self.ts = float(ts_ms) / 1000.0
+
+    def now_utc(self) -> datetime:
+        return _REAL_DATETIME.fromtimestamp(self.ts, tz=timezone.utc)
+
+    def _build_sim_datetime_cls(self):
+        clock_ref = self
+
+        class _SimDatetimeMeta(type):
+            def __instancecheck__(cls, instance: Any) -> bool:
+                return builtins.isinstance(instance, _REAL_DATETIME)
+
+            def __subclasscheck__(cls, subclass: type) -> bool:
+                return builtins.issubclass(subclass, _REAL_DATETIME)
+
+        class _SimDatetime(_REAL_DATETIME, metaclass=_SimDatetimeMeta):
+            @classmethod
+            def now(cls, tz=None):
+                dt = _REAL_DATETIME.fromtimestamp(clock_ref.ts, tz=timezone.utc)
+                if tz is None:
+                    return dt.replace(tzinfo=None)
+                return dt.astimezone(tz)
+
+            @classmethod
+            def utcnow(cls):
+                return _REAL_DATETIME.fromtimestamp(clock_ref.ts, tz=timezone.utc).replace(tzinfo=None)
+
+        return _SimDatetime
+
+    def __enter__(self) -> "SimulatedClockContext":
+        clock_ref = self
+        sim_dt_cls = self._build_sim_datetime_cls()
+
+        # Импортируем модули заранее до патчинга
+        import martingale_v3
+        import trading_bot.base_bot as base_bot_mod
+        import trading_bot.ma_bot as ma_bot_mod
+        import trading_bot.common as common_mod
+        import trading_bot.utils as utils_mod
+        import trading_bot.adapters.base as adapter_base_mod
+
+        def _sim_time() -> float:
+            return clock_ref.ts
+
+        def _sim_sleep(_sec: float = 0.0) -> None:
+            return None
+
+        time_module.time = _sim_time
+        time_module.sleep = _sim_sleep
+
+        dt_targets = [
+            martingale_v3,
+            base_bot_mod,
+            ma_bot_mod,
+            utils_mod,
+            adapter_base_mod,
+        ]
+        self._saved_modules_dt = []
+        for mod in dt_targets:
+            if hasattr(mod, "datetime"):
+                self._saved_modules_dt.append((mod, "datetime", getattr(mod, "datetime")))
+                setattr(mod, "datetime", sim_dt_cls)
+
+        def _noop_emit(*_args, **_kwargs):
+            return None
+
+        emit_targets = [martingale_v3, base_bot_mod, ma_bot_mod, common_mod]
+        self._saved_emit = []
+        for mod in emit_targets:
+            if hasattr(mod, "emit_trading_event"):
+                self._saved_emit.append((mod, "emit_trading_event", getattr(mod, "emit_trading_event")))
+                setattr(mod, "emit_trading_event", _noop_emit)
+
+        # Понижаем шум логов при массовом прогоне свечей/тиков (оставляем WARNING+)
+        self._saved_log_levels = []
+        for lname in ("Botik", "LongBot", "martingale", "trading_bot"):
+            lg = logging.getLogger(lname)
+            self._saved_log_levels.append((lg, lg.level))
+            if lg.level == logging.NOTSET or lg.level < logging.WARNING:
+                lg.setLevel(logging.WARNING)
+        if _bot_logger.level < logging.WARNING:
+            self._saved_log_levels.append((_bot_logger, _bot_logger.level))
+            _bot_logger.setLevel(logging.WARNING)
+
+        self._active = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        time_module.time = _REAL_TIME_FN
+        time_module.sleep = _REAL_SLEEP_FN
+
+        for mod, attr, orig in reversed(self._saved_modules_dt):
+            try:
+                setattr(mod, attr, orig)
+            except Exception:
+                pass
+        self._saved_modules_dt.clear()
+
+        for mod, attr, orig in reversed(self._saved_emit):
+            try:
+                setattr(mod, attr, orig)
+            except Exception:
+                pass
+        self._saved_emit.clear()
+
+        for lg, orig_lvl in reversed(self._saved_log_levels):
+            try:
+                lg.setLevel(orig_lvl)
+            except Exception:
+                pass
+        self._saved_log_levels.clear()
+        self._active = False
+
+
+def _pick(cfg: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if k in cfg and cfg[k] is not None:
+            return cfg[k]
+    return default
+
+
+def _to_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val).strip().lower() in ("1", "true", "yes", "on", "да")
+
+
+def _normalize_strategy(config: Dict[str, Any]) -> str:
+    raw = str(_pick(config, "strategy", "bot_type", "botType", default="antigeil")).strip().lower()
+    if raw in ("multik", "ma", "ma_bot", "indicators"):
+        return "multik"
+    if raw in ("antigeil", "martingale", "long", "longbot"):
+        return "antigeil"
+    if "strategies" in config or "fast_period" in config or "fastPeriod" in config:
+        return "multik"
+    return "antigeil"
+
+
+def _normalize_mode(raw_mode: Any) -> str:
+    m = str(raw_mode or "m1_fast").strip().lower()
+    if m in ("m1_fast", "m1_liquidity", "ticks_real"):
+        return m
+    if m in ("fast", "m1", "candles"):
+        return "m1_fast"
+    if m in ("liquidity", "hybrid", "micro_ticks"):
+        return "m1_liquidity"
+    if m in ("ticks", "real_ticks", "alltrades"):
+        return "ticks_real"
+    return "m1_fast"
+
+
+def _downsample_equity_curve(points: List[Dict[str, Any]], max_points: int = 400) -> List[Dict[str, Any]]:
+    """
+    Сжимает кривую доходности до <= max_points точек, сохраняя первую/последнюю точки,
+    максимальную просадку и локальный пик капитала.
+    """
+    n = len(points)
+    if n <= max_points:
+        return list(points)
+
+    must_keep = {0, n - 1}
+    max_eq_idx = max(range(n), key=lambda i: float(points[i].get("equity", 0.0)))
+    max_dd_idx = max(range(n), key=lambda i: float(points[i].get("drawdown_pct", 0.0)))
+    must_keep.add(max_eq_idx)
+    must_keep.add(max_dd_idx)
+
+    step = (n - 1) / float(max(2, max_points - 1))
+    chosen = set(must_keep)
+    for k in range(max_points):
+        idx = min(n - 1, int(round(k * step)))
+        chosen.add(idx)
+
+    return [points[i] for i in sorted(chosen)]
+
+
+class _MultikTradeRecorder:
+    """
+    Реконструирует аккуратную таблицу завершённых сделок Multik из фактических биржевых исполнений
+    адаптера (fills_log) и причины закрытия, зафиксированной ботом (_last_close_reason).
+    """
+
+    def __init__(self, initial_cash: float):
+        self.initial_cash = max(1.0, float(initial_cash))
+        self.open_side: Optional[str] = None  # "LONG" | "SHORT"
+        self.open_qty: float = 0.0
+        self.open_cost: float = 0.0
+        self.open_comm: float = 0.0
+        self.open_time: Optional[str] = None
+        self.open_ts_ms: int = 0
+        self.closed_trades: List[Dict[str, Any]] = []
+
+    def process_fill(self, fill: Dict[str, Any], close_reason_hint: Optional[str] = None) -> None:
+        side = str(fill.get("side") or "").strip().upper()
+        qty = float(fill.get("quantity") or 0.0)
+        price = float(fill.get("price") or 0.0)
+        comm = float(fill.get("commission") or 0.0)
+        fill_time = str(fill.get("time") or "")
+        fill_ts_ms = int(fill.get("ts_ms") or 0)
+        if qty <= 0 or price <= 0 or side not in ("BUY", "SELL"):
+            return
+
+        # 1. Плоская позиция или добор в текущую сторону
+        if self.open_side is None or self.open_qty <= 1e-9:
+            self.open_side = "LONG" if side == "BUY" else "SHORT"
+            self.open_qty = qty
+            self.open_cost = qty * price
+            self.open_comm = comm
+            self.open_time = fill_time
+            self.open_ts_ms = fill_ts_ms
+            return
+
+        if (self.open_side == "LONG" and side == "BUY") or (self.open_side == "SHORT" and side == "SELL"):
+            self.open_qty += qty
+            self.open_cost += qty * price
+            self.open_comm += comm
+            return
+
+        # 2. Закрытие (полное, частичное или с переворотом)
+        closed_qty = min(qty, self.open_qty)
+        avg_entry = self.open_cost / self.open_qty if self.open_qty > 0 else price
+        entry_comm_share = self.open_comm * (closed_qty / self.open_qty) if self.open_qty > 0 else 0.0
+        exit_comm_share = comm * (closed_qty / qty) if qty > 0 else 0.0
+        total_comm = entry_comm_share + exit_comm_share
+
+        if self.open_side == "LONG":
+            gross_pnl = (price - avg_entry) * closed_qty
+        else:
+            gross_pnl = (avg_entry - price) * closed_qty
+        net_pnl = gross_pnl - total_comm
+        entry_notional = avg_entry * closed_qty
+        pnl_pct = (net_pnl / entry_notional * 100.0) if entry_notional > 0 else 0.0
+
+        is_partial = closed_qty < (self.open_qty - 1e-6)
+        dur_min = round(max(0.0, (fill_ts_ms - self.open_ts_ms) / 60_000.0), 2) if (fill_ts_ms and self.open_ts_ms) else 0.0
+
+        self.closed_trades.append({
+            "id": len(self.closed_trades) + 1,
+            "side": self.open_side,
+            "entry_time": self.open_time,
+            "exit_time": fill_time,
+            "entry_ts_ms": self.open_ts_ms,
+            "exit_ts_ms": fill_ts_ms,
+            "duration_minutes": dur_min,
+            "entry_price": round(avg_entry, 6),
+            "exit_price": round(price, 6),
+            "quantity": int(round(closed_qty)),
+            "pnl_rub": round(net_pnl, 2),
+            "pnl_pct": round(pnl_pct, 3),
+            "commission": round(total_comm, 4),
+            "exit_reason": close_reason_hint or "indicator",
+            "is_partial": is_partial,
+        })
+
+        rem_open = self.open_qty - closed_qty
+        if rem_open > 1e-6:
+            ratio = rem_open / self.open_qty
+            self.open_qty = rem_open
+            self.open_cost *= ratio
+            self.open_comm = max(0.0, self.open_comm - entry_comm_share)
+        else:
+            overflow = qty - closed_qty
+            if overflow > 1e-6:
+                self.open_side = "LONG" if side == "BUY" else "SHORT"
+                self.open_qty = overflow
+                self.open_cost = overflow * price
+                self.open_comm = max(0.0, comm - exit_comm_share)
+                self.open_time = fill_time
+                self.open_ts_ms = fill_ts_ms
+            else:
+                self.open_side = None
+                self.open_qty = 0.0
+                self.open_cost = 0.0
+                self.open_comm = 0.0
+                self.open_time = None
+                self.open_ts_ms = 0
+
+
+def _compute_common_metrics(
+    initial_cash: float,
+    final_equity: float,
+    adapter: BacktestExchangeAdapter,
+    closed_trades: List[Dict[str, Any]],
+    first_price: float,
+    last_price: float,
+) -> Dict[str, Any]:
+    net_profit_rub = final_equity - initial_cash
+    net_profit_pct = (net_profit_rub / initial_cash * 100.0) if initial_cash > 0 else 0.0
+    buy_and_hold_pct = ((last_price - first_price) / first_price * 100.0) if (first_price > 0 and last_price > 0) else 0.0
+
+    wins = [t for t in closed_trades if float(t.get("pnl_rub", 0.0)) > 0.0]
+    losses = [t for t in closed_trades if float(t.get("pnl_rub", 0.0)) < 0.0]
+    total_tr = len(closed_trades)
+    win_rate = (len(wins) / total_tr * 100.0) if total_tr > 0 else 0.0
+
+    gross_profit = sum(float(t["pnl_rub"]) for t in wins)
+    gross_loss = abs(sum(float(t["pnl_rub"]) for t in losses))
+    if gross_loss > 0:
+        profit_factor: Optional[float] = round(gross_profit / gross_loss, 3)
+    elif gross_profit > 0:
+        profit_factor = 999.0
+    else:
+        profit_factor = 0.0
+
+    avg_win = (gross_profit / len(wins)) if wins else 0.0
+    avg_loss = (-gross_loss / len(losses)) if losses else 0.0
+
+    return {
+        "initial_cash": round(initial_cash, 2),
+        "final_equity": round(final_equity, 2),
+        "net_profit_rub": round(net_profit_rub, 2),
+        "net_profit_pct": round(net_profit_pct, 2),
+        "realized_pnl_rub": round(adapter.realized_pnl, 2),
+        "unrealized_pnl_rub": round(net_profit_rub - adapter.realized_pnl, 2),
+        "total_commission_rub": round(adapter.total_commission_paid, 2),
+        "max_drawdown_rub": round(adapter.max_drawdown_rub, 2),
+        "max_drawdown_pct": round(adapter.max_drawdown_pct, 2),
+        "buy_and_hold_pct": round(buy_and_hold_pct, 2),
+        "total_trades": total_tr,
+        "win_trades": len(wins),
+        "loss_trades": len(losses),
+        "win_rate_pct": round(win_rate, 2),
+        "profit_factor": profit_factor,
+        "avg_win_rub": round(avg_win, 2),
+        "avg_loss_rub": round(avg_loss, 2),
+        "total_fills": len(adapter.fills_log),
+    }
+
+
+def _enrich_longbot_trades(
+    raw_trades: List[Dict[str, Any]],
+    fills_log: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Связывает записи LongBot._backtest_trades с adapter.fills_log для точных комиссий
+    и формирует список завершённых циклов (round-trip trades) для отчёта.
+    """
+    fills_by_oid: Dict[str, List[Dict[str, Any]]] = {}
+    for fl in fills_log:
+        fills_by_oid.setdefault(str(fl.get("order_id") or ""), []).append(fl)
+        if fl.get("client_order_id"):
+            fills_by_oid.setdefault(str(fl["client_order_id"]), []).append(fl)
+
+    enriched_fills: List[Dict[str, Any]] = []
+    closed_cycles: List[Dict[str, Any]] = []
+
+    cycle_open_ts_ms: Optional[int] = None
+    cycle_open_time: Optional[str] = None
+    cycle_entry_qty: int = 0
+    cycle_entry_cost: float = 0.0
+    cycle_entry_comm: float = 0.0
+    cycle_max_step: int = 0
+
+    for idx, tr in enumerate(raw_trades):
+        rec = dict(tr)
+        oid = str(rec.get("orderId") or "")
+        matched_fills = fills_by_oid.get(oid, [])
+        comm = sum(float(f.get("commission", 0.0) or 0.0) for f in matched_fills)
+        ts_ms = int(matched_fills[0].get("ts_ms", 0)) if matched_fills else 0
+        if not ts_ms and rec.get("createdAt"):
+            dt_p = parse_utc_datetime(rec["createdAt"])
+            if dt_p:
+                ts_ms = int(dt_p.timestamp() * 1000)
+
+        rec["commission"] = round(comm, 4)
+        rec["ts_ms"] = ts_ms
+        enriched_fills.append(rec)
+
+        t_type = str(rec.get("tradeType") or "")
+        side = str(rec.get("side") or "").upper()
+        qty = int(rec.get("quantity") or 0)
+        price = float(rec.get("price") or 0.0)
+        step = int(rec.get("step") or 0) if rec.get("step") is not None else 0
+
+        if side == "BUY" or t_type in ("start", "averaging"):
+            if cycle_open_ts_ms is None:
+                cycle_open_ts_ms = ts_ms
+                cycle_open_time = rec.get("createdAt")
+                cycle_entry_qty = 0
+                cycle_entry_cost = 0.0
+                cycle_entry_comm = 0.0
+                cycle_max_step = 0
+            cycle_entry_qty += qty
+            cycle_entry_cost += qty * price
+            cycle_entry_comm += comm
+            cycle_max_step = max(cycle_max_step, step)
+        elif side == "SELL" or t_type == "take_profit":
+            avg_in = (cycle_entry_cost / cycle_entry_qty) if cycle_entry_qty > 0 else float(rec.get("entryPrice") or price)
+            gross = (price - avg_in) * qty
+            net = gross - cycle_entry_comm - comm
+            base_notional = avg_in * qty
+            pnl_pct = (net / base_notional * 100.0) if base_notional > 0 else float(rec.get("realizedPnlPct") or 0.0)
+            dur_h = round(max(0.0, (ts_ms - (cycle_open_ts_ms or ts_ms)) / 3_600_000.0), 3)
+            dur_min = round(dur_h * 60.0, 2)
+            closed_cycles.append({
+                "id": len(closed_cycles) + 1,
+                "side": "LONG",
+                "entry_time": cycle_open_time or rec.get("createdAt"),
+                "exit_time": rec.get("createdAt"),
+                "entry_ts_ms": cycle_open_ts_ms or ts_ms,
+                "exit_ts_ms": ts_ms,
+                "duration_minutes": dur_min,
+                "duration_hours": dur_h,
+                "entry_price": round(avg_in, 6),
+                "exit_price": round(price, 6),
+                "quantity": qty,
+                "steps_used": cycle_max_step + 1,
+                "max_step": cycle_max_step,
+                "pnl_rub": round(net, 2),
+                "pnl_pct": round(pnl_pct, 3),
+                "commission": round(cycle_entry_comm + comm, 4),
+                "exit_reason": "take_profit",
+                "is_partial": False,
+            })
+            cycle_open_ts_ms = None
+            cycle_open_time = None
+            cycle_entry_qty = 0
+            cycle_entry_cost = 0.0
+            cycle_entry_comm = 0.0
+            cycle_max_step = 0
+
+    return enriched_fills, closed_cycles
+
+
+def _build_antigeil_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    wallet_e = float(_pick(config, "E", "wallet", "budget", default=50000.0))
+    return {
+        "id": str(_pick(config, "bot_id", "botId", "id", default="backtest_long")),
+        "name": str(_pick(config, "name", default=f"Бэктест {config.get('ticker', 'SBER')}")),
+        "ticker": str(_pick(config, "ticker", default="SBER")).strip().upper(),
+        "broker": "backtest",
+        "E": wallet_e,
+        "P": float(_pick(config, "P", "drop", "dropPercent", default=1.0)),
+        "Z": float(_pick(config, "Z", "tp", "takeProfit", "tpPercent", default=0.8)),
+        "C": float(_pick(config, "C", "multiplier", default=0.8)),
+        "orderType": str(_pick(config, "orderType", "order_type", default="market")).strip().lower(),
+        "startAmountM": float(_pick(config, "startAmountM", "startAmount", "start_amount", default=0.0)),
+        "startLots": int(_pick(config, "startLots", "start_lots", default=0)),
+        "maxStartPriceDeviation": float(_pick(config, "maxStartPriceDeviation", "max_start_price_deviation", default=0.005)),
+        "startOrderTimeout": float(_pick(config, "startOrderTimeout", "start_order_timeout", default=30.0)),
+        "backtest_mode": True,
+    }
+
+
+def _build_mabot_kwargs(
+    config: Dict[str, Any],
+    adapter: BacktestExchangeAdapter,
+    interval_minutes: int,
+    canon_tf: str,
+) -> Dict[str, Any]:
+    strategies = _pick(config, "strategies", default=None)
+    if strategies is not None and not isinstance(strategies, list):
+        strategies = [str(strategies)]
+
+    return {
+        "refresh_token": "backtest",
+        "ticker": str(_pick(config, "ticker", default="SBER")).strip().upper(),
+        "fast_period": int(_pick(config, "fast_period", "fastPeriod", default=9)),
+        "slow_period": int(_pick(config, "slow_period", "slowPeriod", default=21)),
+        "interval_minutes": int(interval_minutes),
+        "max_position_percent": float(_pick(config, "max_position_percent", "maxPositionPercent", default=50.0)),
+        "trade_mode": str(_pick(config, "trade_mode", "tradeMode", default="long")).strip().lower(),
+        "order_type": str(_pick(config, "order_type", "orderType", default="market")).strip().lower(),
+        "clear_console": False,
+        "open_test_position": False,
+        "strategies": strategies,
+        "signal_combine_mode": str(_pick(config, "signal_combine_mode", "signalCombineMode", default="any")).strip().lower(),
+        "strategy_weights": _pick(config, "strategy_weights", "strategyWeights", default=None),
+        "ma_strategy": str(_pick(config, "ma_strategy", "maStrategy", default="cross")).strip().lower(),
+        "divergence_percent": float(_pick(config, "divergence_percent", "divergencePercent", default=0.5)),
+        "divergence_entry_distance": float(_pick(config, "divergence_entry_distance", "divergenceEntryDistance", default=0.01)),
+        "use_ma": _to_bool(_pick(config, "use_ma", "useMa", default=True), True),
+        "use_macd": _to_bool(_pick(config, "use_macd", "useMacd", default=False), False),
+        "use_macd_hist": _to_bool(_pick(config, "use_macd_hist", "useMacdHist", default=False), False),
+        "macd_fast": int(_pick(config, "macd_fast", "macdFast", default=12)),
+        "macd_slow": int(_pick(config, "macd_slow", "macdSlow", default=26)),
+        "macd_signal": int(_pick(config, "macd_signal", "macdSignal", default=9)),
+        "hist_bars_threshold": int(_pick(config, "hist_bars_threshold", "histBarsThreshold", default=3)),
+        "adverse_exit_percent": float(_pick(config, "adverse_exit_percent", "adverseExitPercent", default=0.7)),
+        "use_trailing_stop": _to_bool(_pick(config, "use_trailing_stop", "useTrailingStop", default=False), False),
+        "use_breakeven": _to_bool(_pick(config, "use_breakeven", "useBreakeven", default=False), False),
+        "breakeven_percent": float(_pick(config, "breakeven_percent", "breakevenPercent", default=1.5)),
+        "use_bias": _to_bool(_pick(config, "use_bias", "useBias", default=False), False),
+        "use_rsi": _to_bool(_pick(config, "use_rsi", "useRsi", default=False), False),
+        "rsi_period": int(_pick(config, "rsi_period", "rsiPeriod", default=14)),
+        "rsi_overbought": float(_pick(config, "rsi_overbought", "rsiOverbought", default=70.0)),
+        "rsi_oversold": float(_pick(config, "rsi_oversold", "rsiOversold", default=30.0)),
+        "use_candle_subscription": False,
+        "candle_timeframe": canon_tf,
+        "bot_id": str(_pick(config, "bot_id", "botId", "id", default="backtest_multik")),
+        "name": str(_pick(config, "name", default=f"Бэктест {config.get('ticker', 'SBER')}")),
+        "adapter": adapter,
+        "broker": "backtest",
+        "backtest_mode": True,
+    }
+
+
+def _enrich_candles_with_indicators(
+    warmup_tf: List[Dict[str, Any]],
+    tf_candles: List[Dict[str, Any]],
+    fast_period: int,
+    slow_period: int,
+    use_ma: bool,
+) -> List[Dict[str, Any]]:
+    """Добавляет значения Fast/Slow MA к свечам тестового периода для отрисовки на графике."""
+    if not tf_candles:
+        return []
+    combined = list(warmup_tf or []) + list(tf_candles)
+    offset = len(warmup_tf or [])
+    if use_ma and fast_period > 0 and slow_period > 0:
+        fast_series = calculate_sma_series(combined, fast_period)
+        slow_series = calculate_sma_series(combined, slow_period)
+    else:
+        fast_series = [None] * len(combined)
+        slow_series = [None] * len(combined)
+
+    out: List[Dict[str, Any]] = []
+    for i, c in enumerate(tf_candles):
+        item = {
+            "time": c.get("time"),
+            "open": float(c["open"]),
+            "high": float(c["high"]),
+            "low": float(c["low"]),
+            "close": float(c["close"]),
+            "volume": int(float(c.get("volume", 0) or 0)),
+        }
+        idx = offset + i
+        if idx < len(fast_series) and fast_series[idx] is not None:
+            item["fast_ma"] = round(float(fast_series[idx]), 6)
+        if idx < len(slow_series) and slow_series[idx] is not None:
+            item["slow_ma"] = round(float(slow_series[idx]), 6)
+        out.append(item)
+    return out
+
+
+def run_backtest(
+    config: Dict[str, Any],
+    dataset: Optional[HistoricalDataset] = None,
+    progress_cb: Optional[Callable[[str, int], None]] = None,
+    cache_dir: str = DEFAULT_CACHE_DIR,
+) -> Dict[str, Any]:
+    """
+    Выполняет полный исторический прогон стратегии (LongBot или MABot) в одном из 3 режимов:
+      - 'm1_fast'
+      - 'm1_liquidity'
+      - 'ticks_real'
+    """
+    t_started = _REAL_TIME_FN()
+    cfg = dict(config or {})
+
+    strategy = _normalize_strategy(cfg)
+    mode = _normalize_mode(_pick(cfg, "mode", "backtestMode", "backtest_mode", default="m1_fast"))
+    ticker = str(_pick(cfg, "ticker", default="SBER")).strip().upper()
+    class_code = str(_pick(cfg, "class_code", "classCode", default="TQBR")).strip().upper()
+    timeframe = _pick(cfg, "candle_timeframe", "candleTimeframe", "timeframe", default="M5")
+    broker_profile = str(_pick(cfg, "broker", "brokerProfile", default="bcs")).strip().lower()
+    if broker_profile == "backtest":
+        broker_profile = "bcs"
+
+    # 1. Загрузка/подготовка исторических данных (до включения виртуальных часов)
+    if dataset is None:
+        if progress_cb:
+            progress_cb("Загрузка исторических рыночных данных", 5)
+        provider = BacktestDataProvider(
+            cache_dir=cache_dir,
+            alor_jwt_token=_pick(cfg, "alor_jwt_token", "alorJwtToken", default=None),
+        )
+        dataset = provider.load_dataset(
+            ticker=ticker,
+            timeframe=timeframe,
+            start_dt=_pick(cfg, "start_date", "startDate", "from", default=None),
+            end_dt=_pick(cfg, "end_date", "endDate", "to", default=None),
+            mode=mode,
+            warmup_bars=int(_pick(cfg, "warmup_bars", "warmupBars", default=300)),
+            class_code=class_code,
+            use_cache=_to_bool(_pick(cfg, "use_cache", "useCache", default=True), True),
+            progress_cb=progress_cb,
+        )
+
+    if not dataset.m1_candles:
+        raise ValueError(
+            f"Нет исторических минутных свечей по тикеру {dataset.ticker} за выбранный период "
+            f"({dataset.start_dt_utc.strftime('%Y-%m-%d')} .. {dataset.end_dt_utc.strftime('%Y-%m-%d')})."
+        )
+
+    # Для режимов m1_liquidity / ticks_real убеждаемся, что поток тиков подготовлен
+    if mode in ("m1_liquidity", "ticks_real") and not dataset.ticks:
+        try:
+            from .backtest_data import synthesize_ticks_from_m1
+        except ImportError:
+            from trading_bot.backtest_data import synthesize_ticks_from_m1
+        dataset.ticks = synthesize_ticks_from_m1(
+            dataset.m1_candles,
+            lot_size=dataset.ticker_info.lot_size,
+            price_step=dataset.ticker_info.price_step,
+            price_scale=dataset.ticker_info.price_scale,
+            points_per_candle=8,
+        )
+        if dataset.ticks_source == "none":
+            dataset.ticks_source = "synthetic_from_m1"
+
+    # 2. Капитал, комиссия и параметры биржевой симуляции
+    wallet_e = float(_pick(cfg, "E", "wallet", "budget", default=50000.0))
+    raw_initial_cash = _pick(cfg, "initial_cash", "initialCash", "initialCapital", default=None)
+    if raw_initial_cash is not None and float(raw_initial_cash) > 0:
+        initial_cash = float(raw_initial_cash)
+    else:
+        initial_cash = max(1000.0, wallet_e) if strategy == "antigeil" else 100000.0
+
+    raw_comm = _pick(cfg, "commission_rate", "commissionRate", default=None)
+    if raw_comm is not None:
+        commission_rate = max(0.0, float(raw_comm))
+    elif _pick(cfg, "commission_percent", "commissionPercent", default=None) is not None:
+        commission_rate = max(0.0, float(_pick(cfg, "commission_percent", "commissionPercent")) / 100.0)
+    else:
+        commission_rate = BROKER_DEFAULT_COMMISSION.get(broker_profile, 0.0004)
+
+    spread_steps_raw = _pick(cfg, "spread_steps", "spreadSteps", default=None)
+    spread_steps = int(spread_steps_raw) if spread_steps_raw is not None else None
+    liq_raw = _pick(cfg, "liquidity_factor", "liquidityFactor", default=None)
+    liquidity_factor = float(liq_raw) if liq_raw is not None else None
+    respect_schedule = _to_bool(_pick(cfg, "respect_moex_schedule", "respectMoexSchedule", default=True), True)
+
+    trade_mode_str = str(_pick(cfg, "trade_mode", "tradeMode", default="long")).strip().lower()
+    allow_short = (strategy == "multik" and trade_mode_str in ("short", "both"))
+
+    # Определяем стартовые время и цену
+    first_bar = dataset.m1_candles[0]
+    first_bar_dt = parse_utc_datetime(first_bar.get("time")) or dataset.start_dt_utc
+    if mode in ("m1_liquidity", "ticks_real") and dataset.ticks:
+        first_tick = dataset.ticks[0]
+        start_sim_dt = datetime.fromtimestamp(first_tick.ts_ms / 1000.0, tz=timezone.utc)
+        start_price = float(first_tick.price)
+        if first_bar_dt < start_sim_dt:
+            start_sim_dt = first_bar_dt
+    else:
+        start_sim_dt = first_bar_dt
+        start_price = float(first_bar["open"])
+
+    # Если есть прогревочные свечи — начальная опорная цена до открытия первой свечи
+    init_ref_price = (
+        float(dataset.warmup_tf_candles[-1]["close"])
+        if dataset.warmup_tf_candles
+        else start_price
+    )
+
+    adapter = BacktestExchangeAdapter(
+        ticker_info=dataset.ticker_info,
+        initial_cash=initial_cash,
+        mode=mode,
+        commission_rate=commission_rate,
+        broker_profile=broker_profile,
+        spread_steps=spread_steps,
+        liquidity_factor=liquidity_factor,
+        respect_moex_schedule=respect_schedule,
+        allow_short=allow_short,
+        warmup_candles=dataset.warmup_tf_candles,
+        candle_timeframe_minutes=dataset.interval_minutes,
+    )
+    adapter.update_market_price(init_ref_price, dt_utc=start_sim_dt)
+    adapter.record_equity_point(mark_price=init_ref_price)
+
+    if progress_cb:
+        progress_cb("Запуск симуляции стратегии на истории", 80)
+
+    # 3. Запуск выбранного робота под виртуальным временем SimulatedClockContext
+    max_step_reached = 0
+    budget_exhausted_events = 0
+    was_budget_exhausted = False
+    multik_recorder = _MultikTradeRecorder(initial_cash=initial_cash)
+    processed_fills_idx = 0
+    bot_obj: Any = None
+
+    with SimulatedClockContext(initial_dt_utc=start_sim_dt) as clock:
+        if strategy == "antigeil":
+            import martingale_v3
+            long_cfg = _build_antigeil_config(cfg)
+            bot_obj = martingale_v3.LongBot(
+                long_cfg,
+                token="",
+                bot_id=long_cfg["id"],
+                user_id="backtest",
+                adapter=adapter,
+                backtest_mode=True,
+            )
+            bot_obj.lot_size = dataset.ticker_info.lot_size
+            bot_obj.price_step = dataset.ticker_info.price_step
+            bot_obj.scale = dataset.ticker_info.price_scale
+            bot_obj.cached_price = init_ref_price
+            bot_obj.preflight_passed = True
+        else:
+            try:
+                from .ma_bot import MABot
+            except ImportError:
+                from trading_bot.ma_bot import MABot
+            ma_kwargs = _build_mabot_kwargs(cfg, adapter, dataset.interval_minutes, dataset.timeframe)
+            bot_obj = MABot(**ma_kwargs)
+
+        def _sync_after_fills(matched_list: List[Dict[str, Any]]) -> None:
+            nonlocal processed_fills_idx
+            if strategy == "multik" and matched_list:
+                bot_obj.reconcile_active_orders(force=True)
+            # Подхватываем любые новые fills в трекер сделок Multik
+            if strategy == "multik":
+                reason_hint = getattr(bot_obj, "_last_close_reason", None)
+                while processed_fills_idx < len(adapter.fills_log):
+                    fl = adapter.fills_log[processed_fills_idx]
+                    processed_fills_idx += 1
+                    prev_closed_len = len(multik_recorder.closed_trades)
+                    multik_recorder.process_fill(fl, close_reason_hint=reason_hint)
+                    if len(multik_recorder.closed_trades) > prev_closed_len and multik_recorder.open_side is None:
+                        bot_obj._last_close_reason = None
+                        reason_hint = None
+
+        def _on_bot_step(dt_utc: datetime, price_val: float, matched_list: List[Dict[str, Any]]) -> None:
+            nonlocal max_step_reached, budget_exhausted_events, was_budget_exhausted
+            _sync_after_fills(matched_list)
+            bot_obj.run_tick()
+            _sync_after_fills([])
+
+            if strategy == "antigeil":
+                if getattr(bot_obj, "position_open", False):
+                    cur_s = int(getattr(bot_obj, "current_step", 0) or 0)
+                    if cur_s > max_step_reached:
+                        max_step_reached = cur_s
+                    cur_inv = float(getattr(bot_obj, "current_invested", 0.0) or 0.0)
+                    is_exhausted = cur_inv >= (float(bot_obj.E) * 0.95)
+                    if is_exhausted and not was_budget_exhausted:
+                        budget_exhausted_events += 1
+                    was_budget_exhausted = is_exhausted
+                else:
+                    was_budget_exhausted = False
+
+        # ----------------- ПРОГОН ПО РЕЖИМУ -----------------
+        if mode == "m1_fast":
+            for bar in dataset.m1_candles:
+                bar_dt = parse_utc_datetime(bar.get("time")) or clock.now_utc()
+                waypoints = adapter.intrabar_waypoints_m1(bar)
+                for idx, (wp_price, is_open) in enumerate(waypoints):
+                    wp_dt = bar_dt.replace(second=min(59, idx * 15))
+                    clock.set_dt(wp_dt)
+                    matched = adapter.match_price_point(
+                        price=wp_price,
+                        available_volume_shares=None,
+                        dt_utc=wp_dt,
+                        allow_gap_improvement=is_open,
+                    )
+                    _on_bot_step(wp_dt, wp_price, matched)
+                adapter.append_closed_m1_candle(bar)
+                adapter.record_equity_point(mark_price=float(bar["close"]))
+
+        else:
+            # Режимы 'm1_liquidity' и 'ticks_real'
+            m1_list = dataset.m1_candles
+            m1_bounds: List[Tuple[datetime, Dict[str, Any]]] = []
+            for bar in m1_list:
+                b_dt = parse_utc_datetime(bar.get("time"))
+                if b_dt is not None:
+                    m1_bounds.append((b_dt + timedelta(seconds=59), bar))
+            m1_idx = 0
+
+            # В ticks_real (где может быть 100k+ сделок) оцениваем индикаторы/логику бота
+            # при любом срабатывании лимитки, изменении цены при открытой позиции или раз в 1с
+            min_eval_gap_ms = 0 if mode == "m1_liquidity" else 1000
+            last_eval_ts_ms = -1
+            last_eval_price = 0.0
+            step_move_trigger = max(dataset.ticker_info.price_step * 2.0, start_price * 0.0005)
+
+            for tick in dataset.ticks:
+                tick_dt = datetime.fromtimestamp(tick.ts_ms / 1000.0, tz=timezone.utc)
+
+                # Закрываем минутные бары, которые завершились к моменту тика
+                while m1_idx < len(m1_bounds) and m1_bounds[m1_idx][0] <= tick_dt:
+                    end_b_dt, closed_bar = m1_bounds[m1_idx]
+                    adapter.append_closed_m1_candle(closed_bar)
+                    adapter.record_equity_point(mark_price=float(closed_bar["close"]))
+                    m1_idx += 1
+
+                clock.set_ts_ms(tick.ts_ms)
+                matched = adapter.process_tick(tick)
+                if strategy == "multik" and matched:
+                    bot_obj.reconcile_active_orders(force=True)
+
+                has_pos = abs(adapter.position_qty) > 1e-9
+                should_eval = (
+                    last_eval_ts_ms < 0
+                    or bool(matched)
+                    or (tick.ts_ms - last_eval_ts_ms >= min_eval_gap_ms)
+                    or (has_pos and abs(tick.price - last_eval_price) >= step_move_trigger and tick.ts_ms > last_eval_ts_ms)
+                )
+
+                if should_eval:
+                    last_eval_ts_ms = tick.ts_ms
+                    last_eval_price = tick.price
+                    _on_bot_step(tick_dt, tick.price, matched if strategy != "multik" else [])
+                elif matched:
+                    _sync_after_fills(matched)
+
+            # Дозакрываем оставшиеся M1 свечи
+            while m1_idx < len(m1_bounds):
+                _, closed_bar = m1_bounds[m1_idx]
+                adapter.append_closed_m1_candle(closed_bar)
+                adapter.record_equity_point(mark_price=float(closed_bar["close"]))
+                m1_idx += 1
+
+    # 4. Финализация метрик и отчёта
+    first_price = float(dataset.m1_candles[0]["open"])
+    last_bar = dataset.m1_candles[-1]
+    last_price = float(adapter.current_price or last_bar["close"])
+    final_equity = adapter.get_equity(mark_price=last_price)
+
+    open_pos_summary: Optional[Dict[str, Any]] = None
+    if abs(adapter.position_qty) > 1e-9:
+        pos_side = "long" if adapter.position_qty > 0 else "short"
+        abs_q = abs(adapter.position_qty)
+        avg_p = float(adapter.position_avg_price or last_price)
+        unreal_rub = (last_price - avg_p) * adapter.position_qty
+        entry_val = avg_p * abs_q
+        unreal_pct = (unreal_rub / entry_val * 100.0) if entry_val > 0 else 0.0
+        open_pos_summary = {
+            "side": pos_side,
+            "quantity": int(round(abs_q)),
+            "average_price": round(avg_p, dataset.ticker_info.price_scale),
+            "current_price": round(last_price, dataset.ticker_info.price_scale),
+            "unrealized_pnl_rub": round(unreal_rub, 2),
+            "unrealized_pnl_pct": round(unreal_pct, 2),
+        }
+        if strategy == "antigeil" and bot_obj is not None:
+            open_pos_summary["step"] = int(getattr(bot_obj, "current_step", 0) or 0)
+
+    strategy_metrics: Dict[str, Any] = {}
+    if strategy == "antigeil":
+        raw_trades = list(getattr(bot_obj, "_backtest_trades", []) or [])
+        enriched_fills, closed_trades = _enrich_longbot_trades(raw_trades, adapter.fills_log)
+        durations = [float(c.get("duration_hours", 0.0)) for c in closed_trades]
+        strategy_metrics = {
+            "cycles_completed": int(getattr(bot_obj, "cycles_completed", len(closed_trades)) or len(closed_trades)),
+            "max_step_reached": max_step_reached,
+            "avg_cycle_duration_hours": round(sum(durations) / len(durations), 3) if durations else 0.0,
+            "max_cycle_duration_hours": round(max(durations), 3) if durations else 0.0,
+            "budget_exhausted_count": budget_exhausted_events,
+            "fills": enriched_fills,
+        }
+    else:
+        closed_trades = list(multik_recorder.closed_trades)
+        long_tr = [t for t in closed_trades if t["side"] == "LONG"]
+        short_tr = [t for t in closed_trades if t["side"] == "SHORT"]
+        reason_counts: Dict[str, int] = {}
+        for t in closed_trades:
+            r = str(t.get("exit_reason") or "indicator")
+            reason_counts[r] = reason_counts.get(r, 0) + 1
+        strategy_metrics = {
+            "long_trades": len(long_tr),
+            "short_trades": len(short_tr),
+            "long_pnl_rub": round(sum(float(t["pnl_rub"]) for t in long_tr), 2),
+            "short_pnl_rub": round(sum(float(t["pnl_rub"]) for t in short_tr), 2),
+            "exit_reasons": reason_counts,
+        }
+
+    summary = _compute_common_metrics(
+        initial_cash=initial_cash,
+        final_equity=final_equity,
+        adapter=adapter,
+        closed_trades=closed_trades,
+        first_price=first_price,
+        last_price=last_price,
+    )
+    summary["open_position_at_end"] = open_pos_summary
+    summary.update({k: v for k, v in strategy_metrics.items() if k != "fills"})
+
+    fast_p = int(_pick(cfg, "fast_period", "fastPeriod", default=9))
+    slow_p = int(_pick(cfg, "slow_period", "slowPeriod", default=21))
+    use_ma_flag = bool(strategy == "multik" and _to_bool(_pick(cfg, "use_ma", "useMa", default=True), True))
+    chart_candles = _enrich_candles_with_indicators(
+        dataset.warmup_tf_candles,
+        dataset.tf_candles,
+        fast_period=fast_p,
+        slow_period=slow_p,
+        use_ma=use_ma_flag,
+    )
+
+    elapsed_ms = int(round((_REAL_TIME_FN() - t_started) * 1000))
+    if progress_cb:
+        progress_cb("Отчёт бэктеста сформирован", 100)
+
+    return {
+        "ok": True,
+        "strategy": strategy,
+        "mode": mode,
+        "broker_profile": broker_profile,
+        "commission_rate": commission_rate,
+        "elapsed_ms": elapsed_ms,
+        "dataset": dataset.summary(),
+        "summary": summary,
+        "trades": closed_trades,
+        "fills": strategy_metrics.get("fills") if strategy == "antigeil" else adapter.fills_log,
+        "equity_curve": _downsample_equity_curve(adapter.equity_curve, max_points=400),
+        "candles": chart_candles,
+    }
+
+
+def _configure_stdio_for_json_cli() -> None:
+    """Перенаправляет все логи Python-логгеров в stderr, чтобы stdout оставался чистым JSON."""
+    root_lg = logging.getLogger()
+    all_loggers = [root_lg] + [
+        lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)
+    ]
+    for lg in all_loggers:
+        for h in lg.handlers:
+            if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
+                h.stream = sys.stderr
+    if not root_lg.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.WARNING)
+        root_lg.addHandler(handler)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Botik Historical Backtest Runner")
+    parser.add_argument("--config-json", type=str, default="", help="JSON строка с параметрами бэктеста")
+    parser.add_argument("--config-file", type=str, default="", help="Путь к JSON файлу с параметрами бэктеста")
+    parser.add_argument("--json", action="store_true", help="Выводить только чистый JSON в stdout")
+    args = parser.parse_args()
+
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+    _configure_stdio_for_json_cli()
+
+    try:
+        if args.config_json:
+            cfg = json.loads(args.config_json)
+        elif args.config_file:
+            with open(args.config_file, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        else:
+            raw_stdin = sys.stdin.read().strip()
+            if not raw_stdin:
+                raise ValueError("Не передана конфигурация бэктеста (--config-json, --config-file или stdin).")
+            cfg = json.loads(raw_stdin)
+
+        report = run_backtest(cfg)
+        _configure_stdio_for_json_cli()
+        real_stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
+        real_stdout.flush()
+        return 0
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "error": str(exc),
+        }
+        real_stdout.write(json.dumps(err_payload, ensure_ascii=False) + "\n")
+        real_stdout.flush()
+        return 1
+    finally:
+        sys.stdout = real_stdout
+
+
+if __name__ == "__main__":
+    sys.exit(main())

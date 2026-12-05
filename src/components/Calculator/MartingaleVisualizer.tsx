@@ -11,12 +11,14 @@ import {
   Sliders,
   DollarSign,
   Play,
-  Layers
+  Layers,
+  FlaskConical
 } from 'lucide-react';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo } from '../../services/moexApi';
 import { simulateMartingaleGrid } from '../../services/martingaleCalculator';
 import { MoexSecurity, BotConfig } from '../../types/bot';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { BacktestModal } from '../Modals/BacktestModal';
 
 interface MartingaleVisualizerProps {
   onUseConfig: (config: Partial<BotConfig>) => void;
@@ -33,6 +35,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
   const [Z, setZ] = useState(0.8);
 
   const [hypotheticalDropPct, setHypotheticalDropPct] = useState(6.0);
+  const [showBacktestModal, setShowBacktestModal] = useState(false);
 
   // Update price when ticker changes
   useEffect(() => {
@@ -78,22 +81,33 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
           </p>
         </div>
 
-        <button
-          onClick={() =>
-            onUseConfig({
-              ticker: selectedTicker,
-              E,
-              C,
-              P,
-              Z,
-              name: `Робот ${selectedTicker} (${E.toLocaleString()} ₽)`
-            })
-          }
-          className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-sm shadow-sm active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
-        >
-          <Sparkles className="w-4 h-4" />
-          <span>Создать робота с этими параметрами</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowBacktestModal(true)}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/70 font-medium text-sm shadow-2xs transition-all whitespace-nowrap cursor-pointer"
+          >
+            <FlaskConical className="w-4 h-4" />
+            <span>Проверить на истории</span>
+          </button>
+
+          <button
+            onClick={() =>
+              onUseConfig({
+                ticker: selectedTicker,
+                E,
+                C,
+                P,
+                Z,
+                name: `Робот ${selectedTicker} (${E.toLocaleString()} ₽)`
+              })
+            }
+            className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white font-medium text-sm shadow-sm active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Создать робота с этими параметрами</span>
+          </button>
+        </div>
       </div>
 
       {/* CONTROLS BAR */}
@@ -331,6 +345,21 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
           </table>
         </div>
       </div>
+
+      <BacktestModal
+        isOpen={showBacktestModal}
+        onClose={() => setShowBacktestModal(false)}
+        config={{
+          ticker: selectedTicker,
+          botType: 'antigeil',
+          name: `Калькулятор ${selectedTicker}`,
+          E,
+          C,
+          P,
+          Z,
+          orderType: 'market',
+        }}
+      />
 
     </div>
   );

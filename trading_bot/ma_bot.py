@@ -84,7 +84,13 @@ class MABot(BCSBaseBot):
                  adapter: Optional[Any] = None,
                  broker: str = "bcs",
                  account_id: Optional[str] = None,
-                 user_id: Optional[str] = None):
+                 user_id: Optional[str] = None,
+                 backtest_mode: bool = False):
+        self.backtest_mode: bool = bool(
+            backtest_mode
+            or str(broker or "").strip().lower() == "backtest"
+            or (adapter is not None and getattr(adapter, "broker_id", "") == "backtest")
+        )
         super().__init__(
             refresh_token,
             order_type=order_type,
@@ -94,10 +100,12 @@ class MABot(BCSBaseBot):
             broker=broker,
             account_id=account_id,
             user_id=user_id,
+            backtest_mode=self.backtest_mode,
         )
 
         self.bot_id = bot_id or ticker
         self.name = name or f"Робот {ticker} (Multik)"
+        self._last_close_reason: Optional[str] = None
         self.use_candle_subscription = use_candle_subscription
         self.candle_timeframe = candle_timeframe
         self.ticker = ticker
@@ -247,7 +255,8 @@ class MABot(BCSBaseBot):
 
         if self.position_open or self.short_position_open:
             self.bias_entry_used = True
-        self._load_saved_deferred_order()
+        if not self.backtest_mode:
+            self._load_saved_deferred_order()
         self._load_historical_candles()
         self.update_indicators()
         self._latched_macd_signal = None
@@ -423,6 +432,8 @@ class MABot(BCSBaseBot):
                 self.bias_entry_used = True
             elif not self.has_pending_orders() and not getattr(self, "deferred_order", None):
                 self.bias_entry_used = False
+            if getattr(self, 'backtest_mode', False):
+                return
             realized_pnl_pct = self.get_realized_pnl_pct() if hasattr(self, "get_realized_pnl_pct") else 0.0
             eff_capital = self.get_effective_capital() if hasattr(self, "get_effective_capital") else round(invested, 2)
             state_data = {
@@ -1859,6 +1870,22 @@ class MABot(BCSBaseBot):
 
         while self.is_active:
             try:
+                sleep_sec = self.run_tick()
+                time_module.sleep(sleep_sec if isinstance(sleep_sec, (int, float)) else 5.0)
+            except KeyboardInterrupt:
+                break
+            except Exception as e:
+                logger.error(f"Loop error: {e}")
+                time_module.sleep(5)
+
+        self.stop()
+        self.save_state()
+        logger.info("🏁 Бот Multik остановлен")
+
+    def run_tick(self) -> float:
+        """Выполняет одну итерацию стратегии Multik и возвращает рекомендуемый интервал сна в секундах."""
+        if True:
+            if True:
                 # Проверка готовности торгового шлюза брокера
                 connection_ready = True
                 if getattr(self, "broker_id", "bcs") == "bcs":
@@ -1914,7 +1941,7 @@ class MABot(BCSBaseBot):
 
                 # Для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper): повторная синхронизация исторических свечей
                 # раз в 15 минут (900 сек), при открытии торговой сессии и после переподключения потока рыночных данных
-                if connection_ready:
+                if connection_ready and not getattr(self, 'backtest_mode', False):
                     sub_obj = getattr(self, 'candle_subscriber', None) or getattr(getattr(self, 'adapter', None), 'stream_subscriber', None)
                     ws_recon_ts = float(getattr(sub_obj, 'last_reconnect_ts', 0.0) or 0.0)
                     if ws_recon_ts > 0.0:
@@ -1984,8 +2011,7 @@ class MABot(BCSBaseBot):
                                         f"ожидаем исполнения..."
                                     )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 planka_be = self.get_orderbook_planka_state('sell')
                                 if planka_be.get('blocked'):
                                     if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -1994,8 +2020,7 @@ class MABot(BCSBaseBot):
                                             f"⏸️ [Планка] Выход по защите прибыли BREAKEVEN SELL поставлен в ожидание: {planka_be.get('reason')}"
                                         )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 logger.info(
                                     f"🎯 [BREAKEVEN] Достигнута цель защиты прибыли LONG +{gain_pct:.2f}% "
@@ -2017,6 +2042,7 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по LONG")
                                 self.cancel_orders_by_side('buy')
+                                self._last_close_reason = "breakeven"
                                 if self.close_long():
                                     self._peak_position_price = None
                                     self._adverse_exit_bar_key = None
@@ -2035,8 +2061,7 @@ class MABot(BCSBaseBot):
                                     self._adverse_exit_block_until['long'] = 0.0
                                 self.last_signal = 'SELL'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
 
                             # 2. Проверка ADVERSE-EXIT (статического от цены входа ИЛИ динамического Трейлинга от максимума цены peak_p)
                             ref_stop_base = peak_p if use_trailing else self.average_price
@@ -2049,8 +2074,7 @@ class MABot(BCSBaseBot):
                                         f"ожидаем исполнения без повторной отмены..."
                                     )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 planka_exit = self.get_orderbook_planka_state('sell')
                                 if planka_exit.get('blocked'):
                                     if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -2059,8 +2083,7 @@ class MABot(BCSBaseBot):
                                             f"⏸️ [Планка] Защитный выход ADVERSE-EXIT SELL поставлен в ожидание: {planka_exit.get('reason')}"
                                         )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 peak_gain_pct = ((peak_p - self.average_price) / self.average_price) * 100.0
                                 trailing_note = (
@@ -2089,6 +2112,7 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                                 self.cancel_orders_by_side('buy')
+                                self._last_close_reason = "trailing_stop" if use_trailing else "adverse_exit"
                                 if self.close_long():
                                     now_adv = time_module.time()
                                     self._peak_position_price = None
@@ -2110,8 +2134,7 @@ class MABot(BCSBaseBot):
                                     )
                                 self.last_signal = 'SELL'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
 
                         elif self.short_position_open and self.short_average_price > 0:
                             # Отслеживаем минимальную достигнутую цену в сделке SHORT (движется только вниз)
@@ -2131,8 +2154,7 @@ class MABot(BCSBaseBot):
                                         f"ожидаем исполнения..."
                                     )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 planka_be = self.get_orderbook_planka_state('buy')
                                 if planka_be.get('blocked'):
                                     if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -2141,8 +2163,7 @@ class MABot(BCSBaseBot):
                                             f"⏸️ [Планка] Выход по защите прибыли BREAKEVEN BUY поставлен в ожидание: {planka_be.get('reason')}"
                                         )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 logger.info(
                                     f"🎯 [BREAKEVEN] Достигнута цель защиты прибыли SHORT +{gain_pct:.2f}% "
@@ -2164,6 +2185,7 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по SHORT")
                                 self.cancel_orders_by_side('sell')
+                                self._last_close_reason = "breakeven"
                                 if self.close_short():
                                     self._peak_position_price = None
                                     self._adverse_exit_bar_key = None
@@ -2182,8 +2204,7 @@ class MABot(BCSBaseBot):
                                     self._adverse_exit_block_until['short'] = 0.0
                                 self.last_signal = 'BUY'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
 
                             # 2. Проверка ADVERSE-EXIT (статического от цены входа ИЛИ динамического Трейлинга от минимума цены peak_p)
                             ref_stop_base = peak_p if use_trailing else self.short_average_price
@@ -2196,8 +2217,7 @@ class MABot(BCSBaseBot):
                                         f"ожидаем исполнения без повторной отмены..."
                                     )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 planka_exit = self.get_orderbook_planka_state('buy')
                                 if planka_exit.get('blocked'):
                                     if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -2206,8 +2226,7 @@ class MABot(BCSBaseBot):
                                             f"⏸️ [Планка] Защитный выход ADVERSE-EXIT BUY поставлен в ожидание: {planka_exit.get('reason')}"
                                         )
                                     self.save_state()
-                                    time_module.sleep(2)
-                                    continue
+                                    return 2.0
                                 self._last_adverse_exit_attempt_ts = now_loop
                                 peak_gain_pct = ((self.short_average_price - peak_p) / self.short_average_price) * 100.0
                                 trailing_note = (
@@ -2236,6 +2255,7 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                                 self.cancel_orders_by_side('sell')
+                                self._last_close_reason = "trailing_stop" if use_trailing else "adverse_exit"
                                 if self.close_short():
                                     now_adv = time_module.time()
                                     self._peak_position_price = None
@@ -2257,8 +2277,7 @@ class MABot(BCSBaseBot):
                                     )
                                 self.last_signal = 'BUY'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
 
                 signal = self.check_signal()
 
@@ -2510,8 +2529,7 @@ class MABot(BCSBaseBot):
                             if self.has_pending_sell_orders():
                                 logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие LONG уже активна на бирже, ожидаем исполнения...")
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
                             planka_bd = self.get_orderbook_planka_state('sell')
                             if planka_bd.get('blocked'):
                                 if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -2524,11 +2542,11 @@ class MABot(BCSBaseBot):
                                 )
                                 self.clear_deferred_order("Слом тренда вниз (Breakdown Cross)")
                                 self.cancel_orders_by_side('buy')
+                                self._last_close_reason = "breakdown_cross"
                                 self.close_long()
                                 self.last_signal = 'SELL'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
                         elif self.has_pending_buy_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вниз: отмена неисполненных лимитных заявок на покупку")
                             self.clear_deferred_order("Слом тренда вниз")
@@ -2538,8 +2556,7 @@ class MABot(BCSBaseBot):
                             if self.has_pending_buy_orders():
                                 logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие SHORT уже активна на бирже, ожидаем исполнения...")
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
                             planka_bd = self.get_orderbook_planka_state('buy')
                             if planka_bd.get('blocked'):
                                 if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
@@ -2552,12 +2569,12 @@ class MABot(BCSBaseBot):
                                 )
                                 self.clear_deferred_order("Слом тренда вверх (Breakdown Cross)")
                                 self.cancel_orders_by_side('sell')
+                                self._last_close_reason = "breakdown_cross"
                                 self.close_short()
                                 self._peak_position_price = None
                                 self.last_signal = 'BUY'
                                 self.save_state()
-                                time_module.sleep(2)
-                                continue
+                                return 2.0
                         elif self.has_pending_sell_orders():
                             logger.info("🚨 [BREAKDOWN-CROSS] Слом тренда вверх: отмена неисполненных лимитных заявок на продажу")
                             self.clear_deferred_order("Слом тренда вверх")
@@ -2885,6 +2902,7 @@ class MABot(BCSBaseBot):
                                     f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.) "
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
                                 )
+                                self._last_close_reason = "indicator"
                                 if self.close_short():
                                     self._peak_position_price = None
                                     self.last_signal = 'BUY'
@@ -3013,6 +3031,7 @@ class MABot(BCSBaseBot):
                                     f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.) "
                                     f"[источник={trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
                                 )
+                                self._last_close_reason = "indicator"
                                 if self.close_long():
                                     self._peak_position_price = None
                                     self.last_signal = 'SELL'
@@ -3129,13 +3148,5 @@ class MABot(BCSBaseBot):
                                             self._last_chase_count = 0
 
                 self.save_state()
-                time_module.sleep(5)
-            except KeyboardInterrupt:
-                break
-            except Exception as e:
-                logger.error(f"Loop error: {e}")
-                time_module.sleep(5)
-
-        self.stop()
-        self.save_state()
-        logger.info("🏁 Бот Multik остановлен")
+                return 5.0
+        return 5.0

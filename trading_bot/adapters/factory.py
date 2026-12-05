@@ -21,7 +21,8 @@ class ExchangeAdapterFactory:
         "tbank": "Т-Банк (Т-Инвестиции)",
         "finam": "Финам",
         "alor": "Алор Брокер",
-        "paper": "Симулятор / Paper Trading"
+        "paper": "Симулятор / Paper Trading",
+        "backtest": "Исторический бэктест",
     }
 
     @classmethod
@@ -35,6 +36,20 @@ class ExchangeAdapterFactory:
     ) -> BaseExchangeAdapter:
         broker_key = (broker or "bcs").strip().lower()
         clean_token = (token or "").strip()
+
+        if broker_key == "backtest":
+            from .backtest_adapter import BacktestExchangeAdapter
+            from .base import TickerInfo
+            ticker_info = kwargs.get("ticker_info") or TickerInfo(ticker=str(kwargs.get("ticker") or "SBER"))
+            return BacktestExchangeAdapter(
+                ticker_info=ticker_info,
+                initial_cash=float(kwargs.get("initial_cash", 100000.0)),
+                mode=str(kwargs.get("mode", "m1_fast")),
+                commission_rate=kwargs.get("commission_rate"),
+                broker_profile=str(kwargs.get("broker_profile", "bcs")),
+                respect_moex_schedule=bool(kwargs.get("respect_moex_schedule", True)),
+                allow_short=bool(kwargs.get("allow_short", True)),
+            )
 
         # Если токен не указан и режим не paper — мягкий переход в симулятор
         if not clean_token and broker_key not in ("paper", "simulation", "demo"):

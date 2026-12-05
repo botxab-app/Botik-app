@@ -1,0 +1,215 @@
+export type BacktestModeId = 'm1_fast' | 'm1_liquidity' | 'ticks_real';
+export type BacktestStrategyType = 'antigeil' | 'multik';
+export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+
+export interface BacktestModeMeta {
+  id: BacktestModeId;
+  label: string;
+  description: string;
+  maxRangeDays: number;
+  defaultDays: number;
+  speedHint: string;
+}
+
+export interface BacktestCapabilities {
+  modes: BacktestModeMeta[];
+  timeframes: BacktestTimeframe[];
+  brokerCommissions: Record<string, number>;
+  limits: {
+    maxConcurrentGlobal: number;
+    maxConcurrentPerUser: number;
+    rateLimitMaxRuns: number;
+    rateLimitWindowSeconds: number;
+  };
+}
+
+export interface BacktestEquityPoint {
+  ts_ms: number;
+  time: string;
+  price: number;
+  equity: number;
+  cash: number;
+  position_qty: number;
+  drawdown_rub: number;
+  drawdown_pct: number;
+}
+
+export interface BacktestCandlePoint {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  fast_ma?: number;
+  slow_ma?: number;
+}
+
+export interface BacktestFillRecord {
+  ts_ms: number;
+  time: string;
+  order_id?: string;
+  client_order_id?: string;
+  ticker?: string;
+  side: 'BUY' | 'SELL';
+  order_type?: string;
+  quantity: number;
+  price: number;
+  notional?: number;
+  commission: number;
+  realized_pnl?: number;
+  position_after?: number;
+  avg_price_after?: number;
+  tradeType?: string;
+  step?: number;
+  createdAt?: string;
+}
+
+export interface BacktestClosedTrade {
+  id: number;
+  side: 'LONG' | 'SHORT';
+  entry_time: string;
+  exit_time: string;
+  entry_ts_ms: number;
+  exit_ts_ms: number;
+  duration_minutes: number;
+  duration_hours?: number;
+  entry_price: number;
+  exit_price: number;
+  quantity: number;
+  steps_used?: number;
+  max_step?: number;
+  pnl_rub: number;
+  pnl_pct: number;
+  commission: number;
+  exit_reason: string;
+  is_partial?: boolean;
+}
+
+export interface BacktestDatasetMeta {
+  ticker: string;
+  timeframe: string;
+  interval_minutes: number;
+  start_utc: string;
+  end_utc: string;
+  warmup_m1_count: number;
+  m1_count: number;
+  warmup_tf_count: number;
+  tf_count: number;
+  ticks_count: number;
+  real_ticks_count: number;
+  synthetic_ticks_count: number;
+  ticks_source: string;
+  lot_size: number;
+  price_step: number;
+  price_scale: number;
+}
+
+export interface BacktestSummary {
+  initial_cash: number;
+  final_equity: number;
+  net_profit_rub: number;
+  net_profit_pct: number;
+  realized_pnl_rub: number;
+  unrealized_pnl_rub: number;
+  total_commission_rub: number;
+  max_drawdown_rub: number;
+  max_drawdown_pct: number;
+  buy_and_hold_pct: number;
+  total_trades: number;
+  win_trades: number;
+  loss_trades: number;
+  win_rate_pct: number;
+  profit_factor: number | null;
+  avg_win_rub: number;
+  avg_loss_rub: number;
+  total_fills: number;
+  open_position_at_end: {
+    side: 'long' | 'short';
+    quantity: number;
+    average_price: number;
+    current_price: number;
+    unrealized_pnl_rub: number;
+    unrealized_pnl_pct: number;
+    step?: number;
+  } | null;
+  // Antigeil specific
+  cycles_completed?: number;
+  max_step_reached?: number;
+  avg_cycle_duration_hours?: number;
+  max_cycle_duration_hours?: number;
+  budget_exhausted_count?: number;
+  // Multik specific
+  long_trades?: number;
+  short_trades?: number;
+  long_pnl_rub?: number;
+  short_pnl_rub?: number;
+  exit_reasons?: Record<string, number>;
+}
+
+export interface BacktestReport {
+  ok: boolean;
+  strategy: BacktestStrategyType;
+  mode: BacktestModeId;
+  broker_profile: string;
+  commission_rate: number;
+  elapsed_ms: number;
+  dataset: BacktestDatasetMeta;
+  summary: BacktestSummary;
+  trades: BacktestClosedTrade[];
+  fills: BacktestFillRecord[];
+  equity_curve: BacktestEquityPoint[];
+  candles: BacktestCandlePoint[];
+}
+
+export interface BacktestRunRequest {
+  botId?: string;
+  name?: string;
+  strategy: BacktestStrategyType;
+  botType?: BacktestStrategyType;
+  mode: BacktestModeId;
+  ticker: string;
+  timeframe: string;
+  broker?: string;
+  startDate: string;
+  endDate: string;
+  initialCash?: number;
+  commissionPercent?: number;
+  spreadSteps?: number;
+  respectMoexSchedule?: boolean;
+  // Antigeil
+  E?: number;
+  P?: number;
+  Z?: number;
+  C?: number;
+  orderType?: 'market' | 'limit';
+  startAmountM?: number;
+  startLots?: number;
+  // Multik
+  tradeMode?: 'long' | 'short' | 'both';
+  maxPositionPercent?: number;
+  strategies?: string[];
+  signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
+  strategyWeights?: Record<string, number>;
+  useMa?: boolean;
+  fastPeriod?: number;
+  slowPeriod?: number;
+  maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
+  divergencePercent?: number;
+  divergenceEntryDistance?: number;
+  useMacd?: boolean;
+  macdFast?: number;
+  macdSlow?: number;
+  macdSignal?: number;
+  useMacdHist?: boolean;
+  histBarsThreshold?: number;
+  adverseExitPercent?: number;
+  useTrailingStop?: boolean;
+  useBreakeven?: boolean;
+  breakevenPercent?: number;
+  useBias?: boolean;
+  useRsi?: boolean;
+  rsiPeriod?: number;
+  rsiOverbought?: number;
+  rsiOversold?: number;
+}

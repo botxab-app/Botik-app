@@ -160,12 +160,14 @@ class BCSBaseBot:
         broker: str = "bcs",
         account_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        backtest_mode: bool = False,
     ):
         self.workdir = workdir
         self.user_id: Optional[str] = (str(user_id).strip() if user_id else None) or (os.environ.get("USER_ID", "").strip() or None)
         self.refresh_token = refresh_token
         self.order_type = order_type
         self.clear_console = clear_console
+        self.backtest_mode: bool = bool(backtest_mode or str(broker or "").strip().lower() == "backtest" or (adapter is not None and getattr(adapter, "broker_id", "") == "backtest"))
 
         # Инициализация унифицированного коннектора (Adapter / Facade)
         if adapter is not None:
@@ -186,7 +188,7 @@ class BCSBaseBot:
         self.token_expiry: Optional[datetime] = None
         self.base_url = "https://be.broker.ru"
         self.session = None
-        if requests is not None:
+        if not self.backtest_mode and requests is not None:
             try:
                 self.session = requests.Session()
                 retries = HTTPAdapter(max_retries=3)
@@ -319,10 +321,11 @@ class BCSBaseBot:
         self._loss_limit_warned_key: Optional[str] = None
         self.realized_pl_file = os.path.join(self.workdir, "realized_pl_state.json")
 
-        self._load_total_pnl_state()
-        self._load_daily_loss_state()
-        self._load_realized_pl_state()
-        self._load_risk_reference_equity()
+        if not self.backtest_mode:
+            self._load_total_pnl_state()
+            self._load_daily_loss_state()
+            self._load_realized_pl_state()
+            self._load_risk_reference_equity()
 
         self.cached_bid: Optional[float] = None
         self.cached_ask: Optional[float] = None
@@ -3127,6 +3130,9 @@ class BCSBaseBot:
             logger.debug(f"Ошибка в _sanitize_corrupted_pl_history: {e}")
 
     def _save_realized_pl_state(self):
+        if getattr(self, 'backtest_mode', False):
+            self.trades_count = max(int(getattr(self, 'trades_count', 0) or 0), len(self.execution_history))
+            return
         try:
             self.trades_count = max(int(getattr(self, 'trades_count', 0) or 0), len(self.execution_history))
             pl_qty_map = dict(list((getattr(self, '_order_pl_applied_qty', {}) or {}).items())[-500:])
@@ -3225,6 +3231,8 @@ class BCSBaseBot:
             self.total_initial_equity = None
 
     def _save_total_pnl_state(self):
+        if getattr(self, 'backtest_mode', False):
+            return
         try:
             with open(self.total_pnl_state_file, 'w') as f:
                 json.dump({'total_initial_equity': self.total_initial_equity, 'total_pnl_abs': self.total_pnl_abs}, f, indent=2)
@@ -3531,6 +3539,8 @@ class BCSBaseBot:
             pass
 
     def _save_daily_loss_state(self):
+        if getattr(self, 'backtest_mode', False):
+            return
         try:
             with open(self.daily_loss_limit_file, 'w') as f:
                 json.dump({
@@ -3810,6 +3820,14 @@ class BCSBaseBot:
 
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
         now = time_module.time()
+        if getattr(self, 'backtest_mode', False) and hasattr(self, 'adapter') and self.adapter:
+            p = self.adapter.get_ticker_price(self.ticker)
+            if p and p > 0:
+                self.cached_price = p
+                self.last_price_fetch = now
+                return p
+            return self.cached_price
+
         # 1. Если цена уже получена из WebSocket/стрима и свежая, возвращаем её
         if self.cached_price is not None and not force_update:
             if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 15:
@@ -4236,8 +4254,8 @@ class BCSBaseBot:
         for oid in current_orders:
             created_at = self._order_creation_time.get(oid, now)
             meta = self._active_order_meta.get(oid, {})
-            # Не опрашиваем в первые 2 секунды (даем шанс быстрому WS), если не force
-            if not force and (now - created_at < 2.0):
+            # Не опрашиваем в первые 2 секунды (даем шанс быстрому WS), если не force и не backtest_mode
+            if not force and not getattr(self, 'backtest_mode', False) and (now - created_at < 2.0):
                 continue
             
             # Проверяем статус через брокерский адаптер
@@ -4641,6 +4659,8 @@ class BCSBaseBot:
             pass
 
     def _save_risk_reference_equity(self) -> None:
+        if getattr(self, 'backtest_mode', False):
+            return
         try:
             if self.risk_reference_equity is not None:
                 with open(self.risk_reference_equity_file, 'w', encoding='utf-8') as f:
@@ -5419,6 +5439,8 @@ class BCSBaseBot:
             return False
         # Позиция синхронизируется строго после подтверждения исполнения (в WS или reconcile_active_orders),
         # чтобы преждевременный sync_positions() не затирал цену входа до расчёта P&L
+        if getattr(self, 'backtest_mode', False):
+            self.reconcile_active_orders(force=True)
         if not self.has_pending_orders():
             self.sync_positions()
         self.update_balance()
@@ -5498,7 +5520,8 @@ class BCSBaseBot:
 
         # 2. Отменяем только встречные заявки на покупку (buy), не трогая активные sell-заявки
         self.cancel_orders_by_side('buy')
-        time_module.sleep(0.3)
+        if not getattr(self, 'backtest_mode', False):
+            time_module.sleep(0.3)
         self.sync_positions()
 
         if self.position_open and not self.short_position_open and self.current_quantity > 0:
@@ -5506,7 +5529,7 @@ class BCSBaseBot:
             success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
             if success:
                 # Для лимитных заявок позиция актуализируется через sync_positions / reconciliation
-                if self.order_type != "limit":
+                if self.order_type != "limit" and not getattr(self, 'backtest_mode', False):
                     self.current_quantity = 0.0
                     self.position_open = False
                     self.current_invested = 0.0
@@ -5525,14 +5548,15 @@ class BCSBaseBot:
 
         # 2. Отменяем только встречные заявки на продажу (sell), не трогая активные buy-заявки
         self.cancel_orders_by_side('sell')
-        time_module.sleep(0.3)
+        if not getattr(self, 'backtest_mode', False):
+            time_module.sleep(0.3)
         self.sync_positions()
 
         if self.short_position_open and not self.position_open and self.short_quantity > 0:
             qty = int(self.short_quantity)
             success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
             if success:
-                if self.order_type != "limit":
+                if self.order_type != "limit" and not getattr(self, 'backtest_mode', False):
                     self.short_quantity = 0.0
                     self.short_position_open = False
                     self.short_invested = 0.0

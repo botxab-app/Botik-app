@@ -44,6 +44,7 @@ __all__ = [
     "FinamAdapter",
     "AlorAdapter",
     "PaperAdapter",
+    "BacktestExchangeAdapter",
     "ExchangeAdapterFactory",
 ]
 
@@ -65,5 +66,8 @@ def __getattr__(name: str):
     if name == "PaperAdapter":
         from .paper_adapter import PaperAdapter
         return PaperAdapter
+    if name == "BacktestExchangeAdapter":
+        from .backtest_adapter import BacktestExchangeAdapter
+        return BacktestExchangeAdapter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

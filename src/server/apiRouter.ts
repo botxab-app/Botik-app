@@ -16,6 +16,7 @@ import { marketplaceService } from './marketplaceService';
 import { statisticsService } from './statisticsService';
 import { bannerService } from './bannerService';
 import { robokassaService } from './robokassaService';
+import { backtestService, BacktestHttpError } from './backtestService';
 
 export const apiRouter = express.Router();
 
@@ -3660,5 +3661,64 @@ apiRouter.post('/admin/banners/reset', async (req: Request, res: Response) => {
   }
 });
 
+// --- Historical Strategy Backtest API Endpoints ---
 
+// 1. Get supported backtest modes, timeframes, date limits, and default broker commissions
+apiRouter.get('/backtest/capabilities', (_req: Request, res: Response) => {
+  try {
+    res.json({
+      success: true,
+      data: backtestService.getCapabilities()
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка получения параметров бэктеста' });
+  }
+});
 
+// 2. Run a historical backtest for Antigeil (LongBot) or Multik (MABot)
+apiRouter.post('/backtest/run', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для запуска исторического бэктеста'
+    });
+  }
+
+  const abortController = new AbortController();
+  const onResponseClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', onResponseClose);
+
+  try {
+    const report = await backtestService.runBacktest(req.body, caller.user, {
+      signal: abortController.signal
+    });
+    if (res.writableEnded || res.headersSent) return;
+    res.json({
+      success: true,
+      data: report
+    });
+  } catch (err: any) {
+    if (res.writableEnded || res.headersSent) return;
+    if (err instanceof BacktestHttpError) {
+      if (err.status === 499) {
+        return res.status(499).end();
+      }
+      return res.status(err.status).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка выполнения бэктеста'
+    });
+  } finally {
+    res.off('close', onResponseClose);
+  }
+});

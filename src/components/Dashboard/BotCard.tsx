@@ -11,7 +11,8 @@ import {
   Share2,
   MoreHorizontal,
   Info,
-  BarChart3
+  BarChart3,
+  FlaskConical
 } from 'lucide-react';
 import { BotConfig, BotState, SUPPORTED_BROKERS, BrokerType } from '../../types/bot';
 import { UserRole } from '../../types/auth';
@@ -41,6 +42,7 @@ interface BotCardProps {
   onRequireProModal?: (botName: string) => void;
   onShare?: (config: BotConfig, state?: BotState, processInfo?: BotProcessStatus) => void;
   onOpenStatistics?: (botId: string) => void;
+  onOpenBacktest?: (config: BotConfig) => void;
 }
 
 export const BotCard: React.FC<BotCardProps> = ({
@@ -62,6 +64,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   onRequireProModal,
   onShare,
   onOpenStatistics,
+  onOpenBacktest,
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [showPnlPercent, setShowPnlPercent] = useState(false);
@@ -308,6 +311,17 @@ export const BotCard: React.FC<BotCardProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onOpenBacktest && (
+              <button
+                type="button"
+                onClick={() => onOpenBacktest(config)}
+                title="Исторический бэктест стратегии"
+                className="p-2 rounded-xl text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 border border-gray-200 dark:border-slate-700 shadow-2xs transition-colors cursor-pointer"
+              >
+                <FlaskConical className="w-4 h-4" />
+              </button>
+            )}
+
             {onOpenStatistics && (
               <button
                 type="button"
@@ -709,6 +723,23 @@ export const BotCard: React.FC<BotCardProps> = ({
 
             {isMenuOpen && (
               <div className="absolute right-0 bottom-full mb-1.5 w-52 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100">
+                {onOpenBacktest && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onOpenBacktest(config);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-gray-700 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800 flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <div>
+                      <div className="font-medium">Бэктест на истории</div>
+                      <div className="text-[10px] text-gray-400 dark:text-slate-400">Проверка на свечах и тиках</div>
+                    </div>
+                  </button>
+                )}
+
                 {onOpenStatistics && (
                   <button
                     type="button"
