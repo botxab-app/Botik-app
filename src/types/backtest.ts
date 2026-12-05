@@ -149,6 +149,7 @@ export interface BacktestSummary {
 
 export interface BacktestReport {
   ok: boolean;
+  runId?: string;
   strategy: BacktestStrategyType;
   mode: BacktestModeId;
   broker_profile: string;
@@ -257,9 +258,10 @@ export interface SavedBacktestRecord extends SavedBacktestMeta {
 }
 
 export interface SaveBacktestRequest {
+  runId?: string;
   title?: string;
   params: Partial<BacktestRunRequest>;
-  report: BacktestReport;
+  report?: BacktestReport;
   isPublic?: boolean;
   includeConfig?: boolean;
 }

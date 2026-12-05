@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { userStore, StoredUser } from './userStore';
@@ -714,10 +715,22 @@ function buildSafePythonEnv(): Record<string, string> {
   return childEnv;
 }
 
+const RECENT_RUN_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_CACHED_RUNS = 60;
+
+interface CachedBacktestRun {
+  runId: string;
+  userId: string;
+  report: Record<string, any>;
+  params: Record<string, any>;
+  expiresAt: number;
+}
+
 class BacktestService {
   private activeGlobalCount = 0;
   private readonly activeUsers = new Set<string>();
   private readonly rateWindowMap = new Map<string, { count: number; resetAt: number }>();
+  private readonly recentRunsCache = new Map<string, CachedBacktestRun>();
 
   constructor() {
     const timer = setInterval(() => {
@@ -727,10 +740,58 @@ class BacktestService {
           this.rateWindowMap.delete(uid);
         }
       }
+      for (const [rid, entry] of this.recentRunsCache.entries()) {
+        if (now > entry.expiresAt) {
+          this.recentRunsCache.delete(rid);
+        }
+      }
     }, 300_000);
     if (typeof timer.unref === 'function') {
       timer.unref();
     }
+  }
+
+  public getCachedRun(runId: string, userId: string): CachedBacktestRun | null {
+    if (!runId || typeof runId !== 'string') return null;
+    const entry = this.recentRunsCache.get(runId.trim());
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.recentRunsCache.delete(runId.trim());
+      return null;
+    }
+    if (entry.userId !== userId) {
+      return null;
+    }
+    return entry;
+  }
+
+  private rememberRunResult(
+    userId: string,
+    params: Record<string, any>,
+    report: Record<string, any>
+  ): string {
+    const now = Date.now();
+    for (const [rid, entry] of this.recentRunsCache.entries()) {
+      if (now > entry.expiresAt) {
+        this.recentRunsCache.delete(rid);
+      }
+    }
+    while (this.recentRunsCache.size >= MAX_CACHED_RUNS) {
+      const oldestKey = this.recentRunsCache.keys().next().value;
+      if (!oldestKey) break;
+      this.recentRunsCache.delete(oldestKey);
+    }
+
+    const runId = `run_${now}_${crypto.randomBytes(6).toString('hex')}`;
+    const reportWithId = { ...report, runId };
+    this.recentRunsCache.set(runId, {
+      runId,
+      userId,
+      report: reportWithId,
+      params: { ...params },
+      expiresAt: now + RECENT_RUN_TTL_MS,
+    });
+    return runId;
   }
 
   public getCapabilities() {
@@ -827,7 +888,12 @@ class BacktestService {
         }
       }
 
-      return await this.executePythonBacktest(pythonPayload, options);
+      const report = await this.executePythonBacktest(pythonPayload, options);
+      const runId = this.rememberRunResult(callerUser.id, normalized, report);
+      return {
+        ...report,
+        runId,
+      };
     } finally {
       this.activeUsers.delete(callerUser.id);
       this.activeGlobalCount = Math.max(0, this.activeGlobalCount - 1);

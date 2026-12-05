@@ -589,6 +589,52 @@ def _build_mabot_kwargs(
     }
 
 
+def _downsample_chart_candles(
+    candles: List[Dict[str, Any]],
+    max_total: int = 440,
+    preserve_tail: int = 120,
+) -> List[Dict[str, Any]]:
+    """
+    Ограничивает размер массива свечей для графика, сохраняя последние preserve_tail
+    свечей без изменений (для режимов 'Последние 120' / 'Последние 60') и агрегируя
+    более раннюю историю в OHLCV-бары (для режима 'Весь период').
+    """
+    n = len(candles)
+    if n <= max_total or max_total <= preserve_tail:
+        return candles
+
+    head_budget = max(1, max_total - preserve_tail)
+    head = candles[: n - preserve_tail]
+    tail = candles[n - preserve_tail :]
+
+    if len(head) <= head_budget:
+        return candles
+
+    stride = max(1, (len(head) + head_budget - 1) // head_budget)
+    compressed_head: List[Dict[str, Any]] = []
+    for i in range(0, len(head), stride):
+        chunk = head[i : i + stride]
+        if not chunk:
+            continue
+        first_c = chunk[0]
+        last_c = chunk[-1]
+        agg: Dict[str, Any] = {
+            "time": first_c.get("time"),
+            "open": float(first_c["open"]),
+            "high": max(float(c["high"]) for c in chunk),
+            "low": min(float(c["low"]) for c in chunk),
+            "close": float(last_c["close"]),
+            "volume": sum(int(c.get("volume", 0) or 0) for c in chunk),
+        }
+        if "fast_ma" in last_c and last_c["fast_ma"] is not None:
+            agg["fast_ma"] = last_c["fast_ma"]
+        if "slow_ma" in last_c and last_c["slow_ma"] is not None:
+            agg["slow_ma"] = last_c["slow_ma"]
+        compressed_head.append(agg)
+
+    return compressed_head + tail
+
+
 def _enrich_candles_with_indicators(
     warmup_tf: List[Dict[str, Any]],
     tf_candles: List[Dict[str, Any]],
@@ -624,7 +670,7 @@ def _enrich_candles_with_indicators(
         if idx < len(slow_series) and slow_series[idx] is not None:
             item["slow_ma"] = round(float(slow_series[idx]), 6)
         out.append(item)
-    return out
+    return _downsample_chart_candles(out)
 
 
 def run_backtest(

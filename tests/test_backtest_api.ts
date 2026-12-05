@@ -334,6 +334,33 @@ test('POST /api/backtest/run executes real Python backtest_engine end-to-end and
     assert.ok(Array.isArray(body.data.equity_curve));
     assert.ok(Array.isArray(body.data.candles));
     assert.ok(body.data.summary.cycles_completed >= 1);
+    assert.equal(typeof body.data.runId, 'string');
+
+    // Verify saving via lightweight runId payload (without re-uploading report)
+    const lightSaveRes = await fetch(`${baseUrl}/api/backtests/saved`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        runId: body.data.runId,
+        title: 'Saved via runId cache',
+        params: { ticker, strategy: 'antigeil', mode: 'm1_fast', timeframe: 'M5' },
+        isPublic: true,
+        includeConfig: true,
+      }),
+    });
+    assert.equal(lightSaveRes.status, 201);
+    const lightSaveJson = (await lightSaveRes.json()) as any;
+    assert.equal(lightSaveJson.success, true);
+    assert.equal(lightSaveJson.data.title, 'Saved via runId cache');
+    assert.ok(Array.isArray(lightSaveJson.data.report.candles));
+
+    await fetch(`${baseUrl}/api/backtests/saved/${lightSaveJson.data.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
   } finally {
     server.close();
     try {

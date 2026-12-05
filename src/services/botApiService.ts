@@ -1,5 +1,6 @@
 import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
 import {
+  BacktestCandlePoint,
   BacktestCapabilities,
   BacktestReport,
   BacktestRunRequest,
@@ -8,6 +9,58 @@ import {
   SavedBacktestRecord,
   UpdateBacktestShareRequest,
 } from '../types/backtest';
+
+function downsampleCandlesForUpload(
+  candles: BacktestCandlePoint[],
+  maxTotal = 440,
+  preserveTail = 120
+): BacktestCandlePoint[] {
+  if (!Array.isArray(candles)) return [];
+  const n = candles.length;
+  if (n <= maxTotal || maxTotal <= preserveTail) return candles;
+
+  const headBudget = Math.max(1, maxTotal - preserveTail);
+  const head = candles.slice(0, n - preserveTail);
+  const tail = candles.slice(n - preserveTail);
+  if (head.length <= headBudget) return candles;
+
+  const stride = Math.max(1, Math.ceil(head.length / headBudget));
+  const compressedHead: BacktestCandlePoint[] = [];
+  for (let i = 0; i < head.length; i += stride) {
+    const chunk = head.slice(i, i + stride);
+    if (!chunk.length) continue;
+    const first = chunk[0];
+    const last = chunk[chunk.length - 1];
+    let high = Number(first.high);
+    let low = Number(first.low);
+    let volume = 0;
+    for (const c of chunk) {
+      if (Number(c.high) > high) high = Number(c.high);
+      if (Number(c.low) < low) low = Number(c.low);
+      volume += Number(c.volume) || 0;
+    }
+    const agg: BacktestCandlePoint = {
+      time: first.time,
+      open: Number(first.open),
+      high,
+      low,
+      close: Number(last.close),
+      volume,
+    };
+    if (typeof last.fast_ma === 'number') agg.fast_ma = last.fast_ma;
+    if (typeof last.slow_ma === 'number') agg.slow_ma = last.slow_ma;
+    compressedHead.push(agg);
+  }
+  return [...compressedHead, ...tail];
+}
+
+function compactReportForUpload(report: BacktestReport): BacktestReport {
+  return {
+    ...report,
+    candles: Array.isArray(report.candles) ? downsampleCandlesForUpload(report.candles, 440, 120) : [],
+    fills: Array.isArray(report.fills) && report.fills.length > 1500 ? report.fills.slice(-1500) : report.fills,
+  };
+}
 
 export interface ServerSystemInfo {
   nodeVersion: string;
@@ -735,11 +788,45 @@ export const botApiService = {
     payload: SaveBacktestRequest
   ): Promise<{ success: boolean; data?: SavedBacktestRecord; error?: string; code?: string }> {
     try {
+      const effectiveRunId = payload.runId || payload.report?.runId;
+
+      if (effectiveRunId) {
+        const lightBody: SaveBacktestRequest = {
+          runId: effectiveRunId,
+          title: payload.title,
+          params: payload.params,
+          isPublic: payload.isPublic,
+          includeConfig: payload.includeConfig,
+        };
+        const lightRes = await fetch('/api/backtests/saved', {
+          method: 'POST',
+          headers: getClientAuthHeaders(),
+          credentials: 'include',
+          body: JSON.stringify(lightBody),
+        });
+        const lightJson = await lightRes.json().catch(() => null);
+        if (lightRes.ok && lightJson?.success) {
+          return { success: true, data: lightJson.data as SavedBacktestRecord };
+        }
+        if (lightRes.status !== 409 && lightJson?.code !== 'RUN_CACHE_MISS') {
+          return {
+            success: false,
+            error: lightJson?.error || `Ошибка сервера (${lightRes.status})`,
+            code: lightJson?.code,
+          };
+        }
+      }
+
+      const compactPayload: SaveBacktestRequest = {
+        ...payload,
+        report: payload.report ? compactReportForUpload(payload.report) : undefined,
+      };
+
       const res = await fetch('/api/backtests/saved', {
         method: 'POST',
         headers: getClientAuthHeaders(),
         credentials: 'include',
-        body: JSON.stringify(payload)
+        body: JSON.stringify(compactPayload)
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.success) {

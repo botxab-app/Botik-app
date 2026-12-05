@@ -3,8 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import { query, isPostgresConfigured } from './db';
 import { StoredUser, userStore } from './userStore';
-import { BacktestHttpError } from './backtestService';
+import { backtestService, BacktestHttpError } from './backtestService';
 import {
+  BacktestCandlePoint,
   BacktestModeId,
   BacktestReport,
   BacktestRunRequest,
@@ -124,6 +125,63 @@ function stripIndicatorsFromReport(report: BacktestReport): BacktestReport {
       const { fast_ma: _f, slow_ma: _s, ...rest } = c;
       return rest;
     }),
+  };
+}
+
+function downsampleChartCandles(
+  candles: BacktestCandlePoint[],
+  maxTotal = 440,
+  preserveTail = 120
+): BacktestCandlePoint[] {
+  if (!Array.isArray(candles)) return [];
+  const n = candles.length;
+  if (n <= maxTotal || maxTotal <= preserveTail) return candles;
+
+  const headBudget = Math.max(1, maxTotal - preserveTail);
+  const head = candles.slice(0, n - preserveTail);
+  const tail = candles.slice(n - preserveTail);
+
+  if (head.length <= headBudget) return candles;
+
+  const stride = Math.max(1, Math.ceil(head.length / headBudget));
+  const compressedHead: BacktestCandlePoint[] = [];
+  for (let i = 0; i < head.length; i += stride) {
+    const chunk = head.slice(i, i + stride);
+    if (!chunk.length) continue;
+    const first = chunk[0];
+    const last = chunk[chunk.length - 1];
+    let high = Number(first.high);
+    let low = Number(first.low);
+    let volume = 0;
+    for (const c of chunk) {
+      if (Number(c.high) > high) high = Number(c.high);
+      if (Number(c.low) < low) low = Number(c.low);
+      volume += Number(c.volume) || 0;
+    }
+    const agg: BacktestCandlePoint = {
+      time: first.time,
+      open: Number(first.open),
+      high,
+      low,
+      close: Number(last.close),
+      volume,
+    };
+    if (typeof last.fast_ma === 'number') agg.fast_ma = last.fast_ma;
+    if (typeof last.slow_ma === 'number') agg.slow_ma = last.slow_ma;
+    compressedHead.push(agg);
+  }
+  return [...compressedHead, ...tail];
+}
+
+function compactReportForStorage(report: BacktestReport): BacktestReport {
+  const candles = Array.isArray(report.candles) ? downsampleChartCandles(report.candles, 440, 120) : [];
+  const fills = Array.isArray(report.fills) && report.fills.length > 1500
+    ? report.fills.slice(-1500)
+    : report.fills;
+  return {
+    ...report,
+    candles,
+    fills,
   };
 }
 
@@ -335,15 +393,29 @@ class BacktestStore {
     }
 
     const body = rawBody as SaveBacktestRequest;
-    const report = body.report;
+    let rawReport: BacktestReport | undefined = body.report;
+    let cachedParams: Record<string, any> | undefined;
+
+    if ((!rawReport || typeof rawReport !== 'object') && typeof body.runId === 'string' && body.runId.trim()) {
+      const cached = backtestService.getCachedRun(body.runId.trim(), callerUser.id);
+      if (!cached) {
+        throw new BacktestHttpError(
+          409,
+          'Кэш расчёта бэктеста истёк, выполняется повторная отправка отчёта.',
+          'RUN_CACHE_MISS'
+        );
+      }
+      rawReport = cached.report as BacktestReport;
+      cachedParams = cached.params;
+    }
 
     if (
-      !report ||
-      typeof report !== 'object' ||
-      report.ok !== true ||
-      !report.summary ||
-      !report.dataset ||
-      !Array.isArray(report.equity_curve)
+      !rawReport ||
+      typeof rawReport !== 'object' ||
+      rawReport.ok !== true ||
+      !rawReport.summary ||
+      !rawReport.dataset ||
+      !Array.isArray(rawReport.equity_curve)
     ) {
       throw new BacktestHttpError(
         400,
@@ -351,6 +423,8 @@ class BacktestStore {
         'INVALID_BACKTEST_REPORT'
       );
     }
+
+    const report = compactReportForStorage(rawReport);
 
     const serializedSize = Buffer.byteLength(JSON.stringify(report), 'utf-8');
     if (serializedSize > MAX_REPORT_BYTES) {
@@ -370,7 +444,10 @@ class BacktestStore {
       );
     }
 
-    const cleanParams = sanitizeParams(body.params, report);
+    const cleanParams = sanitizeParams(
+      body.params && Object.keys(body.params).length > 0 ? body.params : cachedParams,
+      report
+    );
     const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
     const title = rawTitle
       ? rawTitle.slice(0, 120)
