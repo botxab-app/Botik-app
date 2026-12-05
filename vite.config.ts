@@ -1,13 +1,35 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+function disableHmrClientConnectPlugin(): Plugin {
+  return {
+    name: 'disable-hmr-client-connect',
+    enforce: 'post',
+    apply: 'serve',
+    transform(code, id) {
+      if (
+        id.endsWith('/vite/dist/client/client.mjs') ||
+        id.endsWith('\\vite\\dist\\client\\client.mjs')
+      ) {
+        return code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* HMR WebSocket connection disabled via DISABLE_HMR=true */'
+        );
+      }
+    },
+  };
+}
 
 export default defineConfig(() => {
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      ...(hmrDisabled ? [disableHmrClientConnectPlugin()] : []),
     ],
     resolve: {
       alias: {
@@ -17,8 +39,9 @@ export default defineConfig(() => {
     server: {
       allowedHosts: true as const,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      ...(hmrDisabled ? { ws: false as const } : {}),
+      hmr: !hmrDisabled,
+      watch: hmrDisabled ? null : {},
     },
     build: {
       chunkSizeWarningLimit: 3000,

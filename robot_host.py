@@ -37,6 +37,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    import fcntl  # Linux/macOS: межпроцессные блокировки
+except ImportError:  # Windows
+    fcntl = None  # type: ignore
+
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
@@ -64,6 +69,46 @@ MA_RESERVED = {
     "user_id",
 }
 MG_RESERVED = {"id", "ticker", "name", "workdir", "broker", "accountId", "brokerAccountId", "token"}
+
+
+def try_flock(path: str) -> Optional[int]:
+    """Неблокирующая эксклюзивная блокировка файла. Возвращает fd или None, если файл занят другим процессом/потоком."""
+    if fcntl is None:
+        return -1  # на Windows блокировок нет — поведение как раньше
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+    except OSError:
+        pass
+    return fd
+
+
+def release_flock(fd: Optional[int]) -> None:
+    if fd is None or fd < 0:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[union-attr]
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def enabled_hubs() -> set:
+    """BOT_HUBS=tinkoff,alor,finam,bcs — какие брокеры работают через общие стримы. По умолчанию все."""
+    raw = os.environ.get("BOT_HUBS")
+    if raw is None:
+        return {"tinkoff", "alor", "finam", "bcs"}
+    out = {x.strip().lower() for x in raw.split(",") if x.strip()}
+    return {"tinkoff" if x == "tbank" else x for x in out}
 
 
 class ConfigError(Exception):
@@ -740,7 +785,7 @@ class RobotRunner:
         mods: RobotModules,
         gate: StartGate,
         base_dir: str,
-        max_restarts_per_hour: int = 6,
+        max_restarts_per_hour: int = 20,
         restart_backoff_sec: float = 15.0,
     ):
         self.client = client
@@ -770,6 +815,7 @@ class RobotRunner:
         self.restarts: List[float] = []
         self.last_error: Optional[str] = None
         self._proxies: List[Any] = []
+        self._lock_fd: Optional[int] = None
         self._factory, self._run_name, self._stop_attr = self._build_factory()
 
     def _build_factory(self) -> Tuple[Callable[[], Any], str, str]:
@@ -869,10 +915,43 @@ class RobotRunner:
         BOT_EVENT_CTX.bot_id = None
         BOT_EVENT_CTX.user_id = None
 
+    def _acquire_bot_lock(self) -> bool:
+        """
+        Один робот (bot_data/<botId>) — один работающий экземпляр на сервере. Блокировка держится,
+        пока поток робота жив. Защищает от двойной торговли, когда:
+          * робота перезапустили, а прежний поток ещё досыпает цикл (LongBot ждёт до 60 с);
+          * после рестарта Node остался старый шард, а робота запустили в новом.
+        """
+        path = os.path.join(self.workdir, ".robot.lock")
+        warned = False
+        while not self.stop_event.is_set():
+            fd = try_flock(path)
+            if fd is not None:
+                self._lock_fd = fd
+                return True
+            if not warned:
+                holder = ""
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        holder = f.read().strip()
+                except OSError:
+                    pass
+                log.warning(
+                    f"робот {self.id} уже работает в другом потоке/процессе (PID {holder or '?'}) — "
+                    f"ждём его остановки, второй экземпляр не запускается"
+                )
+                warned = True
+            self.status = "waiting_previous_instance"
+            if self.stop_event.wait(2.0):
+                break
+        return False
+
     def _thread_main(self):
         self._bind_thread_context()
         backoff = self.restart_backoff_sec
         try:
+            if not self._acquire_bot_lock():
+                return
             while not self.stop_event.is_set():
                 self.status = "waiting_start_slot"
                 with self.gate.slot(self.stop_event) as ok:
@@ -915,6 +994,8 @@ class RobotRunner:
                     break
                 backoff = min(backoff * 2, 300.0)
         finally:
+            release_flock(self._lock_fd)
+            self._lock_fd = None
             self.status = "stopped"
             self._clear_thread_context()
 
@@ -1192,7 +1273,7 @@ class ShardController:
         finam_hub_reg: Optional[finam_hub.FinamHubRegistry] = None,
         bcs_hub_reg: Optional[bcs_hub.BcsHubRegistry] = None,
         share_adapter_per_client: bool = True,
-        max_restarts_per_hour: int = 6,
+        max_restarts_per_hour: int = 20,
         restart_backoff_sec: float = 15.0,
         stop_all_event: Optional[threading.Event] = None,
     ):
@@ -1212,6 +1293,8 @@ class ShardController:
         self._lock = threading.RLock()
         self.clients: Dict[str, ClientContext] = {}
         self.runners: Dict[str, RobotRunner] = {}
+        self._stopping_runners: List[RobotRunner] = []
+        self.baseline_rss_mb: Optional[float] = None
 
     def add_initial_runners(self, runners: List[RobotRunner]) -> None:
         with self._lock:
@@ -1290,6 +1373,8 @@ class ShardController:
             return {"success": False, "error": "botId is required"}
         with self._lock:
             runner = self.runners.pop(bid, None)
+            if runner is not None:
+                self._stopping_runners.append(runner)
         if runner is None:
             return {"success": True, "botId": bid, "found": False, "wasRunning": False}
 
@@ -1297,19 +1382,57 @@ class ShardController:
         if runner.thread and runner.thread.is_alive():
             runner.thread.join(timeout=max(0.2, min(float(wait_sec), 15.0)))
         _PER_BOT_HANDLER.close_path(runner.bot_log_path)
-        log.info(f"[{runner.client.id}/{bid}] бот остановлен (alive={bool(runner.thread and runner.thread.is_alive())})")
+        still_alive = bool(runner.thread and runner.thread.is_alive())
+        log.info(f"[{runner.client.id}/{bid}] бот остановлен (alive={still_alive})")
+        if not still_alive:
+            with self._lock:
+                self._stopping_runners = [r for r in self._stopping_runners if r is not runner]
+            self._release_idle_clients()
+        else:
+            # поток ещё досыпает цикл — освободим клиента только после фактического выхода потока
+            def _later(r=runner):
+                if r.thread:
+                    r.thread.join(120)
+                with self._lock:
+                    self._stopping_runners = [x for x in self._stopping_runners if x is not r]
+                self._release_idle_clients()
+            threading.Thread(target=_later, name=f"release:{bid}", daemon=True).start()
         return {
             "success": True,
             "botId": bid,
             "found": True,
             "wasRunning": True,
-            "threadAlive": bool(runner.thread and runner.thread.is_alive()),
+            "threadAlive": still_alive,
         }
+
+    def _release_idle_clients(self) -> None:
+        """Клиент без живых (в т.ч. завершающихся) роботов: закрыть общий адаптер и забыть контекст."""
+        with self._lock:
+            self._stopping_runners = [
+                r for r in self._stopping_runners
+                if r.thread is not None and r.thread.is_alive()
+            ]
+            busy = {r.client.id for r in self.runners.values()} | {
+                r.client.id for r in self._stopping_runners
+            }
+            idle = [cid for cid in self.clients if cid not in busy]
+            ctxs = [self.clients.pop(cid) for cid in idle]
+        for ctx in ctxs:
+            ad = getattr(ctx, "_adapter", None)
+            ctx._adapter = None
+            if ad is not None and hasattr(ad, "close"):
+                try:
+                    ad.close()
+                except Exception as e:
+                    log.warning(f"[{ctx.id}] ошибка закрытия адаптера: {e}")
+            if ad is not None:
+                log.info(f"[{ctx.id}] роботов не осталось — общий адаптер закрыт")
 
     def stop_all_bots(self, timeout_sec: float = 15.0) -> Dict[str, Any]:
         with self._lock:
             runners = list(self.runners.values())
             self.runners.clear()
+            self._stopping_runners.extend(runners)
         for r in runners:
             r.stop()
         deadline = time.time() + max(1.0, float(timeout_sec))
@@ -1317,6 +1440,7 @@ class ShardController:
             if r.thread and r.thread.is_alive():
                 r.thread.join(max(0.1, deadline - time.time()))
             _PER_BOT_HANDLER.close_path(r.bot_log_path)
+        self._release_idle_clients()
         return {"success": True, "stoppedCount": len(runners)}
 
     def _dispatcher_stats(self) -> Optional[Dict[str, Any]]:
@@ -1395,6 +1519,7 @@ class ShardController:
             "pid": os.getpid(),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "rss_mb": read_rss_mb(),
+            "baseline_rss_mb": self.baseline_rss_mb,
             "threads": threading.active_count(),
             "robots_total": len(infos),
             "robots_by_status": by_status,
@@ -1519,7 +1644,8 @@ def build_runners(
     gate: StartGate,
 ) -> List[RobotRunner]:
     share = bool(cfg.get("share_adapter_per_client", True))
-    max_restarts = int(cfg.get("max_restarts_per_hour", 6))
+    default_restarts = int(os.environ.get("BOT_MAX_RESTARTS_PER_HOUR", "20") or "20")
+    max_restarts = int(cfg.get("max_restarts_per_hour", default_restarts))
     max_robots = int(cfg.get("max_robots_per_client", 10))
     backoff = float(cfg.get("restart_backoff_sec", 15))
     runners: List[RobotRunner] = []
@@ -1584,6 +1710,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dispatch-workers", type=int, default=int(os.environ.get("TBANK_DISPATCH_WORKERS", "8") or "8"))
     ap.add_argument("--start-rate", type=float, default=float(os.environ.get("HOST_START_RATE", "5") or "5"))
     ap.add_argument("--start-concurrent", type=int, default=int(os.environ.get("HOST_START_CONCURRENT", "10") or "10"))
+    ap.add_argument("--max-restarts-per-hour", type=int, default=int(os.environ.get("BOT_MAX_RESTARTS_PER_HOUR", "20") or "20"))
     ap.add_argument("--check", action="store_true", help="проверить конфиг и выйти")
     ap.add_argument("--plan", type=int, default=None, metavar="N", help="показать раскладку по N шардам и выйти")
     ap.add_argument("--thread-stack-kb", type=int, default=0, help="размер стека потоков роботов (0 = по умолчанию)")
@@ -1647,7 +1774,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     alor_hub_reg = None
     finam_hub_reg = None
     bcs_hub_reg = None
-    if not args.check and hub_enabled:
+    hubs_on = enabled_hubs()
+    log.info(f"хабы общих стримов: {', '.join(sorted(hubs_on)) or 'выключены'} (BOT_HUBS)")
+    if not md_token and "tinkoff" in hubs_on:
+        log.warning(
+            "TBANK_MD_TOKEN не задан: общий стрим котировок Т-Банка откроется на токене первого клиента шарда "
+            "и останется на нём. Задайте отдельный боевой read-only токен в .env (TBANK_MD_TOKEN)."
+        )
+    if not args.check and hub_enabled and "tinkoff" in hubs_on:
         hub = setup_tbank_hub_dynamic(
             base_dir=base_dir,
             mods=mods,
@@ -1656,9 +1790,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             dispatch_workers=int(hcfg.get("dispatch_workers", args.dispatch_workers)),
             dispatch_max_queue=int(hcfg.get("dispatch_max_queue", 20000)),
         )
+    if not args.check and hub_enabled:
         shared_dispatcher = hub.dispatcher if hub is not None else None
         alor_cfg = cfg.get("alor_hub") or {}
-        if bool(args.control_port) or bool(alor_cfg.get("enabled", True)):
+        if "alor" in hubs_on and (bool(args.control_port) or bool(alor_cfg.get("enabled", True))):
             alor_hub_reg = setup_alor_hub_dynamic(
                 mods=mods,
                 dispatcher=shared_dispatcher,
@@ -1668,7 +1803,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if shared_dispatcher is None and alor_hub_reg is not None:
                 shared_dispatcher = alor_hub_reg.dispatcher
         finam_cfg = cfg.get("finam_hub") or {}
-        if bool(args.control_port) or bool(finam_cfg.get("enabled", True)):
+        if "finam" in hubs_on and (bool(args.control_port) or bool(finam_cfg.get("enabled", True))):
             finam_hub_reg = setup_finam_hub_dynamic(
                 mods=mods,
                 dispatcher=shared_dispatcher,
@@ -1678,7 +1813,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if shared_dispatcher is None and finam_hub_reg is not None:
                 shared_dispatcher = finam_hub_reg.dispatcher
         bcs_cfg = cfg.get("bcs_hub") or {}
-        if bool(args.control_port) or bool(bcs_cfg.get("enabled", True)):
+        if "bcs" in hubs_on and (bool(args.control_port) or bool(bcs_cfg.get("enabled", True))):
             bcs_hub_reg = setup_bcs_hub_dynamic(
                 mods=mods,
                 dispatcher=shared_dispatcher,
@@ -1726,11 +1861,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         finam_hub_reg=finam_hub_reg,
         bcs_hub_reg=bcs_hub_reg,
         share_adapter_per_client=bool(cfg.get("share_adapter_per_client", True)),
-        max_restarts_per_hour=int(cfg.get("max_restarts_per_hour", 6)),
+        max_restarts_per_hour=max(1, int(cfg.get("max_restarts_per_hour", args.max_restarts_per_hour))),
         restart_backoff_sec=float(cfg.get("restart_backoff_sec", 15)),
         stop_all_event=stop_all,
     )
     controller.add_initial_runners(initial_runners)
+    controller.baseline_rss_mb = read_rss_mb()
+
+    # Один процесс на номер шарда: второй экземпляр (остался от прошлого запуска Node) не стартует
+    shard_lock_dir = os.path.join(base_dir, "state", "shards")
+    os.makedirs(shard_lock_dir, mode=0o700, exist_ok=True)
+    shard_lock_fd = try_flock(os.path.join(shard_lock_dir, f"shard-{shard_name}.lock"))
+    if shard_lock_fd is None:
+        log.error(f"шард {shard_name} уже запущен другим процессом (state/shards/shard-{shard_name}.lock) — выход")
+        return 3
 
     control_server: Optional[ThreadingHTTPServer] = None
     if args.control_port > 0:
@@ -1784,6 +1928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception:
         pass
     _PER_BOT_HANDLER.close()
+    release_flock(shard_lock_fd)
     log.info(f"Шард {shard_name} остановлен")
     return 0
 

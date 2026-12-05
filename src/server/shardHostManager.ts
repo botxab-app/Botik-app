@@ -46,6 +46,8 @@ export interface ShardStatusSnapshot {
   pid: number;
   updated_at: string;
   rss_mb: number | null;
+  /** RSS шарда сразу после запуска, до роботов (общий рантайм: Python, grpc, модули, хабы) */
+  baseline_rss_mb?: number | null;
   threads: number;
   robots_total: number;
   robots_by_status: Record<string, number>;
@@ -83,19 +85,38 @@ interface ShardHttpResponse {
 let cachedRuntimeSecret: string | null = null;
 
 /**
- * Returns the shared secret for local Node <-> Python control and internal event APIs.
- * Reads INTERNAL_API_SECRET from process.env; if unset, generates a per-boot cryptographic
- * random secret kept strictly in memory (never written to plaintext files).
+ * Общий секрет Node <-> Python (управление шардами и внутренние события роботов).
+ * INTERNAL_API_SECRET из .env, иначе — постоянный секрет из state/internal_api.secret (0600),
+ * который создаётся один раз.
+ *
+ * Раньше при пустом INTERNAL_API_SECRET секрет генерировался заново при каждом старте Node.
+ * Шарды запускаются detached и переживают рестарт Node, но новый Node не мог к ним подключиться
+ * (401) и запускал ещё один шард на следующем порту. Старый продолжал торговать теми же роботами —
+ * после двух рестартов было три процесса robot_host.py с одними и теми же роботами.
  */
 export function getInternalApiSecret(): string {
   const envSecret = (process.env.INTERNAL_API_SECRET || '').trim();
   if (envSecret.length > 0) {
     return envSecret;
   }
-  if (!cachedRuntimeSecret) {
-    cachedRuntimeSecret = crypto.randomBytes(32).toString('hex');
+  if (cachedRuntimeSecret) return cachedRuntimeSecret;
+  const file = path.join(process.cwd(), 'state', 'internal_api.secret');
+  try {
+    const existing = fs.readFileSync(file, 'utf-8').trim();
+    if (existing.length >= 32) {
+      cachedRuntimeSecret = existing;
+      return existing;
+    }
+  } catch (_) {}
+  const fresh = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, fresh, { encoding: 'utf-8', mode: 0o600 });
+  } catch (e: any) {
+    console.error('[ShardHostManager] Не удалось сохранить state/internal_api.secret:', e?.message || e);
   }
-  return cachedRuntimeSecret;
+  cachedRuntimeSecret = fresh;
+  return fresh;
 }
 
 /**
@@ -160,6 +181,7 @@ class ShardHostManager {
   public readonly basePort: number;
   public readonly maxSubsPerStream: number;
   public readonly dispatchWorkers: number;
+  public readonly maxRestartsPerHour: number;
 
   private shards: Map<number, ShardRecord> = new Map();
   private spawning: Map<number, Promise<ShardRecord>> = new Map();
@@ -181,7 +203,18 @@ class ShardHostManager {
     const parsedWorkers = parseInt(process.env.TBANK_DISPATCH_WORKERS || '8', 10);
     this.dispatchWorkers = Number.isFinite(parsedWorkers) ? Math.max(1, Math.min(64, parsedWorkers)) : 8;
 
+    const parsedMaxRestarts = parseInt(process.env.BOT_MAX_RESTARTS_PER_HOUR || '20', 10);
+    this.maxRestartsPerHour = Number.isFinite(parsedMaxRestarts) ? Math.max(1, Math.min(200, parsedMaxRestarts)) : 20;
+
     this.shardsFilePath = path.join(process.cwd(), 'state', 'shards.json');
+  }
+
+  /** Базовая память шарда (без роботов) по PID — для честного расчёта памяти на робота */
+  public getBaselineRssMb(pid: number): number | null {
+    for (const rec of this.shards.values()) {
+      if (rec.pid === pid) return rec.lastStatus?.baseline_rss_mb ?? null;
+    }
+    return null;
   }
 
   public isShardedMode(): boolean {
@@ -354,12 +387,73 @@ class ShardHostManager {
     throw new Error(`Не найден свободный локальный порт для шард-хоста начиная с ${start}`);
   }
 
+  /** PID всех процессов robot_host.py этого экземпляра приложения (по рабочей папке процесса) */
+  private listLocalShardPids(): number[] {
+    if (process.platform !== 'linux') return [];
+    const root = fs.realpathSync(process.cwd());
+    const out: number[] = [];
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync('/proc');
+    } catch {
+      return out;
+    }
+    for (const e of entries) {
+      if (!/^\d+$/.test(e)) continue;
+      const pid = Number(e);
+      if (pid === process.pid) continue;
+      try {
+        const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean);
+        // только интерпретатор Python, запущенный со скриптом robot_host.py (не редактор, не tail и т.п.)
+        if (argv.length < 2 || !path.basename(argv[0]).startsWith('python')) continue;
+        if (!argv.slice(1, 3).some((a) => a === 'robot_host.py' || a.endsWith('/robot_host.py'))) continue;
+        const cwd = fs.realpathSync(`/proc/${pid}/cwd`);
+        if (cwd === root) out.push(pid);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /**
+   * Останавливает «осиротевшие» шарды: процессы robot_host.py этой папки, к которым Node не смог
+   * подключиться (другой секрет, потерян state/shards.json). Их роботы будут запущены заново в
+   * подключённом шарде; иначе один и тот же робот торговал бы в двух процессах одновременно.
+   */
+  public async terminateOrphanShards(): Promise<number[]> {
+    const adopted = new Set(Array.from(this.shards.values()).map((r) => r.pid));
+    const orphans = this.listLocalShardPids().filter((pid) => !adopted.has(pid));
+    if (orphans.length === 0) return [];
+    console.warn(`[ShardHostManager] Найдены неподключённые шарды robot_host.py: ${orphans.join(', ')} — останавливаю (SIGTERM)`);
+    for (const pid of orphans) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch (_) {}
+    }
+    // роботы сохраняют состояние и выходят из циклов до ~75 с
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline && orphans.some((pid) => this.isShardProcessAlive(pid))) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    for (const pid of orphans) {
+      if (this.isShardProcessAlive(pid)) {
+        console.error(`[ShardHostManager] Шард PID ${pid} не завершился за 90 с — SIGKILL`);
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch (_) {}
+      }
+    }
+    return orphans;
+  }
+
   /**
    * Discovers surviving robot_host.py shards after a Node.js/PM2 restart (Zero-Downtime recovery).
    */
   public async discoverExistingShards(): Promise<Array<{ shardIndex: number; record: ShardRecord; status: ShardStatusSnapshot }>> {
     const discovered: Array<{ shardIndex: number; record: ShardRecord; status: ShardStatusSnapshot }> = [];
-    if (!fs.existsSync(this.shardsFilePath)) return discovered;
+    if (!fs.existsSync(this.shardsFilePath)) {
+      await this.terminateOrphanShards();
+      return discovered;
+    }
 
     try {
       const raw = fs.readFileSync(this.shardsFilePath, 'utf-8');
@@ -399,6 +493,7 @@ class ShardHostManager {
     } catch (e: any) {
       console.error('[ShardHostManager] Ошибка восстановления шардов из state/shards.json:', e?.message || e);
     }
+    await this.terminateOrphanShards();
     return discovered;
   }
 
@@ -442,6 +537,10 @@ class ShardHostManager {
       return rec;
     }
 
+    // Шард с этим номером мог остаться от прошлого запуска Node и не отвечать нам (401) — сначала остановить его
+    if (!preHealth.ok) {
+      await this.terminateOrphanShards();
+    }
     const port = await this.pickAvailablePort(preferredPort);
 
     const logsDir = path.join(process.cwd(), 'logs');
@@ -458,6 +557,8 @@ class ShardHostManager {
     const safeEnvKeys = [
       'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP',
       'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+      // какие хабы включать и read-only токен котировок Т-Банка (раньше не передавался в шард вовсе)
+      'BOT_HUBS', 'TBANK_MD_TOKEN', 'BOT_MAX_RESTARTS_PER_HOUR',
     ];
     const rootDir = process.cwd();
     const pythonPaths = [rootDir, path.join(rootDir, 'trading_bot')];
@@ -467,6 +568,9 @@ class ShardHostManager {
     const defaultCaBundle = '/etc/ssl/certs/ca-certificates.crt';
     const childEnv: Record<string, string> = {
       PYTHONUNBUFFERED: '1',
+      // glibc заводит отдельную арену malloc почти на каждый поток (до 8 × ядер); в шарде сотни потоков,
+      // и RSS растёт за счёт фрагментации. 2 арены заметно снижают память многопоточного Python.
+      MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX || '2',
       PORT: process.env.PORT || '3000',
       INTERNAL_API_SECRET: getInternalApiSecret(),
       PYTHONPATH: pythonPaths.join(path.delimiter),
@@ -486,6 +590,7 @@ class ShardHostManager {
       '--base-dir', rootDir,
       '--max-subs-per-stream', String(this.maxSubsPerStream),
       '--dispatch-workers', String(this.dispatchWorkers),
+      '--max-restarts-per-hour', String(this.maxRestartsPerHour),
     ];
 
     const child = spawn('python3', args, {

@@ -10,6 +10,7 @@ try {
 
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './src/server/apiRouter.js';
@@ -111,14 +112,21 @@ if (typeof subscriptionInterval.unref === 'function') {
 }
 
 async function startServer() {
+  const httpServer = http.createServer(app);
   const distPath = path.join(__dirname, 'dist');
   const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
   const useStaticDist = isProd || (hasBuiltDist && process.env.DISABLE_HMR !== 'true');
 
   if (!useStaticDist) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ...(hmrDisabled ? { ws: false as const } : {}),
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -148,7 +156,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);
   });
 }

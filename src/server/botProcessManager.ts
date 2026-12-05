@@ -610,6 +610,10 @@ class BotProcessManager {
    */
   private recoverRunningBots() {
     const pendingShardedRecords: ActiveBotRecord[] = [];
+    const legacyToMigrate: Array<{ botId: string; pid: number; config: ActiveBotConfig }> = [];
+    const shouldAutoMigrateLegacy =
+      shardHostManager.isShardedMode() &&
+      (process.env.BOT_AUTO_MIGRATE_LEGACY || 'true').trim().toLowerCase() !== 'false';
 
     try {
       if (fs.existsSync(this.activeBotsFilePath)) {
@@ -642,6 +646,9 @@ class BotProcessManager {
               record.botId,
               `🔄 [Система] Сервер переподключился к работающему процессу робота (PID: ${record.pid}). Торговля не прерывалась.`
             );
+            if (shouldAutoMigrateLegacy && fullConfig && fullConfig.id) {
+              legacyToMigrate.push({ botId: record.botId, pid: record.pid, config: fullConfig });
+            }
           } else if (record.desiredState === 'running' && fullConfig && fullConfig.id) {
             // 2. AUTO-RECOVERY ON BOOT: Машина была физически перезагружена, процесс завершился вместе с ОС
             const broker = fullConfig.broker || 'bcs';
@@ -716,6 +723,9 @@ class BotProcessManager {
                   bId,
                   `🔄 [Workdir] Обнаружен активный процесс робота в ${pidPath} (PID: ${p}). Сервер восстановил подключение.`
                 );
+                if (shouldAutoMigrateLegacy && cfg && cfg.id && !legacyToMigrate.some((l) => l.botId === bId)) {
+                  legacyToMigrate.push({ botId: bId, pid: p, config: cfg });
+                }
 
                 try {
                   const botExists = userStore.findBotById(bId);
@@ -749,12 +759,15 @@ class BotProcessManager {
     }
 
     // 4. SHARDED ZERO-DOWNTIME RECOVERY: Асинхронное переподключение к живым robot_host.py шардам
-    this.recoverShardedBotsAsync(pendingShardedRecords).catch((err) => {
+    this.recoverShardedBotsAsync(pendingShardedRecords, legacyToMigrate).catch((err) => {
       console.error('[BotProcessManager] Ошибка восстановления шард-хостов:', err?.message || err);
     });
   }
 
-  private async recoverShardedBotsAsync(pendingRecords: ActiveBotRecord[]): Promise<void> {
+  private async recoverShardedBotsAsync(
+    pendingRecords: ActiveBotRecord[],
+    legacyToMigrate: Array<{ botId: string; pid: number; config: ActiveBotConfig }> = []
+  ): Promise<void> {
     const discovered = await shardHostManager.discoverExistingShards();
     const attachedIds = new Set<string>();
 
@@ -808,6 +821,67 @@ class BotProcessManager {
         this.appendLog(
           rec.botId,
           `⚠️ [Автозапуск] Сервер перезагружен, но токен ${broker.toUpperCase()} не найден для робота ${rec.botId}. Требуется ручной запуск.`
+        );
+      }
+    }
+
+    // 5. Автоматическая миграция оставшихся legacy-процессов в шард-хост (BOT_RUNNER_MODE=sharded)
+    for (const leg of legacyToMigrate) {
+      const current = this.processes.get(leg.botId);
+      if (!current || current.executionMode !== 'legacy' || current.pid !== leg.pid) {
+        continue;
+      }
+      if (!this.isPidAlive(leg.pid) || shardHostManager.isShardPid(leg.pid)) {
+        continue;
+      }
+      const broker = leg.config.broker || 'bcs';
+      const userId = (leg.config as any).userId;
+      const keyId = leg.config.keyId;
+      const token = this.getAvailableToken(leg.botId, broker, userId, keyId);
+      if (!token && broker !== 'paper') {
+        this.appendLog(
+          leg.botId,
+          `⚠️ [Миграция] Legacy-процесс (PID: ${leg.pid}) оставлен в автономном режиме: токен ${broker.toUpperCase()} не найден для переноса в шард.`
+        );
+        continue;
+      }
+
+      console.log(`[BotProcessManager] Автомиграция legacy-робота ${leg.botId} (PID: ${leg.pid}) в шард-хост...`);
+      this.appendLog(
+        leg.botId,
+        `🔄 [Миграция] Остановка legacy-процесса (PID: ${leg.pid}) для переноса робота в шард-хост...`
+      );
+      try {
+        process.kill(leg.pid, 'SIGTERM');
+      } catch (_) {}
+
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline && this.isPidAlive(leg.pid)) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (this.isPidAlive(leg.pid)) {
+        try {
+          process.kill(leg.pid, 'SIGKILL');
+        } catch (_) {}
+        await new Promise((r) => setTimeout(r, 300));
+      }
+
+      try {
+        const pidPath = this.getBotPidPath(leg.botId);
+        if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+      } catch (_) {}
+
+      this.processes.delete(leg.botId);
+      const res = await this.startBot({ ...leg.config, token });
+      if (res.success) {
+        this.appendLog(
+          leg.botId,
+          `✅ [Миграция] Робот ${leg.config.name || leg.botId} успешно перенесён из legacy (PID: ${leg.pid}) в шард-хост (PID: ${res.pid ?? '?'}).`
+        );
+      } else {
+        this.appendLog(
+          leg.botId,
+          `❌ [Миграция] Не удалось запустить робота в шарде после остановки legacy: ${res.message}`
         );
       }
     }
@@ -2153,7 +2227,11 @@ class BotProcessManager {
       const rawRes = resourceMap.get(entry.pid) || this.getProcessResourceUsage(entry.pid);
       const sharedCount = Math.max(1, botsPerPid.get(entry.pid) || 1);
       const cpuShare = Math.round((rawRes.cpuPercent / sharedCount) * 10) / 10;
-      const ramShare = Math.round((rawRes.memoryRssMb / sharedCount) * 10) / 10;
+      // В шарде из RSS вычитаем базовую память процесса (Python, grpc, модули) — иначе при 5 роботах
+      // каждому «приписывается» по 20+ МБ общего рантайма, хотя сам робот занимает 1–3 МБ.
+      const baseline = shardHostManager.getBaselineRssMb(entry.pid);
+      const ramPool = baseline && rawRes.memoryRssMb > baseline ? rawRes.memoryRssMb - baseline : rawRes.memoryRssMb;
+      const ramShare = Math.round((ramPool / sharedCount) * 10) / 10;
       fleet.push({
         botId: entry.botId,
         pid: entry.pid,
