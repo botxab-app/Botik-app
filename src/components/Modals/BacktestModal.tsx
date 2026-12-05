@@ -583,23 +583,23 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const filteredSavedList = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return savedList;
+    return savedList.filter(
+      (item) =>
+        (item.title || '').toLowerCase().includes(q) ||
+        (item.ticker || '').toLowerCase().includes(q) ||
+        (item.strategy || '').toLowerCase().includes(q)
+    );
+  }, [savedList, historySearch]);
+
   if (!isOpen) return null;
 
   const summary = report?.summary;
   const priceScale = report?.dataset?.price_scale ?? 2;
   const reportStrategy: 'antigeil' | 'multik' =
     report?.strategy === 'multik' ? 'multik' : report?.strategy === 'antigeil' ? 'antigeil' : strategy;
-
-  const filteredSavedList = useMemo(() => {
-    const q = historySearch.trim().toLowerCase();
-    if (!q) return savedList;
-    return savedList.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.ticker.toLowerCase().includes(q) ||
-        item.strategy.toLowerCase().includes(q)
-    );
-  }, [savedList, historySearch]);
 
   return (
     <div
