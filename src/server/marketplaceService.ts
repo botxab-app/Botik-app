@@ -5,7 +5,30 @@ import { userStore } from './userStore';
 import { bonusService } from './bonusService';
 import { botProcessManager } from './botProcessManager';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
-import { PresetConfig, PublicMarketplacePreset } from '../types/bot';
+import { backtestStore } from './backtestStore';
+import { SavedBacktestRecord } from '../types/backtest';
+import { PresetConfig, PublicMarketplacePreset, VerifiedBacktestSummary } from '../types/bot';
+
+function buildVerifiedBacktestSummary(rec: SavedBacktestRecord): VerifiedBacktestSummary {
+  return {
+    backtestId: rec.id,
+    title: rec.title,
+    ticker: rec.ticker,
+    strategy: rec.strategy,
+    timeframe: rec.timeframe,
+    mode: rec.mode,
+    startDate: rec.startDate,
+    endDate: rec.endDate,
+    netProfitPct: Number(rec.summary?.net_profit_pct ?? 0),
+    maxDrawdownPct: Number(rec.summary?.max_drawdown_pct ?? 0),
+    winRatePct: Number(rec.summary?.win_rate_pct ?? 0),
+    totalTrades: Number(rec.summary?.total_trades ?? 0),
+    cyclesCompleted:
+      typeof rec.summary?.cycles_completed === 'number'
+        ? rec.summary.cycles_completed
+        : undefined,
+  };
+}
 
 export interface MarketplacePresetRecord {
   id: string;
@@ -694,6 +717,9 @@ class MarketplaceService {
             const now = preset.createdAt || new Date().toISOString();
             const mktId = preset.marketplaceId || `mkt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
             const cleanPrice = Math.max(0, Math.round(Number(preset.priceBonus) || 0));
+            const ownedBt = preset.verifiedBacktestId
+              ? backtestStore.getRecordIfOwnedSync(preset.verifiedBacktestId, u.id)
+              : null;
 
             const enrichedPreset: PresetConfig = {
               ...preset,
@@ -707,6 +733,8 @@ class MarketplaceService {
               pnlPct: metrics.pnlPct,
               tradesCount: metrics.tradesCount,
               cyclesCompleted: metrics.cyclesCompleted,
+              verifiedBacktestId: ownedBt ? ownedBt.id : undefined,
+              verifiedBacktestSummary: ownedBt ? buildVerifiedBacktestSummary(ownedBt) : undefined,
             };
 
             const rec: MarketplacePresetRecord = {
@@ -785,6 +813,9 @@ class MarketplaceService {
         createdAt: rec.createdAt,
         isPurchased,
         isAuthor,
+        ...(cfg.verifiedBacktestSummary && cfg.verifiedBacktestId
+          ? { verifiedBacktest: cfg.verifiedBacktestSummary }
+          : {}),
         // SECURITY: Only attach secret strategy parameters if purchased or owned by author!
         ...(isPurchased ? { fullPreset: { ...cfg, authorAvatar: resolvedAvatar } } : {})
       };
@@ -801,10 +832,10 @@ class MarketplaceService {
     preset: PresetConfig,
     priceBonus: number,
     liveMetrics?: { pnlPct?: number; tradesCount?: number; cyclesCompleted?: number }
-  ): Promise<{ success: boolean; item?: PublicMarketplacePreset; error?: string }> {
+  ): Promise<{ success: boolean; item?: PublicMarketplacePreset; error?: string; status?: number }> {
     const user = userStore.findById(userId);
     if (!user) {
-      return { success: false, error: 'Пользователь не найден' };
+      return { success: false, status: 401, error: 'Пользователь не найден' };
     }
 
     if (
@@ -814,8 +845,35 @@ class MarketplaceService {
     ) {
       return {
         success: false,
+        status: 403,
         error: 'Купленный в Маркетплейсе шаблон нельзя повторно выставить на продажу'
       };
+    }
+
+    // Verify optional attached backtest ownership (BOLA protection & server-computed summary)
+    let verifiedBacktestId: string | undefined = undefined;
+    let verifiedBacktestSummary: VerifiedBacktestSummary | undefined = undefined;
+    const requestedBtId =
+      typeof preset.verifiedBacktestId === 'string' ? preset.verifiedBacktestId.trim() : '';
+
+    if (requestedBtId) {
+      const btRec = await backtestStore.getRecordByIdRaw(requestedBtId);
+      if (!btRec) {
+        return {
+          success: false,
+          status: 404,
+          error: 'Выбранный сохранённый бэктест не найден. Выберите другой отчёт или снимите привязку.'
+        };
+      }
+      if (btRec.userId !== userId) {
+        return {
+          success: false,
+          status: 403,
+          error: 'Доступ запрещён: к шаблону можно прикрепить только собственный бэктест.'
+        };
+      }
+      verifiedBacktestId = btRec.id;
+      verifiedBacktestSummary = buildVerifiedBacktestSummary(btRec);
     }
 
     const cleanPrice = Math.max(0, Math.round(Number(priceBonus) || 0));
@@ -831,6 +889,7 @@ class MarketplaceService {
       const reqAction = preset.botType === 'multik' ? 'минимум 1 исполненную сделку' : 'минимум 1 завершенный цикл или сделку';
       return {
         success: false,
+        status: 400,
         error: `Для публикации в Маркетплейсе робот должен иметь реальную торговую историю (${reqAction}). Сейчас у робота: сделок ${metrics.tradesCount}, циклов ${metrics.cyclesCompleted}.`
       };
     }
@@ -854,6 +913,8 @@ class MarketplaceService {
       pnlPct: metrics.pnlPct,
       tradesCount: metrics.tradesCount,
       cyclesCompleted: metrics.cyclesCompleted,
+      verifiedBacktestId,
+      verifiedBacktestSummary,
     };
 
     const rec: MarketplacePresetRecord = {
@@ -1078,6 +1139,52 @@ class MarketplaceService {
     }
 
     return { success: true };
+  }
+
+  /**
+   * Returns the verified backtest attached to a Marketplace preset.
+   * Secret strategy parameters and indicator overlays are stripped unless caller is author or has purchased the preset.
+   */
+  public async getAttachedBacktest(
+    marketplaceId: string,
+    callerUserId?: string
+  ): Promise<{
+    success: boolean;
+    data?: SavedBacktestRecord;
+    error?: string;
+    status?: number;
+  }> {
+    if (!marketplaceId || typeof marketplaceId !== 'string') {
+      return { success: false, status: 400, error: 'Некорректный идентификатор шаблона' };
+    }
+
+    const rec = this.cache.get(marketplaceId.trim());
+    if (!rec) {
+      return { success: false, status: 404, error: 'Шаблон не найден в Маркетплейсе' };
+    }
+
+    const btId = rec.presetConfig?.verifiedBacktestId;
+    if (!btId) {
+      return { success: false, status: 404, error: 'К этому шаблону не прикреплён исторический бэктест' };
+    }
+
+    const btRec = await backtestStore.getRecordByIdRaw(btId);
+    if (!btRec || btRec.userId !== rec.authorId) {
+      return {
+        success: false,
+        status: 404,
+        error: 'Прикреплённый бэктест недоступен или был удалён автором'
+      };
+    }
+
+    const isAuthor = Boolean(callerUserId && rec.authorId === callerUserId);
+    const isPurchased = Boolean(callerUserId && (isAuthor || rec.purchasedBy.includes(callerUserId)));
+    const allowFullConfig = isAuthor || isPurchased;
+
+    return {
+      success: true,
+      data: backtestStore.toMarketplaceBacktestView(btRec, allowFullConfig, isAuthor)
+    };
   }
 }
 

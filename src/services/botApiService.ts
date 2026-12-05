@@ -1,5 +1,13 @@
 import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
-import { BacktestCapabilities, BacktestReport, BacktestRunRequest } from '../types/backtest';
+import {
+  BacktestCapabilities,
+  BacktestReport,
+  BacktestRunRequest,
+  SaveBacktestRequest,
+  SavedBacktestMeta,
+  SavedBacktestRecord,
+  UpdateBacktestShareRequest,
+} from '../types/backtest';
 
 export interface ServerSystemInfo {
   nodeVersion: string;
@@ -704,6 +712,138 @@ export const botApiService = {
         return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
       }
       return { success: false, error: e?.message || 'Сетевая ошибка при запуске бэктеста' };
+    }
+  },
+
+  async getSavedBacktests(): Promise<{ success: boolean; data?: SavedBacktestMeta[]; error?: string }> {
+    try {
+      const res = await fetch('/api/backtests/saved', {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true, data: json.data as SavedBacktestMeta[] };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при загрузке истории бэктестов' };
+    }
+  },
+
+  async saveBacktest(
+    payload: SaveBacktestRequest
+  ): Promise<{ success: boolean; data?: SavedBacktestRecord; error?: string; code?: string }> {
+    try {
+      const res = await fetch('/api/backtests/saved', {
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          error: json?.error || `Ошибка сервера (${res.status})`,
+          code: json?.code
+        };
+      }
+      return { success: true, data: json.data as SavedBacktestRecord };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при сохранении бэктеста' };
+    }
+  },
+
+  async getSavedBacktestById(
+    id: string
+  ): Promise<{ success: boolean; data?: SavedBacktestRecord; error?: string }> {
+    try {
+      const res = await fetch(`/api/backtests/saved/${encodeURIComponent(id)}`, {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true, data: json.data as SavedBacktestRecord };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при загрузке бэктеста' };
+    }
+  },
+
+  async updateBacktestShare(
+    id: string,
+    patch: UpdateBacktestShareRequest
+  ): Promise<{ success: boolean; data?: SavedBacktestMeta; error?: string }> {
+    try {
+      const res = await fetch(`/api/backtests/saved/${encodeURIComponent(id)}/share`, {
+        method: 'PATCH',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(patch)
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true, data: json.data as SavedBacktestMeta };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при обновлении настроек доступа' };
+    }
+  },
+
+  async deleteSavedBacktest(id: string): Promise<{ success: boolean; error?: string }> {
+    try {
+      const res = await fetch(`/api/backtests/saved/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при удалении бэктеста' };
+    }
+  },
+
+  async getSharedBacktest(
+    shareToken: string
+  ): Promise<{ success: boolean; data?: SavedBacktestRecord; error?: string }> {
+    try {
+      const res = await fetch(`/api/backtests/shared/${encodeURIComponent(shareToken)}`, {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true, data: json.data as SavedBacktestRecord };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при загрузке общего бэктеста' };
+    }
+  },
+
+  async getMarketplaceBacktest(
+    marketplaceId: string
+  ): Promise<{ success: boolean; data?: SavedBacktestRecord; error?: string }> {
+    try {
+      const res = await fetch(`/api/marketplace/${encodeURIComponent(marketplaceId)}/backtest`, {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Ошибка сервера (${res.status})` };
+      }
+      return { success: true, data: json.data as SavedBacktestRecord };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Сетевая ошибка при загрузке бэктеста шаблона' };
     }
   }
 };

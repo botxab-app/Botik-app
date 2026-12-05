@@ -213,3 +213,60 @@ export interface BacktestRunRequest {
   rsiOverbought?: number;
   rsiOversold?: number;
 }
+
+export interface SavedBacktestDisplayParams {
+  strategy: BacktestStrategyType;
+  mode: BacktestModeId;
+  ticker: string;
+  timeframe: string;
+  broker?: string;
+  startDate: string;
+  endDate: string;
+  initialCash?: number;
+  commissionPercent?: number;
+  spreadSteps?: number;
+  respectMoexSchedule?: boolean;
+  name?: string;
+}
+
+export interface SavedBacktestMeta {
+  id: string;
+  shareToken: string;
+  userId: string;
+  authorName: string;
+  title: string;
+  strategy: BacktestStrategyType;
+  mode: BacktestModeId;
+  ticker: string;
+  timeframe: string;
+  startDate: string;
+  endDate: string;
+  isPublic: boolean;
+  includeConfig: boolean;
+  params: Partial<BacktestRunRequest> & SavedBacktestDisplayParams;
+  summary: BacktestSummary;
+  dataset: BacktestDatasetMeta;
+  viewsCount: number;
+  createdAt: string;
+  updatedAt: string;
+  isOwner?: boolean;
+}
+
+export interface SavedBacktestRecord extends SavedBacktestMeta {
+  report: BacktestReport;
+}
+
+export interface SaveBacktestRequest {
+  title?: string;
+  params: Partial<BacktestRunRequest>;
+  report: BacktestReport;
+  isPublic?: boolean;
+  includeConfig?: boolean;
+}
+
+export interface UpdateBacktestShareRequest {
+  isPublic?: boolean;
+  includeConfig?: boolean;
+  title?: string;
+}
+

@@ -17,6 +17,7 @@ import { statisticsService } from './statisticsService';
 import { bannerService } from './bannerService';
 import { robokassaService } from './robokassaService';
 import { backtestService, BacktestHttpError } from './backtestService';
+import { backtestStore } from './backtestStore';
 
 export const apiRouter = express.Router();
 
@@ -3536,7 +3537,7 @@ apiRouter.post('/marketplace/publish', async (req: Request, res: Response) => {
     );
 
     if (!result.success) {
-      return res.status(400).json(result);
+      return res.status(result.status || 400).json(result);
     }
 
     const updatedUser = userStore.findById(caller.user.id);
@@ -3603,6 +3604,23 @@ apiRouter.delete('/marketplace/:id', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка удаления из Маркетплейса' });
+  }
+});
+
+// 5. Get verified backtest attached to a Marketplace preset (strategy parameters stripped unless purchased or author)
+apiRouter.get('/marketplace/:id/backtest', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    const result = await marketplaceService.getAttachedBacktest(req.params.id, caller.user?.id);
+    if (!result.success || !result.data) {
+      return res.status(result.status || 404).json({
+        success: false,
+        error: result.error || 'Прикреплённый бэктест не найден'
+      });
+    }
+    res.json({ success: true, data: result.data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки бэктеста шаблона' });
   }
 });
 
@@ -3722,3 +3740,123 @@ apiRouter.post('/backtest/run', async (req: Request, res: Response) => {
     res.off('close', onResponseClose);
   }
 });
+
+// 3. List user's saved backtests (metadata + summary only)
+apiRouter.get('/backtests/saved', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для просмотра истории бэктестов'
+    });
+  }
+
+  try {
+    const list = await backtestStore.listByUser(caller.user.id);
+    res.json({ success: true, data: list });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка загрузки истории бэктестов' });
+  }
+});
+
+// 4. Save a backtest result into user's persistent history
+apiRouter.post('/backtests/saved', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для сохранения бэктеста'
+    });
+  }
+
+  try {
+    const saved = await backtestStore.saveBacktest(req.body, caller.user);
+    res.status(201).json({ success: true, data: saved });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка сохранения бэктеста' });
+  }
+});
+
+// 5. Get full saved backtest record by ID (owner or admin only)
+apiRouter.get('/backtests/saved/:id', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для открытия сохранённого бэктеста'
+    });
+  }
+
+  try {
+    const record = await backtestStore.getByIdForUser(req.params.id, caller.user);
+    res.json({ success: true, data: record });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка загрузки бэктеста' });
+  }
+});
+
+// 6. Update sharing settings / title for a saved backtest
+apiRouter.patch('/backtests/saved/:id/share', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для настройки доступа к бэктесту'
+    });
+  }
+
+  try {
+    const updated = await backtestStore.updateShareSettings(req.params.id, caller.user, req.body);
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка обновления настроек доступа' });
+  }
+});
+
+// 7. Delete a saved backtest (owner or admin only)
+apiRouter.delete('/backtests/saved/:id', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для удаления бэктеста'
+    });
+  }
+
+  try {
+    await backtestStore.deleteById(req.params.id, caller.user);
+    res.json({ success: true });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка удаления бэктеста' });
+  }
+});
+
+// 8. Public endpoint: Fetch a shared backtest by shareToken (available to guests if isPublic=true)
+apiRouter.get('/backtests/shared/:shareToken', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  try {
+    const shared = await backtestStore.getSharedByToken(req.params.shareToken, caller.user?.id);
+    res.json({ success: true, data: shared });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({ success: false, code: err.code, error: err.message });
+    }
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка загрузки общего бэктеста' });
+  }
+});
+

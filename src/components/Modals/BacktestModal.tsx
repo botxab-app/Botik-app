@@ -3,12 +3,24 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  Bookmark,
+  BookmarkCheck,
   Calendar,
+  Check,
+  Clock,
+  Copy,
   Download,
+  ExternalLink,
   FlaskConical,
+  Globe,
+  History,
+  Image as ImageIcon,
   Loader2,
+  Lock,
   Play,
+  Share2,
   SlidersHorizontal,
+  Trash2,
   X,
 } from 'lucide-react';
 import { BotConfig, SUPPORTED_BROKERS } from '../../types/bot';
@@ -18,9 +30,11 @@ import {
   BacktestReport,
   BacktestRunRequest,
   BacktestTimeframe,
+  SavedBacktestMeta,
 } from '../../types/backtest';
 import { botApiService } from '../../services/botApiService';
 import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
+import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
 
 interface BacktestModalProps {
@@ -148,10 +162,45 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<BacktestReport | null>(null);
+  const [lastRunParams, setLastRunParams] = useState<BacktestRunRequest | null>(null);
   const [activeResultTab, setActiveResultTab] = useState<'equity' | 'candles' | 'trades'>('equity');
   const [tradesViewMode, setTradesViewMode] = useState<'trades' | 'fills'>('trades');
 
+  // Stage 2: Saved backtests history & save UI state
+  const [modalSection, setModalSection] = useState<'runner' | 'history'>('runner');
+  const [savedList, setSavedList] = useState<SavedBacktestMeta[]>([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historySearch, setHistorySearch] = useState<string>('');
+  const [loadingSavedId, setLoadingSavedId] = useState<string | null>(null);
+  const [deletingSavedId, setDeletingSavedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const [activeSavedRecord, setActiveSavedRecord] = useState<SavedBacktestMeta | null>(null);
+  const [showSaveBar, setShowSaveBar] = useState<boolean>(false);
+  const [saveTitleInput, setSaveTitleInput] = useState<string>('');
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Stage 3: Share & PNG card export UI state
+  const [showSharePanel, setShowSharePanel] = useState<boolean>(false);
+  const [isUpdatingShare, setIsUpdatingShare] = useState<boolean>(false);
+  const [shareCopied, setShareCopied] = useState<boolean>(false);
+  const [showPngCardModal, setShowPngCardModal] = useState<boolean>(false);
+
   const abortRef = useRef<AbortController | null>(null);
+
+  const loadSavedHistory = async () => {
+    setIsHistoryLoading(true);
+    setHistoryError(null);
+    const res = await botApiService.getSavedBacktests();
+    setIsHistoryLoading(false);
+    if (res.success && Array.isArray(res.data)) {
+      setSavedList(res.data);
+    } else if (res.error) {
+      setHistoryError(res.error);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -163,6 +212,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
         setCommissionPct(Number((rate * 100).toFixed(4)));
       }
     });
+    loadSavedHistory();
     return () => {
       mounted = false;
     };
@@ -173,6 +223,15 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     if (!isOpen) return;
     setErrorMsg(null);
     setReport(null);
+    setLastRunParams(null);
+    setActiveSavedRecord(null);
+    setShowSaveBar(false);
+    setShowSharePanel(false);
+    setShareCopied(false);
+    setShowPngCardModal(false);
+    setSaveError(null);
+    setModalSection('runner');
+    setConfirmDeleteId(null);
     setTimeframe(config.timeframe || 'M5');
     const b = config.broker || 'bcs';
     setBroker(b);
@@ -325,7 +384,160 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     }
 
     setReport(res.data);
+    setLastRunParams(payload);
+    setActiveSavedRecord(null);
+    setShowSaveBar(false);
+    setShowSharePanel(false);
+    setSaveError(null);
     setActiveResultTab('equity');
+  };
+
+  const buildSuggestedTitle = (r: BacktestReport, usedTicker: string, usedStrat: string, usedTf: string) => {
+    const stratLabel = usedStrat === 'multik' ? 'Multik' : 'Antigeil';
+    const pnl = Number(r.summary?.net_profit_pct ?? 0);
+    const sign = pnl >= 0 ? '+' : '';
+    return `${usedTicker} • ${stratLabel} (${usedTf}) • ${sign}${pnl.toFixed(2)}%`;
+  };
+
+  const handleOpenSaveBar = () => {
+    if (!report) return;
+    const t = lastRunParams?.ticker || report.dataset.ticker || ticker;
+    const s = lastRunParams?.strategy || report.strategy || strategy;
+    const tf = lastRunParams?.timeframe || report.dataset.timeframe || timeframe;
+    setSaveTitleInput(buildSuggestedTitle(report, t, s, tf));
+    setSaveError(null);
+    setShowSaveBar(true);
+  };
+
+  const handleConfirmSave = async (e?: React.FormEvent, makePublicOnCreate = false) => {
+    if (e) e.preventDefault();
+    if (!report || isSaving) return;
+
+    setIsSaving(true);
+    setSaveError(null);
+
+    const paramsToSave: Partial<BacktestRunRequest> = lastRunParams || {
+      strategy: report.strategy,
+      mode: report.mode,
+      ticker: report.dataset.ticker,
+      timeframe: report.dataset.timeframe,
+      broker,
+      startDate,
+      endDate,
+      initialCash,
+      commissionPercent: commissionPct,
+      spreadSteps,
+      respectMoexSchedule,
+    };
+
+    const t = paramsToSave.ticker || report.dataset.ticker || ticker;
+    const s = paramsToSave.strategy || report.strategy || strategy;
+    const tf = paramsToSave.timeframe || report.dataset.timeframe || timeframe;
+
+    const res = await botApiService.saveBacktest({
+      title: saveTitleInput.trim() || buildSuggestedTitle(report, t, s, tf),
+      params: paramsToSave,
+      report,
+      isPublic: makePublicOnCreate,
+      includeConfig: true,
+    });
+
+    setIsSaving(false);
+
+    if (!res.success || !res.data) {
+      setSaveError(res.error || 'Не удалось сохранить бэктест.');
+      return;
+    }
+
+    const { report: _omit, ...meta } = res.data;
+    setActiveSavedRecord(meta);
+    setShowSaveBar(false);
+    setSavedList((prev) => [meta, ...prev.filter((item) => item.id !== meta.id)]);
+    if (makePublicOnCreate) {
+      setShowSharePanel(true);
+    }
+  };
+
+  const handleToggleShareButton = async () => {
+    if (!report) return;
+    if (!activeSavedRecord) {
+      await handleConfirmSave(undefined, true);
+      return;
+    }
+    setShowSharePanel((v) => !v);
+  };
+
+  const handleUpdateShareSettings = async (patch: { isPublic?: boolean; includeConfig?: boolean }) => {
+    if (!activeSavedRecord || isUpdatingShare) return;
+    setIsUpdatingShare(true);
+    setSaveError(null);
+    const res = await botApiService.updateBacktestShare(activeSavedRecord.id, patch);
+    setIsUpdatingShare(false);
+
+    if (!res.success || !res.data) {
+      setSaveError(res.error || 'Не удалось обновить настройки публикации.');
+      return;
+    }
+
+    const updated = res.data;
+    setActiveSavedRecord(updated);
+    setSavedList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!activeSavedRecord) return;
+    const shareUrl = `${window.location.origin}/?backtest=${encodeURIComponent(activeSavedRecord.shareToken)}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleLoadSavedItem = async (item: SavedBacktestMeta, openShare = false) => {
+    if (loadingSavedId) return;
+    setLoadingSavedId(item.id);
+    setHistoryError(null);
+    const res = await botApiService.getSavedBacktestById(item.id);
+    setLoadingSavedId(null);
+
+    if (!res.success || !res.data) {
+      setHistoryError(res.error || 'Не удалось загрузить сохранённый бэктест.');
+      return;
+    }
+
+    const { report: loadedReport, ...meta } = res.data;
+    setReport(loadedReport);
+    setActiveSavedRecord(meta);
+    setLastRunParams((meta.params as BacktestRunRequest) || null);
+    setShowSaveBar(false);
+    setShowSharePanel(openShare);
+    setSaveError(null);
+    setErrorMsg(null);
+    setActiveResultTab('equity');
+    setModalSection('runner');
+  };
+
+  const handleDeleteSavedItem = async (id: string) => {
+    if (deletingSavedId) return;
+    setDeletingSavedId(id);
+    setHistoryError(null);
+    const res = await botApiService.deleteSavedBacktest(id);
+    setDeletingSavedId(null);
+    setConfirmDeleteId(null);
+
+    if (!res.success) {
+      setHistoryError(res.error || 'Не удалось удалить бэктест.');
+      return;
+    }
+
+    setSavedList((prev) => prev.filter((item) => item.id !== id));
+    if (activeSavedRecord?.id === id) {
+      setActiveSavedRecord(null);
+      setShowSharePanel(false);
+    }
   };
 
   const handleDownloadCsv = () => {
@@ -375,6 +587,19 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const summary = report?.summary;
   const priceScale = report?.dataset?.price_scale ?? 2;
+  const reportStrategy: 'antigeil' | 'multik' =
+    report?.strategy === 'multik' ? 'multik' : report?.strategy === 'antigeil' ? 'antigeil' : strategy;
+
+  const filteredSavedList = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return savedList;
+    return savedList.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.ticker.toLowerCase().includes(q) ||
+        item.strategy.toLowerCase().includes(q)
+    );
+  }, [savedList, historySearch]);
 
   return (
     <div
@@ -385,7 +610,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     >
       <div className="w-full max-w-6xl max-h-[94vh] bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-scaleUp">
         {/* HEADER */}
-        <div className="px-5 py-4 border-b border-gray-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
+        <div className="px-5 py-4 border-b border-gray-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2
               id="backtest-modal-title"
@@ -416,18 +641,256 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть окно бэктеста"
-            className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:text-slate-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
+              <button
+                type="button"
+                onClick={() => setModalSection('runner')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                  modalSection === 'runner'
+                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Расчёт</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setModalSection('history');
+                  loadSavedHistory();
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                  modalSection === 'history'
+                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
+                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>История ({savedList.length})</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть окно бэктеста"
+              className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:text-slate-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* BODY SCROLLABLE */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {modalSection === 'history' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-gray-900 dark:text-white">
+                    Сохранённые прогоны на истории
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    Храните до 30 отчётов с кривой капитала, графиком сделок и статистикой
+                  </p>
+                </div>
+
+                {savedList.length > 3 && (
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Поиск по тикеру или названию..."
+                    className="w-full sm:w-64 px-3 py-1.5 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                )}
+              </div>
+
+              {historyError && (
+                <div className="p-3 rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{historyError}</span>
+                </div>
+              )}
+
+              {isHistoryLoading && savedList.length === 0 ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-gray-500 dark:text-slate-400">
+                  <Loader2 className="w-6 h-6 animate-spin text-indigo-600 dark:text-indigo-400" />
+                  <span>Загрузка сохранённых бэктестов...</span>
+                </div>
+              ) : filteredSavedList.length === 0 ? (
+                <div className="p-10 rounded-xl border border-dashed border-gray-200 dark:border-slate-700 text-center space-y-2">
+                  <Bookmark className="w-8 h-8 text-gray-400 dark:text-slate-500 mx-auto" />
+                  <div className="text-sm font-semibold text-gray-800 dark:text-slate-200">
+                    {savedList.length === 0
+                      ? 'У вас пока нет сохранённых бэктестов'
+                      : 'Ничего не найдено по вашему запросу'}
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 max-w-md mx-auto">
+                    {savedList.length === 0
+                      ? 'Запустите расчёт на вкладке «Расчёт» и нажмите «Сохранить в историю», чтобы вернуться к результатам позже.'
+                      : 'Попробуйте изменить поисковый запрос или очистить фильтр.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-200 dark:divide-slate-800 border border-gray-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
+                  {filteredSavedList.map((item) => {
+                    const pnlPct = Number(item.summary?.net_profit_pct ?? 0);
+                    const pnlRub = Number(item.summary?.net_profit_rub ?? 0);
+                    const maxDdPct = Number(item.summary?.max_drawdown_pct ?? 0);
+                    const winRate = Number(item.summary?.win_rate_pct ?? 0);
+                    const isLoadingThis = loadingSavedId === item.id;
+                    const isDeletingThis = deletingSavedId === item.id;
+                    const isConfirmingDelete = confirmDeleteId === item.id;
+                    const modeLabel =
+                      capabilities.modes.find((m) => m.id === item.mode)?.label || item.mode;
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="p-4 hover:bg-gray-50/80 dark:hover:bg-slate-800/40 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-sm text-gray-900 dark:text-white truncate">
+                              {item.title}
+                            </span>
+                            {item.isPublic && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                                <ExternalLink className="w-2.5 h-2.5" />
+                                По ссылке
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-gray-500 dark:text-slate-400">
+                            <span className="font-semibold text-gray-800 dark:text-slate-200">
+                              {item.ticker}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.strategy === 'multik' ? 'Multik' : 'Antigeil'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">{item.timeframe}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{modeLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {item.startDate} — {item.endDate}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 text-[11px]">
+                              <Clock className="w-3 h-3" />
+                              {formatMskFull(item.createdAt)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between md:justify-end gap-4 shrink-0">
+                          <div className="flex items-center gap-4 text-right font-mono tabular-nums">
+                            <div>
+                              <div
+                                className={`text-sm font-bold ${
+                                  pnlRub >= 0
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                }`}
+                              >
+                                {pnlPct >= 0 ? '+' : ''}
+                                {pnlPct.toFixed(2)}%
+                              </div>
+                              <div className="text-[11px] text-gray-500 dark:text-slate-400">
+                                {pnlRub >= 0 ? '+' : ''}
+                                {pnlRub.toLocaleString('ru-RU', { maximumFractionDigits: 0 })} ₽
+                              </div>
+                            </div>
+
+                            <div className="hidden sm:block">
+                              <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                                -{maxDdPct.toFixed(2)}%
+                              </div>
+                              <div className="text-[10px] text-gray-400 dark:text-slate-500">
+                                Просадка
+                              </div>
+                            </div>
+
+                            <div className="hidden sm:block">
+                              <div className="text-xs font-semibold text-gray-800 dark:text-slate-200">
+                                {winRate.toFixed(0)}%
+                              </div>
+                              <div className="text-[10px] text-gray-400 dark:text-slate-500">
+                                WinRate
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(loadingSavedId) || isDeletingThis}
+                              onClick={() => handleLoadSavedItem(item, false)}
+                              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {isLoadingThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <BarChart3 className="w-3.5 h-3.5" />
+                              )}
+                              <span>Открыть</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={Boolean(loadingSavedId) || isDeletingThis}
+                              onClick={() => handleLoadSavedItem(item, true)}
+                              title="Поделиться ссылкой"
+                              aria-label={`Поделиться бэктестом ${item.title}`}
+                              className="p-1.5 rounded-lg border border-gray-200 dark:border-slate-700 text-gray-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 hover:border-indigo-200 dark:hover:border-indigo-800 transition-colors cursor-pointer disabled:opacity-60"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                            </button>
+
+                            {isConfirmingDelete ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isDeletingThis}
+                                  onClick={() => handleDeleteSavedItem(item.id)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                                >
+                                  {isDeletingThis ? '...' : 'Да'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isDeletingThis}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1.5 rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-gray-600 dark:text-slate-300 cursor-pointer"
+                                >
+                                  Нет
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(item.id)}
+                                title="Удалить из истории"
+                                aria-label={`Удалить бэктест ${item.title}`}
+                                className="p-1.5 rounded-lg border border-gray-200 dark:border-slate-700 text-gray-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:border-rose-200 dark:hover:border-rose-800 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           {/* CONFIGURATION PANEL */}
           <div className="space-y-4">
             {/* 1. Three Simulation Modes */}
@@ -700,6 +1163,191 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
           {/* RESULTS REPORT */}
           {!isRunning && report && summary && (
             <div className="space-y-4">
+              {/* Save / Saved Status + Share Action Bar */}
+              <div className="p-3.5 rounded-xl border border-gray-200 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-slate-400">
+                    {activeSavedRecord ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60 font-medium">
+                          <BookmarkCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate max-w-xs sm:max-w-md">{activeSavedRecord.title}</span>
+                        </span>
+                        {activeSavedRecord.isPublic && (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60 text-[11px] font-medium">
+                            <Globe className="w-3 h-3" />
+                            <span>Публичная ссылка активна</span>
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-gray-600 dark:text-slate-300 font-medium">
+                        Результат прогона готов — сохраните или поделитесь с другими
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!activeSavedRecord && !showSaveBar && (
+                      <button
+                        type="button"
+                        onClick={handleOpenSaveBar}
+                        disabled={isSaving}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/70 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                      >
+                        <Bookmark className="w-3.5 h-3.5" />
+                        <span>Сохранить в историю</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setShowPngCardModal(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>Карточка PNG</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleShareButton}
+                      disabled={isSaving}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                        showSharePanel
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
+                      }`}
+                    >
+                      {isSaving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Share2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>Поделиться</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showSaveBar && !activeSavedRecord && (
+                  <form
+                    onSubmit={(e) => handleConfirmSave(e, false)}
+                    className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-gray-200/70 dark:border-slate-700/70"
+                  >
+                    <input
+                      type="text"
+                      value={saveTitleInput}
+                      onChange={(e) => setSaveTitleInput(e.target.value)}
+                      maxLength={120}
+                      placeholder="Название бэктеста (например, SBER скальпинг)"
+                      disabled={isSaving}
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="submit"
+                        disabled={isSaving}
+                        className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {isSaving ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        <span>Сохранить</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => setShowSaveBar(false)}
+                        className="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-gray-600 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {showSharePanel && activeSavedRecord && (
+                  <div className="pt-3 border-t border-gray-200/70 dark:border-slate-700/70 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-gray-800 dark:text-slate-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={activeSavedRecord.isPublic}
+                          disabled={isUpdatingShare}
+                          onChange={(e) =>
+                            handleUpdateShareSettings({ isPublic: e.target.checked })
+                          }
+                          className="w-4 h-4 accent-indigo-600 rounded"
+                        />
+                        <span className="inline-flex items-center gap-1.5">
+                          {activeSavedRecord.isPublic ? (
+                            <Globe className="w-3.5 h-3.5 text-emerald-500" />
+                          ) : (
+                            <Lock className="w-3.5 h-3.5 text-gray-400" />
+                          )}
+                          <span>Открыть доступ по публичной ссылке</span>
+                        </span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={activeSavedRecord.includeConfig}
+                          disabled={isUpdatingShare}
+                          onChange={(e) =>
+                            handleUpdateShareSettings({ includeConfig: e.target.checked })
+                          }
+                          className="w-4 h-4 accent-indigo-600 rounded"
+                        />
+                        <span>Показывать и разрешить копирование параметров стратегии</span>
+                      </label>
+                    </div>
+
+                    {activeSavedRecord.isPublic ? (
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={`${window.location.origin}/?backtest=${activeSavedRecord.shareToken}`}
+                          onClick={(e) => (e.target as HTMLInputElement).select()}
+                          className="flex-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono text-gray-700 dark:text-slate-200 select-all"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleCopyShareLink}
+                          className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          {shareCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Скопировано</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Копировать ссылку</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-gray-500 dark:text-slate-400">
+                        Публичная ссылка сейчас отключена — отчёт видите только вы в своей истории.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {saveError && (
+                  <div className="text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{saveError}</span>
+                  </div>
+                )}
+              </div>
+
               {/* Dataset Meta Strip (unboxed typography with separators) */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500 dark:text-slate-400">
                 <div className="flex flex-wrap items-center gap-2">
@@ -778,10 +1426,10 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
                 <div className="p-3.5 col-span-2 sm:col-span-1">
                   <div className="text-[11px] text-gray-500 dark:text-slate-400">
-                    {strategy === 'antigeil' ? 'Циклов / Исполнений' : 'Сделок / Исполнений'}
+                    {reportStrategy === 'antigeil' ? 'Циклов / Исполнений' : 'Сделок / Исполнений'}
                   </div>
                   <div className="text-lg font-bold font-mono tabular-nums text-indigo-600 dark:text-indigo-400 mt-0.5">
-                    {strategy === 'antigeil' ? (summary.cycles_completed ?? summary.total_trades) : summary.total_trades}{' '}
+                    {reportStrategy === 'antigeil' ? (summary.cycles_completed ?? summary.total_trades) : summary.total_trades}{' '}
                     <span className="text-xs font-normal text-gray-400 dark:text-slate-500">
                       / {summary.total_fills}
                     </span>
@@ -794,7 +1442,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
               {/* Strategy-specific Summary Line */}
               <div className="px-4 py-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-                {strategy === 'antigeil' ? (
+                {reportStrategy === 'antigeil' ? (
                   <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
                     <span>
                       Макс. шаг сетки: <strong>#{summary.max_step_reached ?? 0}</strong>
@@ -1058,6 +1706,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
               </div>
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* FOOTER */}
@@ -1074,6 +1724,18 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
           </button>
         </div>
       </div>
+
+      {report && (
+        <BacktestPngCardModal
+          isOpen={showPngCardModal}
+          onClose={() => setShowPngCardModal(false)}
+          report={report}
+          title={activeSavedRecord?.title || config.name}
+          authorName={activeSavedRecord?.authorName}
+          startDate={activeSavedRecord?.startDate || startDate}
+          endDate={activeSavedRecord?.endDate || endDate}
+        />
+      )}
     </div>
   );
 };

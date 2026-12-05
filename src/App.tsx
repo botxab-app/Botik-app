@@ -63,6 +63,7 @@ import { ChangePlanModal } from './components/UserProfile/ChangePlanModal';
 import { UserProfilePage } from './components/UserProfile/UserProfilePage';
 import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { StatisticsView } from './components/Statistics/StatisticsView';
+import { SharedBacktestModal } from './components/Modals/SharedBacktestModal';
 import { BannerInternalTarget } from './types/banner';
 
 type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
@@ -212,6 +213,73 @@ export default function App() {
   const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
   const [marketplaceRefreshKey, setMarketplaceRefreshKey] = useState<number>(0);
 
+  // Stage 3: Public shared backtest URL parameter (?backtest=<shareToken>)
+  const [sharedBacktestToken, setSharedBacktestToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const sp = new URLSearchParams(window.location.search);
+    const bt = sp.get('backtest');
+    return bt && bt.trim() ? bt.trim() : null;
+  });
+  const [pendingSharedBotConfig, setPendingSharedBotConfig] = useState<Partial<BotConfig> | null>(null);
+
+  const handleCloseSharedBacktest = () => {
+    setSharedBacktestToken(null);
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.has('backtest')) {
+        sp.delete('backtest');
+        const nextSearch = sp.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+  };
+
+  const buildFullBotConfigFromPartial = (partial: Partial<BotConfig>): BotConfig => ({
+    id: partial.id || `bot-${Date.now()}`,
+    name: partial.name || `Робот ${partial.ticker || 'SBER'}`,
+    ticker: partial.ticker || 'SBER',
+    broker: partial.broker || 'bcs',
+    botType: partial.botType || 'antigeil',
+    E: partial.E || 50000,
+    C: partial.C ?? 0.8,
+    P: partial.P ?? 1.5,
+    Z: partial.Z ?? 0.8,
+    orderType: partial.orderType || 'market',
+    startAmountM: partial.startAmountM,
+    startLots: partial.startLots,
+    color: partial.color || (partial.botType === 'multik' ? '#9333ea' : '#10b981'),
+    tradeMode: partial.tradeMode || 'both',
+    timeframe: partial.timeframe || 'M5',
+    maxPositionPercent: partial.maxPositionPercent ?? 50,
+    adverseExitPercent: partial.adverseExitPercent ?? 0.7,
+    useTrailingStop: partial.useTrailingStop ?? false,
+    useBreakeven: partial.useBreakeven ?? false,
+    breakevenPercent: partial.breakevenPercent ?? 1.5,
+    strategies: partial.strategies || ['ma_cross'],
+    signalCombineMode: partial.signalCombineMode || 'any',
+    strategyWeights: partial.strategyWeights,
+    useMa: partial.useMa ?? true,
+    fastPeriod: partial.fastPeriod ?? 9,
+    slowPeriod: partial.slowPeriod ?? 21,
+    maStrategy: partial.maStrategy || 'cross',
+    divergencePercent: partial.divergencePercent ?? 0.5,
+    divergenceEntryDistance: partial.divergenceEntryDistance ?? 0.01,
+    useMacd: partial.useMacd ?? false,
+    macdFast: partial.macdFast ?? 12,
+    macdSlow: partial.macdSlow ?? 26,
+    macdSignal: partial.macdSignal ?? 9,
+    useMacdHist: partial.useMacdHist ?? false,
+    histBarsThreshold: partial.histBarsThreshold ?? 3,
+    useBias: partial.useBias ?? false,
+    useRsi: partial.useRsi ?? false,
+    rsiPeriod: partial.rsiPeriod ?? 14,
+    rsiOverbought: partial.rsiOverbought ?? 70,
+    rsiOversold: partial.rsiOversold ?? 30,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
   // URL route & sessionStorage synchronization across all tabs (persists active section across F5 reloads)
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -222,7 +290,8 @@ export default function App() {
 
     const targetPath = activeTab === 'dashboard' ? '/' : `/${activeTab}`;
     if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
+      const preservedSearch = sharedBacktestToken ? window.location.search : '';
+      window.history.pushState(null, '', `${targetPath}${preservedSearch}`);
     }
 
     const handlePopState = () => {
@@ -232,11 +301,14 @@ export default function App() {
       } else {
         setActiveTab('dashboard');
       }
+      const sp = new URLSearchParams(window.location.search);
+      const bt = sp.get('backtest');
+      setSharedBacktestToken(bt && bt.trim() ? bt.trim() : null);
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [activeTab]);
+  }, [activeTab, sharedBacktestToken]);
 
   // Non-blocking visitor analytics beacon on tab or page change
   useEffect(() => {
@@ -1229,41 +1301,59 @@ export default function App() {
   // Render Colorful Auth Landing Page if not authenticated
   if (!currentUser) {
     return (
-      <AuthLandingPage
-        onLoginSuccess={(user) => {
-          setCurrentUser(user);
-          setIsLoadedFromServer(false);
-          const userConfigs = loadSavedConfigs(user.id);
-          const userToken = loadGlobalRefreshToken(user.id);
-          setConfigs(userConfigs);
-          setGlobalRefreshToken(userToken);
+      <>
+        <AuthLandingPage
+          onLoginSuccess={(user) => {
+            setCurrentUser(user);
+            setIsLoadedFromServer(false);
+            const userConfigs = loadSavedConfigs(user.id);
+            const userToken = loadGlobalRefreshToken(user.id);
+            setConfigs(userConfigs);
+            setGlobalRefreshToken(userToken);
 
-          // Immediately pull fresh cloud copy from database
-          botApiService.getUserData(user.id).then((data) => {
-            if (data && Array.isArray(data.bots)) {
-              setConfigs(data.bots);
-              saveConfigs(data.bots, user.id);
+            if (pendingSharedBotConfig) {
+              setEditingConfig(buildFullBotConfigFromPartial(pendingSharedBotConfig));
+              setPendingSharedBotConfig(null);
+              setActiveTab('wizard');
             }
-            if (data && (typeof data.globalRefreshToken === 'string' || data.hasToken)) {
-              setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
-            }
-            if (data?.maskedBrokerTokens && typeof data.maskedBrokerTokens === 'object') {
-              setBrokerTokensMap(data.maskedBrokerTokens, user.id);
-              setBrokerTokens((prev) => ({ ...prev, ...data.maskedBrokerTokens }));
-            }
-            if (data?.user) {
-              setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
-            }
-            botApiService.getBrokerTokens(user.id).then((bTokens) => {
-              if (bTokens && Object.keys(bTokens).length > 0) {
-                setBrokerTokensMap(bTokens, user.id);
-                setBrokerTokens((prev) => ({ ...prev, ...bTokens }));
+
+            // Immediately pull fresh cloud copy from database
+            botApiService.getUserData(user.id).then((data) => {
+              if (data && Array.isArray(data.bots)) {
+                setConfigs(data.bots);
+                saveConfigs(data.bots, user.id);
               }
+              if (data && (typeof data.globalRefreshToken === 'string' || data.hasToken)) {
+                setGlobalRefreshToken(data.globalRefreshToken || data.maskedToken || '');
+              }
+              if (data?.maskedBrokerTokens && typeof data.maskedBrokerTokens === 'object') {
+                setBrokerTokensMap(data.maskedBrokerTokens, user.id);
+                setBrokerTokens((prev) => ({ ...prev, ...data.maskedBrokerTokens }));
+              }
+              if (data?.user) {
+                setCurrentUser(prev => prev ? { ...prev, ...data.user, hasToken: data.hasToken, maskedToken: data.maskedToken } : data.user);
+              }
+              botApiService.getBrokerTokens(user.id).then((bTokens) => {
+                if (bTokens && Object.keys(bTokens).length > 0) {
+                  setBrokerTokensMap(bTokens, user.id);
+                  setBrokerTokens((prev) => ({ ...prev, ...bTokens }));
+                }
+              });
+              setIsLoadedFromServer(true);
             });
-            setIsLoadedFromServer(true);
-          });
-        }}
-      />
+          }}
+        />
+
+        <SharedBacktestModal
+          shareToken={sharedBacktestToken}
+          onClose={handleCloseSharedBacktest}
+          isAuthenticated={false}
+          onApplyStrategy={(partialCfg) => {
+            setPendingSharedBotConfig(partialCfg);
+            handleCloseSharedBacktest();
+          }}
+        />
+      </>
     );
   }
 
@@ -1646,6 +1736,18 @@ export default function App() {
           }}
         />
       )}
+
+      {/* SHARED PUBLIC BACKTEST MODAL (?backtest=...) */}
+      <SharedBacktestModal
+        shareToken={sharedBacktestToken}
+        onClose={handleCloseSharedBacktest}
+        isAuthenticated={true}
+        onApplyStrategy={(partialCfg) => {
+          setEditingConfig(buildFullBotConfigFromPartial(partialCfg));
+          handleCloseSharedBacktest();
+          setActiveTab('wizard');
+        }}
+      />
 
     </div>
   );

@@ -189,6 +189,22 @@ export interface MoexSecurity {
   sector?: string;
 }
 
+export interface VerifiedBacktestSummary {
+  backtestId: string;
+  title: string;
+  ticker: string;
+  strategy: 'antigeil' | 'multik';
+  timeframe: string;
+  mode: string;
+  startDate: string;
+  endDate: string;
+  netProfitPct: number;
+  maxDrawdownPct: number;
+  winRatePct: number;
+  totalTrades: number;
+  cyclesCompleted?: number;
+}
+
 export interface PresetConfig {
   id: string;
   name: string;
@@ -252,6 +268,9 @@ export interface PresetConfig {
   cyclesCompleted?: number;
   purchasesCount?: number;
   sparkline?: number[];
+  // Verified historical backtest attachment
+  verifiedBacktestId?: string;
+  verifiedBacktestSummary?: VerifiedBacktestSummary;
 }
 
 export interface PublicMarketplacePreset {
@@ -276,6 +295,7 @@ export interface PublicMarketplacePreset {
   createdAt: string;
   isPurchased?: boolean;
   isAuthor?: boolean;
+  verifiedBacktest?: VerifiedBacktestSummary;
   // Full preset config is ONLY attached when isPurchased === true or isAuthor === true
   fullPreset?: PresetConfig;
 }

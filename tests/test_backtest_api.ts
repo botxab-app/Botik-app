@@ -345,3 +345,466 @@ test('POST /api/backtest/run executes real Python backtest_engine end-to-end and
   }
 });
 
+test('Saved & Shared Backtests API: save, list, BOLA, public share, includeConfig stripping, and delete', async () => {
+  const users = userStore.getUsers();
+  assert.ok(users.length >= 2, 'Expected at least two users in userStore');
+  const owner = users.find((u) => u.role !== 'admin') || users[0];
+  const otherUser = users.find((u) => u.id !== owner.id && u.role !== 'admin') || users[1];
+
+  const ownerToken = signSessionToken(owner.id, owner.email, owner.role, owner.tokenVersion || 0);
+  const otherToken = signSessionToken(
+    otherUser.id,
+    otherUser.email,
+    otherUser.role,
+    otherUser.tokenVersion || 0
+  );
+
+  const mockReport: any = {
+    ok: true,
+    strategy: 'antigeil',
+    mode: 'm1_fast',
+    broker_profile: 'bcs',
+    commission_rate: 0.0003,
+    elapsed_ms: 120,
+    dataset: {
+      ticker: 'SBER',
+      timeframe: 'M5',
+      interval_minutes: 5,
+      start_utc: '2026-01-10T07:00:00Z',
+      end_utc: '2026-01-12T15:00:00Z',
+      warmup_m1_count: 100,
+      m1_count: 500,
+      warmup_tf_count: 20,
+      tf_count: 100,
+      ticks_count: 2000,
+      real_ticks_count: 0,
+      synthetic_ticks_count: 2000,
+      ticks_source: 'none',
+      lot_size: 10,
+      price_step: 0.01,
+      price_scale: 2,
+    },
+    summary: {
+      initial_cash: 50000,
+      final_equity: 52500,
+      net_profit_rub: 2500,
+      net_profit_pct: 5.0,
+      realized_pnl_rub: 2500,
+      unrealized_pnl_rub: 0,
+      total_commission_rub: 45,
+      max_drawdown_rub: 400,
+      max_drawdown_pct: 0.8,
+      buy_and_hold_pct: 1.2,
+      total_trades: 4,
+      win_trades: 4,
+      loss_trades: 0,
+      win_rate_pct: 100,
+      profit_factor: null,
+      avg_win_rub: 625,
+      avg_loss_rub: 0,
+      total_fills: 8,
+      open_position_at_end: null,
+      cycles_completed: 4,
+    },
+    trades: [],
+    fills: [],
+    equity_curve: [
+      {
+        ts_ms: 1768028400000,
+        time: '2026-01-10T07:00:00Z',
+        price: 270,
+        equity: 50000,
+        cash: 50000,
+        position_qty: 0,
+        drawdown_rub: 0,
+        drawdown_pct: 0,
+      },
+    ],
+    candles: [
+      {
+        time: '2026-01-10T07:00:00Z',
+        open: 270,
+        high: 271,
+        low: 269,
+        close: 270.5,
+        volume: 1000,
+        fast_ma: 270.1,
+        slow_ma: 269.8,
+      },
+    ],
+  };
+
+  const { server, baseUrl } = await startTestServer();
+  let createdId = '';
+  try {
+    // 1. Unauthenticated save rejected
+    const unauthSave = await fetch(`${baseUrl}/api/backtests/saved`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ params: { ticker: 'SBER' }, report: mockReport }),
+    });
+    assert.equal(unauthSave.status, 401);
+
+    // 2. Save backtest as owner (stripping sensitive token if passed)
+    const saveRes = await fetch(`${baseUrl}/api/backtests/saved`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        title: 'SBER Test Run',
+        params: {
+          strategy: 'antigeil',
+          mode: 'm1_fast',
+          ticker: 'SBER',
+          timeframe: 'M5',
+          E: 50000,
+          P: 1.5,
+          Z: 0.8,
+          C: 0.8,
+          brokerToken: 'SECRET_SHOULD_BE_STRIPPED',
+        },
+        report: mockReport,
+        isPublic: false,
+        includeConfig: false,
+      }),
+    });
+    assert.equal(saveRes.status, 201);
+    const saveJson = (await saveRes.json()) as any;
+    assert.equal(saveJson.success, true);
+    createdId = saveJson.data.id;
+    const shareToken = saveJson.data.shareToken;
+    assert.ok(createdId);
+    assert.ok(shareToken);
+    assert.equal(saveJson.data.params.brokerToken, undefined);
+    assert.equal(saveJson.data.params.P, 1.5);
+
+    // 3. Owner sees it in list
+    const listRes = await fetch(`${baseUrl}/api/backtests/saved`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as any;
+    assert.ok(listJson.data.some((item: any) => item.id === createdId));
+
+    // 4. BOLA: another user cannot read/patch/delete owner's private backtest
+    if (otherUser.role !== 'admin') {
+      const otherGet = await fetch(`${baseUrl}/api/backtests/saved/${createdId}`, {
+        headers: { Authorization: `Bearer ${otherToken}` },
+      });
+      assert.equal(otherGet.status, 403);
+
+      const otherPatch = await fetch(`${baseUrl}/api/backtests/saved/${createdId}/share`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${otherToken}`,
+        },
+        body: JSON.stringify({ isPublic: true }),
+      });
+      assert.equal(otherPatch.status, 403);
+    }
+
+    // 5. Public endpoint hides private backtest from guests
+    const guestPrivateRes = await fetch(`${baseUrl}/api/backtests/shared/${shareToken}`);
+    assert.equal(guestPrivateRes.status, 404);
+
+    // 6. Owner enables public sharing (with includeConfig = false)
+    const sharePatch = await fetch(`${baseUrl}/api/backtests/saved/${createdId}/share`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({ isPublic: true, includeConfig: false }),
+    });
+    assert.equal(sharePatch.status, 200);
+    const patchJson = (await sharePatch.json()) as any;
+    assert.equal(patchJson.data.isPublic, true);
+
+    // 7. Guest can now fetch shared report, and strategy params + MA indicators are stripped
+    const guestPublicRes = await fetch(`${baseUrl}/api/backtests/shared/${shareToken}`);
+    assert.equal(guestPublicRes.status, 200);
+    const guestPublicJson = (await guestPublicRes.json()) as any;
+    assert.equal(guestPublicJson.success, true);
+    assert.equal(guestPublicJson.data.params.ticker, 'SBER');
+    assert.equal(guestPublicJson.data.params.P, undefined);
+    assert.equal(guestPublicJson.data.params.Z, undefined);
+    assert.equal(guestPublicJson.data.report.candles[0].fast_ma, undefined);
+    assert.equal(guestPublicJson.data.viewsCount, 1);
+
+    // 8. Delete backtest as owner
+    const delRes = await fetch(`${baseUrl}/api/backtests/saved/${createdId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(delRes.status, 200);
+    createdId = '';
+  } finally {
+    if (createdId) {
+      await fetch(`${baseUrl}/api/backtests/saved/${createdId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }).catch(() => {});
+    }
+    server.close();
+  }
+});
+
+test('Marketplace verified backtest attachment enforces ownership and hides strategy params until purchased', async () => {
+  const users = userStore.getUsers();
+  assert.ok(users.length >= 2, 'Expected at least two users in userStore');
+  const owner = users.find((u) => u.role !== 'admin') || users[0];
+  const otherUser = users.find((u) => u.id !== owner.id && u.role !== 'admin') || users[1];
+
+  const ownerToken = signSessionToken(owner.id, owner.email, owner.role, owner.tokenVersion || 0);
+  const otherToken = signSessionToken(
+    otherUser.id,
+    otherUser.email,
+    otherUser.role,
+    otherUser.tokenVersion || 0
+  );
+
+  const mockReport: any = {
+    ok: true,
+    strategy: 'antigeil',
+    mode: 'm1_fast',
+    broker_profile: 'bcs',
+    commission_rate: 0.0003,
+    elapsed_ms: 90,
+    dataset: {
+      ticker: 'SBER',
+      timeframe: 'M5',
+      interval_minutes: 5,
+      start_utc: '2026-01-10T07:00:00Z',
+      end_utc: '2026-01-12T15:00:00Z',
+      warmup_m1_count: 50,
+      m1_count: 300,
+      warmup_tf_count: 10,
+      tf_count: 60,
+      ticks_count: 1000,
+      real_ticks_count: 0,
+      synthetic_ticks_count: 1000,
+      ticks_source: 'none',
+      lot_size: 10,
+      price_step: 0.01,
+      price_scale: 2,
+    },
+    summary: {
+      initial_cash: 50000,
+      final_equity: 56000,
+      net_profit_rub: 6000,
+      net_profit_pct: 12.0,
+      realized_pnl_rub: 6000,
+      unrealized_pnl_rub: 0,
+      total_commission_rub: 30,
+      max_drawdown_rub: 500,
+      max_drawdown_pct: 1.0,
+      buy_and_hold_pct: 2.0,
+      total_trades: 6,
+      win_trades: 5,
+      loss_trades: 1,
+      win_rate_pct: 83.3,
+      profit_factor: 4.5,
+      avg_win_rub: 1300,
+      avg_loss_rub: -500,
+      total_fills: 12,
+      open_position_at_end: null,
+      cycles_completed: 6,
+    },
+    trades: [],
+    fills: [],
+    equity_curve: [
+      {
+        ts_ms: 1768028400000,
+        time: '2026-01-10T07:00:00Z',
+        price: 270,
+        equity: 50000,
+        cash: 50000,
+        position_qty: 0,
+        drawdown_rub: 0,
+        drawdown_pct: 0,
+      },
+    ],
+    candles: [
+      {
+        time: '2026-01-10T07:00:00Z',
+        open: 270,
+        high: 271,
+        low: 269,
+        close: 270.5,
+        volume: 1000,
+        fast_ma: 270.2,
+        slow_ma: 269.5,
+      },
+    ],
+  };
+
+  const { server, baseUrl } = await startTestServer();
+  let savedBtId = '';
+  let publishedMktId = '';
+  const origOwnerPresets = Array.isArray(owner.customPresets) ? [...owner.customPresets] : [];
+
+  try {
+    // 1. Owner saves a backtest with includeConfig: true
+    const saveRes = await fetch(`${baseUrl}/api/backtests/saved`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        title: 'SBER MKT Verified Test',
+        params: {
+          strategy: 'antigeil',
+          mode: 'm1_fast',
+          ticker: 'SBER',
+          timeframe: 'M5',
+          E: 50000,
+          P: 1.75,
+          Z: 0.95,
+          C: 0.7,
+        },
+        report: mockReport,
+        isPublic: true,
+        includeConfig: true,
+      }),
+    });
+    assert.equal(saveRes.status, 201);
+    const saveJson = (await saveRes.json()) as any;
+    savedBtId = saveJson.data.id;
+
+    // 2. BOLA: Another user cannot attach owner's saved backtest to their own marketplace preset
+    const foreignAttachRes = await fetch(`${baseUrl}/api/marketplace/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${otherToken}`,
+      },
+      body: JSON.stringify({
+        preset: {
+          id: `custom-foreign-${Date.now()}`,
+          name: 'Foreign Preset Attempt',
+          badge: 'Тест',
+          description: '',
+          icon: 'Zap',
+          explanation: 'Test',
+          recommendedWallet: 50000,
+          C: 0.8,
+          P: 1.5,
+          Z: 0.8,
+          orderType: 'market',
+          riskLevel: 'medium',
+          tags: ['SBER'],
+          ticker: 'SBER',
+          botType: 'antigeil',
+          pnlPct: 5,
+          tradesCount: 3,
+          cyclesCompleted: 3,
+          verifiedBacktestId: savedBtId,
+        },
+        priceBonus: 25,
+        liveMetrics: { pnlPct: 5, tradesCount: 3, cyclesCompleted: 3 },
+      }),
+    });
+    assert.equal(foreignAttachRes.status, 403);
+
+    // 3. Owner attaches their own backtest (even passing spoofed summary -> server must override it)
+    const ownerPubRes = await fetch(`${baseUrl}/api/marketplace/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        preset: {
+          id: `custom-verified-${Date.now()}`,
+          name: 'Verified Backtest Strategy',
+          badge: 'Проверенный',
+          description: 'С прикреплённым отчётом',
+          icon: 'ShieldCheck',
+          explanation: 'Test',
+          recommendedWallet: 50000,
+          C: 0.7,
+          P: 1.75,
+          Z: 0.95,
+          orderType: 'limit',
+          riskLevel: 'low',
+          tags: ['SBER'],
+          ticker: 'SBER',
+          botType: 'antigeil',
+          pnlPct: 12.0,
+          tradesCount: 6,
+          cyclesCompleted: 6,
+          verifiedBacktestId: savedBtId,
+          verifiedBacktestSummary: {
+            backtestId: savedBtId,
+            title: 'SPOOFED',
+            ticker: 'SBER',
+            strategy: 'antigeil',
+            timeframe: 'M5',
+            mode: 'm1_fast',
+            startDate: '2026-01-10',
+            endDate: '2026-01-12',
+            netProfitPct: 999.9,
+            maxDrawdownPct: 0.01,
+            winRatePct: 100,
+            totalTrades: 999,
+          },
+        },
+        priceBonus: 50,
+        liveMetrics: { pnlPct: 12.0, tradesCount: 6, cyclesCompleted: 6 },
+      }),
+    });
+    assert.equal(ownerPubRes.status, 200);
+    const ownerPubJson = (await ownerPubRes.json()) as any;
+    assert.equal(ownerPubJson.success, true);
+    publishedMktId = ownerPubJson.data.id;
+    assert.equal(ownerPubJson.data.verifiedBacktest.title, 'SBER MKT Verified Test');
+    assert.equal(ownerPubJson.data.verifiedBacktest.netProfitPct, 12);
+    assert.equal(ownerPubJson.data.verifiedBacktest.shareToken, undefined);
+
+    // 4. Unpurchased buyer inspects attached backtest -> sees equity/report, but strategy params, MA overlays, and shareToken are stripped!
+    const unpurchasedBtRes = await fetch(`${baseUrl}/api/marketplace/${publishedMktId}/backtest`, {
+      headers: { Authorization: `Bearer ${otherToken}` },
+    });
+    assert.equal(unpurchasedBtRes.status, 200);
+    const unpurchasedBtJson = (await unpurchasedBtRes.json()) as any;
+    assert.equal(unpurchasedBtJson.success, true);
+    assert.equal(unpurchasedBtJson.data.includeConfig, false);
+    assert.equal(unpurchasedBtJson.data.shareToken, '');
+    assert.equal(unpurchasedBtJson.data.params.P, undefined);
+    assert.equal(unpurchasedBtJson.data.params.Z, undefined);
+    assert.equal(unpurchasedBtJson.data.report.candles[0].fast_ma, undefined);
+    assert.equal(unpurchasedBtJson.data.report.summary.net_profit_pct, 12);
+
+    // 5. Author inspects attached backtest -> sees full strategy params and MA overlays
+    const authorBtRes = await fetch(`${baseUrl}/api/marketplace/${publishedMktId}/backtest`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(authorBtRes.status, 200);
+    const authorBtJson = (await authorBtRes.json()) as any;
+    assert.equal(authorBtJson.success, true);
+    assert.equal(authorBtJson.data.includeConfig, true);
+    assert.equal(authorBtJson.data.params.P, 1.75);
+    assert.equal(authorBtJson.data.report.candles[0].fast_ma, 270.2);
+  } finally {
+    if (publishedMktId) {
+      await fetch(`${baseUrl}/api/marketplace/${publishedMktId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }).catch(() => {});
+    }
+    if (savedBtId) {
+      await fetch(`${baseUrl}/api/backtests/saved/${savedBtId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }).catch(() => {});
+    }
+    userStore.saveUserData(owner.id, { customPresets: origOwnerPresets });
+    server.close();
+  }
+});
+
+

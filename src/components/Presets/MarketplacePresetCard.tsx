@@ -10,7 +10,8 @@ import {
   Check,
   Trash2,
   Lock,
-  Info
+  Info,
+  FlaskConical
 } from 'lucide-react';
 import { PublicMarketplacePreset } from '../../types/bot';
 
@@ -18,6 +19,7 @@ interface MarketplacePresetCardProps {
   item: PublicMarketplacePreset;
   onCopyOrBuy: (item: PublicMarketplacePreset) => void;
   onSelectCard?: (item: PublicMarketplacePreset) => void;
+  onViewBacktest?: (item: PublicMarketplacePreset) => void;
   onUnpublish?: (marketplaceId: string) => void;
   isBuying?: boolean;
 }
@@ -26,6 +28,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   item,
   onCopyOrBuy,
   onSelectCard,
+  onViewBacktest,
   onUnpublish,
   isBuying = false
 }) => {
@@ -295,6 +298,35 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
               </span>
             </div>
           </div>
+        )}
+
+        {/* VERIFIED HISTORICAL BACKTEST BADGE */}
+        {item.verifiedBacktest && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onViewBacktest?.(item);
+            }}
+            className="w-full px-3 py-2 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/35 hover:bg-indigo-100/80 dark:hover:bg-indigo-950/60 flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+              <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                Бэктест: {item.verifiedBacktest.ticker} ({item.verifiedBacktest.timeframe})
+              </span>
+            </span>
+            <span
+              className={`font-mono font-bold shrink-0 ${
+                item.verifiedBacktest.netProfitPct >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {item.verifiedBacktest.netProfitPct >= 0 ? '+' : ''}
+              {item.verifiedBacktest.netProfitPct.toFixed(1)}% →
+            </span>
+          </button>
         )}
       </div>
 

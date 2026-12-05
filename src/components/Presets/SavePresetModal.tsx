@@ -12,11 +12,14 @@ import {
   AlertCircle,
   Store,
   Sparkles,
-  Lock
+  Lock,
+  FlaskConical,
+  Loader2
 } from 'lucide-react';
-import { BotConfig, BotState, PresetConfig } from '../../types/bot';
+import { BotConfig, BotState, PresetConfig, VerifiedBacktestSummary } from '../../types/bot';
+import { SavedBacktestMeta } from '../../types/backtest';
 import { User } from '../../types/auth';
-import { BotProcessStatus } from '../../services/botApiService';
+import { botApiService, BotProcessStatus } from '../../services/botApiService';
 
 interface SavePresetModalProps {
   isOpen: boolean;
@@ -84,6 +87,9 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
   const [customTag, setCustomTag] = useState('');
   const [publishToMarketplace, setPublishToMarketplace] = useState<boolean>(false);
   const [priceBonus, setPriceBonus] = useState<number>(25);
+  const [savedBacktests, setSavedBacktests] = useState<SavedBacktestMeta[]>([]);
+  const [loadingBacktests, setLoadingBacktests] = useState<boolean>(false);
+  const [selectedBacktestId, setSelectedBacktestId] = useState<string>('');
 
   // Determine which bot is currently active
   const effectiveBot = 
@@ -171,6 +177,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       const isBotMultik = effectiveBot.botType === 'multik';
       setName(`${effectiveBot.name}`);
       setDescription('');
+      setSelectedBacktestId('');
       
       if (isBotMultik) {
         setBadge('Скальпинг');
@@ -196,7 +203,41 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     }
   }, [isOpen, effectiveBot?.id, effectiveBot?.botType]);
 
+  useEffect(() => {
+    if (!isOpen || !currentUser?.id) {
+      setSavedBacktests([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingBacktests(true);
+    botApiService.getSavedBacktests().then((res) => {
+      if (cancelled) return;
+      setLoadingBacktests(false);
+      if (res.success && Array.isArray(res.data)) {
+        setSavedBacktests(res.data);
+      } else {
+        setSavedBacktests([]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentUser?.id]);
+
   if (!isOpen) return null;
+
+  const sortedBacktests = [...savedBacktests].sort((a, b) => {
+    const aScore =
+      (effectiveBot?.ticker && a.ticker === effectiveBot.ticker ? 2 : 0) +
+      ((effectiveBot?.botType || 'antigeil') === a.strategy ? 1 : 0);
+    const bScore =
+      (effectiveBot?.ticker && b.ticker === effectiveBot.ticker ? 2 : 0) +
+      ((effectiveBot?.botType || 'antigeil') === b.strategy ? 1 : 0);
+    if (bScore !== aScore) return bScore - aScore;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+
+  const selectedBacktest = savedBacktests.find((b) => b.id === selectedBacktestId) || null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -220,6 +261,26 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
 
     const effectivePublish = canPublishToMarketplace && publishToMarketplace;
+    const attachedSummary: VerifiedBacktestSummary | undefined = selectedBacktest
+      ? {
+          backtestId: selectedBacktest.id,
+          title: selectedBacktest.title,
+          ticker: selectedBacktest.ticker,
+          strategy: selectedBacktest.strategy,
+          timeframe: selectedBacktest.timeframe,
+          mode: selectedBacktest.mode,
+          startDate: selectedBacktest.startDate,
+          endDate: selectedBacktest.endDate,
+          netProfitPct: Number(selectedBacktest.summary?.net_profit_pct ?? 0),
+          maxDrawdownPct: Number(selectedBacktest.summary?.max_drawdown_pct ?? 0),
+          winRatePct: Number(selectedBacktest.summary?.win_rate_pct ?? 0),
+          totalTrades: Number(selectedBacktest.summary?.total_trades ?? 0),
+          cyclesCompleted:
+            typeof selectedBacktest.summary?.cycles_completed === 'number'
+              ? selectedBacktest.summary.cycles_completed
+              : undefined,
+        }
+      : undefined;
 
     const newPreset: PresetConfig = {
       id: `custom-${Date.now()}`,
@@ -248,6 +309,12 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       pnlPct: livePnlPct,
       tradesCount: liveTradesCount,
       cyclesCompleted: liveCyclesCompleted,
+      ...(selectedBacktest
+        ? {
+            verifiedBacktestId: selectedBacktest.id,
+            verifiedBacktestSummary: attachedSummary,
+          }
+        : {}),
       ...(isBotMultik ? {
         tradeMode: effectiveBot.tradeMode || 'both',
         timeframe: effectiveBot.timeframe || 'M5',
@@ -543,6 +610,75 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                 </div>
               )}
             </div>
+
+            {/* OPTIONAL ATTACHED BACKTEST SELECTOR */}
+            {currentUser?.id && (
+              <div className="p-3.5 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-semibold text-gray-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <FlaskConical className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>Прикрепить бэктест из истории (опционально)</span>
+                  </label>
+                  {loadingBacktests && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />}
+                </div>
+
+                {savedBacktests.length === 0 && !loadingBacktests ? (
+                  <p className="text-[11px] text-gray-500 dark:text-slate-400 leading-relaxed">
+                    Сохранённых бэктестов пока нет. Проведите расчёт в окне «Бэктест» и сохраните результат — тогда его можно будет прикрепить к карточке шаблона.
+                  </p>
+                ) : (
+                  <>
+                    <select
+                      value={selectedBacktestId}
+                      onChange={(e) => setSelectedBacktestId(e.target.value)}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    >
+                      <option value="">Не прикреплять бэктест</option>
+                      {sortedBacktests.map((bt) => {
+                        const pnl = Number(bt.summary?.net_profit_pct ?? 0);
+                        const dd = Number(bt.summary?.max_drawdown_pct ?? 0);
+                        return (
+                          <option key={bt.id} value={bt.id}>
+                            [{bt.ticker} · {bt.timeframe}] {bt.title} ({pnl >= 0 ? '+' : ''}{pnl.toFixed(2)}%, DD -{dd.toFixed(2)}%)
+                          </option>
+                        );
+                      })}
+                    </select>
+
+                    {selectedBacktest && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-800 space-y-1.5 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-gray-800 dark:text-slate-200 truncate">
+                            {selectedBacktest.ticker} · {selectedBacktest.startDate} — {selectedBacktest.endDate}
+                          </span>
+                          <span
+                            className={`font-mono font-bold ${
+                              (selectedBacktest.summary?.net_profit_pct ?? 0) >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {(selectedBacktest.summary?.net_profit_pct ?? 0) >= 0 ? '+' : ''}
+                            {(selectedBacktest.summary?.net_profit_pct ?? 0).toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-gray-500 dark:text-slate-400 font-mono">
+                          <span>Просадка: -{(selectedBacktest.summary?.max_drawdown_pct ?? 0).toFixed(2)}%</span>
+                          <span>WinRate: {(selectedBacktest.summary?.win_rate_pct ?? 0).toFixed(1)}%</span>
+                          <span>Сделок: {selectedBacktest.summary?.total_trades ?? 0}</span>
+                        </div>
+                        <div className="text-[10px] text-indigo-700 dark:text-indigo-300/90 pt-0.5 flex items-center gap-1">
+                          <Lock className="w-3 h-3 shrink-0" />
+                          <span>
+                            В Маркетплейсе покупатели смогут посмотреть графики и журнал сделок без раскрытия параметров стратегии.
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
             {/* TEMPLATE NAME */}
             <div className="space-y-1.5">

@@ -263,6 +263,29 @@ export async function initPostgresSchema(): Promise<boolean> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         paid_at TIMESTAMPTZ
       );
+
+      CREATE TABLE IF NOT EXISTS saved_backtests (
+        id VARCHAR(128) PRIMARY KEY,
+        share_token VARCHAR(64) UNIQUE NOT NULL,
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        author_name VARCHAR(255) NOT NULL DEFAULT '',
+        title VARCHAR(255) NOT NULL,
+        strategy VARCHAR(32) NOT NULL,
+        mode VARCHAR(32) NOT NULL,
+        ticker VARCHAR(32) NOT NULL,
+        timeframe VARCHAR(16) NOT NULL,
+        start_date VARCHAR(32) NOT NULL,
+        end_date VARCHAR(32) NOT NULL,
+        is_public BOOLEAN NOT NULL DEFAULT false,
+        include_config BOOLEAN NOT NULL DEFAULT true,
+        params JSONB NOT NULL DEFAULT '{}'::jsonb,
+        summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+        dataset JSONB NOT NULL DEFAULT '{}'::jsonb,
+        report JSONB NOT NULL DEFAULT '{}'::jsonb,
+        views_count INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // 2. Create indexes
@@ -280,6 +303,9 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bot_trades_bot_id ON bot_trades(bot_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_created_at ON bot_trades(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_robokassa_orders_user_id ON robokassa_orders(user_id);
+      CREATE INDEX IF NOT EXISTS idx_saved_backtests_user_id ON saved_backtests(user_id);
+      CREATE INDEX IF NOT EXISTS idx_saved_backtests_share_token ON saved_backtests(share_token);
+      CREATE INDEX IF NOT EXISTS idx_saved_backtests_created_at ON saved_backtests(created_at DESC);
     `);
 
     isConnected = true;

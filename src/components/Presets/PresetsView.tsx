@@ -19,15 +19,18 @@ import {
   X,
   FileText,
   Pencil,
-  Check
+  Check,
+  FlaskConical
 } from 'lucide-react';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
-import { PresetConfig, PublicMarketplacePreset } from '../../types/bot';
+import { PresetConfig, PublicMarketplacePreset, VerifiedBacktestSummary } from '../../types/bot';
+import { SavedBacktestMeta } from '../../types/backtest';
 import { User } from '../../types/auth';
 import { botApiService } from '../../services/botApiService';
 import { MarketplacePresetCard } from './MarketplacePresetCard';
 import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
 import { BannerInternalTarget } from '../../types/banner';
+import { SharedBacktestModal } from '../Modals/SharedBacktestModal';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -76,7 +79,13 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   const [editBadge, setEditBadge] = useState<string>('');
   const [editDescription, setEditDescription] = useState<string>('');
   const [editPriceBonus, setEditPriceBonus] = useState<number>(25);
+  const [editVerifiedBacktestId, setEditVerifiedBacktestId] = useState<string>('');
+  const [editSavedBacktests, setEditSavedBacktests] = useState<SavedBacktestMeta[]>([]);
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
+  const [inspectBacktestTarget, setInspectBacktestTarget] = useState<{
+    marketplaceId?: string;
+    savedBacktestId?: string;
+  } | null>(null);
 
   const loadMarketplace = async (silent = false) => {
     if (!silent) {
@@ -402,6 +411,20 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     setEditBadge(preset.badge || (preset.botType === 'multik' ? 'Скальпинг' : 'Мой сетап'));
     setEditDescription(preset.description || '');
     setEditPriceBonus(preset.priceBonus ?? 25);
+    setEditVerifiedBacktestId(preset.verifiedBacktestId || '');
+
+    const isPurchasedCopy = Boolean(
+      preset.purchasedFromId &&
+      preset.authorId &&
+      preset.authorId !== currentUser?.id
+    );
+    if (!isPurchasedCopy && currentUser?.id) {
+      botApiService.getSavedBacktests().then((res) => {
+        if (res.success && Array.isArray(res.data)) {
+          setEditSavedBacktests(res.data);
+        }
+      });
+    }
   };
 
   const handleSaveEditedCustomPreset = async (e: React.FormEvent) => {
@@ -417,11 +440,46 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       editingPreset.authorId !== currentUser?.id
     );
 
+    let nextBacktestId = editingPreset.verifiedBacktestId;
+    let nextBacktestSummary = editingPreset.verifiedBacktestSummary;
+
+    if (!isPurchasedCopy) {
+      if (!editVerifiedBacktestId) {
+        nextBacktestId = undefined;
+        nextBacktestSummary = undefined;
+      } else if (editVerifiedBacktestId !== editingPreset.verifiedBacktestId) {
+        const chosen = editSavedBacktests.find((b) => b.id === editVerifiedBacktestId);
+        if (chosen) {
+          nextBacktestId = chosen.id;
+          nextBacktestSummary = {
+            backtestId: chosen.id,
+            title: chosen.title,
+            ticker: chosen.ticker,
+            strategy: chosen.strategy,
+            timeframe: chosen.timeframe,
+            mode: chosen.mode,
+            startDate: chosen.startDate,
+            endDate: chosen.endDate,
+            netProfitPct: Number(chosen.summary?.net_profit_pct ?? 0),
+            maxDrawdownPct: Number(chosen.summary?.max_drawdown_pct ?? 0),
+            winRatePct: Number(chosen.summary?.win_rate_pct ?? 0),
+            totalTrades: Number(chosen.summary?.total_trades ?? 0),
+            cyclesCompleted:
+              typeof chosen.summary?.cycles_completed === 'number'
+                ? chosen.summary.cycles_completed
+                : undefined,
+          } satisfies VerifiedBacktestSummary;
+        }
+      }
+    }
+
     const updatedPreset: PresetConfig = {
       ...editingPreset,
       name: editName.trim() || editingPreset.name,
       badge: editBadge.trim() || editingPreset.badge || 'Мой сетап',
       description: editDescription.trim(),
+      verifiedBacktestId: nextBacktestId,
+      verifiedBacktestSummary: nextBacktestSummary,
       ...(editingPreset.isMarketplace && !isPurchasedCopy
         ? { priceBonus: Math.max(0, Math.min(5000, Math.round(Number(editPriceBonus) || 0))) }
         : {})
@@ -729,6 +787,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   item={item}
                   onCopyOrBuy={handleCardCopyOrBuy}
                   onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                  onViewBacktest={(clickedItem) =>
+                    setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                  }
                   onUnpublish={handleUnpublishFromMarketplace}
                   isBuying={buyingId === item.id}
                 />
@@ -983,6 +1044,40 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                         );
                       })()}
 
+                      {/* ATTACHED VERIFIED BACKTEST BUTTON FOR CUSTOM / PURCHASED PRESET */}
+                      {preset.verifiedBacktestSummary && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isPurchasedCopy && preset.purchasedFromId) {
+                              setInspectBacktestTarget({ marketplaceId: preset.purchasedFromId });
+                            } else if (preset.isMarketplace && preset.marketplaceId) {
+                              setInspectBacktestTarget({ marketplaceId: preset.marketplaceId });
+                            } else if (preset.verifiedBacktestId) {
+                              setInspectBacktestTarget({ savedBacktestId: preset.verifiedBacktestId });
+                            }
+                          }}
+                          className="w-full px-3 py-2 rounded-xl border border-indigo-200/80 dark:border-indigo-900/50 bg-indigo-50/60 dark:bg-indigo-950/30 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/50 flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+                            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Бэктест: {preset.verifiedBacktestSummary.ticker} ({preset.verifiedBacktestSummary.timeframe})
+                            </span>
+                          </span>
+                          <span
+                            className={`font-mono font-bold shrink-0 ${
+                              preset.verifiedBacktestSummary.netProfitPct >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {preset.verifiedBacktestSummary.netProfitPct >= 0 ? '+' : ''}
+                            {preset.verifiedBacktestSummary.netProfitPct.toFixed(1)}% →
+                          </span>
+                        </button>
+                      )}
+
                       {/* TAGS */}
                       <div className="flex flex-wrap gap-1.5 pt-0.5">
                         {(preset.tags || []).map((t) => (
@@ -1221,6 +1316,60 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               </div>
             </div>
 
+            {/* ATTACHED VERIFIED BACKTEST SECTION IN DETAILS MODAL */}
+            {selectedDetailsItem.verifiedBacktest && (
+              <div className="p-3.5 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/30 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
+                    <FlaskConical className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <span>Прикреплённый бэктест</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-gray-500 dark:text-slate-400">
+                    {selectedDetailsItem.verifiedBacktest.startDate} — {selectedDetailsItem.verifiedBacktest.endDate}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-center">
+                  <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-800">
+                    <span className="block text-[10px] font-sans text-gray-400">Доходность</span>
+                    <span
+                      className={`font-bold ${
+                        selectedDetailsItem.verifiedBacktest.netProfitPct >= 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {selectedDetailsItem.verifiedBacktest.netProfitPct >= 0 ? '+' : ''}
+                      {selectedDetailsItem.verifiedBacktest.netProfitPct.toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-800">
+                    <span className="block text-[10px] font-sans text-gray-400">Просадка</span>
+                    <span className="font-bold text-rose-600 dark:text-rose-400">
+                      -{selectedDetailsItem.verifiedBacktest.maxDrawdownPct.toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-800">
+                    <span className="block text-[10px] font-sans text-gray-400">WinRate</span>
+                    <span className="font-bold text-gray-900 dark:text-white">
+                      {selectedDetailsItem.verifiedBacktest.winRatePct.toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const mktId = selectedDetailsItem.id;
+                    setSelectedDetailsItem(null);
+                    setInspectBacktestTarget({ marketplaceId: mktId });
+                  }}
+                  className="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>Открыть графики и журнал сделок бэктеста</span>
+                </button>
+              </div>
+            )}
+
             {/* FOOTER ACTIONS */}
             <div className="flex items-center justify-end gap-2.5 pt-1">
               <button
@@ -1365,6 +1514,32 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 />
               </div>
 
+              {(!editingPreset.authorId || editingPreset.authorId === currentUser?.id) &&
+                !editingPreset.purchasedFromId &&
+                editSavedBacktests.length > 0 && (
+                  <div className="space-y-1.5">
+                    <label className="font-semibold text-gray-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <FlaskConical className="w-3.5 h-3.5 text-indigo-500" />
+                      <span>Прикреплённый бэктест</span>
+                    </label>
+                    <select
+                      value={editVerifiedBacktestId}
+                      onChange={(e) => setEditVerifiedBacktestId(e.target.value)}
+                      className="w-full px-3 py-2 bg-gray-50 dark:bg-slate-800/90 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    >
+                      <option value="">Не прикреплять бэктест</option>
+                      {editSavedBacktests.map((bt) => {
+                        const pnl = Number(bt.summary?.net_profit_pct ?? 0);
+                        return (
+                          <option key={bt.id} value={bt.id}>
+                            [{bt.ticker} · {bt.timeframe}] {bt.title} ({pnl >= 0 ? '+' : ''}{pnl.toFixed(2)}%)
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
+
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -1492,6 +1667,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* INSPECT ATTACHED BACKTEST MODAL */}
+      <SharedBacktestModal
+        marketplaceId={inspectBacktestTarget?.marketplaceId || null}
+        savedBacktestId={inspectBacktestTarget?.savedBacktestId || null}
+        onClose={() => setInspectBacktestTarget(null)}
+        isAuthenticated={Boolean(currentUser)}
+      />
 
     </div>
   );
