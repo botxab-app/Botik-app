@@ -36,6 +36,7 @@ import { botApiService } from '../../services/botApiService';
 import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
 import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { formatExitReason, formatTradeReason } from '../../utils/backtestReason';
 
 interface BacktestModalProps {
   isOpen: boolean;
@@ -123,15 +124,6 @@ function formatMskFull(isoOrMs: string | number | undefined): string {
     return String(isoOrMs);
   }
 }
-
-const EXIT_REASON_LABELS: Record<string, string> = {
-  take_profit: 'Тейк-профит',
-  breakeven: 'Breakeven',
-  adverse_exit: 'Защитный стоп',
-  trailing_stop: 'Трейлинг-стоп',
-  indicator: 'Сигнал индикатора',
-  reverse: 'Переворот позиции',
-};
 
 const TICKS_SOURCE_LABELS: Record<string, string> = {
   sub_tf_closed: 'Закрытые свечи ТФ + младший ТФ',
@@ -564,7 +556,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
               t.entry_price,
               t.exit_price,
               t.quantity,
-              t.exit_reason,
+              formatTradeReason(t),
               t.commission,
               t.pnl_rub,
               t.pnl_pct,
@@ -1488,7 +1480,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                       <span className="font-sans text-gray-500 dark:text-slate-400">
                         Выходы:{' '}
                         {Object.entries(summary.exit_reasons)
-                          .map(([r, cnt]) => `${EXIT_REASON_LABELS[r] || r}: ${cnt}`)
+                          .map(([r, cnt]) => `${formatExitReason(r)}: ${cnt}`)
                           .join(' · ')}
                       </span>
                     )}
@@ -1599,6 +1591,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     candles={report.candles}
                     fills={report.fills}
                     priceScale={priceScale}
+                    rsiOverbought={summary.rsi_overbought ?? lastRunParams?.rsiOverbought ?? config.rsiOverbought}
+                    rsiOversold={summary.rsi_oversold ?? lastRunParams?.rsiOversold ?? config.rsiOversold}
                   />
                 )}
 
@@ -1646,8 +1640,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                                   {formatMoexPrice(tr.exit_price, priceScale)}
                                 </td>
                                 <td className="py-2 px-3 text-right">{tr.quantity}</td>
-                                <td className="py-2 px-3 font-sans text-gray-600 dark:text-slate-300">
-                                  {EXIT_REASON_LABELS[tr.exit_reason] || tr.exit_reason}
+                                <td className="py-2 px-3 font-sans text-gray-600 dark:text-slate-300 whitespace-nowrap">
+                                  {formatTradeReason(tr)}
                                 </td>
                                 <td className="py-2 px-3 text-right text-gray-500 dark:text-slate-400">
                                   {tr.commission.toFixed(2)} ₽

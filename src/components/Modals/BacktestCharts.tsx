@@ -310,12 +310,24 @@ interface PriceCandlesTradesChartProps {
   candles: BacktestCandlePoint[];
   fills: BacktestFillRecord[];
   priceScale?: number;
+  rsiOverbought?: number;
+  rsiOversold?: number;
+}
+
+function formatOscValue(val: number): string {
+  const abs = Math.abs(val);
+  if (abs >= 100) return val.toFixed(1);
+  if (abs >= 10) return val.toFixed(2);
+  if (abs >= 1) return val.toFixed(2);
+  return val.toFixed(3);
 }
 
 export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = ({
   candles,
   fills,
   priceScale = 2,
+  rsiOverbought = 70,
+  rsiOversold = 30,
 }) => {
   const [windowMode, setWindowMode] = useState<'all' | 'last120' | 'last60'>(() =>
     candles.length > 160 ? 'last120' : 'all'
@@ -350,6 +362,10 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         volume: chunk.reduce((acc, c) => acc + (c.volume || 0), 0),
         fast_ma: last.fast_ma,
         slow_ma: last.slow_ma,
+        macd: last.macd,
+        macd_signal: last.macd_signal,
+        macd_hist: last.macd_hist,
+        rsi: last.rsi,
       });
     }
     return compressed;
@@ -385,20 +401,42 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
   const layout = useMemo(() => {
     if (!visibleCandles.length) return null;
     const width = 880;
-    const height = 310;
     const padL = 68;
     const padR = 16;
     const padT = 16;
-    const padB = 28;
+    const padB = 26;
+    const plotH = 268;
+    const gap = 18;
+    const macdH = 84;
+    const rsiH = 74;
     const plotW = width - padL - padR;
-    const plotH = height - padT - padB;
 
     const prices: number[] = [];
+    let hasMacd = false;
+    let hasRsi = false;
+    const macdValues: number[] = [];
+
     for (const c of visibleCandles) {
       prices.push(c.low, c.high);
       if (typeof c.fast_ma === 'number') prices.push(c.fast_ma);
       if (typeof c.slow_ma === 'number') prices.push(c.slow_ma);
+      if (typeof c.macd === 'number') {
+        hasMacd = true;
+        macdValues.push(c.macd);
+      }
+      if (typeof c.macd_signal === 'number') {
+        hasMacd = true;
+        macdValues.push(c.macd_signal);
+      }
+      if (typeof c.macd_hist === 'number') {
+        hasMacd = true;
+        macdValues.push(c.macd_hist);
+      }
+      if (typeof c.rsi === 'number') {
+        hasRsi = true;
+      }
     }
+
     const minP = Math.min(...prices);
     const maxP = Math.max(...prices);
     const span = Math.max(maxP - minP, minP * 0.004 || 0.1);
@@ -407,30 +445,81 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
 
     const stepX = plotW / Math.max(1, visibleCandles.length);
     const bodyW = Math.max(2, Math.min(11, stepX * 0.64));
+    const histW = Math.max(1.5, Math.min(8, stepX * 0.56));
     const xAt = (i: number) => padL + (i + 0.5) * stepX;
     const yAt = (p: number) => padT + plotH - ((p - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
 
-    const buildMaPoints = (key: 'fast_ma' | 'slow_ma') =>
-      visibleCandles
-        .map((c, idx) => (typeof c[key] === 'number' ? `${xAt(idx).toFixed(1)},${yAt(c[key] as number).toFixed(1)}` : null))
-        .filter(Boolean)
-        .join(' ');
+    const buildLinePath = (
+      extractor: (c: BacktestCandlePoint) => number | undefined,
+      yMapper: (v: number) => number
+    ): string => {
+      const segments: string[] = [];
+      let penDown = false;
+      visibleCandles.forEach((c, idx) => {
+        const val = extractor(c);
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          const cmd = penDown ? 'L' : 'M';
+          segments.push(`${cmd} ${xAt(idx).toFixed(1)},${yMapper(val).toFixed(1)}`);
+          penDown = true;
+        } else {
+          penDown = false;
+        }
+      });
+      return segments.join(' ');
+    };
+
+    const macdTop = padT + plotH + gap;
+    const macdMinRaw = macdValues.length ? Math.min(0, ...macdValues) : -1;
+    const macdMaxRaw = macdValues.length ? Math.max(0, ...macdValues) : 1;
+    const macdSpan = Math.max(macdMaxRaw - macdMinRaw, 1e-4);
+    const macdMin = macdMinRaw - macdSpan * 0.12;
+    const macdMax = macdMaxRaw + macdSpan * 0.12;
+    const yMacdAt = (v: number) =>
+      macdTop + macdH - ((v - macdMin) / Math.max(1e-9, macdMax - macdMin)) * macdH;
+    const macdZeroY = yMacdAt(0);
+
+    const rsiTop = (hasMacd ? macdTop + macdH : padT + plotH) + gap;
+    const yRsiAt = (v: number) =>
+      rsiTop + rsiH - (Math.min(100, Math.max(0, v)) / 100) * rsiH;
+
+    const plotBottom = hasRsi
+      ? rsiTop + rsiH
+      : hasMacd
+        ? macdTop + macdH
+        : padT + plotH;
+    const totalHeight = plotBottom + padB;
 
     return {
       width,
-      height,
+      totalHeight,
       padL,
       padT,
       plotW,
       plotH,
+      plotBottom,
       yMin,
       yMax,
       stepX,
       bodyW,
+      histW,
       xAt,
       yAt,
-      fastMaPts: buildMaPoints('fast_ma'),
-      slowMaPts: buildMaPoints('slow_ma'),
+      fastMaPath: buildLinePath((c) => c.fast_ma, yAt),
+      slowMaPath: buildLinePath((c) => c.slow_ma, yAt),
+      hasMacd,
+      macdTop,
+      macdH,
+      macdMin,
+      macdMax,
+      macdZeroY,
+      yMacdAt,
+      macdPath: hasMacd ? buildLinePath((c) => c.macd, yMacdAt) : '',
+      macdSignalPath: hasMacd ? buildLinePath((c) => c.macd_signal, yMacdAt) : '',
+      hasRsi,
+      rsiTop,
+      rsiH,
+      yRsiAt,
+      rsiPath: hasRsi ? buildLinePath((c) => c.rsi, yRsiAt) : '',
     };
   }, [visibleCandles]);
 
@@ -479,6 +568,41 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
               MA2 {formatMoexPrice(activeCandle.slow_ma, priceScale)}
             </span>
           )}
+          {typeof activeCandle.macd === 'number' && (
+            <span className="text-sky-600 dark:text-sky-400">
+              MACD {formatOscValue(activeCandle.macd)}
+            </span>
+          )}
+          {typeof activeCandle.macd_signal === 'number' && (
+            <span className="text-orange-600 dark:text-orange-400">
+              Sig {formatOscValue(activeCandle.macd_signal)}
+            </span>
+          )}
+          {typeof activeCandle.macd_hist === 'number' && (
+            <span
+              className={
+                activeCandle.macd_hist >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }
+            >
+              Hist {activeCandle.macd_hist >= 0 ? '+' : ''}
+              {formatOscValue(activeCandle.macd_hist)}
+            </span>
+          )}
+          {typeof activeCandle.rsi === 'number' && (
+            <span
+              className={
+                activeCandle.rsi >= rsiOverbought
+                  ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                  : activeCandle.rsi <= rsiOversold
+                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                    : 'text-purple-600 dark:text-purple-400'
+              }
+            >
+              RSI {activeCandle.rsi.toFixed(1)}
+            </span>
+          )}
           {activeFills.length > 0 && (
             <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
               {activeFills.map((f) => `${f.side} ${f.quantity} @ ${formatMoexPrice(f.price, priceScale)}`).join(', ')}
@@ -510,15 +634,15 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         </div>
       </div>
 
-      {/* Candlestick + MA + Fills SVG */}
+      {/* Candlestick + MA + Fills + MACD + RSI SVG */}
       <div className="w-full overflow-hidden">
         <svg
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          viewBox={`0 0 ${layout.width} ${layout.totalHeight}`}
           className="w-full h-auto select-none cursor-crosshair"
           onMouseMove={handleMouseMove}
           onMouseLeave={() => setHoverIdx(null)}
         >
-          {/* Horizontal gridlines */}
+          {/* Horizontal gridlines (Price) */}
           {[0, 0.25, 0.5, 0.75, 1].map((t) => {
             const p = layout.yMin + t * (layout.yMax - layout.yMin);
             const y = layout.yAt(p);
@@ -544,19 +668,6 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
               </g>
             );
           })}
-
-          {/* Hover vertical guide */}
-          {hoverIdx !== null && (
-            <line
-              x1={layout.xAt(activeIdx)}
-              x2={layout.xAt(activeIdx)}
-              y1={layout.padT}
-              y2={layout.padT + layout.plotH}
-              stroke="#64748b"
-              strokeDasharray="3 3"
-              strokeWidth="1"
-            />
-          )}
 
           {/* Candlesticks */}
           {visibleCandles.map((c, idx) => {
@@ -585,22 +696,22 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
           })}
 
           {/* MA Overlays */}
-          {layout.slowMaPts && (
-            <polyline
+          {layout.slowMaPath && (
+            <path
+              d={layout.slowMaPath}
               fill="none"
               stroke="#f59e0b"
               strokeWidth="1.6"
               opacity="0.9"
-              points={layout.slowMaPts}
             />
           )}
-          {layout.fastMaPts && (
-            <polyline
+          {layout.fastMaPath && (
+            <path
+              d={layout.fastMaPath}
               fill="none"
               stroke="#6366f1"
               strokeWidth="1.6"
               opacity="0.95"
-              points={layout.fastMaPts}
             />
           )}
 
@@ -636,6 +747,204 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
             });
           })}
 
+          {/* MACD Sub-chart Panel */}
+          {layout.hasMacd && (
+            <g>
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.macdTop}
+                y2={layout.macdTop}
+                stroke="currentColor"
+                className="text-gray-200 dark:text-slate-700"
+                strokeWidth="1"
+              />
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.macdZeroY}
+                y2={layout.macdZeroY}
+                stroke="#64748b"
+                strokeDasharray="3 3"
+                strokeWidth="0.9"
+                opacity="0.45"
+              />
+              <text
+                x={layout.padL + 4}
+                y={layout.macdTop + 11}
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono font-semibold"
+              >
+                MACD
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.macdTop + 9}
+                textAnchor="end"
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono"
+              >
+                {formatOscValue(layout.macdMax)}
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.macdZeroY + 3}
+                textAnchor="end"
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono"
+              >
+                0
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.macdTop + layout.macdH}
+                textAnchor="end"
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono"
+              >
+                {formatOscValue(layout.macdMin)}
+              </text>
+
+              {/* MACD Histogram bars */}
+              {visibleCandles.map((c, idx) => {
+                if (typeof c.macd_hist !== 'number') return null;
+                const cx = layout.xAt(idx);
+                const valY = layout.yMacdAt(c.macd_hist);
+                const isPos = c.macd_hist >= 0;
+                const barY = isPos ? valY : layout.macdZeroY;
+                const barH = Math.max(1, Math.abs(valY - layout.macdZeroY));
+                return (
+                  <rect
+                    key={`mh-${idx}`}
+                    x={cx - layout.histW / 2}
+                    y={barY}
+                    width={layout.histW}
+                    height={barH}
+                    fill={isPos ? '#10b981' : '#f43f5e'}
+                    fillOpacity="0.62"
+                    rx="0.5"
+                  />
+                );
+              })}
+
+              {/* MACD & Signal lines */}
+              {layout.macdPath && (
+                <path
+                  d={layout.macdPath}
+                  fill="none"
+                  stroke="#0ea5e9"
+                  strokeWidth="1.5"
+                  opacity="0.95"
+                />
+              )}
+              {layout.macdSignalPath && (
+                <path
+                  d={layout.macdSignalPath}
+                  fill="none"
+                  stroke="#f97316"
+                  strokeWidth="1.35"
+                  opacity="0.92"
+                />
+              )}
+            </g>
+          )}
+
+          {/* RSI Sub-chart Panel */}
+          {layout.hasRsi && (
+            <g>
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.rsiTop}
+                y2={layout.rsiTop}
+                stroke="currentColor"
+                className="text-gray-200 dark:text-slate-700"
+                strokeWidth="1"
+              />
+              {/* Overbought / Mid / Oversold lines */}
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.yRsiAt(rsiOverbought)}
+                y2={layout.yRsiAt(rsiOverbought)}
+                stroke="#f43f5e"
+                strokeDasharray="3 3"
+                strokeWidth="0.9"
+                opacity="0.55"
+              />
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.yRsiAt(50)}
+                y2={layout.yRsiAt(50)}
+                stroke="#64748b"
+                strokeDasharray="2 4"
+                strokeWidth="0.8"
+                opacity="0.35"
+              />
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={layout.yRsiAt(rsiOversold)}
+                y2={layout.yRsiAt(rsiOversold)}
+                stroke="#10b981"
+                strokeDasharray="3 3"
+                strokeWidth="0.9"
+                opacity="0.55"
+              />
+              <text
+                x={layout.padL + 4}
+                y={layout.rsiTop + 11}
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono font-semibold"
+              >
+                RSI
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.yRsiAt(rsiOverbought) + 3}
+                textAnchor="end"
+                className="fill-rose-500 dark:fill-rose-400 text-[9px] font-mono"
+              >
+                {rsiOverbought}
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.yRsiAt(50) + 3}
+                textAnchor="end"
+                className="fill-gray-400 dark:fill-slate-500 text-[9px] font-mono"
+              >
+                50
+              </text>
+              <text
+                x={layout.padL - 8}
+                y={layout.yRsiAt(rsiOversold) + 3}
+                textAnchor="end"
+                className="fill-emerald-500 dark:fill-emerald-400 text-[9px] font-mono"
+              >
+                {rsiOversold}
+              </text>
+
+              {layout.rsiPath && (
+                <path
+                  d={layout.rsiPath}
+                  fill="none"
+                  stroke="#a855f7"
+                  strokeWidth="1.6"
+                  opacity="0.95"
+                />
+              )}
+            </g>
+          )}
+
+          {/* Shared hover vertical guide across all panels */}
+          {hoverIdx !== null && (
+            <line
+              x1={layout.xAt(activeIdx)}
+              x2={layout.xAt(activeIdx)}
+              y1={layout.padT}
+              y2={layout.plotBottom}
+              stroke="#64748b"
+              strokeDasharray="3 3"
+              strokeWidth="1"
+            />
+          )}
+
           {/* X-axis labels */}
           {[0, 0.5, 1].map((frac, idx) => {
             const cIdx = Math.min(visibleCandles.length - 1, Math.round(frac * (visibleCandles.length - 1)));
@@ -643,7 +952,7 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
               <text
                 key={idx}
                 x={layout.xAt(cIdx)}
-                y={layout.height - 6}
+                y={layout.totalHeight - 6}
                 textAnchor={idx === 0 ? 'start' : idx === 2 ? 'end' : 'middle'}
                 className="fill-gray-400 dark:fill-slate-500 text-[10px] font-mono"
               >
@@ -662,14 +971,36 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         <span className="inline-flex items-center gap-1.5">
           <span className="text-rose-500 font-bold">▼</span> Продажа (SELL)
         </span>
-        {layout.fastMaPts && (
+        {layout.fastMaPath && (
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-indigo-500 inline-block" /> Быстрая MA
           </span>
         )}
-        {layout.slowMaPts && (
+        {layout.slowMaPath && (
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-amber-500 inline-block" /> Медленная MA
+          </span>
+        )}
+        {layout.hasMacd && (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-0.5 bg-sky-500 inline-block" /> MACD
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-0.5 bg-orange-500 inline-block" /> Signal
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex items-end gap-0.5">
+                <span className="w-1 h-2 bg-emerald-500/75 inline-block rounded-xs" />
+                <span className="w-1 h-1.5 bg-rose-500/75 inline-block rounded-xs" />
+              </span>
+              Гистограмма MACD
+            </span>
+          </>
+        )}
+        {layout.hasRsi && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 bg-purple-500 inline-block" /> RSI ({rsiOversold}/{rsiOverbought})
           </span>
         )}
       </div>

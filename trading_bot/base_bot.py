@@ -257,6 +257,7 @@ class BCSBaseBot:
         self._order_retry_cooldown_until: float = 0.0
         self.deferred_order: Optional[Dict[str, Any]] = None
         self._last_chase_count: int = 0
+        self._next_order_context: Optional[Dict[str, Any]] = None
 
         self.active_orders: List[str] = []
         self.orders_confirmed: Dict[str, bool] = {}
@@ -4155,6 +4156,22 @@ class BCSBaseBot:
             "updated_at": now,
             "chases_count": chases,
         }
+        sig_reason = (
+            meta.get('signal_reason')
+            or meta.get('signal_kind')
+            or prev_def.get('signal_reason')
+            or prev_def.get('signal_kind')
+        )
+        sig_sources = (
+            meta.get('signal_sources')
+            if meta.get('signal_sources') is not None
+            else prev_def.get('signal_sources')
+        )
+        if sig_reason:
+            self.deferred_order["signal_reason"] = str(sig_reason)
+            self.deferred_order["signal_kind"] = str(sig_reason)
+        if sig_sources:
+            self.deferred_order["signal_sources"] = [str(s) for s in sig_sources if s]
         if rem_qty > 0:
             self.deferred_order["quantity"] = rem_qty
         scale = getattr(self, 'price_scale', 4) or 4
@@ -4215,6 +4232,12 @@ class BCSBaseBot:
                     m['prev_avg_price'] = 0.0
             if getattr(self, '_last_chase_count', 0) > 0 and 'chases_count' not in m:
                 m['chases_count'] = self._last_chase_count
+            next_ctx = getattr(self, '_next_order_context', None)
+            if isinstance(next_ctx, dict):
+                if not m.get('signal_reason') and next_ctx.get('reason'):
+                    m['signal_reason'] = next_ctx.get('reason')
+                if 'signal_sources' not in m and next_ctx.get('sources') is not None:
+                    m['signal_sources'] = list(next_ctx.get('sources') or [])
             self._active_order_meta[client_order_id] = m
             if not hasattr(self, '_order_meta_history') or self._order_meta_history is None:
                 self._order_meta_history = {}

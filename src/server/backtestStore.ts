@@ -122,7 +122,15 @@ function stripIndicatorsFromReport(report: BacktestReport): BacktestReport {
   return {
     ...report,
     candles: report.candles.map((c) => {
-      const { fast_ma: _f, slow_ma: _s, ...rest } = c;
+      const {
+        fast_ma: _f,
+        slow_ma: _s,
+        macd: _m,
+        macd_signal: _ms,
+        macd_hist: _mh,
+        rsi: _r,
+        ...rest
+      } = c;
       return rest;
     }),
   };
@@ -168,6 +176,10 @@ function downsampleChartCandles(
     };
     if (typeof last.fast_ma === 'number') agg.fast_ma = last.fast_ma;
     if (typeof last.slow_ma === 'number') agg.slow_ma = last.slow_ma;
+    if (typeof last.macd === 'number') agg.macd = last.macd;
+    if (typeof last.macd_signal === 'number') agg.macd_signal = last.macd_signal;
+    if (typeof last.macd_hist === 'number') agg.macd_hist = last.macd_hist;
+    if (typeof last.rsi === 'number') agg.rsi = last.rsi;
     compressedHead.push(agg);
   }
   return [...compressedHead, ...tail];

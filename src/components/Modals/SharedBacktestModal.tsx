@@ -21,6 +21,7 @@ import { botApiService } from '../../services/botApiService';
 import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
 import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { formatTradeReason } from '../../utils/backtestReason';
 
 interface SharedBacktestModalProps {
   shareToken?: string | null;
@@ -36,15 +37,6 @@ const MODE_LABELS: Record<string, string> = {
   m1_fast: 'По минутным свечам',
   m1_liquidity: 'Гибридный M1 + ликвидность',
   ticks_real: 'Тиковый (AllTrades)',
-};
-
-const EXIT_REASON_LABELS: Record<string, string> = {
-  take_profit: 'Тейк-профит',
-  breakeven: 'Breakeven',
-  adverse_exit: 'Защитный стоп',
-  trailing_stop: 'Трейлинг-стоп',
-  indicator: 'Сигнал индикатора',
-  reverse: 'Переворот позиции',
 };
 
 function formatMskFull(isoOrMs: string | number | undefined): string {
@@ -205,7 +197,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
               t.entry_price,
               t.exit_price,
               t.quantity,
-              t.exit_reason,
+              formatTradeReason(t),
               t.commission,
               t.pnl_rub,
               t.pnl_pct,
@@ -556,6 +548,8 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                       candles={report.candles}
                       fills={report.fills}
                       priceScale={priceScale}
+                      rsiOverbought={summary.rsi_overbought ?? record?.params?.rsiOverbought}
+                      rsiOversold={summary.rsi_oversold ?? record?.params?.rsiOversold}
                     />
                   )}
 
@@ -603,8 +597,8 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                                     {formatMoexPrice(tr.exit_price, priceScale)}
                                   </td>
                                   <td className="py-2 px-3 text-right">{tr.quantity}</td>
-                                  <td className="py-2 px-3 font-sans text-gray-600 dark:text-slate-300">
-                                    {EXIT_REASON_LABELS[tr.exit_reason] || tr.exit_reason}
+                                  <td className="py-2 px-3 font-sans text-gray-600 dark:text-slate-300 whitespace-nowrap">
+                                    {formatTradeReason(tr)}
                                   </td>
                                   <td className="py-2 px-3 text-right text-gray-500 dark:text-slate-400">
                                     {tr.commission.toFixed(2)} ₽

@@ -39,7 +39,11 @@ try:
         HistoricalDataset,
         parse_utc_datetime,
     )
-    from .candle_store import calculate_sma_series
+    from .candle_store import (
+        calculate_macd_series,
+        calculate_rsi_series,
+        calculate_sma_series,
+    )
     from .common import logger as _bot_logger
 except ImportError:
     from trading_bot.adapters.backtest_adapter import (
@@ -54,7 +58,11 @@ except ImportError:
         HistoricalDataset,
         parse_utc_datetime,
     )
-    from trading_bot.candle_store import calculate_sma_series
+    from trading_bot.candle_store import (
+        calculate_macd_series,
+        calculate_rsi_series,
+        calculate_sma_series,
+    )
     from trading_bot.common import logger as _bot_logger
 
 
@@ -285,9 +293,18 @@ class _MultikTradeRecorder:
         self.open_comm: float = 0.0
         self.open_time: Optional[str] = None
         self.open_ts_ms: int = 0
+        self.open_entry_reason: Optional[str] = None
+        self.open_entry_sources: List[str] = []
         self.closed_trades: List[Dict[str, Any]] = []
 
-    def process_fill(self, fill: Dict[str, Any], close_reason_hint: Optional[str] = None) -> None:
+    def process_fill(
+        self,
+        fill: Dict[str, Any],
+        entry_reason_hint: Optional[str] = None,
+        entry_sources_hint: Optional[List[str]] = None,
+        close_reason_hint: Optional[str] = None,
+        close_sources_hint: Optional[List[str]] = None,
+    ) -> None:
         side = str(fill.get("side") or "").strip().upper()
         qty = float(fill.get("quantity") or 0.0)
         price = float(fill.get("price") or 0.0)
@@ -305,12 +322,20 @@ class _MultikTradeRecorder:
             self.open_comm = comm
             self.open_time = fill_time
             self.open_ts_ms = fill_ts_ms
+            self.open_entry_reason = entry_reason_hint or "indicator"
+            self.open_entry_sources = list(entry_sources_hint or [])
             return
 
         if (self.open_side == "LONG" and side == "BUY") or (self.open_side == "SHORT" and side == "SELL"):
             self.open_qty += qty
             self.open_cost += qty * price
             self.open_comm += comm
+            if entry_sources_hint:
+                for src in entry_sources_hint:
+                    if src and src not in self.open_entry_sources:
+                        self.open_entry_sources.append(src)
+            if not self.open_entry_reason and entry_reason_hint:
+                self.open_entry_reason = entry_reason_hint
             return
 
         # 2. Закрытие (полное, частичное или с переворотом)
@@ -345,7 +370,10 @@ class _MultikTradeRecorder:
             "pnl_rub": round(net_pnl, 2),
             "pnl_pct": round(pnl_pct, 3),
             "commission": round(total_comm, 4),
+            "entry_reason": self.open_entry_reason or "indicator",
+            "entry_sources": list(self.open_entry_sources),
             "exit_reason": close_reason_hint or "indicator",
+            "exit_sources": list(close_sources_hint or []),
             "is_partial": is_partial,
         })
 
@@ -364,6 +392,8 @@ class _MultikTradeRecorder:
                 self.open_comm = max(0.0, comm - exit_comm_share)
                 self.open_time = fill_time
                 self.open_ts_ms = fill_ts_ms
+                self.open_entry_reason = entry_reason_hint or "reverse"
+                self.open_entry_sources = list(entry_sources_hint or close_sources_hint or [])
             else:
                 self.open_side = None
                 self.open_qty = 0.0
@@ -371,6 +401,8 @@ class _MultikTradeRecorder:
                 self.open_comm = 0.0
                 self.open_time = None
                 self.open_ts_ms = 0
+                self.open_entry_reason = None
+                self.open_entry_sources = []
 
 
 def _compute_common_metrics(
@@ -635,6 +667,9 @@ def _downsample_chart_candles(
             agg["fast_ma"] = last_c["fast_ma"]
         if "slow_ma" in last_c and last_c["slow_ma"] is not None:
             agg["slow_ma"] = last_c["slow_ma"]
+        for ind_key in ("macd", "macd_signal", "macd_hist", "rsi"):
+            if ind_key in last_c and last_c[ind_key] is not None:
+                agg[ind_key] = last_c[ind_key]
         compressed_head.append(agg)
 
     return compressed_head + tail
@@ -646,8 +681,14 @@ def _enrich_candles_with_indicators(
     fast_period: int,
     slow_period: int,
     use_ma: bool,
+    use_macd: bool = False,
+    macd_fast: int = 12,
+    macd_slow: int = 26,
+    macd_signal: int = 9,
+    use_rsi: bool = False,
+    rsi_period: int = 14,
 ) -> List[Dict[str, Any]]:
-    """Добавляет значения Fast/Slow MA к свечам тестового периода для отрисовки на графике."""
+    """Добавляет значения индикаторов (MA, MACD, RSI) к свечам тестового периода для отрисовки на графике."""
     if not tf_candles:
         return []
     combined = list(warmup_tf or []) + list(tf_candles)
@@ -658,6 +699,26 @@ def _enrich_candles_with_indicators(
     else:
         fast_series = [None] * len(combined)
         slow_series = [None] * len(combined)
+
+    if use_macd:
+        macd_data = calculate_macd_series(
+            combined,
+            fast=macd_fast,
+            slow=macd_slow,
+            signal=macd_signal,
+        )
+        macd_series = macd_data["macd"]
+        macd_sig_series = macd_data["macd_signal"]
+        macd_hist_series = macd_data["macd_hist"]
+    else:
+        macd_series = [None] * len(combined)
+        macd_sig_series = [None] * len(combined)
+        macd_hist_series = [None] * len(combined)
+
+    if use_rsi and rsi_period > 0:
+        rsi_series = calculate_rsi_series(combined, period=rsi_period)
+    else:
+        rsi_series = [None] * len(combined)
 
     out: List[Dict[str, Any]] = []
     for i, c in enumerate(tf_candles):
@@ -674,6 +735,14 @@ def _enrich_candles_with_indicators(
             item["fast_ma"] = round(float(fast_series[idx]), 6)
         if idx < len(slow_series) and slow_series[idx] is not None:
             item["slow_ma"] = round(float(slow_series[idx]), 6)
+        if idx < len(macd_series) and macd_series[idx] is not None:
+            item["macd"] = round(float(macd_series[idx]), 6)
+        if idx < len(macd_sig_series) and macd_sig_series[idx] is not None:
+            item["macd_signal"] = round(float(macd_sig_series[idx]), 6)
+        if idx < len(macd_hist_series) and macd_hist_series[idx] is not None:
+            item["macd_hist"] = round(float(macd_hist_series[idx]), 6)
+        if idx < len(rsi_series) and rsi_series[idx] is not None:
+            item["rsi"] = round(float(rsi_series[idx]), 4)
         out.append(item)
     return _downsample_chart_candles(out)
 
@@ -860,15 +929,44 @@ def run_backtest(
                 bot_obj.reconcile_active_orders(force=True)
             # Подхватываем любые новые fills в трекер сделок Multik
             if strategy == "multik":
-                reason_hint = getattr(bot_obj, "_last_close_reason", None)
+                meta_hist = getattr(bot_obj, "_order_meta_history", None) or {}
                 while processed_fills_idx < len(adapter.fills_log):
                     fl = adapter.fills_log[processed_fills_idx]
                     processed_fills_idx += 1
+                    cid = str(fl.get("client_order_id") or "")
+                    oid = str(fl.get("order_id") or "")
+                    ord_meta = meta_hist.get(cid) or meta_hist.get(oid) or {}
+
+                    entry_reason_hint = (
+                        ord_meta.get("signal_reason")
+                        or getattr(bot_obj, "_last_entry_reason", None)
+                    )
+                    entry_sources_hint = (
+                        list(ord_meta.get("signal_sources") or [])
+                        if "signal_sources" in ord_meta
+                        else list(getattr(bot_obj, "_last_entry_sources", None) or [])
+                    )
+                    close_reason_hint = (
+                        ord_meta.get("signal_reason")
+                        or getattr(bot_obj, "_last_close_reason", None)
+                    )
+                    close_sources_hint = (
+                        list(ord_meta.get("signal_sources") or [])
+                        if "signal_sources" in ord_meta
+                        else list(getattr(bot_obj, "_last_close_sources", None) or [])
+                    )
+
                     prev_closed_len = len(multik_recorder.closed_trades)
-                    multik_recorder.process_fill(fl, close_reason_hint=reason_hint)
+                    multik_recorder.process_fill(
+                        fl,
+                        entry_reason_hint=entry_reason_hint,
+                        entry_sources_hint=entry_sources_hint,
+                        close_reason_hint=close_reason_hint,
+                        close_sources_hint=close_sources_hint,
+                    )
                     if len(multik_recorder.closed_trades) > prev_closed_len and multik_recorder.open_side is None:
                         bot_obj._last_close_reason = None
-                        reason_hint = None
+                        bot_obj._last_close_sources = []
 
         def _on_bot_step(dt_utc: datetime, price_val: float, matched_list: List[Dict[str, Any]]) -> None:
             nonlocal max_step_reached, budget_exhausted_events, was_budget_exhausted
@@ -1145,7 +1243,9 @@ def run_backtest(
         reason_counts: Dict[str, int] = {}
         for t in closed_trades:
             r = str(t.get("exit_reason") or "indicator")
-            reason_counts[r] = reason_counts.get(r, 0) + 1
+            srcs = [str(s) for s in (t.get("exit_sources") or []) if s]
+            key = f"indicator:{'+'.join(srcs)}" if (r == "indicator" and srcs) else r
+            reason_counts[key] = reason_counts.get(key, 0) + 1
         strategy_metrics = {
             "long_trades": len(long_tr),
             "short_trades": len(short_tr),
@@ -1171,13 +1271,38 @@ def run_backtest(
 
     fast_p = int(_pick(cfg, "fast_period", "fastPeriod", default=9))
     slow_p = int(_pick(cfg, "slow_period", "slowPeriod", default=21))
-    use_ma_flag = bool(strategy == "multik" and _to_bool(_pick(cfg, "use_ma", "useMa", default=True), True))
+    if strategy == "multik" and bot_obj is not None:
+        use_ma_flag = bool(getattr(bot_obj, "use_ma", False))
+        use_macd_flag = bool(getattr(bot_obj, "use_macd", False) or getattr(bot_obj, "use_macd_hist", False))
+        use_rsi_flag = bool(getattr(bot_obj, "use_rsi", False))
+        macd_fast_p = int(getattr(bot_obj, "macd_fast", 12) or 12)
+        macd_slow_p = int(getattr(bot_obj, "macd_slow", 26) or 26)
+        macd_signal_p = int(getattr(bot_obj, "macd_signal", 9) or 9)
+        rsi_p = int(getattr(bot_obj, "rsi_period", 14) or 14)
+        if use_rsi_flag:
+            summary["rsi_overbought"] = float(getattr(bot_obj, "rsi_overbought", 70.0) or 70.0)
+            summary["rsi_oversold"] = float(getattr(bot_obj, "rsi_oversold", 30.0) or 30.0)
+    else:
+        use_ma_flag = False
+        use_macd_flag = False
+        use_rsi_flag = False
+        macd_fast_p = 12
+        macd_slow_p = 26
+        macd_signal_p = 9
+        rsi_p = 14
+
     chart_candles = _enrich_candles_with_indicators(
         dataset.warmup_tf_candles,
         dataset.tf_candles,
         fast_period=fast_p,
         slow_period=slow_p,
         use_ma=use_ma_flag,
+        use_macd=use_macd_flag,
+        macd_fast=macd_fast_p,
+        macd_slow=macd_slow_p,
+        macd_signal=macd_signal_p,
+        use_rsi=use_rsi_flag,
+        rsi_period=rsi_p,
     )
 
     elapsed_ms = int(round((_REAL_TIME_FN() - t_started) * 1000))

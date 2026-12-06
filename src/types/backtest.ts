@@ -43,6 +43,10 @@ export interface BacktestCandlePoint {
   volume: number;
   fast_ma?: number;
   slow_ma?: number;
+  macd?: number;
+  macd_signal?: number;
+  macd_hist?: number;
+  rsi?: number;
 }
 
 export interface BacktestFillRecord {
@@ -82,7 +86,10 @@ export interface BacktestClosedTrade {
   pnl_rub: number;
   pnl_pct: number;
   commission: number;
+  entry_reason?: string;
+  entry_sources?: string[];
   exit_reason: string;
+  exit_sources?: string[];
   is_partial?: boolean;
 }
 
@@ -162,6 +169,8 @@ export interface BacktestSummary {
   long_pnl_rub?: number;
   short_pnl_rub?: number;
   exit_reasons?: Record<string, number>;
+  rsi_overbought?: number;
+  rsi_oversold?: number;
   // Two-level closed-candle stats
   sub_timeframe?: string;
   sub_tf_descents?: number;

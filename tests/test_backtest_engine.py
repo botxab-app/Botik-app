@@ -362,6 +362,82 @@ class TestBacktestEngine(unittest.TestCase):
         self.assertEqual(report["dataset"]["ticks_source"], "moex_iss_trades")
         self.assertGreaterEqual(report["summary"]["total_fills"], 1)
 
+    def test_multik_candles_macd_and_rsi_enrichment(self):
+        from trading_bot.candle_store import (
+            calculate_macd_indicator,
+            calculate_macd_series,
+            calculate_rsi_indicator,
+            calculate_rsi_series,
+        )
+
+        wu_start = datetime(2026, 11, 10, 4, 0, 0, tzinfo=timezone.utc)
+        wu_closes = [100.0 + (i % 7) * 0.4 - i * 0.05 for i in range(45)]
+        warmup_m1 = _make_m1_candles_from_closes(wu_start, wu_closes, volume=3000, wick=0.05)
+
+        test_start = wu_start + timedelta(minutes=45)
+        test_closes = [99.0, 99.6, 100.4, 101.2, 102.0, 101.5, 100.7, 99.9, 99.2, 100.1, 101.0]
+        test_m1 = _make_m1_candles_from_closes(test_start, test_closes, volume=4000, wick=0.05)
+        all_candles = warmup_m1 + test_m1
+
+        macd_ser = calculate_macd_series(all_candles, fast=12, slow=26, signal=9)
+        macd_last = calculate_macd_indicator(all_candles, fast=12, slow=26, signal=9)
+        self.assertAlmostEqual(macd_ser["macd"][-1], macd_last["macd_line"], places=9)
+        self.assertAlmostEqual(macd_ser["macd_signal"][-1], macd_last["signal_line"], places=9)
+        self.assertAlmostEqual(macd_ser["macd_hist"][-1], macd_last["histogram"], places=9)
+
+        rsi_ser = calculate_rsi_series(all_candles, period=14)
+        rsi_last = calculate_rsi_indicator(all_candles, period=14)
+        self.assertAlmostEqual(rsi_ser[-1], rsi_last, places=9)
+
+        dataset = HistoricalDataset(
+            ticker="SBER",
+            ticker_info=self.info,
+            timeframe="M1",
+            interval_minutes=1,
+            start_dt_utc=test_start,
+            end_dt_utc=test_start + timedelta(minutes=len(test_m1)),
+            warmup_m1_candles=warmup_m1,
+            m1_candles=test_m1,
+            warmup_tf_candles=warmup_m1,
+            tf_candles=test_m1,
+        )
+
+        report = run_backtest(
+            {
+                "strategy": "multik",
+                "ticker": "SBER",
+                "mode": "m1_fast",
+                "candleTimeframe": "M1",
+                "strategies": ["macd", "rsi"],
+                "useMa": False,
+                "useMacd": True,
+                "macdFast": 12,
+                "macdSlow": 26,
+                "macdSignal": 9,
+                "useRsi": True,
+                "rsiPeriod": 14,
+                "rsiOverbought": 72,
+                "rsiOversold": 28,
+                "tradeMode": "both",
+                "orderType": "market",
+                "initial_cash": 100000.0,
+                "respect_moex_schedule": False,
+            },
+            dataset=dataset,
+        )
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["summary"].get("rsi_overbought"), 72.0)
+        self.assertEqual(report["summary"].get("rsi_oversold"), 28.0)
+        last_candle = report["candles"][-1]
+        self.assertNotIn("fast_ma", last_candle)
+        self.assertNotIn("slow_ma", last_candle)
+        self.assertAlmostEqual(last_candle["macd"], round(macd_last["macd_line"], 6), places=6)
+        self.assertAlmostEqual(last_candle["macd_signal"], round(macd_last["signal_line"], 6), places=6)
+        self.assertAlmostEqual(last_candle["macd_hist"], round(macd_last["histogram"], 6), places=6)
+        self.assertAlmostEqual(last_candle["rsi"], round(rsi_last, 4), places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
+

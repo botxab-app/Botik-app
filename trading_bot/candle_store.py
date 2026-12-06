@@ -453,3 +453,101 @@ def calculate_rsi_indicator(candles: List[Dict], period: int = 14) -> Optional[f
     rs = avg_gain / avg_loss
     return float(100.0 - (100.0 / (1.0 + rs)))
 
+
+def calculate_macd_series(
+    candles: List[Dict],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> Dict[str, List[Optional[float]]]:
+    """
+    Классический ряд MACD (линия MACD, сигнальная линия, гистограмма) по всей серии свечей.
+    Формула полностью совпадает с calculate_macd_indicator.
+    """
+    closes = _extract_macd_closes(candles)
+    n = len(closes)
+    macd_out: List[Optional[float]] = [None] * n
+    signal_out: List[Optional[float]] = [None] * n
+    hist_out: List[Optional[float]] = [None] * n
+
+    fast = max(1, int(fast or 12))
+    slow = max(fast + 1, int(slow or 26))
+    signal = max(1, int(signal or 9))
+
+    if n < slow:
+        return {"macd": macd_out, "macd_signal": signal_out, "macd_hist": hist_out}
+
+    k_fast = 2.0 / (fast + 1.0)
+    k_slow = 2.0 / (slow + 1.0)
+    k_sig = 2.0 / (signal + 1.0)
+
+    ema_f = sum(closes[:fast]) / float(fast)
+    for val in closes[fast:slow]:
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+
+    ema_s = sum(closes[:slow]) / float(slow)
+
+    first_macd = float(ema_f - ema_s)
+    macd_out[slow - 1] = first_macd
+    macd_series: List[float] = [first_macd]
+
+    for idx in range(slow, n):
+        val = closes[idx]
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+        ema_s = val * k_slow + ema_s * (1.0 - k_slow)
+        m = float(ema_f - ema_s)
+        macd_out[idx] = m
+        macd_series.append(m)
+
+    if len(macd_series) >= signal:
+        sig = sum(macd_series[:signal]) / float(signal)
+        c_idx = slow - 1 + (signal - 1)
+        signal_out[c_idx] = float(sig)
+        hist_out[c_idx] = float(macd_series[signal - 1] - sig)
+        for j in range(signal, len(macd_series)):
+            m = macd_series[j]
+            sig = m * k_sig + sig * (1.0 - k_sig)
+            c_idx = slow - 1 + j
+            signal_out[c_idx] = float(sig)
+            hist_out[c_idx] = float(m - sig)
+
+    return {"macd": macd_out, "macd_signal": signal_out, "macd_hist": hist_out}
+
+
+def calculate_rsi_series(candles: List[Dict], period: int = 14) -> List[Optional[float]]:
+    """
+    Классический ряд Wilder's RSI по всей серии свечей.
+    Формула полностью совпадает с calculate_rsi_indicator.
+    """
+    closes = [float(c["close"]) for c in candles]
+    n = len(closes)
+    period = max(1, int(period or 14))
+    result: List[Optional[float]] = [None] * n
+    if n < period + 1:
+        return result
+
+    deltas = [closes[i] - closes[i - 1] for i in range(1, n)]
+    if len(deltas) < period:
+        return result
+
+    avg_gain = sum(max(d, 0.0) for d in deltas[:period]) / period
+    avg_loss = sum(max(-d, 0.0) for d in deltas[:period]) / period
+
+    def _rsi_from_avgs(g_avg: float, l_avg: float) -> float:
+        if l_avg == 0:
+            return 100.0 if g_avg > 0 else 50.0
+        rs = g_avg / l_avg
+        return float(100.0 - (100.0 / (1.0 + rs)))
+
+    result[period] = _rsi_from_avgs(avg_gain, avg_loss)
+    for k in range(period, len(deltas)):
+        d = deltas[k]
+        g = max(d, 0.0)
+        l = max(-d, 0.0)
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + l) / period
+        result[k + 1] = _rsi_from_avgs(avg_gain, avg_loss)
+
+    return result
+
+
