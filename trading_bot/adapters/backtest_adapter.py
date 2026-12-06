@@ -144,7 +144,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self._broker_name = f"Бэктест ({mode})"
         self.broker_profile = str(broker_profile or "bcs").strip().lower()
         self.mode = str(mode or "m1_fast").strip().lower()
-        if self.mode not in ("m1_fast", "m1_liquidity", "ticks_real"):
+        if self.mode not in ("tf_closed", "m1_fast", "m1_liquidity", "ticks_real"):
             self.mode = "m1_fast"
 
         self.ticker_info = ticker_info
@@ -163,12 +163,12 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self.spread_steps = int(
             spread_steps
             if spread_steps is not None
-            else (0 if self.mode == "m1_fast" else 1)
+            else (0 if self.mode in ("m1_fast", "tf_closed") else 1)
         )
         self.liquidity_factor = float(
             liquidity_factor
             if liquidity_factor is not None
-            else (1.0 if self.mode == "m1_fast" else (0.5 if self.mode == "m1_liquidity" else 0.75))
+            else (1.0 if self.mode in ("m1_fast", "tf_closed") else (0.5 if self.mode == "m1_liquidity" else 0.75))
         )
         self.respect_moex_schedule = bool(respect_moex_schedule)
         self.allow_short = bool(allow_short)
@@ -258,10 +258,10 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         ticker: Optional[str] = None,
         order_type: str = "market",
     ) -> TradingSessionAvailability:
-        if not self.respect_moex_schedule:
+        if not self.respect_moex_schedule or self.mode == "tf_closed":
             return TradingSessionAvailability(
                 available=True,
-                reason="Backtest: торги открыты 24/7",
+                reason="Backtest: закрытие свечи торговой сессии",
                 market_available=True,
                 limit_available=True,
                 session_key="BACKTEST:OPEN",
@@ -427,7 +427,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         p = float(self.current_price or 0.0)
         if p <= 0:
             return 0.0
-        if self.mode == "m1_fast" or self.spread_steps <= 0:
+        if self.mode in ("m1_fast", "tf_closed") or self.spread_steps <= 0:
             return adjust_price_to_step_decimal(p, self.price_step, self.price_scale)
         if side.is_buy():
             raw = self.current_ask if (self.current_ask and self.current_ask >= p) else (p + self.spread_steps * self.price_step)

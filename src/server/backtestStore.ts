@@ -70,12 +70,12 @@ function sanitizeParams(
 
   const strategy: BacktestStrategyType =
     cleaned.strategy === 'multik' || report.strategy === 'multik' ? 'multik' : 'antigeil';
-  const mode: BacktestModeId =
-    cleaned.mode === 'm1_liquidity' || cleaned.mode === 'ticks_real'
-      ? cleaned.mode
-      : report.mode === 'm1_liquidity' || report.mode === 'ticks_real'
-        ? report.mode
-        : 'm1_fast';
+  const allowedModes = new Set<BacktestModeId>(['tf_closed', 'm1_fast', 'm1_liquidity', 'ticks_real']);
+  const mode: BacktestModeId = allowedModes.has(cleaned.mode)
+    ? cleaned.mode
+    : allowedModes.has(report.mode)
+      ? report.mode
+      : 'm1_fast';
 
   const ticker = String(cleaned.ticker || report.dataset?.ticker || 'SBER')
     .trim()

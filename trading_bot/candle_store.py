@@ -90,40 +90,40 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
     if not candles:
         return []
 
-    filtered: List[Dict] = []
+    by_key: Dict[str, Dict] = {}
+    no_key: List[Dict] = []
     for candle in candles:
         try:
-            if any(candle.get(k) is None for k in ("open", "high", "low", "close")):
+            o_raw = candle.get("open")
+            h_raw = candle.get("high")
+            l_raw = candle.get("low")
+            c_raw = candle.get("close")
+            if o_raw is None or h_raw is None or l_raw is None or c_raw is None:
                 continue
-            o = safe_float(candle.get("open"))
-            h = safe_float(candle.get("high"))
-            l = safe_float(candle.get("low"))
-            c = safe_float(candle.get("close"))
+            o = safe_float(o_raw)
+            h = safe_float(h_raw)
+            l = safe_float(l_raw)
+            c = safe_float(c_raw)
             if min(o, h, l, c) <= 0.0:
                 continue
             vol = safe_float(candle.get("volume", 0))
             if vol <= 0.0:
                 continue
 
-            filtered.append(candle)
+            k = candle_key(candle)
+            if not k:
+                no_key.append(candle)
+            else:
+                by_key[k] = candle
         except Exception:
             continue
 
-    # Сортировка по времени
-    filtered.sort(key=candle_key)
+    if not by_key:
+        return no_key
 
-    # Дедупликация: последняя версия свечи для одного и того же timestamp
-    by_key: Dict[str, Dict] = {}
-    no_key: List[Dict] = []
-    for candle in filtered:
-        k = candle_key(candle)
-        if not k:
-            no_key.append(candle)
-        else:
-            by_key[k] = candle
-
-    deduped = list(by_key.values()) + no_key
-    deduped.sort(key=candle_key)
+    deduped = [by_key[k] for k in sorted(by_key.keys())]
+    if no_key:
+        deduped.extend(no_key)
     return deduped
 
 
@@ -131,8 +131,9 @@ class CandleStore:
     """
     Потокобезопасное хранилище свечей фиксированного объема (по умолчанию 300 свечей):
       - потокобезопасный доступ через RLock
-      - обновление/добавление ровно одной свечи на timestamp
+      - обновление/добавление ровно одной свечи на timestamp за O(1)
       - постоянный размер истории по принципу FIFO (+1 новая свеча -> -1 самая старая свеча)
+      - кэшированный отсортированный список для чтения за O(1) без повторных сортировок
       - исключение только свечей с нулевым объемом (volume <= 0)
     """
 
@@ -140,18 +141,33 @@ class CandleStore:
         self._lock = threading.RLock()
         self._by_time: Dict[str, Dict] = {}
         self._max = max(50, int(max_candles or 300))
+        self._sorted_keys: List[str] = []
+        self._cached_valid: List[Dict] = []
+        self._cache_dirty: bool = False
 
-    def _trim_fifo(self) -> None:
-        """Удаляет самые старые свечи, поддерживая строго постоянный объем self._max."""
+    def _rebuild_cache_locked(self) -> None:
+        """Перестраивает кэшированный отсортированный список и применяет FIFO-лимит."""
         if len(self._by_time) > self._max:
             keys = sorted(self._by_time.keys())
             excess = len(keys) - self._max
             for k in keys[:excess]:
                 self._by_time.pop(k, None)
+            keys = keys[excess:]
+        else:
+            keys = sorted(self._by_time.keys())
+
+        self._sorted_keys = keys
+        self._cached_valid = [self._by_time[k] for k in keys]
+        self._cache_dirty = False
+
+    def _trim_fifo(self) -> None:
+        """Удаляет самые старые свечи, поддерживая строго постоянный объем self._max."""
+        if len(self._by_time) > self._max:
+            self._rebuild_cache_locked()
 
     def upsert(self, candle_dict: Dict) -> bool:
         """
-        Добавляет или обновляет свечу по временному ключу.
+        Добавляет или обновляет свечу по временному ключу за O(1) для текущего/нового бара.
         Игнорирует пустые свечи с нулевым объемом (volume <= 0).
         При добавлении новой свечи сверх лимита удаляет самую старую (FIFO).
         Возвращает True, если данные свечи изменились или свеча новая.
@@ -170,14 +186,32 @@ class CandleStore:
 
         with self._lock:
             old = self._by_time.get(key)
-            if old is not None and all(
-                old.get(k) == candle_dict.get(k)
-                for k in ("open", "high", "low", "close", "volume")
+            if old is not None and (
+                old.get("open") == candle_dict.get("open")
+                and old.get("high") == candle_dict.get("high")
+                and old.get("low") == candle_dict.get("low")
+                and old.get("close") == candle_dict.get("close")
+                and old.get("volume") == candle_dict.get("volume")
             ):
                 return False
 
-            self._by_time[key] = dict(candle_dict)
-            self._trim_fifo()
+            new_c = dict(candle_dict)
+            self._by_time[key] = new_c
+
+            if not self._cache_dirty:
+                if self._sorted_keys and key == self._sorted_keys[-1]:
+                    self._cached_valid[-1] = new_c
+                    return True
+                if not self._sorted_keys or key > self._sorted_keys[-1]:
+                    self._sorted_keys.append(key)
+                    self._cached_valid.append(new_c)
+                    if len(self._sorted_keys) > self._max:
+                        oldest_key = self._sorted_keys.pop(0)
+                        self._cached_valid.pop(0)
+                        self._by_time.pop(oldest_key, None)
+                    return True
+
+            self._rebuild_cache_locked()
             return True
 
     def bulk_load(self, candles: List[Dict]) -> int:
@@ -195,7 +229,7 @@ class CandleStore:
                     self._by_time[k] = dict(c)
                     loaded += 1
 
-            self._trim_fifo()
+            self._rebuild_cache_locked()
 
         return loaded
 
@@ -250,43 +284,42 @@ class CandleStore:
             if not new_map:
                 return 0
 
-            if len(new_map) > self._max:
-                keys = sorted(new_map.keys())
-                excess = len(keys) - self._max
-                for k in keys[:excess]:
-                    new_map.pop(k, None)
             self._by_time = new_map
+            self._rebuild_cache_locked()
             return len(self._by_time)
 
     def all_candles(self) -> List[Dict]:
         """Все свечи в хранилище, отсортированные по времени."""
         with self._lock:
-            items = sorted(self._by_time.items(), key=lambda kv: kv[0])
-            return [v for _, v in items]
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            return list(self._cached_valid)
 
     def valid_candles(self) -> List[Dict]:
         """Только валидные свечи с объемом торгов > 0 (не более self._max), упорядоченные ASC."""
         with self._lock:
-            valid = valid_indicator_candles(list(self._by_time.values()))
-            return valid[-self._max:] if len(valid) > self._max else valid
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            return list(self._cached_valid)
 
     def last_candle(self) -> Optional[Dict]:
-        """Последняя (самая свежая) свеча в хранилище."""
+        """Последняя (самая свежая) свеча в хранилище (O(1))."""
         with self._lock:
-            if not self._by_time:
-                return None
-            items = sorted(self._by_time.items(), key=lambda kv: kv[0])
-            return items[-1][1]
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            return self._cached_valid[-1] if self._cached_valid else None
 
     def stats(self) -> Dict[str, int]:
         """Статистика хранилища (всего, валидных, отфильтровано)."""
         with self._lock:
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
             total = len(self._by_time)
-            valid = len(valid_indicator_candles(list(self._by_time.values())))
+            valid = len(self._cached_valid)
             return {
                 "total": total,
                 "valid": valid,
-                "filtered_out": total - valid,
+                "filtered_out": max(0, total - valid),
             }
 
 

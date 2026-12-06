@@ -23,6 +23,7 @@ interface BacktestPngCardModalProps {
 }
 
 const MODE_SHORT_LABELS: Record<string, string> = {
+  tf_closed: 'Свечи ТФ',
   m1_fast: 'M1 Свечи',
   m1_liquidity: 'M1 + Ликвидность',
   ticks_real: 'Тиковый (AllTrades)',

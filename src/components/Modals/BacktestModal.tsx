@@ -47,6 +47,15 @@ interface BacktestModalProps {
 const FALLBACK_CAPABILITIES: BacktestCapabilities = {
   modes: [
     {
+      id: 'tf_closed',
+      label: 'По закрытым свечам ТФ (до 1 года)',
+      description:
+        'Индикаторы по закрытым свечам выбранного ТФ; Breakeven, Adverse Exit и Тейк проверяются на младшем ТФ при выходе за пороги.',
+      maxRangeDays: 365,
+      defaultDays: 90,
+      speedHint: '0.3–2 сек',
+    },
+    {
       id: 'm1_fast',
       label: 'По минутным свечам (быстрый)',
       description: 'Внутриминутный путь цены O → L/H → H/L → C. Подходит для длинных периодов.',
@@ -125,6 +134,7 @@ const EXIT_REASON_LABELS: Record<string, string> = {
 };
 
 const TICKS_SOURCE_LABELS: Record<string, string> = {
+  sub_tf_closed: 'Закрытые свечи ТФ + младший ТФ',
   moex_iss_trades: 'MOEX AllTrades (биржевые сделки)',
   alor_history: 'Алор Open API (AllTrades)',
   mixed: 'MOEX / Алор + M1 микро-тики',
@@ -142,9 +152,9 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const ticker = (config.ticker || 'SBER').trim().toUpperCase();
 
   const [capabilities, setCapabilities] = useState<BacktestCapabilities>(FALLBACK_CAPABILITIES);
-  const [mode, setMode] = useState<BacktestModeId>('m1_fast');
+  const [mode, setMode] = useState<BacktestModeId>('tf_closed');
   const [endDate, setEndDate] = useState<string>(() => getMskDateStr(0));
-  const [startDate, setStartDate] = useState<string>(() => getMskDateStr(-14));
+  const [startDate, setStartDate] = useState<string>(() => getMskDateStr(-90));
   const [timeframe, setTimeframe] = useState<string>(() => config.timeframe || 'M5');
   const [broker, setBroker] = useState<string>(() => config.broker || 'bcs');
   const [initialCash, setInitialCash] = useState<number>(() =>
@@ -893,12 +903,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             <>
           {/* CONFIGURATION PANEL */}
           <div className="space-y-4">
-            {/* 1. Three Simulation Modes */}
+            {/* 1. Simulation Modes */}
             <div>
               <div className="text-xs font-semibold text-gray-500 dark:text-slate-400 mb-2">
                 Режим точности симуляции
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {capabilities.modes.map((m) => {
                   const selected = mode === m.id;
                   return (
@@ -1028,7 +1038,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     <Calendar className="w-3.5 h-3.5" />
                     Быстрый период:
                   </span>
-                  {[2, 5, 7, 14, 30, 60].map((days) => {
+                  {[2, 7, 14, 30, 90, 180, 365].map((days) => {
                     const allowed = days <= activeModeMeta.maxRangeDays;
                     return (
                       <button
@@ -1042,7 +1052,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                             : 'bg-gray-100 dark:bg-slate-800/40 text-gray-400 dark:text-slate-600 border border-transparent cursor-not-allowed'
                         }`}
                       >
-                        {days} дн.
+                        {days === 365 ? '1 год' : `${days} дн.`}
                       </button>
                     );
                   })}
@@ -1353,13 +1363,20 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-gray-800 dark:text-slate-200">
                     {report.dataset.ticker} · {report.dataset.timeframe}
+                    {report.mode === 'tf_closed' && report.dataset.sub_timeframe
+                      ? ` → ${report.dataset.sub_timeframe}`
+                      : ''}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{TICKS_SOURCE_LABELS[report.dataset.ticks_source] || report.dataset.ticks_source}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
-                    M1: {report.dataset.m1_count.toLocaleString('ru-RU')}
+                    {report.mode === 'tf_closed'
+                      ? `${report.dataset.timeframe}: ${report.dataset.tf_count.toLocaleString('ru-RU')} · ${report.dataset.sub_timeframe || 'Мл.'}: ${(report.dataset.sub_tf_count ?? report.dataset.m1_count).toLocaleString('ru-RU')}`
+                      : `M1: ${report.dataset.m1_count.toLocaleString('ru-RU')}`}
                     {report.dataset.ticks_count > 0 && ` · Тиков: ${report.dataset.ticks_count.toLocaleString('ru-RU')}`}
+                    {typeof summary.sub_tf_descents === 'number' &&
+                      ` · Спусков: ${summary.sub_tf_descents}/${report.dataset.tf_count}`}
                   </span>
                 </div>
                 <div className="font-mono tabular-nums">

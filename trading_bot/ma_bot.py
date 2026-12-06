@@ -85,12 +85,14 @@ class MABot(BCSBaseBot):
                  broker: str = "bcs",
                  account_id: Optional[str] = None,
                  user_id: Optional[str] = None,
-                 backtest_mode: bool = False):
+                 backtest_mode: bool = False,
+                 closed_candles_only: bool = False):
         self.backtest_mode: bool = bool(
             backtest_mode
             or str(broker or "").strip().lower() == "backtest"
             or (adapter is not None and getattr(adapter, "broker_id", "") == "backtest")
         )
+        self.closed_candles_only: bool = bool(closed_candles_only)
         super().__init__(
             refresh_token,
             order_type=order_type,
@@ -746,6 +748,12 @@ class MABot(BCSBaseBot):
 
     def _get_current_bar_key(self) -> Optional[str]:
         """Возвращает нормализованный ключ текущего временного бара (UTC ISO)."""
+        if getattr(self, 'closed_candles_only', False):
+            last_c = self.store.last_candle() if hasattr(self, "store") else None
+            if last_c is not None:
+                k = candle_key(last_c)
+                if k:
+                    return k
         try:
             bucket_key = self._get_current_bucket_time()
             if bucket_key:
@@ -793,7 +801,8 @@ class MABot(BCSBaseBot):
 
         # Если торговая сессия закрыта (ночь, клиринг, нерабочий день), не генерируем искусственные бары в будущее!
         if not self.is_market_open():
-            self.candles = self.store.valid_candles()
+            if not self.candles:
+                self.candles = self.store.valid_candles()
             return False
 
         bucket_time = self._get_current_bucket_time()
@@ -841,8 +850,185 @@ class MABot(BCSBaseBot):
             }
             changed = self.store.upsert(new_c)
 
-        self.candles = self.store.valid_candles()
+        if changed or not self.candles:
+            self.candles = self.store.valid_candles()
         return changed
+
+    def apply_closed_candle(self, candle_dict: Dict[str, Any]) -> bool:
+        """
+        Применяет полностью закрытую свечу старшего таймфрейма в хранилище и один раз
+        пересчитывает индикаторы без создания фиктивных живых баров.
+        """
+        if not candle_dict:
+            return False
+        c_close = float(candle_dict.get('close') or 0.0)
+        if c_close <= 0:
+            return False
+        self.cached_price = c_close
+        changed = self.store.upsert({
+            'time': candle_dict.get('time'),
+            'open': float(candle_dict.get('open') or c_close),
+            'high': float(candle_dict.get('high') or c_close),
+            'low': float(candle_dict.get('low') or c_close),
+            'close': c_close,
+            'volume': max(1, int(float(candle_dict.get('volume', 0) or 1))),
+        })
+        if changed or not self.candles:
+            self.candles = self.store.valid_candles()
+        self.update_indicators()
+        return changed
+
+    def evaluate_closed_sub_bar_protection(
+        self,
+        sub_price: float,
+        main_bar_key: Optional[str] = None,
+    ) -> bool:
+        """
+        Проверяет ситуативные защитные выходы (Breakeven, Adverse Exit, Trailing Stop)
+        на закрытой свече младшего таймфрейма без пересчёта индикаторов старшего ТФ.
+        Возвращает True, если позиция была закрыта.
+        """
+        curr_p = float(sub_price or 0.0)
+        if curr_p <= 0:
+            return False
+
+        self.cached_price = curr_p
+        now_loop = time_module.time()
+        adverse_threshold_pct = max(0.05, float(getattr(self, 'adverse_exit_percent', 0.7)))
+        use_trailing = bool(getattr(self, 'use_trailing_stop', False))
+        use_breakeven = bool(getattr(self, 'use_breakeven', False))
+        breakeven_threshold_pct = max(0.1, min(100.0, float(getattr(self, 'breakeven_percent', 1.5) or 1.5)))
+        bar_key = main_bar_key or self._get_current_bar_key()
+
+        if self.position_open and self.average_price > 0:
+            prev_peak = getattr(self, '_peak_position_price', None)
+            if prev_peak is None or prev_peak < self.average_price:
+                self._peak_position_price = max(self.average_price, curr_p)
+            elif curr_p > prev_peak:
+                self._peak_position_price = curr_p
+            peak_p = float(self._peak_position_price or self.average_price)
+
+            gain_pct = ((curr_p - self.average_price) / self.average_price) * 100.0
+            if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                self._last_adverse_exit_attempt_ts = now_loop
+                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                    self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по LONG")
+                self.cancel_orders_by_side('buy')
+                self._last_close_reason = "breakeven"
+                if self.close_long():
+                    self._peak_position_price = None
+                    self._adverse_exit_bar_key = None
+                    self._last_adverse_exit_ts = 0.0
+                    self._adverse_exit_locked_side = None
+                    self._post_adverse_bias_pending = True
+                    self._entry_bar_key = None
+                    self._last_entry_trade_ts = 0.0
+                    self._entry_bar_suppressed_close_signal = None
+                    self._entry_bar_suppressed_close_sources = []
+                    self._latched_macd_signal = None
+                    self._latched_ma_signal = None
+                    self._close_confirm_signal = None
+                    self._close_confirm_sources = []
+                    self._whipsaw_pending_signal = None
+                    self._adverse_exit_block_until['long'] = 0.0
+                    self.last_signal = 'SELL'
+                    return True
+                return False
+
+            ref_stop_base = peak_p if use_trailing else self.average_price
+            loss_pct = ((ref_stop_base - curr_p) / ref_stop_base) * 100.0 if ref_stop_base > 0 else 0.0
+            if loss_pct >= adverse_threshold_pct and loss_pct <= 50.0:
+                self._last_adverse_exit_attempt_ts = now_loop
+                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                    self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
+                self.cancel_orders_by_side('buy')
+                self._last_close_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                if self.close_long():
+                    now_adv = time_module.time()
+                    self._peak_position_price = None
+                    self._adverse_exit_bar_key = bar_key
+                    self._last_adverse_exit_ts = now_adv
+                    self._adverse_exit_locked_side = 'BUY'
+                    self._post_adverse_bias_pending = True
+                    self._entry_bar_key = None
+                    self._last_entry_trade_ts = 0.0
+                    self._entry_bar_suppressed_close_signal = None
+                    self._entry_bar_suppressed_close_sources = []
+                    self._latched_macd_signal = None
+                    self._latched_ma_signal = None
+                    self._close_confirm_signal = None
+                    self._close_confirm_sources = []
+                    self._whipsaw_pending_signal = None
+                    self._adverse_exit_block_until['long'] = 0.0
+                    self.last_signal = 'SELL'
+                    return True
+                return False
+
+        elif self.short_position_open and self.short_average_price > 0:
+            prev_peak = getattr(self, '_peak_position_price', None)
+            if prev_peak is None or prev_peak > self.short_average_price or prev_peak <= 0:
+                self._peak_position_price = min(self.short_average_price, curr_p)
+            elif curr_p < prev_peak:
+                self._peak_position_price = curr_p
+            peak_p = float(self._peak_position_price or self.short_average_price)
+
+            gain_pct = ((self.short_average_price - curr_p) / self.short_average_price) * 100.0
+            if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                self._last_adverse_exit_attempt_ts = now_loop
+                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                    self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по SHORT")
+                self.cancel_orders_by_side('sell')
+                self._last_close_reason = "breakeven"
+                if self.close_short():
+                    self._peak_position_price = None
+                    self._adverse_exit_bar_key = None
+                    self._last_adverse_exit_ts = 0.0
+                    self._adverse_exit_locked_side = None
+                    self._post_adverse_bias_pending = True
+                    self._entry_bar_key = None
+                    self._last_entry_trade_ts = 0.0
+                    self._entry_bar_suppressed_close_signal = None
+                    self._entry_bar_suppressed_close_sources = []
+                    self._latched_macd_signal = None
+                    self._latched_ma_signal = None
+                    self._close_confirm_signal = None
+                    self._close_confirm_sources = []
+                    self._whipsaw_pending_signal = None
+                    self._adverse_exit_block_until['short'] = 0.0
+                    self.last_signal = 'BUY'
+                    return True
+                return False
+
+            ref_stop_base = peak_p if use_trailing else self.short_average_price
+            loss_pct = ((curr_p - ref_stop_base) / ref_stop_base) * 100.0 if ref_stop_base > 0 else 0.0
+            if loss_pct >= adverse_threshold_pct and loss_pct <= 50.0:
+                self._last_adverse_exit_attempt_ts = now_loop
+                if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
+                    self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
+                self.cancel_orders_by_side('sell')
+                self._last_close_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                if self.close_short():
+                    now_adv = time_module.time()
+                    self._peak_position_price = None
+                    self._adverse_exit_bar_key = bar_key
+                    self._last_adverse_exit_ts = now_adv
+                    self._adverse_exit_locked_side = 'SELL'
+                    self._post_adverse_bias_pending = True
+                    self._entry_bar_key = None
+                    self._last_entry_trade_ts = 0.0
+                    self._entry_bar_suppressed_close_signal = None
+                    self._entry_bar_suppressed_close_sources = []
+                    self._latched_macd_signal = None
+                    self._latched_ma_signal = None
+                    self._close_confirm_signal = None
+                    self._close_confirm_sources = []
+                    self._whipsaw_pending_signal = None
+                    self._adverse_exit_block_until['short'] = 0.0
+                    self.last_signal = 'BUY'
+                    return True
+                return False
+
+        return False
 
     def _on_candle_received(self, candle) -> None:
         """Callback для обновления свечей в реальном времени из WebSocket / gRPC."""
@@ -1895,9 +2081,12 @@ class MABot(BCSBaseBot):
                 # Для БКС и Т-Банка живая свеча формируется строго по существующим тикам/свечам из потока брокера,
                 # средняя цена стакана (mid_price) при отсутствии тиков НЕ используется для модификации свечи.
                 curr_p = self.get_current_price(force_update=False) or self._get_price_safe(max_age=5)
-                if not self._uses_native_stream_candles():
-                    if curr_p and self._update_live_candle(curr_p):
-                        self.update_indicators()
+                if not getattr(self, 'closed_candles_only', False):
+                    if not self._uses_native_stream_candles():
+                        if curr_p and self._update_live_candle(curr_p):
+                            self.update_indicators()
+                        elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                            self.update_indicators()
                     elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
                         self.update_indicators()
                 elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
@@ -2478,7 +2667,7 @@ class MABot(BCSBaseBot):
                     (signal == 'SELL' and self.position_open)
                     or (signal == 'BUY' and self.short_position_open)
                 )
-                if is_closing_signal and not close_confirmed and market_open and not has_pending_close and not same_entry_bar:
+                if is_closing_signal and not close_confirmed and market_open and not has_pending_close and not same_entry_bar and not getattr(self, 'closed_candles_only', False):
                     if getattr(self, '_close_confirm_signal', None) == signal:
                         # Таймер подтверждения уже запущен, ждем истечения 15 секунд
                         signal = None
@@ -2696,7 +2885,7 @@ class MABot(BCSBaseBot):
                 since_last_sig_trade = time_module.time() - last_trade_ref_ts
                 whipsaw_cooldown = min(180.0, max(30.0, float(getattr(self, 'interval_minutes', 15) or 15) * 2.0))
 
-                if signal and curr_p and market_open and not same_entry_bar and not same_adverse_bar:
+                if signal and curr_p and market_open and not same_entry_bar and not same_adverse_bar and not getattr(self, 'closed_candles_only', False):
                     # Анти-дребезг (Anti-Whipsaw Guard): не допускаем мгновенного разворота в течение cooldown
                     # после фактического входа/сделки, если свеча уже успела смениться быстро (например, на M1).
                     if (

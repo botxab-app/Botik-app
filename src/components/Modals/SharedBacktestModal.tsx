@@ -32,6 +32,7 @@ interface SharedBacktestModalProps {
 }
 
 const MODE_LABELS: Record<string, string> = {
+  tf_closed: 'По закрытым свечам ТФ',
   m1_fast: 'По минутным свечам',
   m1_liquidity: 'Гибридный M1 + ликвидность',
   ticks_real: 'Тиковый (AllTrades)',

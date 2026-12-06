@@ -1,4 +1,4 @@
-export type BacktestModeId = 'm1_fast' | 'm1_liquidity' | 'ticks_real';
+export type BacktestModeId = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
 export type BacktestStrategyType = 'antigeil' | 'multik';
 export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
 
@@ -90,12 +90,19 @@ export interface BacktestDatasetMeta {
   ticker: string;
   timeframe: string;
   interval_minutes: number;
+  sub_timeframe?: string;
+  sub_interval_minutes?: number;
   start_utc: string;
   end_utc: string;
+  first_main_candle_time?: string | null;
+  last_main_candle_time?: string | null;
+  first_sub_candle_time?: string | null;
+  last_sub_candle_time?: string | null;
   warmup_m1_count: number;
   m1_count: number;
   warmup_tf_count: number;
   tf_count: number;
+  sub_tf_count?: number;
   ticks_count: number;
   real_ticks_count: number;
   synthetic_ticks_count: number;
@@ -103,6 +110,16 @@ export interface BacktestDatasetMeta {
   lot_size: number;
   price_step: number;
   price_scale: number;
+  cache_hits?: {
+    m1_days_hit?: number;
+    m1_days_miss?: number;
+    main_tf_days_hit?: number;
+    main_tf_days_miss?: number;
+    sub_tf_days_hit?: number;
+    sub_tf_days_miss?: number;
+    ticks_days_hit?: number;
+    ticks_days_miss?: number;
+  };
 }
 
 export interface BacktestSummary {
@@ -145,6 +162,10 @@ export interface BacktestSummary {
   long_pnl_rub?: number;
   short_pnl_rub?: number;
   exit_reasons?: Record<string, number>;
+  // Two-level closed-candle stats
+  sub_timeframe?: string;
+  sub_tf_descents?: number;
+  sub_bars_evaluated?: number;
 }
 
 export interface BacktestReport {

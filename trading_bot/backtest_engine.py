@@ -5,10 +5,11 @@ trading_bot/backtest_engine.py
   - 'antigeil' (LongBot — мартингейл / сетка усреднений из martingale_v3.py)
   - 'multik'   (MABot — MA Cross / MA Divergence / MACD / MACD Histogram / RSI из trading_bot/ma_bot.py)
 
-Поддерживает 3 режима исполнения:
-  1. 'm1_fast'      — быстрый прогон по минутным свечам OHLC (O -> L/H -> H/L -> C).
-  2. 'm1_liquidity' — гибридный прогон по внутриминутным микро-тикам (спред, комиссии, ликвидность, частичные исполнения).
-  3. 'ticks_real'   — точный пошаговый прогон по реальным биржевым сделкам (AllTrades) с fallback на M1 микро-тики.
+Поддерживает 4 режима исполнения:
+  1. 'tf_closed'    — быстрый двухслойный прогон по закрытым свечам старшего ТФ с условным спуском на младший ТФ (Breakeven, Adverse Exit, Trailing Stop, TP/усреднения).
+  2. 'm1_fast'      — быстрый прогон по минутным свечам OHLC (O -> L/H -> H/L -> C).
+  3. 'm1_liquidity' — гибридный прогон по внутриминутным микро-тикам (спред, комиссии, ликвидность, частичные исполнения).
+  4. 'ticks_real'   — точный пошаговый прогон по реальным биржевым сделкам (AllTrades) с fallback на M1 микро-тики.
 
 Изолирован от боевых файлов (bot_data/*/state.json), сетевых уведомлений (Telegram/Push) и реальных счетов брокеров.
 """
@@ -233,8 +234,10 @@ def _normalize_strategy(config: Dict[str, Any]) -> str:
 
 def _normalize_mode(raw_mode: Any) -> str:
     m = str(raw_mode or "m1_fast").strip().lower()
-    if m in ("m1_fast", "m1_liquidity", "ticks_real"):
+    if m in ("m1_fast", "m1_liquidity", "ticks_real", "tf_closed"):
         return m
+    if m in ("simplified", "closed_candles", "tf_fast", "candles_tf"):
+        return "tf_closed"
     if m in ("fast", "m1", "candles"):
         return "m1_fast"
     if m in ("liquidity", "hybrid", "micro_ticks"):
@@ -541,6 +544,7 @@ def _build_mabot_kwargs(
     adapter: BacktestExchangeAdapter,
     interval_minutes: int,
     canon_tf: str,
+    closed_candles_only: bool = False,
 ) -> Dict[str, Any]:
     strategies = _pick(config, "strategies", default=None)
     if strategies is not None and not isinstance(strategies, list):
@@ -586,6 +590,7 @@ def _build_mabot_kwargs(
         "adapter": adapter,
         "broker": "backtest",
         "backtest_mode": True,
+        "closed_candles_only": bool(closed_candles_only),
     }
 
 
@@ -680,7 +685,8 @@ def run_backtest(
     cache_dir: str = DEFAULT_CACHE_DIR,
 ) -> Dict[str, Any]:
     """
-    Выполняет полный исторический прогон стратегии (LongBot или MABot) в одном из 3 режимов:
+    Выполняет полный исторический прогон стратегии (LongBot или MABot) в одном из 4 режимов:
+      - 'tf_closed'
       - 'm1_fast'
       - 'm1_liquidity'
       - 'ticks_real'
@@ -717,7 +723,13 @@ def run_backtest(
             progress_cb=progress_cb,
         )
 
-    if not dataset.m1_candles:
+    if mode == "tf_closed":
+        if not dataset.tf_candles:
+            raise ValueError(
+                f"Нет исторических свечей ({dataset.timeframe}) по тикеру {dataset.ticker} за выбранный период "
+                f"({dataset.start_dt_utc.strftime('%Y-%m-%d')} .. {dataset.end_dt_utc.strftime('%Y-%m-%d')})."
+            )
+    elif not dataset.m1_candles:
         raise ValueError(
             f"Нет исторических минутных свечей по тикеру {dataset.ticker} за выбранный период "
             f"({dataset.start_dt_utc.strftime('%Y-%m-%d')} .. {dataset.end_dt_utc.strftime('%Y-%m-%d')})."
@@ -765,7 +777,7 @@ def run_backtest(
     allow_short = (strategy == "multik" and trade_mode_str in ("short", "both"))
 
     # Определяем стартовые время и цену
-    first_bar = dataset.m1_candles[0]
+    first_bar = dataset.tf_candles[0] if (mode == "tf_closed" and dataset.tf_candles) else dataset.m1_candles[0]
     first_bar_dt = parse_utc_datetime(first_bar.get("time")) or dataset.start_dt_utc
     if mode in ("m1_liquidity", "ticks_real") and dataset.ticks:
         first_tick = dataset.ticks[0]
@@ -833,7 +845,13 @@ def run_backtest(
                 from .ma_bot import MABot
             except ImportError:
                 from trading_bot.ma_bot import MABot
-            ma_kwargs = _build_mabot_kwargs(cfg, adapter, dataset.interval_minutes, dataset.timeframe)
+            ma_kwargs = _build_mabot_kwargs(
+                cfg,
+                adapter,
+                dataset.interval_minutes,
+                dataset.timeframe,
+                closed_candles_only=(mode == "tf_closed"),
+            )
             bot_obj = MABot(**ma_kwargs)
 
         def _sync_after_fills(matched_list: List[Dict[str, Any]]) -> None:
@@ -871,8 +889,146 @@ def run_backtest(
                 else:
                     was_budget_exhausted = False
 
+        sub_tf_descents = 0
+        sub_bars_evaluated = 0
+
         # ----------------- ПРОГОН ПО РЕЖИМУ -----------------
-        if mode == "m1_fast":
+        if mode == "tf_closed":
+            sub_map = dataset.sub_candles_by_main_time or {}
+            for main_bar in dataset.tf_candles:
+                main_time_key = str(main_bar.get("time") or "")
+                sub_bars = sub_map.get(main_time_key) or []
+                main_high = float(main_bar["high"])
+                main_low = float(main_bar["low"])
+                main_close = float(main_bar["close"])
+                main_close_dt = (
+                    parse_utc_datetime(main_bar.get("close_time") or main_time_key)
+                    or clock.now_utc()
+                )
+
+                # 1. Условный спуск на закрытые свечи младшего ТФ (только если есть открытая позиция/лимитка и свеча выходит за пороги)
+                if sub_bars:
+                    if strategy == "multik":
+                        has_pending = bool(bot_obj.has_pending_orders())
+                        use_be = bool(getattr(bot_obj, "use_breakeven", False))
+                        be_pct = max(0.1, min(100.0, float(getattr(bot_obj, "breakeven_percent", 1.5) or 1.5)))
+                        adv_pct = max(0.05, float(getattr(bot_obj, "adverse_exit_percent", 0.7) or 0.7))
+                        use_tr = bool(getattr(bot_obj, "use_trailing_stop", False))
+
+                        need_sub = False
+                        if bot_obj.position_open and bot_obj.average_price > 0:
+                            avg_p = float(bot_obj.average_price)
+                            be_price = avg_p * (1.0 + be_pct / 100.0)
+                            cur_peak = float(getattr(bot_obj, "_peak_position_price", None) or avg_p)
+                            if cur_peak < avg_p:
+                                cur_peak = avg_p
+                            pot_peak = max(cur_peak, main_high) if use_tr else avg_p
+                            adv_trigger = pot_peak * (1.0 - adv_pct / 100.0)
+                            need_sub = (
+                                (use_be and main_high >= be_price)
+                                or (main_low <= adv_trigger)
+                                or has_pending
+                            )
+                            if not need_sub and use_tr and pot_peak > cur_peak:
+                                bot_obj._peak_position_price = pot_peak
+                        elif bot_obj.short_position_open and bot_obj.short_average_price > 0:
+                            avg_p = float(bot_obj.short_average_price)
+                            be_price = avg_p * (1.0 - be_pct / 100.0)
+                            cur_peak = float(getattr(bot_obj, "_peak_position_price", None) or avg_p)
+                            if cur_peak <= 0 or cur_peak > avg_p:
+                                cur_peak = avg_p
+                            pot_peak = min(cur_peak, main_low) if use_tr else avg_p
+                            adv_trigger = pot_peak * (1.0 + adv_pct / 100.0)
+                            need_sub = (
+                                (use_be and main_low <= be_price)
+                                or (main_high >= adv_trigger)
+                                or has_pending
+                            )
+                            if not need_sub and use_tr and pot_peak < cur_peak:
+                                bot_obj._peak_position_price = pot_peak
+                        elif has_pending:
+                            need_sub = True
+
+                        if need_sub:
+                            sub_tf_descents += 1
+                            for sb in sub_bars:
+                                sub_bars_evaluated += 1
+                                sb_dt = parse_utc_datetime(sb.get("time")) or main_close_dt
+                                sb_close = float(sb["close"])
+                                clock.set_dt(sb_dt)
+                                matched = adapter.match_price_point(
+                                    price=sb_close,
+                                    available_volume_shares=None,
+                                    dt_utc=sb_dt,
+                                    allow_gap_improvement=False,
+                                )
+                                _sync_after_fills(matched)
+                                exec_sb_price = float(adapter.current_price or sb_close)
+                                closed_early = bot_obj.evaluate_closed_sub_bar_protection(
+                                    exec_sb_price,
+                                    main_bar_key=main_time_key,
+                                )
+                                _sync_after_fills([])
+                                if closed_early:
+                                    adapter.record_equity_point(mark_price=exec_sb_price)
+                                    break
+                    else:
+                        # Antigeil (LongBot): спуск на младший ТФ при достижении TP/усреднения или активной лимитки
+                        has_pending_ag = bool(
+                            getattr(bot_obj, "pending_tp_order", None)
+                            or getattr(bot_obj, "pending_averaging_order", None)
+                            or getattr(bot_obj, "pending_start_client_order_id", None)
+                            or adapter.get_active_orders(dataset.ticker)
+                        )
+                        need_sub_ag = has_pending_ag
+                        if not need_sub_ag and getattr(bot_obj, "position_open", False) and float(getattr(bot_obj, "average_price", 0.0) or 0.0) > 0:
+                            tp_price = float(bot_obj.average_price) * (1.0 + float(bot_obj.Z) / 100.0)
+                            drop_price = float(bot_obj.last_trade_price or bot_obj.average_price) * (1.0 - float(bot_obj.P) / 100.0)
+                            need_sub_ag = (main_high >= tp_price) or (main_low <= drop_price)
+
+                        if need_sub_ag:
+                            sub_tf_descents += 1
+                            for sb in sub_bars:
+                                sub_bars_evaluated += 1
+                                sb_dt = parse_utc_datetime(sb.get("time")) or main_close_dt
+                                sb_close = float(sb["close"])
+                                clock.set_dt(sb_dt)
+                                matched = adapter.match_price_point(
+                                    price=sb_close,
+                                    available_volume_shares=None,
+                                    dt_utc=sb_dt,
+                                    allow_gap_improvement=False,
+                                )
+                                was_open = bool(getattr(bot_obj, "position_open", False))
+                                _on_bot_step(sb_dt, sb_close, matched)
+                                if was_open and not getattr(bot_obj, "position_open", False) and not adapter.get_active_orders(dataset.ticker):
+                                    adapter.record_equity_point(mark_price=sb_close)
+                                    break
+
+                # 2. Закрытие свечи старшего ТФ: один пересчёт индикаторов и оценка сигналов
+                if sub_bars and main_close_dt <= (parse_utc_datetime(sub_bars[-1].get("time")) or main_close_dt):
+                    main_eval_dt = main_close_dt + timedelta(seconds=1)
+                else:
+                    main_eval_dt = main_close_dt
+
+                clock.set_dt(main_eval_dt)
+                matched = adapter.match_price_point(
+                    price=main_close,
+                    available_volume_shares=None,
+                    dt_utc=main_eval_dt,
+                    allow_gap_improvement=False,
+                )
+                if strategy == "multik":
+                    bot_obj.apply_closed_candle(main_bar)
+                    _on_bot_step(main_eval_dt, main_close, matched)
+                    if getattr(bot_obj, "deferred_order", None) is not None and not bot_obj.has_pending_orders():
+                        _on_bot_step(main_eval_dt, main_close, [])
+                else:
+                    _on_bot_step(main_eval_dt, main_close, matched)
+
+                adapter.record_equity_point(mark_price=main_close)
+
+        elif mode == "m1_fast":
             for bar in dataset.m1_candles:
                 bar_dt = parse_utc_datetime(bar.get("time")) or clock.now_utc()
                 waypoints = adapter.intrabar_waypoints_m1(bar)
@@ -944,8 +1100,9 @@ def run_backtest(
                 m1_idx += 1
 
     # 4. Финализация метрик и отчёта
-    first_price = float(dataset.m1_candles[0]["open"])
-    last_bar = dataset.m1_candles[-1]
+    primary_bars = dataset.tf_candles if (mode == "tf_closed" and dataset.tf_candles) else dataset.m1_candles
+    first_price = float(primary_bars[0]["open"])
+    last_bar = primary_bars[-1]
     last_price = float(adapter.current_price or last_bar["close"])
     final_equity = adapter.get_equity(mark_price=last_price)
 
@@ -1007,6 +1164,10 @@ def run_backtest(
     )
     summary["open_position_at_end"] = open_pos_summary
     summary.update({k: v for k, v in strategy_metrics.items() if k != "fills"})
+    if mode == "tf_closed":
+        summary["sub_timeframe"] = dataset.sub_timeframe
+        summary["sub_tf_descents"] = sub_tf_descents
+        summary["sub_bars_evaluated"] = sub_bars_evaluated
 
     fast_p = int(_pick(cfg, "fast_period", "fastPeriod", default=9))
     slow_p = int(_pick(cfg, "slow_period", "slowPeriod", default=21))

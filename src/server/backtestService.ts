@@ -5,7 +5,7 @@ import path from 'path';
 import { userStore, StoredUser } from './userStore';
 
 export type BacktestStrategy = 'antigeil' | 'multik';
-export type BacktestMode = 'm1_fast' | 'm1_liquidity' | 'ticks_real';
+export type BacktestMode = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
 export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
 export type BacktestBroker = 'bcs' | 'tinkoff' | 'tbank' | 'finam' | 'alor' | 'paper';
 
@@ -19,6 +19,15 @@ export interface BacktestModeMeta {
 }
 
 export const BACKTEST_MODES: Record<BacktestMode, BacktestModeMeta> = {
+  tf_closed: {
+    id: 'tf_closed',
+    label: 'По закрытым свечам ТФ (до 1 года)',
+    description:
+      'Индикаторы по закрытым свечам выбранного ТФ; Breakeven, Adverse Exit и Тейк проверяются на младшем ТФ при выходе за пороги.',
+    maxRangeDays: 365,
+    defaultDays: 90,
+    speedHint: '0.3–2 сек',
+  },
   m1_fast: {
     id: 'm1_fast',
     label: 'По минутным свечам (быстрый)',
@@ -110,7 +119,7 @@ const ALLOWED_ORDER_TYPES = new Set(['market', 'limit']);
 
 const MAX_GLOBAL_CONCURRENT = 3;
 const MAX_STDOUT_BYTES = 24 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 90_000;
+const DEFAULT_TIMEOUT_MS = 55_000;
 const RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 const RATE_LIMIT_MAX_RUNS = 15;
 
@@ -375,13 +384,15 @@ export function validateAndNormalizeBacktestRequest(
     }
   }
 
-  // 2. Mode ('m1_fast' | 'm1_liquidity' | 'ticks_real')
+  // 2. Mode ('tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real')
   const rawMode = pick(merged, 'mode', 'backtestMode', 'backtest_mode');
   let mode: BacktestMode = 'm1_fast';
   if (rawMode !== undefined && String(rawMode).trim() !== '') {
     const m = String(rawMode).trim().toLowerCase();
-    if (m === 'm1_fast' || m === 'm1_liquidity' || m === 'ticks_real') {
+    if (m === 'tf_closed' || m === 'm1_fast' || m === 'm1_liquidity' || m === 'ticks_real') {
       mode = m;
+    } else if (['simplified', 'closed_candles', 'tf_fast', 'candles_tf'].includes(m)) {
+      mode = 'tf_closed';
     } else if (['fast', 'm1', 'candles'].includes(m)) {
       mode = 'm1_fast';
     } else if (['liquidity', 'hybrid', 'micro_ticks'].includes(m)) {
@@ -391,7 +402,7 @@ export function validateAndNormalizeBacktestRequest(
     } else {
       throw new BacktestHttpError(
         400,
-        'Неподдерживаемый режим симуляции. Допустимы: m1_fast, m1_liquidity, ticks_real.',
+        'Неподдерживаемый режим симуляции. Допустимы: tf_closed, m1_fast, m1_liquidity, ticks_real.',
         'INVALID_MODE'
       );
     }
@@ -693,6 +704,13 @@ function buildSafePythonEnv(): Record<string, string> {
     'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH',
     'SSL_CERT_FILE',
     'REQUESTS_CA_BUNDLE',
+    'DATABASE_URL',
+    'DATABASE_SSL',
+    'PGHOST',
+    'PGPORT',
+    'PGDATABASE',
+    'PGUSER',
+    'PGPASSWORD',
   ];
   const rootDir = process.cwd();
   const pythonPaths = [rootDir, path.join(rootDir, 'trading_bot')];

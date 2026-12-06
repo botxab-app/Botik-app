@@ -286,6 +286,31 @@ export async function initPostgresSchema(): Promise<boolean> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS market_candles (
+        ticker VARCHAR(32) NOT NULL,
+        class_code VARCHAR(16) NOT NULL DEFAULT 'TQBR',
+        timeframe VARCHAR(8) NOT NULL,
+        open_time TIMESTAMPTZ NOT NULL,
+        open_ts_ms BIGINT NOT NULL,
+        open NUMERIC(18, 6) NOT NULL,
+        high NUMERIC(18, 6) NOT NULL,
+        low NUMERIC(18, 6) NOT NULL,
+        close NUMERIC(18, 6) NOT NULL,
+        volume BIGINT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (ticker, class_code, timeframe, open_time)
+      );
+
+      CREATE TABLE IF NOT EXISTS market_candle_coverage (
+        ticker VARCHAR(32) NOT NULL,
+        class_code VARCHAR(16) NOT NULL DEFAULT 'TQBR',
+        timeframe VARCHAR(8) NOT NULL,
+        msk_date VARCHAR(10) NOT NULL,
+        candles_count INT NOT NULL DEFAULT 0,
+        updated_at_ts BIGINT NOT NULL,
+        PRIMARY KEY (ticker, class_code, timeframe, msk_date)
+      );
     `);
 
     // 2. Create indexes
@@ -306,6 +331,8 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_saved_backtests_user_id ON saved_backtests(user_id);
       CREATE INDEX IF NOT EXISTS idx_saved_backtests_share_token ON saved_backtests(share_token);
       CREATE INDEX IF NOT EXISTS idx_saved_backtests_created_at ON saved_backtests(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_market_candles_lookup ON market_candles(ticker, class_code, timeframe, open_ts_ms);
+      CREATE INDEX IF NOT EXISTS idx_market_candle_coverage_lookup ON market_candle_coverage(ticker, class_code, timeframe, msk_date);
     `);
 
     isConnected = true;

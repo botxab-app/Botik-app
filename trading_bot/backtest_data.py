@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 """
 trading_bot/backtest_data.py
-Загрузчик, агрегатор и дисковый кэш исторических рыночных данных для бэктеста:
-  1. Минутные свечи (M1) и старшие ТФ из MOEX ISS (с автоматическим warm-up прогревом индикаторов).
-  2. Реальные тиковые сделки (AllTrades) из MOEX ISS trades.json / Alor Open API v2.
-  3. Детерминированный генератор внутриминутных микро-тиков (для гибридного режима и fallback).
-  4. Локальный сжатый дисковый кэш (bot_data/backtest_cache/) с атомарной записью по дням.
+Загрузчик, агрегатор и общее SQL-хранилище исторических рыночных данных для бэктеста:
+  1. Свечи любого таймфрейма (M1, M5, M10, M15, M30, H1, H4, D) с приоритетным чтением из общей БД
+     (PostgreSQL / SQLite `market_candles`) и умной докачкой только недостающих интервалов из MOEX ISS.
+  2. Двухуровневая синхронизация «Старший ТФ + Младший ТФ» со строгим совпадением даты и времени
+     первой и последней свечи обоих таймфреймов.
+  3. Реальные тиковые сделки (AllTrades) из MOEX ISS trades.json / Alor Open API v2.
+  4. Детерминированный генератор внутриминутных микро-тиков (для гибридного режима и fallback).
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
 import json
 import os
@@ -23,6 +26,7 @@ try:
     from .http_client import requests
     from .common import logger
     from .candle_store import normalize_candle_time, valid_indicator_candles
+    from .candle_db import MarketCandleDatabase, DEFAULT_SQLITE_DB_PATH
     from .adapters.base import (
         MSK_TZ,
         TickerInfo,
@@ -32,6 +36,7 @@ except ImportError:
     from trading_bot.http_client import requests
     from trading_bot.common import logger
     from trading_bot.candle_store import normalize_candle_time, valid_indicator_candles
+    from trading_bot.candle_db import MarketCandleDatabase, DEFAULT_SQLITE_DB_PATH
     from trading_bot.adapters.base import (
         MSK_TZ,
         TickerInfo,
@@ -59,6 +64,31 @@ TIMEFRAME_TO_MINUTES: Dict[str, int] = {
     "D1": 1440,
 }
 
+# Таблица выбора младшего таймфрейма для проверки внутрисвечных событий (Breakeven / Adverse Exit)
+MAIN_TO_SUB_TIMEFRAME: Dict[str, Tuple[str, int]] = {
+    "D": ("H1", 60),
+    "H4": ("H1", 60),
+    "H1": ("M10", 10),
+    "M30": ("M10", 10),
+    "M15": ("M1", 1),
+    "M10": ("M1", 1),
+    "M5": ("M1", 1),
+    "M1": ("M1", 1),
+}
+
+# Нативные интервалы свечей MOEX ISS: 1 (M1), 10 (M10), 60 (H1), 24 (D)
+TIMEFRAME_TO_MOEX_SOURCE: Dict[str, Tuple[str, int, int]] = {
+    # canon_tf -> (source_canon_tf, moex_iss_interval, chunk_calendar_days)
+    "M1": ("M1", 1, 14),
+    "M5": ("M1", 1, 14),
+    "M10": ("M10", 10, 90),
+    "M15": ("M1", 1, 14),
+    "M30": ("M10", 10, 90),
+    "H1": ("H1", 60, 180),
+    "H4": ("H1", 60, 180),
+    "D": ("D", 24, 365),
+}
+
 DEFAULT_CACHE_DIR = os.path.join("bot_data", "backtest_cache")
 TODAY_CACHE_TTL_SECONDS = 60.0
 META_CACHE_TTL_SECONDS = 86400.0
@@ -76,6 +106,15 @@ def resolve_timeframe_minutes(timeframe: str | int) -> Tuple[str, int]:
         canon = {1: "M1", 5: "M5", 10: "M10", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}.get(mins, tf)
         return canon, mins
     return "M5", 5
+
+
+def resolve_sub_timeframe(timeframe: str | int) -> Tuple[str, int]:
+    """
+    Возвращает младший таймфрейм (sub_tf, sub_minutes) для переданного старшего таймфрейма.
+    Например: D -> ('H1', 60), H4 -> ('H1', 60), H1 -> ('M10', 10), M15 -> ('M1', 1).
+    """
+    canon_tf, _ = resolve_timeframe_minutes(timeframe)
+    return MAIN_TO_SUB_TIMEFRAME.get(canon_tf, ("M1", 1))
 
 
 def parse_utc_datetime(raw: Any) -> Optional[datetime]:
@@ -160,7 +199,7 @@ def bucket_dt_utc(dt_utc: datetime, interval_minutes: int) -> datetime:
 
 def aggregate_candles(candles: List[Dict[str, Any]], target_minutes: int) -> List[Dict[str, Any]]:
     """
-    Агрегирует список свечей (обычно M1) в целевой таймфрейм в UTC с сохранением хронологии.
+    Агрегирует список свечей (например, M1 или H1) в целевой таймфрейм в UTC с сохранением хронологии.
     """
     if not candles:
         return []
@@ -202,6 +241,87 @@ def aggregate_candles(candles: List[Dict[str, Any]], target_minutes: int) -> Lis
     return [buckets[k] for k in sorted(buckets.keys())]
 
 
+def align_main_and_sub_candles(
+    main_candles: List[Dict[str, Any]],
+    sub_candles: List[Dict[str, Any]],
+    main_minutes: int,
+    sub_minutes: int,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
+    """
+    Синхронизирует ряды свечей старшего (main_candles) и младшего (sub_candles) таймфреймов так, чтобы:
+      1. Дата и время начала первой свечи старшего ТФ строго совпадали с первой свечой младшего ТФ
+         (aligned_main[0]['time'] == aligned_sub[0]['time']).
+      2. Границы окончания последней свечи старшего и младшего ТФ совпадали.
+      3. Каждой свече старшего ТФ был сопоставлен точный упорядоченный список входящих в неё свечей
+         младшего ТФ (sub_by_main_time[main_bar['time']]).
+    """
+    valid_main = valid_indicator_candles(main_candles)
+    valid_sub = valid_indicator_candles(sub_candles)
+
+    if not valid_main and not valid_sub:
+        return [], [], {}
+
+    # Если младший ТФ совпадает со старшим (например, M1 -> M1) или один из списков пуст
+    if not valid_sub or main_minutes <= sub_minutes:
+        by_time = {str(c["time"]): [dict(c)] for c in valid_main}
+        return valid_main, [dict(c) for c in valid_main], by_time
+
+    if not valid_main:
+        valid_main = aggregate_candles(valid_sub, main_minutes)
+
+    def _bucket_key(c_dict: Dict[str, Any]) -> Optional[datetime]:
+        dt_u = parse_utc_datetime(c_dict.get("time"))
+        if dt_u is None:
+            return None
+        return bucket_dt_utc(dt_u, main_minutes)
+
+    sub_by_bucket: Dict[datetime, List[Dict[str, Any]]] = {}
+    for sc in valid_sub:
+        bk = _bucket_key(sc)
+        if bk is not None:
+            sub_by_bucket.setdefault(bk, []).append(dict(sc))
+
+    main_by_bucket: Dict[datetime, Dict[str, Any]] = {}
+    for mc in valid_main:
+        bk = _bucket_key(mc)
+        if bk is not None:
+            main_by_bucket[bk] = dict(mc)
+
+    # Если в младшем ТФ есть бары для корзин, которых не оказалось в main_by_bucket — достраиваем агрегацией
+    for bk, s_list in sub_by_bucket.items():
+        if bk not in main_by_bucket and s_list:
+            agg_one = aggregate_candles(s_list, main_minutes)
+            if agg_one:
+                main_by_bucket[bk] = agg_one[0]
+
+    common_buckets = sorted(bk for bk in main_by_bucket.keys() if bk in sub_by_bucket and sub_by_bucket[bk])
+    if not common_buckets:
+        by_time = {str(c["time"]): [dict(c)] for c in valid_main}
+        return valid_main, [dict(c) for c in valid_main], by_time
+
+    aligned_main: List[Dict[str, Any]] = []
+    aligned_sub: List[Dict[str, Any]] = []
+    sub_by_main_time: Dict[str, List[Dict[str, Any]]] = {}
+
+    for bk in common_buckets:
+        m_bar = dict(main_by_bucket[bk])
+        s_bars = sub_by_bucket[bk]
+        first_sub_time = str(s_bars[0]["time"])
+        last_sub_time = str(s_bars[-1]["time"])
+
+        # Синхронизируем временную метку открытия старшей свечи с первой младшей свечой этой корзины
+        m_bar["time"] = first_sub_time
+        m_bar["close_time"] = last_sub_time
+        m_bar["high"] = max(float(m_bar["high"]), max(float(s["high"]) for s in s_bars))
+        m_bar["low"] = min(float(m_bar["low"]), min(float(s["low"]) for s in s_bars))
+
+        aligned_main.append(m_bar)
+        aligned_sub.extend(s_bars)
+        sub_by_main_time[first_sub_time] = s_bars
+
+    return aligned_main, aligned_sub, sub_by_main_time
+
+
 @dataclass
 class BacktestTick:
     """Отдельная биржевая или синтетическая сделка (тик) для пошагового бэктеста."""
@@ -239,7 +359,7 @@ class BacktestTick:
 
 @dataclass
 class HistoricalDataset:
-    """Подготовленный набор данных для прогона бэктеста по 1..3 режимам."""
+    """Подготовленный набор данных для прогона бэктеста по 1..4 режимам."""
     ticker: str
     ticker_info: TickerInfo
     timeframe: str
@@ -250,23 +370,42 @@ class HistoricalDataset:
     m1_candles: List[Dict[str, Any]] = field(default_factory=list)
     warmup_tf_candles: List[Dict[str, Any]] = field(default_factory=list)
     tf_candles: List[Dict[str, Any]] = field(default_factory=list)
+    sub_timeframe: str = "M1"
+    sub_interval_minutes: int = 1
+    sub_tf_candles: List[Dict[str, Any]] = field(default_factory=list)
+    sub_candles_by_main_time: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     ticks: List[BacktestTick] = field(default_factory=list)
-    ticks_source: str = "none"  # moex_iss_trades | alor_history | synthetic_from_m1 | mixed | none
+    ticks_source: str = "none"  # moex_iss_trades | alor_history | synthetic_from_m1 | mixed | sub_tf_closed | none
     cache_hits: Dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, Any]:
         real_ticks = sum(1 for t in self.ticks if not t.is_synthetic)
         synth_ticks = len(self.ticks) - real_ticks
+        first_main_time = self.tf_candles[0].get("time") if self.tf_candles else None
+        last_main_time = (
+            (self.tf_candles[-1].get("close_time") or self.tf_candles[-1].get("time"))
+            if self.tf_candles
+            else None
+        )
+        first_sub_time = self.sub_tf_candles[0].get("time") if self.sub_tf_candles else None
+        last_sub_time = self.sub_tf_candles[-1].get("time") if self.sub_tf_candles else None
         return {
             "ticker": self.ticker,
             "timeframe": self.timeframe,
             "interval_minutes": self.interval_minutes,
+            "sub_timeframe": self.sub_timeframe,
+            "sub_interval_minutes": self.sub_interval_minutes,
             "start_utc": self.start_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end_utc": self.end_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "first_main_candle_time": first_main_time,
+            "last_main_candle_time": last_main_time,
+            "first_sub_candle_time": first_sub_time,
+            "last_sub_candle_time": last_sub_time,
             "warmup_m1_count": len(self.warmup_m1_candles),
             "m1_count": len(self.m1_candles),
             "warmup_tf_count": len(self.warmup_tf_candles),
             "tf_count": len(self.tf_candles),
+            "sub_tf_count": len(self.sub_tf_candles),
             "ticks_count": len(self.ticks),
             "real_ticks_count": real_ticks,
             "synthetic_ticks_count": synth_ticks,
@@ -290,8 +429,6 @@ def synthesize_ticks_from_m1(
     Траектория внутри бара исключает look-ahead bias:
       - Бычья свеча (close >= open): Open -> Low -> High -> Close
       - Медвежья свеча (close < open): Open -> High -> Low -> Close
-    При points_per_candle >= 8 добавляет промежуточные точки шага цены для точного срабатывания
-    трейлинг-стопа и лимиток внутри широкой свечи.
     """
     if not m1_candles:
         return []
@@ -318,7 +455,6 @@ def synthesize_ticks_from_m1(
         else:
             waypoints = [o_p, h_p, l_p, c_p]
 
-        # Если запрошено > 4 точек, интерполируем промежуточные точки между ключевыми экстремумами
         if sub_steps >= 8:
             expanded: List[float] = []
             for w_i in range(len(waypoints) - 1):
@@ -334,7 +470,6 @@ def synthesize_ticks_from_m1(
             prices = waypoints
 
         n_pts = len(prices)
-        # Распределяем объём по тикам кратно лоту (если хватает объёма)
         total_lots = max(n_pts, vol // lot) if vol >= lot * n_pts else n_pts
         base_lots = total_lots // n_pts
         rem_lots = total_lots % n_pts
@@ -370,13 +505,19 @@ def synthesize_ticks_from_m1(
 
 class BacktestDataCache:
     """
-    Потокобезопасный локальный дисковый кэш исторических данных (по датам в MSK).
-    Прошлые закрытые торговые дни кэшируются постоянно, текущий день — с коротким TTL.
+    Потокобезопасный локальный дисковый кэш метаданных тикеров и тиковых сделок (по датам в MSK),
+    совмещённый с общей SQL-базой свечей MarketCandleDatabase.
     """
 
-    def __init__(self, cache_dir: str = DEFAULT_CACHE_DIR):
+    def __init__(self, cache_dir: str = DEFAULT_CACHE_DIR, db: Optional[MarketCandleDatabase] = None):
         self.cache_dir = cache_dir
         self._lock = threading.RLock()
+        sqlite_path = (
+            os.path.join(cache_dir, "market_candles.sqlite")
+            if cache_dir != DEFAULT_CACHE_DIR
+            else DEFAULT_SQLITE_DB_PATH
+        )
+        self.db = db if db is not None else MarketCandleDatabase(sqlite_path=sqlite_path)
 
     def _m1_path(self, ticker: str, msk_day: str) -> str:
         return os.path.join(self.cache_dir, "m1", ticker.upper(), f"{msk_day}.json.gz")
@@ -439,16 +580,16 @@ class BacktestDataCache:
     def load_m1_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False) -> Optional[List[Dict[str, Any]]]:
         path = self._m1_path(ticker, msk_day)
         with self._lock:
-            if not os.path.exists(path):
-                return None
-            if not ignore_ttl and not self._is_fresh_for_day(path, msk_day):
-                return None
-            try:
-                with gzip.open(path, "rt", encoding="utf-8") as f:
-                    data = json.load(f)
-                return data if isinstance(data, list) else None
-            except Exception:
-                return None
+            if os.path.exists(path):
+                if ignore_ttl or self._is_fresh_for_day(path, msk_day):
+                    try:
+                        with gzip.open(path, "rt", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, list):
+                            return data
+                    except Exception:
+                        pass
+        return None
 
     def save_m1_day(self, ticker: str, msk_day: str, candles: List[Dict[str, Any]]) -> None:
         path = self._m1_path(ticker, msk_day)
@@ -461,6 +602,11 @@ class BacktestDataCache:
                 os.replace(tmp, path)
             except Exception as e:
                 logger.debug(f"[BacktestCache] Не удалось сохранить M1 {ticker}/{msk_day}: {e}")
+        try:
+            d_obj = date.fromisoformat(msk_day)
+            self.db.save_candles_and_coverage(ticker=ticker, timeframe="M1", candles=candles, covered_dates=[d_obj])
+        except Exception:
+            pass
 
     def load_ticks_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False) -> Optional[List[BacktestTick]]:
         path = self._ticks_path(ticker, msk_day)
@@ -497,10 +643,14 @@ class BacktestDataCache:
 
 class BacktestDataProvider:
     """
-    Унифицированный провайдер исторических данных для 3 режимов бэктеста:
-      - mode='m1_fast'      (Режим 1: минутные свечи M1)
-      - mode='m1_liquidity' (Режим 2: M1 с разворотом в микро-тики и учётом спреда/объёмов)
-      - mode='ticks_real'   (Режим 3: реальные сделки биржи + бесшовный fallback на микро-тики)
+    Унифицированный провайдер исторических данных для всех режимов бэктеста:
+      - mode='tf_closed'    (Упрощённый быстрый режим: закрытые свечи старшего ТФ + условный младший ТФ)
+      - mode='m1_fast'      (Минутные свечи M1)
+      - mode='m1_liquidity' (M1 с разворотом в микро-тики и учётом спреда/объёмов)
+      - mode='ticks_real'   (Реальные сделки биржи + бесшовный fallback на микро-тики)
+
+    Все загруженные свечи сохраняются в общую БД (`market_candles` + `market_candle_coverage`),
+    а при повторных обращениях сначала читаются из БД с докачкой только недостающих интервалов.
     """
 
     MOEX_BASE = "https://iss.moex.com/iss/engines/stock/markets/shares/boards"
@@ -511,8 +661,11 @@ class BacktestDataProvider:
         cache_dir: str = DEFAULT_CACHE_DIR,
         http_session: Optional[Any] = None,
         alor_jwt_token: Optional[str] = None,
+        db: Optional[MarketCandleDatabase] = None,
     ):
-        self.cache = BacktestDataCache(cache_dir=cache_dir)
+        self.cache = BacktestDataCache(cache_dir=cache_dir, db=db)
+        self.db = self.cache.db
+        self._custom_http_session = http_session is not None
         self.session = http_session if http_session is not None else requests.Session()
         self.alor_jwt_token = (alor_jwt_token or "").strip() or None
 
@@ -558,10 +711,12 @@ class BacktestDataProvider:
         iss_interval: int = 1,
         class_code: str = "TQBR",
         max_pages: int = 200,
+        http_session: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         clean = ticker.strip().upper()
         board = str(class_code or "TQBR").strip().lower()
         url = f"{self.MOEX_BASE}/{board}/securities/{clean}/candles.json"
+        sess = http_session if http_session is not None else self.session
 
         rows_out: List[Dict[str, Any]] = []
         start = 0
@@ -574,7 +729,7 @@ class BacktestDataProvider:
                 "iss.meta": "off",
                 "iss.only": "candles",
             }
-            resp = self.session.get(url, params=params, timeout=12)
+            resp = sess.get(url, params=params, timeout=12)
             if resp.status_code != 200:
                 break
             payload = resp.json()
@@ -623,6 +778,201 @@ class BacktestDataProvider:
 
         return valid_indicator_candles(rows_out)
 
+    def fetch_timeframe_candles(
+        self,
+        ticker: str,
+        timeframe: str | int,
+        start_dt_utc: datetime,
+        end_dt_utc: datetime,
+        class_code: str = "TQBR",
+        use_cache: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """
+        Универсальный загрузчик свечей любого таймфрейма (M1, M5, M10, M15, M30, H1, H4, D)
+        с приоритетным обращением к общей базе данных (`market_candles` + `market_candle_coverage`).
+        При нехватке данных докачивает из MOEX ISS ТОЛЬКО недостающие интервалы дат и сохраняет их в БД.
+        """
+        clean = ticker.strip().upper()
+        board = str(class_code or "TQBR").strip().upper()
+        canon_tf, tf_mins = resolve_timeframe_minutes(timeframe)
+        source_tf, iss_interval, max_chunk_days = TIMEFRAME_TO_MOEX_SOURCE.get(
+            canon_tf, ("M1", 1, 14)
+        )
+        _, source_mins = resolve_timeframe_minutes(source_tf)
+
+        start_msk_day = start_dt_utc.astimezone(MSK_TZ).date()
+        end_msk_day = end_dt_utc.astimezone(MSK_TZ).date()
+        today_msk = datetime.now(MSK_TZ).date()
+        eff_end_day = min(end_msk_day, today_msk)
+
+        if not use_cache:
+            # Прямая загрузка без обращения к БД/кэшу
+            chunks: List[Tuple[date, date]] = []
+            c_s = start_msk_day
+            while c_s <= eff_end_day:
+                c_e = min(eff_end_day, c_s + timedelta(days=max_chunk_days - 1))
+                chunks.append((c_s, c_e))
+                c_s = c_e + timedelta(days=1)
+
+            raw_bars: List[Dict[str, Any]] = []
+            for ch_s, ch_e in chunks:
+                raw_bars.extend(
+                    self._fetch_moex_candles_range(
+                        clean,
+                        from_msk_date=ch_s.isoformat(),
+                        till_msk_date=ch_e.isoformat(),
+                        iss_interval=iss_interval,
+                        class_code=board,
+                    )
+                )
+            out_bars = aggregate_candles(raw_bars, tf_mins) if tf_mins != source_mins else valid_indicator_candles(raw_bars)
+            filtered = self._filter_candles_by_utc_bounds(out_bars, canon_tf, start_dt_utc, end_dt_utc)
+            total_days = max(0, (eff_end_day - start_msk_day).days + 1)
+            return filtered, {"db_days_hit": 0, "db_days_miss": total_days}
+
+        # Для M1 дополнительно проверяем существующие локальные .json.gz файлы и мигрируем их в общую БД
+        if source_tf == "M1":
+            pre_spans, _, _ = self.db.compute_missing_date_spans(
+                ticker=clean,
+                timeframe="M1",
+                start_msk_date=start_msk_day,
+                end_msk_date=eff_end_day,
+                class_code=board,
+            )
+            for sp_s, sp_e in pre_spans:
+                cur_d = sp_s
+                while cur_d <= sp_e:
+                    d_str = cur_d.isoformat()
+                    gz_bars = self.cache.load_m1_day(clean, d_str)
+                    if gz_bars is not None:
+                        self.db.save_candles_and_coverage(
+                            ticker=clean,
+                            timeframe="M1",
+                            candles=gz_bars,
+                            covered_dates=[cur_d],
+                            class_code=board,
+                        )
+                    cur_d += timedelta(days=1)
+
+        # 1. Проверяем покрытие в общей БД по целевому таймфрейму (или исходному нативному ТФ MOEX ISS)
+        missing_spans, db_hits, db_misses = self.db.compute_missing_date_spans(
+            ticker=clean,
+            timeframe=canon_tf,
+            start_msk_date=start_msk_day,
+            end_msk_date=eff_end_day,
+            class_code=board,
+        )
+
+        # 2. Если есть недостающие интервалы — докачиваем ТОЛЬКО их из MOEX ISS
+        if missing_spans:
+            # Разбиваем широкие интервалы на чанки оптимальной длины
+            chunks_to_fetch: List[Tuple[date, date]] = []
+            for sp_s, sp_e in missing_spans:
+                c_s = sp_s
+                while c_s <= sp_e:
+                    c_e = min(sp_e, c_s + timedelta(days=max_chunk_days - 1))
+                    chunks_to_fetch.append((c_s, c_e))
+                    c_s = c_e + timedelta(days=1)
+
+            def _fetch_one_chunk(chunk_pair: Tuple[date, date]) -> Tuple[date, date, List[Dict[str, Any]]]:
+                ch_s, ch_e = chunk_pair
+                sess = self.session if self._custom_http_session else requests.Session()
+                fetched_list = self._fetch_moex_candles_range(
+                    clean,
+                    from_msk_date=ch_s.isoformat(),
+                    till_msk_date=ch_e.isoformat(),
+                    iss_interval=iss_interval,
+                    class_code=board,
+                    http_session=sess,
+                )
+                return ch_s, ch_e, fetched_list
+
+            fetched_chunks: List[Tuple[date, date, List[Dict[str, Any]]]] = []
+            if len(chunks_to_fetch) == 1 or self._custom_http_session:
+                for cp in chunks_to_fetch:
+                    fetched_chunks.append(_fetch_one_chunk(cp))
+            else:
+                max_workers = min(4, len(chunks_to_fetch))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_fetch_one_chunk, cp) for cp in chunks_to_fetch]
+                    for fut in as_completed(futures):
+                        fetched_chunks.append(fut.result())
+                fetched_chunks.sort(key=lambda item: item[0])
+
+            for ch_s, ch_e, raw_chunk_bars in fetched_chunks:
+                covered_days_list: List[date] = []
+                d_iter = ch_s
+                while d_iter <= ch_e:
+                    covered_days_list.append(d_iter)
+                    d_iter += timedelta(days=1)
+
+                # Сохраняем нативный ТФ MOEX ISS в общую БД
+                self.db.save_candles_and_coverage(
+                    ticker=clean,
+                    timeframe=source_tf,
+                    candles=raw_chunk_bars,
+                    covered_dates=covered_days_list,
+                    class_code=board,
+                )
+
+                # Если запрошен производный ТФ (например, H4 из H1, M30 из M10, M5/M15 из M1) — агрегируем и тоже сохраняем в БД
+                if canon_tf != source_tf:
+                    agg_bars = aggregate_candles(raw_chunk_bars, tf_mins)
+                    self.db.save_candles_and_coverage(
+                        ticker=clean,
+                        timeframe=canon_tf,
+                        candles=agg_bars,
+                        covered_dates=covered_days_list,
+                        class_code=board,
+                    )
+
+                # Для M1 также поддерживаем обратную совместимость с дневными .json.gz файлами
+                if source_tf == "M1":
+                    by_msk_day: Dict[str, List[Dict[str, Any]]] = {}
+                    for bar in raw_chunk_bars:
+                        dt_u = parse_utc_datetime(bar.get("time"))
+                        if dt_u is not None:
+                            d_k = dt_u.astimezone(MSK_TZ).strftime("%Y-%m-%d")
+                            by_msk_day.setdefault(d_k, []).append(bar)
+                    for d_obj in covered_days_list:
+                        d_k = d_obj.isoformat()
+                        self.cache.save_m1_day(clean, d_k, valid_indicator_candles(by_msk_day.get(d_k, [])))
+
+        # 3. Загружаем полный готовый ряд из общей БД
+        db_candles = self.db.load_candles_range(
+            ticker=clean,
+            timeframe=canon_tf,
+            start_dt_utc=start_dt_utc,
+            end_dt_utc=end_dt_utc,
+            class_code=board,
+        )
+        filtered = self._filter_candles_by_utc_bounds(db_candles, canon_tf, start_dt_utc, end_dt_utc)
+        return filtered, {"db_days_hit": db_hits, "db_days_miss": db_misses}
+
+    @staticmethod
+    def _filter_candles_by_utc_bounds(
+        candles: List[Dict[str, Any]],
+        canon_tf: str,
+        start_dt_utc: datetime,
+        end_dt_utc: datetime,
+    ) -> List[Dict[str, Any]]:
+        if not candles:
+            return []
+        valid = valid_indicator_candles(candles)
+        if canon_tf == "D":
+            s_msk_d = start_dt_utc.astimezone(MSK_TZ).date()
+            e_msk_d = end_dt_utc.astimezone(MSK_TZ).date()
+            out: List[Dict[str, Any]] = []
+            for c in valid:
+                dt_u = parse_utc_datetime(c.get("time"))
+                if dt_u is not None and s_msk_d <= dt_u.astimezone(MSK_TZ).date() <= e_msk_d:
+                    out.append(c)
+            return out
+
+        start_iso = start_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_iso = end_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [c for c in valid if start_iso <= normalize_candle_time(c.get("time")) <= end_iso]
+
     def fetch_m1_candles(
         self,
         ticker: str,
@@ -632,87 +982,21 @@ class BacktestDataProvider:
         use_cache: bool = True,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
         """
-        Загружает минутные свечи M1 за [start_dt_utc, end_dt_utc] по дням MSK с кэшированием.
+        Загружает минутные свечи M1 за [start_dt_utc, end_dt_utc] через общую БД свечей
+        с умной докачкой только недостающих дней из MOEX ISS.
         """
-        clean = ticker.strip().upper()
-        start_msk_day = start_dt_utc.astimezone(MSK_TZ).date()
-        end_msk_day = end_dt_utc.astimezone(MSK_TZ).date()
-        today_msk = datetime.now(MSK_TZ).date()
-
-        days: List[date] = []
-        cur = start_msk_day
-        while cur <= end_msk_day:
-            if cur <= today_msk:
-                days.append(cur)
-            cur += timedelta(days=1)
-
-        all_candles: List[Dict[str, Any]] = []
-        missing_days: List[date] = []
-        hits = 0
-        misses = 0
-
-        for d in days:
-            d_str = d.isoformat()
-            cached = self.cache.load_m1_day(clean, d_str) if use_cache else None
-            if cached is not None:
-                hits += 1
-                all_candles.extend(cached)
-            else:
-                misses += 1
-                missing_days.append(d)
-
-        # Группируем недостающие дни в непрерывные интервалы для минимизации HTTP-запросов
-        if missing_days:
-            spans: List[Tuple[date, date]] = []
-            span_start = missing_days[0]
-            span_prev = missing_days[0]
-            for d in missing_days[1:]:
-                if (d - span_prev).days <= 3:
-                    span_prev = d
-                else:
-                    spans.append((span_start, span_prev))
-                    span_start = d
-                    span_prev = d
-            spans.append((span_start, span_prev))
-
-            for sp_s, sp_e in spans:
-                # Режем слишком широкие интервалы по 14 календарных дней, чтобы не упираться в лимиты MOEX ISS
-                chunk_s = sp_s
-                while chunk_s <= sp_e:
-                    chunk_e = min(sp_e, chunk_s + timedelta(days=13))
-                    fetched = self._fetch_moex_candles_range(
-                        clean,
-                        from_msk_date=chunk_s.isoformat(),
-                        till_msk_date=chunk_e.isoformat(),
-                        iss_interval=1,
-                        class_code=class_code,
-                    )
-                    by_msk_day: Dict[str, List[Dict[str, Any]]] = {}
-                    for bar in fetched:
-                        dt_u = parse_utc_datetime(bar.get("time"))
-                        if dt_u is None:
-                            continue
-                        d_key = dt_u.astimezone(MSK_TZ).strftime("%Y-%m-%d")
-                        by_msk_day.setdefault(d_key, []).append(bar)
-
-                    # Сохраняем каждый запрошенный день (включая выходные с пустым списком, чтобы не дергать сеть повторно)
-                    d_iter = chunk_s
-                    while d_iter <= chunk_e:
-                        d_key = d_iter.isoformat()
-                        day_bars = valid_indicator_candles(by_msk_day.get(d_key, []))
-                        if use_cache:
-                            self.cache.save_m1_day(clean, d_key, day_bars)
-                        if d_iter in missing_days:
-                            all_candles.extend(day_bars)
-                        d_iter += timedelta(days=1)
-
-                    chunk_s = chunk_e + timedelta(days=1)
-
-        valid_all = valid_indicator_candles(all_candles)
-        start_iso = start_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        end_iso = end_dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        filtered = [c for c in valid_all if start_iso <= normalize_candle_time(c.get("time")) <= end_iso]
-        return filtered, {"m1_days_hit": hits, "m1_days_miss": misses}
+        candles, stats = self.fetch_timeframe_candles(
+            ticker=ticker,
+            timeframe="M1",
+            start_dt_utc=start_dt_utc,
+            end_dt_utc=end_dt_utc,
+            class_code=class_code,
+            use_cache=use_cache,
+        )
+        return candles, {
+            "m1_days_hit": stats.get("db_days_hit", 0),
+            "m1_days_miss": stats.get("db_days_miss", 0),
+        }
 
     def fetch_moex_iss_trades(
         self,
@@ -724,7 +1008,6 @@ class BacktestDataProvider:
     ) -> List[BacktestTick]:
         """
         Загружает реальные тиковые сделки текущей/последней сессии из публичного MOEX ISS trades.json.
-        MOEX ISS trades.json возвращает сделки текущей доступной торговой сессии.
         """
         clean = ticker.strip().upper()
         board = str(class_code or "TQBR").strip().lower()
@@ -901,38 +1184,79 @@ class BacktestDataProvider:
         ticks.sort(key=lambda t: (t.ts_ms, t.trade_id))
         return ticks
 
+    def _load_warmup_for_timeframe(
+        self,
+        ticker: str,
+        canon_tf: str,
+        tf_mins: int,
+        warmup_end_utc: datetime,
+        req_warmup: int,
+        class_code: str,
+        use_cache: bool,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
+        """
+        Загружает прогревочные свечи (warm-up) до start_utc через общую БД свечей.
+        Возвращает (warmup_m1, warmup_tf, stats).
+        """
+        if tf_mins < 60:
+            est_trading_days = max(2, int((req_warmup * tf_mins) / 480.0) + 2)
+            calendar_days = int(est_trading_days * 1.65) + 4
+        elif tf_mins < 1440:
+            bars_per_day = max(1.0, 780.0 / float(tf_mins))
+            est_trading_days = max(5, int(req_warmup / bars_per_day) + 3)
+            calendar_days = int(est_trading_days * 1.65) + 10
+        else:
+            # Для D: 300 торговых дней ~= 460–510 календарных дней
+            calendar_days = max(45, int(req_warmup * 1.7) + 25)
+
+        warmup_start_utc = warmup_end_utc - timedelta(days=calendar_days)
+        raw_wu, wu_stats = self.fetch_timeframe_candles(
+            ticker=ticker,
+            timeframe=canon_tf,
+            start_dt_utc=warmup_start_utc,
+            end_dt_utc=warmup_end_utc,
+            class_code=class_code,
+            use_cache=use_cache,
+        )
+        warmup_tf = raw_wu[-req_warmup:]
+        warmup_m1 = raw_wu if canon_tf == "M1" else []
+        return warmup_m1, warmup_tf, wu_stats
+
     def load_dataset(
         self,
         ticker: str,
         timeframe: str | int = "M5",
         start_dt: Any = None,
         end_dt: Any = None,
-        mode: str = "m1_fast",  # m1_fast | m1_liquidity | ticks_real
+        mode: str = "m1_fast",  # tf_closed | m1_fast | m1_liquidity | ticks_real
         warmup_bars: int = 300,
         class_code: str = "TQBR",
         use_cache: bool = True,
         progress_cb: Optional[Callable[[str, int], None]] = None,
     ) -> HistoricalDataset:
         """
-        Формирует полный датасет для бэктеста:
+        Формирует полный датасет для бэктеста с использованием общей БД свечей:
           - загружает спецификацию тикера (лот, шаг цены, точность);
           - загружает прогревочные свечи (warm-up) до start_dt;
-          - загружает минутные свечи M1 за период [start_dt, end_dt] и агрегирует их в target timeframe;
-          - в режимах 'm1_liquidity' и 'ticks_real' готовит поток тиков (реальные + синтетический fallback).
+          - в режиме 'tf_closed' (упрощённый по закрытым свечам) загружает только свечи старшего ТФ
+            и младшего ТФ (например, D + H1) со строгим выравниванием начальной и конечной свечи;
+          - в режимах 'm1_fast', 'm1_liquidity', 'ticks_real' загружает M1 и агрегирует в target timeframe.
         """
         clean = str(ticker or "SBER").strip().upper()
         canon_tf, tf_mins = resolve_timeframe_minutes(timeframe)
+        sub_tf, sub_mins = resolve_sub_timeframe(canon_tf)
         norm_mode = str(mode or "m1_fast").strip().lower()
+        if norm_mode in ("simplified", "closed_candles", "tf_fast", "candles_tf"):
+            norm_mode = "tf_closed"
 
         now_utc = datetime.now(timezone.utc)
         end_utc = parse_utc_datetime(end_dt) or now_utc
-        # Если передана чистая дата окончания YYYY-MM-DD, включаем весь день до 23:59:59 MSK
         if isinstance(end_dt, str) and len(end_dt.strip()) == 10:
             end_utc = (end_utc.astimezone(MSK_TZ).replace(hour=23, minute=59, second=59)).astimezone(timezone.utc)
         if end_utc > now_utc:
             end_utc = now_utc
 
-        default_days = 1 if norm_mode == "ticks_real" else 14
+        default_days = 1 if norm_mode == "ticks_real" else (30 if norm_mode == "tf_closed" else 14)
         start_utc = parse_utc_datetime(start_dt) or (end_utc - timedelta(days=default_days))
         if start_utc >= end_utc:
             start_utc = end_utc - timedelta(days=1)
@@ -941,7 +1265,112 @@ class BacktestDataProvider:
             progress_cb("Загрузка спецификации инструмента", 10)
         info = self.get_ticker_info(clean, class_code=class_code)
 
-        # 1. Загружаем основной диапазон M1
+        warmup_end = start_utc - timedelta(seconds=1)
+        req_warmup = max(50, int(warmup_bars or 300))
+
+        # ==================== РЕЖИМ 0: УПРОЩЁННЫЙ ПО ЗАКРЫТЫМ СВЕЧАМ (СТАРШИЙ ТФ + МЛАДШИЙ ТФ) ====================
+        if norm_mode == "tf_closed":
+            if progress_cb:
+                progress_cb(f"Загрузка старшего таймфрейма ({canon_tf}) из БД / MOEX ISS", 25)
+            raw_main, main_stats = self.fetch_timeframe_candles(
+                clean,
+                timeframe=canon_tf,
+                start_dt_utc=start_utc,
+                end_dt_utc=end_utc,
+                class_code=class_code,
+                use_cache=use_cache,
+            )
+
+            if progress_cb:
+                progress_cb(f"Загрузка младшего таймфрейма ({sub_tf}) из БД / MOEX ISS", 45)
+            if sub_tf == canon_tf:
+                raw_sub = [dict(c) for c in raw_main]
+                sub_stats = {"db_days_hit": main_stats.get("db_days_hit", 0), "db_days_miss": 0}
+            else:
+                raw_sub, sub_stats = self.fetch_timeframe_candles(
+                    clean,
+                    timeframe=sub_tf,
+                    start_dt_utc=start_utc,
+                    end_dt_utc=end_utc,
+                    class_code=class_code,
+                    use_cache=use_cache,
+                )
+
+            # Синхронизируем время начала и окончания старшего и младшего ТФ
+            aligned_main, aligned_sub, sub_by_main = align_main_and_sub_candles(
+                raw_main,
+                raw_sub,
+                main_minutes=tf_mins,
+                sub_minutes=sub_mins,
+            )
+
+            if progress_cb:
+                progress_cb("Загрузка истории для прогрева индикаторов", 70)
+            warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
+                clean,
+                canon_tf=canon_tf,
+                tf_mins=tf_mins,
+                warmup_end_utc=warmup_end,
+                req_warmup=req_warmup,
+                class_code=class_code,
+                use_cache=use_cache,
+            )
+
+            # Исключаем возможное пересечение последней прогревочной свечи с первой свечой тестового периода
+            if aligned_main and warmup_tf:
+                first_test_key = normalize_candle_time(aligned_main[0].get("time"))
+                first_test_msk_day = (
+                    parse_utc_datetime(aligned_main[0].get("time")).astimezone(MSK_TZ).date()
+                    if parse_utc_datetime(aligned_main[0].get("time"))
+                    else None
+                )
+                clean_wu: List[Dict[str, Any]] = []
+                for wc in warmup_tf:
+                    wk = normalize_candle_time(wc.get("time"))
+                    if wk >= first_test_key:
+                        continue
+                    if canon_tf == "D" and first_test_msk_day is not None:
+                        w_dt = parse_utc_datetime(wc.get("time"))
+                        if w_dt and w_dt.astimezone(MSK_TZ).date() >= first_test_msk_day:
+                            continue
+                    clean_wu.append(wc)
+                warmup_tf = clean_wu
+
+            if progress_cb:
+                progress_cb("Исторические данные готовы", 100)
+
+            cache_hits = {
+                "m1_days_hit": main_stats.get("db_days_hit", 0) + sub_stats.get("db_days_hit", 0) + wu_stats.get("db_days_hit", 0),
+                "m1_days_miss": main_stats.get("db_days_miss", 0) + sub_stats.get("db_days_miss", 0) + wu_stats.get("db_days_miss", 0),
+                "main_tf_days_hit": main_stats.get("db_days_hit", 0),
+                "main_tf_days_miss": main_stats.get("db_days_miss", 0),
+                "sub_tf_days_hit": sub_stats.get("db_days_hit", 0),
+                "sub_tf_days_miss": sub_stats.get("db_days_miss", 0),
+                "ticks_days_hit": 0,
+                "ticks_days_miss": 0,
+            }
+
+            return HistoricalDataset(
+                ticker=clean,
+                ticker_info=info,
+                timeframe=canon_tf,
+                interval_minutes=tf_mins,
+                start_dt_utc=start_utc,
+                end_dt_utc=end_utc,
+                warmup_m1_candles=warmup_m1,
+                m1_candles=aligned_sub,
+                warmup_tf_candles=warmup_tf,
+                tf_candles=aligned_main,
+                sub_timeframe=sub_tf,
+                sub_interval_minutes=sub_mins,
+                sub_tf_candles=aligned_sub,
+                sub_candles_by_main_time=sub_by_main,
+                ticks=[],
+                ticks_source="sub_tf_closed",
+                cache_hits=cache_hits,
+            )
+
+        # ==================== РЕЖИМЫ 1..3: ПО МИНУТНЫМ СВЕЧАМ И ТИКАМ ====================
         if progress_cb:
             progress_cb("Загрузка минутных свечей M1", 30)
         m1_candles, m1_stats = self.fetch_m1_candles(
@@ -952,46 +1381,26 @@ class BacktestDataProvider:
             use_cache=use_cache,
         )
 
-        # 2. Загружаем warm-up свечи до start_utc (для точного совпадения EMA/MACD/RSI)
         if progress_cb:
             progress_cb("Загрузка истории для прогрева индикаторов", 50)
-        warmup_m1: List[Dict[str, Any]] = []
-        warmup_tf: List[Dict[str, Any]] = []
-        warmup_stats: Dict[str, int] = {"m1_days_hit": 0, "m1_days_miss": 0}
-        warmup_end = start_utc - timedelta(seconds=1)
-        req_warmup = max(50, int(warmup_bars or 300))
+        warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
+            clean,
+            canon_tf=canon_tf,
+            tf_mins=tf_mins,
+            warmup_end_utc=warmup_end,
+            req_warmup=req_warmup,
+            class_code=class_code,
+            use_cache=use_cache,
+        )
 
-        if tf_mins < 60:
-            # На малых ТФ (~500 торговых минут в день) считаем календарный запас с учётом выходных
-            est_trading_days = max(2, int((req_warmup * tf_mins) / 480.0) + 2)
-            calendar_days = int(est_trading_days * 1.65) + 4
-            warmup_start = warmup_end - timedelta(days=calendar_days)
-            warmup_m1, warmup_stats = self.fetch_m1_candles(
-                clean,
-                start_dt_utc=warmup_start,
-                end_dt_utc=warmup_end,
-                class_code=class_code,
-                use_cache=use_cache,
-            )
-            warmup_tf = aggregate_candles(warmup_m1, tf_mins)[-req_warmup:]
-        else:
-            # Для H1/H4/D берём часовые/дневные свечи напрямую из MOEX ISS (чтобы не качать полгода M1)
-            iss_iv = 24 if tf_mins >= 1440 else 60
-            cal_days = max(30, int(req_warmup * (1.7 if iss_iv == 24 else 0.14)) + 20)
-            wu_start_msk = (warmup_end.astimezone(MSK_TZ).date() - timedelta(days=cal_days)).isoformat()
-            wu_end_msk = warmup_end.astimezone(MSK_TZ).date().isoformat()
-            raw_wu = self._fetch_moex_candles_range(
-                clean,
-                from_msk_date=wu_start_msk,
-                till_msk_date=wu_end_msk,
-                iss_interval=iss_iv,
-                class_code=class_code,
-            )
-            end_iso = warmup_end.strftime("%Y-%m-%dT%H:%M:%SZ")
-            raw_wu = [c for c in raw_wu if normalize_candle_time(c.get("time")) <= end_iso]
-            warmup_tf = aggregate_candles(raw_wu, tf_mins)[-req_warmup:]
-
-        tf_candles = aggregate_candles(m1_candles, tf_mins)
+        raw_tf_candles = aggregate_candles(m1_candles, tf_mins)
+        raw_sub_candles = m1_candles if sub_mins == 1 else aggregate_candles(m1_candles, sub_mins)
+        tf_candles, sub_tf_candles, sub_by_main = align_main_and_sub_candles(
+            raw_tf_candles,
+            raw_sub_candles,
+            main_minutes=tf_mins,
+            sub_minutes=sub_mins,
+        )
 
         # 3. Загрузка / синтез тикового потока для Режимов 2 и 3
         ticks: List[BacktestTick] = []
@@ -1050,7 +1459,6 @@ class BacktestDataProvider:
                     day_end_utc = datetime(cur_d.year, cur_d.month, cur_d.day, 23, 59, 59, tzinfo=MSK_TZ).astimezone(timezone.utc)
                     real_ticks: List[BacktestTick] = []
 
-                    # Пробуем Alor History при наличии токена, иначе MOEX ISS trades.json (для текущей/последней сессии)
                     if self.alor_jwt_token:
                         real_ticks = self.fetch_alor_ticks(
                             clean,
@@ -1072,7 +1480,6 @@ class BacktestDataProvider:
                             self.cache.save_ticks_day(clean, d_str, real_ticks)
                         ticks.extend([t for t in real_ticks if start_ms <= t.ts_ms <= end_ms])
                     else:
-                        # Бесшовный fallback на синтетические микро-тики по M1, если биржа не отдала старые тики
                         day_m1 = m1_by_day.get(d_str, [])
                         if day_m1:
                             has_synth = True
@@ -1099,8 +1506,8 @@ class BacktestDataProvider:
             progress_cb("Исторические данные готовы", 100)
 
         cache_hits = {
-            "m1_days_hit": m1_stats["m1_days_hit"] + warmup_stats["m1_days_hit"],
-            "m1_days_miss": m1_stats["m1_days_miss"] + warmup_stats["m1_days_miss"],
+            "m1_days_hit": m1_stats["m1_days_hit"] + wu_stats.get("db_days_hit", 0),
+            "m1_days_miss": m1_stats["m1_days_miss"] + wu_stats.get("db_days_miss", 0),
             "ticks_days_hit": ticks_hits,
             "ticks_days_miss": ticks_misses,
         }
@@ -1116,6 +1523,10 @@ class BacktestDataProvider:
             m1_candles=m1_candles,
             warmup_tf_candles=warmup_tf,
             tf_candles=tf_candles,
+            sub_timeframe=sub_tf,
+            sub_interval_minutes=sub_mins,
+            sub_tf_candles=sub_tf_candles,
+            sub_candles_by_main_time=sub_by_main,
             ticks=ticks,
             ticks_source=ticks_source,
             cache_hits=cache_hits,
