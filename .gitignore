@@ -13,5 +13,6 @@ long_bot_config.json
 **/.secrets.json
 bot_data/
 state.json
+recovery_snapshot.json
 __pycache__/
 *.pyc
