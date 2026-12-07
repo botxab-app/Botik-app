@@ -29,6 +29,7 @@ import {
   BacktestModeId,
   BacktestReport,
   BacktestRunRequest,
+  BacktestStrategyType,
   BacktestTimeframe,
   SavedBacktestMeta,
 } from '../../types/backtest';
@@ -90,6 +91,14 @@ const FALLBACK_CAPABILITIES: BacktestCapabilities = {
     alor: 0.0003,
     paper: 0.0004,
   },
+  brokerFuturesCommissions: {
+    bcs: 0.00005,
+    tinkoff: 0.00005,
+    tbank: 0.00005,
+    finam: 0.00005,
+    alor: 0.00005,
+    paper: 0.00005,
+  },
   limits: {
     maxConcurrentGlobal: 3,
     maxConcurrentPerUser: 1,
@@ -97,6 +106,17 @@ const FALLBACK_CAPABILITIES: BacktestCapabilities = {
     rateLimitWindowSeconds: 300,
   },
 };
+
+function resolveDefaultCommissionPct(
+  caps: BacktestCapabilities,
+  brokerId: string,
+  isFutures: boolean
+): number {
+  const rate = isFutures
+    ? (caps.brokerFuturesCommissions?.[brokerId] ?? 0.00005)
+    : (caps.brokerCommissions[brokerId] ?? 0.0004);
+  return Number((rate * 100).toFixed(4));
+}
 
 function getMskDateStr(offsetDays = 0): string {
   const mskMs = Date.now() + 3 * 3600 * 1000 + offsetDays * 86400 * 1000;
@@ -140,7 +160,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   config,
   sourceBotId,
 }) => {
-  const strategy: 'antigeil' | 'multik' = config.botType === 'multik' ? 'multik' : 'antigeil';
+  const isFuturesBot = config.botType === 'futures';
+  const strategy: BacktestStrategyType = isFuturesBot
+    ? 'futures'
+    : config.botType === 'multik'
+      ? 'multik'
+      : 'antigeil';
   const ticker = (config.ticker || 'SBER').trim().toUpperCase();
 
   const [capabilities, setCapabilities] = useState<BacktestCapabilities>(FALLBACK_CAPABILITIES);
@@ -152,13 +177,34 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const [initialCash, setInitialCash] = useState<number>(() =>
     strategy === 'antigeil' ? Math.max(1000, config.E || 50000) : 100000
   );
-  const [commissionPct, setCommissionPct] = useState<number>(() => {
-    const rate = FALLBACK_CAPABILITIES.brokerCommissions[config.broker || 'bcs'] ?? 0.0004;
-    return Number((rate * 100).toFixed(4));
-  });
+  const [commissionPct, setCommissionPct] = useState<number>(() =>
+    resolveDefaultCommissionPct(FALLBACK_CAPABILITIES, config.broker || 'bcs', isFuturesBot)
+  );
   const [spreadSteps, setSpreadSteps] = useState<number>(1);
   const [respectMoexSchedule, setRespectMoexSchedule] = useState<boolean>(true);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+
+  // Stage 6: FORTS (Futures) simulation overrides
+  const [maxContracts, setMaxContracts] = useState<string>(() =>
+    config.maxContracts && config.maxContracts > 0 ? String(config.maxContracts) : ''
+  );
+  const [avoidClearingMinutes, setAvoidClearingMinutes] = useState<number>(
+    () => config.avoidClearingMinutes ?? 2
+  );
+  const [closeBeforeExpirationDays, setCloseBeforeExpirationDays] = useState<number>(
+    () => config.closeBeforeExpirationDays ?? 1
+  );
+  const [autoCloseOnExpiration, setAutoCloseOnExpiration] = useState<boolean>(
+    () => Boolean(config.autoCloseOnExpiration)
+  );
+  const [fallbackStepPrice, setFallbackStepPrice] = useState<string>(() => {
+    const v = config.fallbackStepPrice ?? config.stepPrice;
+    return v && v > 0 ? String(v) : '';
+  });
+  const [fallbackInitialMargin, setFallbackInitialMargin] = useState<string>(() => {
+    const v = config.fallbackInitialMargin ?? config.initialMargin;
+    return v && v > 0 ? String(v) : '';
+  });
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
@@ -210,8 +256,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     botApiService.getBacktestCapabilities().then((caps) => {
       if (mounted && caps) {
         setCapabilities(caps);
-        const rate = caps.brokerCommissions[broker] ?? 0.0004;
-        setCommissionPct(Number((rate * 100).toFixed(4)));
+        setCommissionPct(resolveDefaultCommissionPct(caps, broker, isFuturesBot));
       }
     });
     loadSavedHistory();
@@ -237,10 +282,32 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setTimeframe(config.timeframe || 'M5');
     const b = config.broker || 'bcs';
     setBroker(b);
-    const rate = capabilities.brokerCommissions[b] ?? 0.0004;
-    setCommissionPct(Number((rate * 100).toFixed(4)));
+    setCommissionPct(resolveDefaultCommissionPct(capabilities, b, isFuturesBot));
     setInitialCash(strategy === 'antigeil' ? Math.max(1000, config.E || 50000) : 100000);
-  }, [isOpen, ticker, strategy, config.E, config.timeframe, config.broker]);
+    setMaxContracts(config.maxContracts && config.maxContracts > 0 ? String(config.maxContracts) : '');
+    setAvoidClearingMinutes(config.avoidClearingMinutes ?? 2);
+    setCloseBeforeExpirationDays(config.closeBeforeExpirationDays ?? 1);
+    setAutoCloseOnExpiration(Boolean(config.autoCloseOnExpiration));
+    const fbStep = config.fallbackStepPrice ?? config.stepPrice;
+    setFallbackStepPrice(fbStep && fbStep > 0 ? String(fbStep) : '');
+    const fbIm = config.fallbackInitialMargin ?? config.initialMargin;
+    setFallbackInitialMargin(fbIm && fbIm > 0 ? String(fbIm) : '');
+  }, [
+    isOpen,
+    ticker,
+    strategy,
+    config.E,
+    config.timeframe,
+    config.broker,
+    config.maxContracts,
+    config.avoidClearingMinutes,
+    config.closeBeforeExpirationDays,
+    config.autoCloseOnExpiration,
+    config.fallbackStepPrice,
+    config.stepPrice,
+    config.fallbackInitialMargin,
+    config.initialMargin,
+  ]);
 
   // Abort in-flight request if modal closes
   useEffect(() => {
@@ -297,8 +364,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const handleBrokerChange = (nextBroker: string) => {
     setBroker(nextBroker);
-    const rate = capabilities.brokerCommissions[nextBroker] ?? 0.0004;
-    setCommissionPct(Number((rate * 100).toFixed(4)));
+    setCommissionPct(resolveDefaultCommissionPct(capabilities, nextBroker, isFuturesBot));
   };
 
   const handleCancelRun = () => {
@@ -320,6 +386,10 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     abortRef.current = ac;
     setIsRunning(true);
 
+    const parsedMaxC = Number(maxContracts);
+    const parsedFbStep = Number(fallbackStepPrice);
+    const parsedFbIm = Number(fallbackInitialMargin);
+
     const payload: BacktestRunRequest = {
       ...(sourceBotId ? { botId: sourceBotId } : {}),
       name: config.name,
@@ -327,6 +397,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       botType: strategy,
       mode,
       ticker,
+      classCode: isFuturesBot ? config.classCode || 'SPBFUT' : config.classCode || 'TQBR',
       timeframe,
       broker,
       startDate,
@@ -343,7 +414,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       orderType: config.orderType || 'market',
       startAmountM: config.startAmountM,
       startLots: config.startLots,
-      // Multik
+      // Multik / Futures indicator params
       tradeMode: config.tradeMode || 'both',
       maxPositionPercent: config.maxPositionPercent ?? 50,
       strategies: config.strategies,
@@ -370,6 +441,17 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       rsiPeriod: config.rsiPeriod ?? 14,
       rsiOverbought: config.rsiOverbought ?? 70,
       rsiOversold: config.rsiOversold ?? 30,
+      ...(isFuturesBot
+        ? {
+            maxContracts: Number.isFinite(parsedMaxC) && parsedMaxC > 0 ? Math.round(parsedMaxC) : null,
+            closeBeforeExpirationDays,
+            autoCloseOnExpiration,
+            avoidClearingMinutes,
+            fallbackStepPrice: Number.isFinite(parsedFbStep) && parsedFbStep > 0 ? parsedFbStep : null,
+            fallbackInitialMargin: Number.isFinite(parsedFbIm) && parsedFbIm > 0 ? parsedFbIm : null,
+            ...(config.expirationDate ? { expirationDate: config.expirationDate } : {}),
+          }
+        : {}),
     };
 
     const res = await botApiService.runBacktest(payload, ac.signal);
@@ -395,7 +477,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   };
 
   const buildSuggestedTitle = (r: BacktestReport, usedTicker: string, usedStrat: string, usedTf: string) => {
-    const stratLabel = usedStrat === 'multik' ? 'Multik' : 'Antigeil';
+    const stratLabel =
+      usedStrat === 'futures' ? 'Futures' : usedStrat === 'multik' ? 'Multik' : 'Antigeil';
     const pnl = Number(r.summary?.net_profit_pct ?? 0);
     const sign = pnl >= 0 ? '+' : '';
     return `${usedTicker} • ${stratLabel} (${usedTf}) • ${sign}${pnl.toFixed(2)}%`;
@@ -544,10 +627,11 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const handleDownloadCsv = () => {
     if (!report) return;
+    const isFutDl = report.strategy === 'futures' || Boolean(report.dataset?.is_futures);
     const rows =
       tradesViewMode === 'trades'
         ? [
-            ['#', 'Сторона', 'Вход (UTC)', 'Выход (UTC)', 'Цена входа', 'Цена выхода', 'Кол-во', 'Причина', 'Комиссия (RUB)', 'P&L (RUB)', 'P&L (%)'],
+            ['#', 'Сторона', 'Вход (UTC)', 'Выход (UTC)', 'Цена входа', 'Цена выхода', 'Кол-во', 'Причина', 'Комиссия (RUB)', 'P&L (RUB)', isFutDl ? 'P&L (% ГО)' : 'P&L (%)'],
             ...report.trades.map((t) => [
               t.id,
               t.side,
@@ -580,7 +664,10 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `backtest_${ticker}_${strategy}_${mode}.csv`;
+    const dlTicker = (report.dataset?.ticker || lastRunParams?.ticker || ticker).trim().toUpperCase();
+    const dlStrategy = report.strategy || lastRunParams?.strategy || strategy;
+    const dlMode = report.mode || lastRunParams?.mode || mode;
+    a.download = `backtest_${dlTicker}_${dlStrategy}_${dlMode}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -600,8 +687,15 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const summary = report?.summary;
   const priceScale = report?.dataset?.price_scale ?? 2;
-  const reportStrategy: 'antigeil' | 'multik' =
-    report?.strategy === 'multik' ? 'multik' : report?.strategy === 'antigeil' ? 'antigeil' : strategy;
+  const reportStrategy: BacktestStrategyType =
+    report?.strategy === 'futures'
+      ? 'futures'
+      : report?.strategy === 'multik'
+        ? 'multik'
+        : report?.strategy === 'antigeil'
+          ? 'antigeil'
+          : strategy;
+  const isFuturesReport = reportStrategy === 'futures' || Boolean(report?.dataset?.is_futures);
 
   return (
     <div
@@ -624,7 +718,13 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             <div className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
               <span className="font-semibold text-gray-800 dark:text-slate-200">{ticker}</span>
               <span aria-hidden="true">·</span>
-              <span>{strategy === 'multik' ? 'Multik (MA / MACD / RSI)' : 'Antigeil (Мартингейл)'}</span>
+              <span>
+                {isFuturesBot
+                  ? 'Futures (FORTS / SPBFUT)'
+                  : strategy === 'multik'
+                  ? 'Multik (MA / MACD / RSI)'
+                  : 'Antigeil (Мартингейл)'}
+              </span>
               {strategy === 'antigeil' ? (
                 <>
                   <span aria-hidden="true">·</span>
@@ -772,7 +872,13 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                               {item.ticker}
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span>{item.strategy === 'multik' ? 'Multik' : 'Antigeil'}</span>
+                            <span>
+                              {item.strategy === 'futures'
+                                ? 'Futures'
+                                : item.strategy === 'multik'
+                                  ? 'Multik'
+                                  : 'Antigeil'}
+                            </span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono">{item.timeframe}</span>
                             <span aria-hidden="true">·</span>
@@ -895,6 +1001,104 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             <>
           {/* CONFIGURATION PANEL */}
           <div className="space-y-4">
+            {isFuturesBot && (
+              <div className="p-3.5 rounded-xl border border-cyan-200 dark:border-cyan-900/60 bg-cyan-50/70 dark:bg-cyan-950/30 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-cyan-900 dark:text-cyan-200">
+                  <span className="font-semibold">
+                    Срочный рынок MOEX FORTS ({config.classCode || 'SPBFUT'})
+                  </span>
+                  <span className="text-[11px] text-cyan-800/85 dark:text-cyan-300/85">
+                    ГО, стоимость шага цены, вариационная маржа и клиринг 14:00 / 18:50 МСК моделируются автоматически
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[11px] text-cyan-900/80 dark:text-cyan-300/80 mb-1">
+                      Макс. контрактов
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100000}
+                      placeholder="Без лимита"
+                      value={maxContracts}
+                      onChange={(e) => setMaxContracts(e.target.value)}
+                      disabled={isRunning}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-cyan-200 dark:border-cyan-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-cyan-900/80 dark:text-cyan-300/80 mb-1">
+                      Буфер клиринга (мин)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={15}
+                      value={avoidClearingMinutes}
+                      onChange={(e) => setAvoidClearingMinutes(Math.max(0, Math.min(15, Math.round(Number(e.target.value) || 0))))}
+                      disabled={isRunning}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-cyan-200 dark:border-cyan-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-cyan-900/80 dark:text-cyan-300/80 mb-1">
+                      Запрет входа до эксп. (дн.)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={90}
+                      value={closeBeforeExpirationDays}
+                      onChange={(e) => setCloseBeforeExpirationDays(Math.max(0, Math.min(90, Math.round(Number(e.target.value) || 0))))}
+                      disabled={isRunning}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-cyan-200 dark:border-cyan-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-cyan-900/80 dark:text-cyan-300/80 mb-1">
+                      Резерв ГО / шаг (₽)
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="number"
+                        min={1}
+                        step="any"
+                        placeholder="ГО ₽"
+                        title="Резервное ГО на 1 контракт (₽), если биржа не отдала"
+                        value={fallbackInitialMargin}
+                        onChange={(e) => setFallbackInitialMargin(e.target.value)}
+                        disabled={isRunning}
+                        className="w-1/2 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-cyan-200 dark:border-cyan-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                      <input
+                        type="number"
+                        min={0.01}
+                        step="any"
+                        placeholder="Ст.шага"
+                        title="Резервная стоимость шага цены (₽)"
+                        value={fallbackStepPrice}
+                        onChange={(e) => setFallbackStepPrice(e.target.value)}
+                        disabled={isRunning}
+                        className="w-1/2 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-cyan-200 dark:border-cyan-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center pb-1.5">
+                    <label className="inline-flex items-center gap-2 text-xs text-cyan-950 dark:text-cyan-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={autoCloseOnExpiration}
+                        onChange={(e) => setAutoCloseOnExpiration(e.target.checked)}
+                        disabled={isRunning}
+                        className="w-4 h-4 accent-cyan-600 rounded"
+                      />
+                      <span>Автозакрытие к экспирации</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
             {/* 1. Simulation Modes */}
             <div>
               <div className="text-xs font-semibold text-gray-500 dark:text-slate-400 mb-2">
@@ -1086,7 +1290,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                       type="number"
                       min={0}
                       max={5}
-                      step={0.005}
+                      step={isFuturesBot ? 0.001 : 0.005}
                       value={commissionPct}
                       onChange={(e) => setCommissionPct(Math.max(0, Number(e.target.value) || 0))}
                       className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
@@ -1132,7 +1336,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 </div>
                 <p className="text-xs text-gray-500 dark:text-slate-400 max-w-md">
                   Загружаются свечи/сделки за период {startDate} — {endDate} и прогоняется алгоритм{' '}
-                  {strategy === 'multik' ? 'Multik' : 'Antigeil'}. При первом обращении загрузка может занять до 15 секунд, последующие запуски используют кэш.
+                  {strategy === 'futures' ? 'Futures (FORTS)' : strategy === 'multik' ? 'Multik' : 'Antigeil'}. При первом обращении загрузка может занять до 15 секунд, последующие запуски используют кэш.
                 </p>
               </div>
             </div>
@@ -1476,6 +1680,25 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                       SHORT: <strong>{summary.short_trades ?? 0}</strong> ({(summary.short_pnl_rub ?? 0) >= 0 ? '+' : ''}
                       {(summary.short_pnl_rub ?? 0).toFixed(0)} ₽)
                     </span>
+                    {isFuturesReport && (
+                      <>
+                        {typeof summary.initial_margin === 'number' && summary.initial_margin > 0 && (
+                          <span>
+                            ГО: <strong>{summary.initial_margin.toLocaleString('ru-RU', { maximumFractionDigits: 0 })} ₽</strong>
+                          </span>
+                        )}
+                        {typeof summary.step_price === 'number' && summary.step_price > 0 && (
+                          <span>
+                            Шаг/ст.шага: <strong>{summary.price_step ?? report.dataset.price_step}/{summary.step_price} ₽</strong>
+                          </span>
+                        )}
+                        {(summary.expiration_date || report.dataset.expiration_date) && (
+                          <span>
+                            Эксп.: <strong>{summary.expiration_date || report.dataset.expiration_date}</strong>
+                          </span>
+                        )}
+                      </>
+                    )}
                     {summary.exit_reasons && Object.keys(summary.exit_reasons).length > 0 && (
                       <span className="font-sans text-gray-500 dark:text-slate-400">
                         Выходы:{' '}
@@ -1490,8 +1713,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 {summary.open_position_at_end && (
                   <div className="text-xs font-mono tabular-nums text-amber-700 dark:text-amber-300">
                     Открыта позиция на конец периода: {summary.open_position_at_end.side.toUpperCase()}{' '}
-                    {summary.open_position_at_end.quantity} шт. @{' '}
-                    {formatMoexPrice(summary.open_position_at_end.average_price, priceScale)} ₽ (
+                    {summary.open_position_at_end.quantity} {isFuturesReport ? 'контр.' : 'шт.'} @{' '}
+                    {formatMoexPrice(summary.open_position_at_end.average_price, priceScale)} {isFuturesReport ? 'пт.' : '₽'} (
                     {summary.open_position_at_end.unrealized_pnl_rub >= 0 ? '+' : ''}
                     {summary.open_position_at_end.unrealized_pnl_rub.toFixed(2)} ₽)
                   </div>
@@ -1583,6 +1806,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     points={report.equity_curve}
                     initialCash={summary.initial_cash}
                     priceScale={priceScale}
+                    isFutures={isFuturesReport}
                   />
                 )}
 
@@ -1613,10 +1837,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                               <th className="py-2.5 px-3">Выход (МСК)</th>
                               <th className="py-2.5 px-3 text-right">Цена входа</th>
                               <th className="py-2.5 px-3 text-right">Цена выхода</th>
-                              <th className="py-2.5 px-3 text-right">Шт.</th>
+                              <th className="py-2.5 px-3 text-right">{isFuturesReport ? 'Контр.' : 'Шт.'}</th>
                               <th className="py-2.5 px-3">Причина</th>
                               <th className="py-2.5 px-3 text-right">Комиссия</th>
-                              <th className="py-2.5 px-3 text-right">P&amp;L</th>
+                              <th className="py-2.5 px-3 text-right">
+                                {isFuturesReport ? 'P&L (ROE ГО %)' : 'P&L'}
+                              </th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-gray-100 dark:divide-slate-800 font-mono tabular-nums">
@@ -1695,7 +1921,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                                 {fl.step !== undefined ? ` (шаг ${fl.step})` : ''}
                               </td>
                               <td className="py-2 px-3 text-right">
-                                {formatMoexPrice(fl.price, priceScale)} ₽
+                                {formatMoexPrice(fl.price, priceScale)} {isFuturesReport ? 'пт.' : '₽'}
                               </td>
                               <td className="py-2 px-3 text-right">{fl.quantity}</td>
                               <td className="py-2 px-3 text-right">

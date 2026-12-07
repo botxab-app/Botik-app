@@ -107,11 +107,19 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   const targetState = targetBot?.state;
   const targetProc = targetBot?.processInfo;
   const isMultik = targetConfig?.botType === 'multik';
+  const isFutures = targetConfig?.botType === 'futures';
+  const isTrendBot = isMultik || isFutures;
+  const strategyUpperLabel = isFutures ? 'FUTURES' : isMultik ? 'MULTIK' : 'ANTIGEIL';
 
   const botPnl = targetProc?.state?.total_realized_profit ?? targetState?.totalPnlRub ?? 0;
   const botInvested = targetProc?.state?.current_invested ?? targetState?.currentInvested ?? 0;
-  const botCycles = isMultik
-    ? (targetProc?.state?.trades_count ?? 0)
+  const botCycles = isTrendBot
+    ? (targetProc?.state?.multik_state?.trades_count ??
+       targetProc?.state?.trades_count ??
+       targetProc?.state?.cycles_completed ??
+       targetState?.tradesCount ??
+       targetState?.cyclesCompleted ??
+       0)
     : (targetProc?.state?.cycles_completed ?? targetState?.cyclesCompleted ?? 0);
   const botName = targetConfig?.name || targetConfig?.ticker || 'Робот';
   const botTicker = targetConfig?.ticker || 'MOEX';
@@ -145,7 +153,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       );
 
   const effectivePnlPercent =
-    isSingleBot && isMultik && typeof botDirectPnlPct === 'number' && botDirectPnlPct !== 0
+    isSingleBot && isTrendBot && typeof botDirectPnlPct === 'number' && botDirectPnlPct !== 0
       ? botDirectPnlPct
       : baseDeposit > 0
         ? (effectivePnlRub / baseDeposit) * 100
@@ -363,7 +371,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
     // Verified Badge top right
     const badgeText = isSingleBot
-      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${isMultik ? 'MULTIK' : 'ANTIGEIL'}`)
+      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${strategyUpperLabel}`)
       : (isProfit ? 'PROFIT VERIFIED' : 'ALGO TRADING REPORT');
     ctx.font = '800 13px system-ui, sans-serif';
     const badgeWidth = ctx.measureText(badgeText).width + 36;
@@ -418,7 +426,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
       if (tagX + 180 < width - padX) {
         ctx.font = '700 16px "JetBrains Mono", monospace';
         ctx.fillStyle = isProfit ? '#34D399' : '#FB7185';
-        ctx.fillText(`+${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}`, tagX, pnlValueY - 14);
+        ctx.fillText(`+${effectiveCycles} ${isTrendBot ? 'сделок' : 'тейков'}`, tagX, pnlValueY - 14);
       }
 
       // CENTERPIECE: PROMINENT GLOWING FINANCIAL AREA CHART
@@ -493,24 +501,28 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         ? [
             {
               id: 'cycles',
-              label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
+              label: isTrendBot ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles}`,
               unit: 'сделок',
-              sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
+              sub: isFutures ? 'FORTS (Long/Short)' : isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
             },
             {
               id: 'strategy',
               label: 'СТРАТЕГИЯ',
-              val: isMultik ? 'MULTIK' : 'ANTIGEIL',
-              unit: isMultik ? (targetConfig?.timeframe || 'M5') : `-${targetConfig?.P || 0}%`,
-              sub: isMultik ? (targetConfig?.strategies?.slice(0, 2).join('+') || 'Мульти-индикатор') : 'Сетка мартингейла',
+              val: strategyUpperLabel,
+              unit: isTrendBot ? (targetConfig?.timeframe || 'M5') : `-${targetConfig?.P || 0}%`,
+              sub: isFutures
+                ? (targetConfig?.classCode || 'SPBFUT')
+                : isMultik
+                ? (targetConfig?.strategies?.slice(0, 2).join('+') || 'Мульти-индикатор')
+                : 'Сетка мартингейла',
             },
             {
               id: 'in_positions',
               label: 'В ПОЗИЦИИ',
               val: `${effectiveInvested.toLocaleString('ru-RU')}`,
-              unit: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : '₽',
-              sub: isMultik ? 'рабочий объем' : 'занятый капитал',
+              unit: !isTrendBot && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : '₽',
+              sub: isFutures ? 'гарантийное обеспечение' : isMultik ? 'рабочий объем' : 'занятый капитал',
             },
           ]
         : [
@@ -706,21 +718,21 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
         ? [
             {
               id: 'cycles',
-              label: isMultik ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
+              label: isTrendBot ? 'ИСПОЛНЕНО СДЕЛОК' : 'ТЕЙК-ПРОФИТОВ',
               val: `${effectiveCycles} сделок`,
-              sub: isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
+              sub: isFutures ? 'FORTS (Long/Short)' : isMultik ? 'по тренду (Long/Short)' : 'завершенных циклов',
             },
             {
               id: 'strategy',
               label: 'СТРАТЕГИЯ',
-              val: isMultik ? `MULTIK (${targetConfig?.timeframe || 'M5'})` : `ANTIGEIL (-${targetConfig?.P || 0}%)`,
-              sub: isMultik ? 'мульти-индикаторный' : 'сетка мартингейла',
+              val: isTrendBot ? `${strategyUpperLabel} (${targetConfig?.timeframe || 'M5'})` : `ANTIGEIL (-${targetConfig?.P || 0}%)`,
+              sub: isFutures ? `FORTS ${targetConfig?.classCode || 'SPBFUT'}` : isMultik ? 'мульти-индикаторный' : 'сетка мартингейла',
             },
             {
               id: 'in_positions',
               label: 'В ПОЗИЦИИ',
               val: `${effectiveInvested.toLocaleString('ru-RU')} ₽`,
-              sub: !isMultik && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : 'рабочий капитал',
+              sub: !isTrendBot && targetConfig?.E ? `из ${targetConfig.E.toLocaleString('ru-RU')} ₽` : 'рабочий капитал',
             },
           ]
         : [
@@ -896,8 +908,13 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
   // Copy formatted text
   const handleCopyText = () => {
+    const stratDesc = isFutures
+      ? `Futures FORTS (${targetConfig?.timeframe || 'M5'})`
+      : isMultik
+      ? `Multik Trend (${targetConfig?.timeframe || 'M5'})`
+      : `Antigeil Grid (Тейк +${targetConfig?.Z || 0}%)`;
     const text = isSingleBot
-      ? `🚀 Мой робот «${botName}» (${botTicker}) на BOTIK показал результат: ${formattedPnl}!\n⚙️ Стратегия: ${isMultik ? `Multik Trend (${targetConfig?.timeframe || 'M5'})` : `Antigeil Grid (Тейк +${targetConfig?.Z || 0}%)`}\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}\n📈 Торговля на Московской бирже (MOEX)\n👉 https://botik.online`
+      ? `🚀 Мой робот «${botName}» (${botTicker}) на BOTIK показал результат: ${formattedPnl}!\n⚙️ Стратегия: ${stratDesc}\n🎯 Закрыто: ${effectiveCycles} ${isTrendBot ? 'сделок' : 'тейков'}\n📈 Торговля на Московской бирже (MOEX)\n👉 https://botik.online`
       : `🚀 Мой результат на BOTIK: ${formattedPnl}!\n🤖 Роботов в работе: ${effectiveActiveBots} из ${effectiveConfigs.length}\n🎯 Закрыто тейков: ${effectiveCycles}\n📈 Автоматическая торговля на Мосбирже (MOEX)\n👉 https://botik.online`;
     navigator.clipboard.writeText(text);
     setCopiedText(true);
@@ -907,7 +924,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   // Share via Web Share API or Telegram
   const handleNativeShare = async () => {
     const text = isSingleBot
-      ? `🚀 Результат робота «${botName}» (${botTicker}) на BOTIK: ${formattedPnl}!\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейков'}\n#алготрейдинг #moex #botik #${botTicker}`
+      ? `🚀 Результат робота «${botName}» (${botTicker}) на BOTIK: ${formattedPnl}!\n🎯 Закрыто: ${effectiveCycles} ${isTrendBot ? 'сделок' : 'тейков'}\n#алготрейдинг #moex #botik #${botTicker}`
       : `🚀 Мой P&L на BOTIK: ${formattedPnl}!\n🎯 Закрыто тейков: ${effectiveCycles}\n🤖 Активных роботов: ${effectiveActiveBots}\n#алготрейдинг #moex #botik`;
     const shareUrl = window.location.origin;
 
@@ -951,7 +968,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
   const handleTelegramShare = () => {
     const text = encodeURIComponent(
       isSingleBot
-        ? `🚀 Мой робот «${botName}» (${botTicker}) заработал ${formattedPnl} на платформе BOTIK!\n🎯 Закрыто: ${effectiveCycles} ${isMultik ? 'сделок' : 'тейк-профитов'}.\n⚙️ Алгоритм: ${isMultik ? 'Multik Trend' : 'Antigeil Grid'} на MOEX.`
+        ? `🚀 Мой робот «${botName}» (${botTicker}) заработал ${formattedPnl} на платформе BOTIK!\n🎯 Закрыто: ${effectiveCycles} ${isTrendBot ? 'сделок' : 'тейк-профитов'}.\n⚙️ Алгоритм: ${isFutures ? 'Futures FORTS' : isMultik ? 'Multik Trend' : 'Antigeil Grid'} на MOEX.`
         : `🚀 Мой результат на платформе BOTIK: ${formattedPnl}!\n🎯 Закрыто ${effectiveCycles} тейков.\n🤖 Работает ${effectiveActiveBots} алго-роботов на MOEX.`
     );
     const url = encodeURIComponent(window.location.origin);
@@ -1275,7 +1292,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                   <Sparkles className="w-3 h-3" />
                   <span>
                     {isSingleBot 
-                      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${isMultik ? 'MULTIK' : 'ANTIGEIL'}`) 
+                      ? (isProfit ? `VERIFIED • ${botTicker}` : `${botTicker} • ${strategyUpperLabel}`) 
                       : (isProfit ? 'PROFIT VERIFIED' : 'ALGO REPORT')}
                   </span>
                 </div>
@@ -1298,7 +1315,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
 
                     <div className="flex items-center gap-1 text-emerald-400 font-mono text-xs sm:text-sm font-bold shrink-0">
                       <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
-                      <span>+{effectiveCycles} {isMultik ? 'сделок' : 'тейков'}</span>
+                      <span>+{effectiveCycles} {isTrendBot ? 'сделок' : 'тейков'}</span>
                     </div>
                   </div>
                 </div>
@@ -1332,7 +1349,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                     selectedTheme === 'light' ? 'bg-white/80 border-gray-200' : 'bg-white/5 border-white/10'
                   }`}>
                     <span className="text-[9px] sm:text-[10px] block opacity-60 uppercase font-semibold">
-                      {isMultik ? 'Сделок' : 'Тейков'}
+                      {isTrendBot ? 'Сделок' : 'Тейков'}
                     </span>
                     <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono`}>
                       {effectiveCycles}
@@ -1345,7 +1362,7 @@ export const SharePnlModal: React.FC<SharePnlModalProps> = ({
                       {isSingleBot ? 'Стратегия' : 'Роботов'}
                     </span>
                     <span className={`${aspectRatio === '16:9' ? 'text-xs sm:text-sm' : 'text-xs sm:text-base'} font-bold font-mono truncate block`}>
-                      {isSingleBot ? (isMultik ? 'MULTIK' : 'ANTIGEIL') : `${effectiveActiveBots} из ${effectiveConfigs.length}`}
+                      {isSingleBot ? strategyUpperLabel : `${effectiveActiveBots} из ${effectiveConfigs.length}`}
                     </span>
                   </div>
                   {showInPositions && (

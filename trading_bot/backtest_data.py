@@ -31,6 +31,7 @@ try:
         MSK_TZ,
         TickerInfo,
         adjust_price_to_step_decimal,
+        is_futures_class_code,
     )
 except ImportError:
     from trading_bot.http_client import requests
@@ -41,6 +42,7 @@ except ImportError:
         MSK_TZ,
         TickerInfo,
         adjust_price_to_step_decimal,
+        is_futures_class_code,
     )
 
 
@@ -389,8 +391,11 @@ class HistoricalDataset:
         )
         first_sub_time = self.sub_tf_candles[0].get("time") if self.sub_tf_candles else None
         last_sub_time = self.sub_tf_candles[-1].get("time") if self.sub_tf_candles else None
-        return {
+        is_fut = bool(self.ticker_info.is_futures)
+        summary_dict: Dict[str, Any] = {
             "ticker": self.ticker,
+            "class_code": self.ticker_info.class_code,
+            "is_futures": is_fut,
             "timeframe": self.timeframe,
             "interval_minutes": self.interval_minutes,
             "sub_timeframe": self.sub_timeframe,
@@ -415,6 +420,13 @@ class HistoricalDataset:
             "price_scale": self.ticker_info.price_scale,
             "cache_hits": self.cache_hits,
         }
+        if is_fut:
+            summary_dict["step_price"] = self.ticker_info.step_price
+            summary_dict["initial_margin_buy"] = self.ticker_info.initial_margin_buy
+            summary_dict["initial_margin_sell"] = self.ticker_info.initial_margin_sell
+            summary_dict["expiration_date"] = self.ticker_info.expiration_date
+            summary_dict["basic_asset"] = self.ticker_info.basic_asset
+        return summary_dict
 
 
 def synthesize_ticks_from_m1(
@@ -519,14 +531,21 @@ class BacktestDataCache:
         )
         self.db = db if db is not None else MarketCandleDatabase(sqlite_path=sqlite_path)
 
-    def _m1_path(self, ticker: str, msk_day: str) -> str:
-        return os.path.join(self.cache_dir, "m1", ticker.upper(), f"{msk_day}.json.gz")
+    @staticmethod
+    def _ticker_cache_key(ticker: str, class_code: str = "TQBR") -> str:
+        clean = ticker.strip().upper()
+        if is_futures_class_code(class_code):
+            return f"{clean}__SPBFUT"
+        return clean
 
-    def _ticks_path(self, ticker: str, msk_day: str) -> str:
-        return os.path.join(self.cache_dir, "ticks", ticker.upper(), f"{msk_day}.jsonl.gz")
+    def _m1_path(self, ticker: str, msk_day: str, class_code: str = "TQBR") -> str:
+        return os.path.join(self.cache_dir, "m1", self._ticker_cache_key(ticker, class_code), f"{msk_day}.json.gz")
 
-    def _meta_path(self, ticker: str) -> str:
-        return os.path.join(self.cache_dir, "meta", f"{ticker.upper()}.json")
+    def _ticks_path(self, ticker: str, msk_day: str, class_code: str = "TQBR") -> str:
+        return os.path.join(self.cache_dir, "ticks", self._ticker_cache_key(ticker, class_code), f"{msk_day}.jsonl.gz")
+
+    def _meta_path(self, ticker: str, class_code: str = "TQBR") -> str:
+        return os.path.join(self.cache_dir, "meta", f"{self._ticker_cache_key(ticker, class_code)}.json")
 
     @staticmethod
     def _is_fresh_for_day(path: str, msk_day: str, today_ttl: float = TODAY_CACHE_TTL_SECONDS) -> bool:
@@ -541,8 +560,8 @@ class BacktestDataCache:
         except OSError:
             return False
 
-    def load_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
-        path = self._meta_path(ticker)
+    def load_ticker_info(self, ticker: str, class_code: str = "TQBR") -> Optional[TickerInfo]:
+        path = self._meta_path(ticker, class_code=class_code)
         with self._lock:
             if not os.path.exists(path):
                 return None
@@ -551,22 +570,30 @@ class BacktestDataCache:
                     return None
                 with open(path, "r", encoding="utf-8") as f:
                     d = json.load(f)
+                cached_cc = str(d.get("class_code") or class_code or "TQBR")
+                if is_futures_class_code(class_code) and not is_futures_class_code(cached_cc):
+                    return None
                 return TickerInfo(
                     ticker=str(d.get("ticker") or ticker.upper()),
                     lot_size=int(d.get("lot_size") or 1),
                     price_step=float(d.get("price_step") or 0.01),
                     price_scale=int(d.get("price_scale") if d.get("price_scale") is not None else 2),
                     can_short=bool(d.get("can_short", True)),
-                    class_code=str(d.get("class_code") or "TQBR"),
-                    settle_code=str(d.get("settle_code") or "T1"),
+                    class_code=cached_cc,
+                    settle_code=str(d.get("settle_code") or ("T0" if is_futures_class_code(cached_cc) else "T1")),
                     name=str(d.get("name") or ticker.upper()),
                     currency=str(d.get("currency") or "RUB"),
+                    step_price=float(d["step_price"]) if d.get("step_price") is not None else None,
+                    initial_margin_buy=float(d["initial_margin_buy"]) if d.get("initial_margin_buy") is not None else None,
+                    initial_margin_sell=float(d["initial_margin_sell"]) if d.get("initial_margin_sell") is not None else None,
+                    expiration_date=str(d["expiration_date"]) if d.get("expiration_date") else None,
+                    basic_asset=str(d["basic_asset"]) if d.get("basic_asset") else None,
                 )
             except Exception:
                 return None
 
     def save_ticker_info(self, info: TickerInfo) -> None:
-        path = self._meta_path(info.ticker)
+        path = self._meta_path(info.ticker, class_code=info.class_code)
         with self._lock:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -577,8 +604,8 @@ class BacktestDataCache:
             except Exception as e:
                 logger.debug(f"[BacktestCache] Не удалось сохранить meta {info.ticker}: {e}")
 
-    def load_m1_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False) -> Optional[List[Dict[str, Any]]]:
-        path = self._m1_path(ticker, msk_day)
+    def load_m1_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False, class_code: str = "TQBR") -> Optional[List[Dict[str, Any]]]:
+        path = self._m1_path(ticker, msk_day, class_code=class_code)
         with self._lock:
             if os.path.exists(path):
                 if ignore_ttl or self._is_fresh_for_day(path, msk_day):
@@ -591,8 +618,9 @@ class BacktestDataCache:
                         pass
         return None
 
-    def save_m1_day(self, ticker: str, msk_day: str, candles: List[Dict[str, Any]]) -> None:
-        path = self._m1_path(ticker, msk_day)
+    def save_m1_day(self, ticker: str, msk_day: str, candles: List[Dict[str, Any]], class_code: str = "TQBR") -> None:
+        board = "SPBFUT" if is_futures_class_code(class_code) else (str(class_code or "TQBR").strip().upper() or "TQBR")
+        path = self._m1_path(ticker, msk_day, class_code=board)
         with self._lock:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -604,12 +632,18 @@ class BacktestDataCache:
                 logger.debug(f"[BacktestCache] Не удалось сохранить M1 {ticker}/{msk_day}: {e}")
         try:
             d_obj = date.fromisoformat(msk_day)
-            self.db.save_candles_and_coverage(ticker=ticker, timeframe="M1", candles=candles, covered_dates=[d_obj])
+            self.db.save_candles_and_coverage(
+                ticker=ticker,
+                timeframe="M1",
+                candles=candles,
+                covered_dates=[d_obj],
+                class_code=board,
+            )
         except Exception:
             pass
 
-    def load_ticks_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False) -> Optional[List[BacktestTick]]:
-        path = self._ticks_path(ticker, msk_day)
+    def load_ticks_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False, class_code: str = "TQBR") -> Optional[List[BacktestTick]]:
+        path = self._ticks_path(ticker, msk_day, class_code=class_code)
         with self._lock:
             if not os.path.exists(path):
                 return None
@@ -627,8 +661,8 @@ class BacktestDataCache:
             except Exception:
                 return None
 
-    def save_ticks_day(self, ticker: str, msk_day: str, ticks: List[BacktestTick]) -> None:
-        path = self._ticks_path(ticker, msk_day)
+    def save_ticks_day(self, ticker: str, msk_day: str, ticks: List[BacktestTick], class_code: str = "TQBR") -> None:
+        path = self._ticks_path(ticker, msk_day, class_code=class_code)
         with self._lock:
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -649,11 +683,13 @@ class BacktestDataProvider:
       - mode='m1_liquidity' (M1 с разворотом в микро-тики и учётом спреда/объёмов)
       - mode='ticks_real'   (Реальные сделки биржи + бесшовный fallback на микро-тики)
 
+    Поддерживает акции (MOEX stock/shares) и срочный рынок FORTS (SPBFUT/RFUD).
     Все загруженные свечи сохраняются в общую БД (`market_candles` + `market_candle_coverage`),
     а при повторных обращениях сначала читаются из БД с докачкой только недостающих интервалов.
     """
 
     MOEX_BASE = "https://iss.moex.com/iss/engines/stock/markets/shares/boards"
+    FORTS_BASE = "https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud"
     ALOR_BASE = "https://api.alor.ru"
 
     def __init__(
@@ -669,17 +705,47 @@ class BacktestDataProvider:
         self.session = http_session if http_session is not None else requests.Session()
         self.alor_jwt_token = (alor_jwt_token or "").strip() or None
 
+    @staticmethod
+    def _normalize_board_code(class_code: Optional[str]) -> str:
+        raw = str(class_code or "TQBR").strip().upper() or "TQBR"
+        if is_futures_class_code(raw):
+            return "SPBFUT"
+        return raw
+
+    def _build_security_url(self, ticker: str, class_code: str = "TQBR", suffix: str = "") -> str:
+        clean = str(ticker or "").strip().upper()
+        if is_futures_class_code(class_code):
+            base = f"{self.FORTS_BASE}/securities/{clean}"
+        else:
+            board = str(class_code or "TQBR").strip().lower() or "tqbr"
+            base = f"{self.MOEX_BASE}/{board}/securities/{clean}"
+        if suffix:
+            return f"{base}/{suffix.lstrip('/')}"
+        return f"{base}.json"
+
+    @staticmethod
+    def _infer_decimals_from_step(step: float, fallback: int = 2) -> int:
+        if not step or step <= 0:
+            return fallback
+        s = f"{float(step):.8f}".rstrip("0")
+        if "." in s:
+            return len(s.split(".")[1])
+        return 0
+
     def get_ticker_info(self, ticker: str, class_code: str = "TQBR") -> TickerInfo:
         clean = str(ticker or "SBER").strip().upper()
-        board = str(class_code or "TQBR").strip().upper()
+        board = self._normalize_board_code(class_code)
+        is_fut = is_futures_class_code(board)
 
-        cached = self.cache.load_ticker_info(clean)
+        cached = self.cache.load_ticker_info(clean, class_code=board)
         if cached is not None:
-            return cached
+            if not is_fut or (cached.step_price and cached.step_price > 0):
+                return cached
 
-        url = f"{self.MOEX_BASE}/{board.lower()}/securities/{clean}.json"
+        url = self._build_security_url(clean, class_code=board)
+        params = {"iss.meta": "off", "iss.only": "securities,marketdata" if is_fut else "securities"}
         try:
-            resp = self.session.get(url, params={"iss.meta": "off", "iss.only": "securities"}, timeout=6)
+            resp = self.session.get(url, params=params, timeout=6)
             if resp.status_code == 200:
                 data = resp.json()
                 sec = data.get("securities", {})
@@ -687,21 +753,157 @@ class BacktestDataProvider:
                 cols = sec.get("columns", [])
                 if rows and cols:
                     row = dict(zip(cols, rows[0]))
-                    info = TickerInfo(
-                        ticker=clean,
-                        lot_size=max(1, int(row.get("LOTSIZE") or 1)),
-                        price_step=float(row.get("MINSTEP") or 0.01),
-                        price_scale=int(row.get("DECIMALS") if row.get("DECIMALS") is not None else 2),
-                        can_short=True,
-                        class_code=board,
-                        name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
-                    )
+                    if is_fut:
+                        raw_step = float(row.get("MINSTEP") or 0.0)
+                        min_step = raw_step if raw_step > 0 else 1.0
+                        raw_step_price = float(row.get("STEPPRICE") or 0.0)
+                        step_price: Optional[float] = raw_step_price if raw_step_price > 0 else None
+                        raw_dec = row.get("DECIMALS")
+                        decimals = int(raw_dec) if raw_dec is not None else self._infer_decimals_from_step(min_step, 0)
+                        raw_im = float(row.get("INITIALMARGIN") or 0.0)
+                        im_buy = raw_im if raw_im > 0 else None
+                        im_sell = raw_im if raw_im > 0 else None
+                        exp_raw = str(row.get("LASTTRADEDATE") or row.get("MATDATE") or "").strip() or None
+                        asset_raw = str(row.get("ASSETCODE") or "").strip().upper() or None
+                        info = TickerInfo(
+                            ticker=clean,
+                            lot_size=1,
+                            price_step=min_step,
+                            price_scale=max(0, decimals),
+                            can_short=True,
+                            class_code="SPBFUT",
+                            settle_code="T0",
+                            name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
+                            step_price=step_price,
+                            initial_margin_buy=im_buy,
+                            initial_margin_sell=im_sell,
+                            expiration_date=exp_raw,
+                            basic_asset=asset_raw,
+                        )
+                    else:
+                        info = TickerInfo(
+                            ticker=clean,
+                            lot_size=max(1, int(row.get("LOTSIZE") or 1)),
+                            price_step=float(row.get("MINSTEP") or 0.01),
+                            price_scale=int(row.get("DECIMALS") if row.get("DECIMALS") is not None else 2),
+                            can_short=True,
+                            class_code=board,
+                            name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
+                        )
                     self.cache.save_ticker_info(info)
                     return info
         except Exception as e:
-            logger.debug(f"[BacktestData] Ошибка загрузки спецификации {clean}: {e}")
+            logger.debug(f"[BacktestData] Ошибка загрузки спецификации {clean} ({board}): {e}")
 
+        if is_fut:
+            expired_info = self._fetch_expired_forts_ticker_info(clean)
+            if expired_info is not None:
+                self.cache.save_ticker_info(expired_info)
+                return expired_info
+            return TickerInfo(
+                ticker=clean,
+                lot_size=1,
+                price_step=1.0,
+                price_scale=0,
+                can_short=True,
+                class_code="SPBFUT",
+                settle_code="T0",
+                step_price=None,
+            )
         return TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code=board)
+
+    def _fetch_expired_forts_ticker_info(self, clean_ticker: str) -> Optional[TickerInfo]:
+        """Fallback-запрос спецификации экспирированного фьючерса через общий /iss/securities/{SECID}.json."""
+        url = f"https://iss.moex.com/iss/securities/{clean_ticker}.json"
+        try:
+            resp = self.session.get(url, params={"iss.meta": "off", "iss.only": "description"}, timeout=6)
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            desc = payload.get("description", {})
+            cols = desc.get("columns", [])
+            rows = desc.get("data", [])
+            if not cols or not rows or "name" not in cols or "value" not in cols:
+                return None
+            i_name = cols.index("name")
+            i_val = cols.index("value")
+            kv: Dict[str, str] = {}
+            for r in rows:
+                if len(r) > max(i_name, i_val) and r[i_name]:
+                    kv[str(r[i_name]).strip().upper()] = str(r[i_val] if r[i_val] is not None else "").strip()
+
+            group = kv.get("GROUP", "").lower()
+            has_forts_fields = any(k in kv for k in ("ASSETCODE", "LSTDELDATE", "MATDATE", "INITIALMARGIN", "STEPPRICE"))
+            if group and "futures" not in group and not has_forts_fields:
+                return None
+            if not kv or not has_forts_fields:
+                return None
+
+            def _opt_float(key: str) -> Optional[float]:
+                raw = kv.get(key)
+                if not raw:
+                    return None
+                try:
+                    v = float(raw.replace(",", "."))
+                    return v if v > 0 else None
+                except ValueError:
+                    return None
+
+            min_step = _opt_float("MINSTEP") or 1.0
+            step_price = _opt_float("STEPPRICE")
+            raw_dec = kv.get("DECIMALS")
+            try:
+                decimals = max(0, int(raw_dec)) if raw_dec not in (None, "") else self._infer_decimals_from_step(min_step, 0)
+            except ValueError:
+                decimals = self._infer_decimals_from_step(min_step, 0)
+            if min_step == 1.0 and step_price and step_price < 1.0:
+                pass
+            im_val = _opt_float("INITIALMARGIN")
+            exp_raw = kv.get("LSTDELDATE") or kv.get("LASTTRADEDATE") or kv.get("MATDATE") or None
+            asset_raw = (kv.get("ASSETCODE") or "").upper() or None
+            name_val = kv.get("SHORTNAME") or kv.get("NAME") or clean_ticker
+            return TickerInfo(
+                ticker=clean_ticker,
+                lot_size=1,
+                price_step=min_step,
+                price_scale=decimals,
+                can_short=True,
+                class_code="SPBFUT",
+                settle_code="T0",
+                name=name_val,
+                step_price=step_price,
+                initial_margin_buy=im_val,
+                initial_margin_sell=im_val,
+                expiration_date=exp_raw,
+                basic_asset=asset_raw,
+            )
+        except Exception as e:
+            logger.debug(f"[BacktestData] Fallback description для экспирированного {clean_ticker} не удался: {e}")
+            return None
+
+    @staticmethod
+    def _infer_futures_precision_from_candles(info: TickerInfo, candles: List[Dict[str, Any]]) -> None:
+        """Если спека FORTS не получена (экспирация/офлайн), уточняет price_scale/price_step по ценам свечей."""
+        if not info.is_futures or info.name or info.step_price is not None or not candles:
+            return
+        max_dec = 0
+        for bar in candles[:120]:
+            for key in ("open", "high", "low", "close"):
+                val = bar.get(key)
+                if val is None:
+                    continue
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if fval <= 0:
+                    continue
+                s = f"{fval:.6f}".rstrip("0").rstrip(".")
+                if "." in s:
+                    max_dec = max(max_dec, min(4, len(s.split(".")[1])))
+        if max_dec > info.price_scale:
+            info.price_scale = max_dec
+            info.price_step = round(10.0 ** (-max_dec), max_dec)
 
     def _fetch_moex_candles_range(
         self,
@@ -714,8 +916,7 @@ class BacktestDataProvider:
         http_session: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         clean = ticker.strip().upper()
-        board = str(class_code or "TQBR").strip().lower()
-        url = f"{self.MOEX_BASE}/{board}/securities/{clean}/candles.json"
+        url = self._build_security_url(clean, class_code=class_code, suffix="candles.json")
         sess = http_session if http_session is not None else self.session
 
         rows_out: List[Dict[str, Any]] = []
@@ -793,7 +994,7 @@ class BacktestDataProvider:
         При нехватке данных докачивает из MOEX ISS ТОЛЬКО недостающие интервалы дат и сохраняет их в БД.
         """
         clean = ticker.strip().upper()
-        board = str(class_code or "TQBR").strip().upper()
+        board = self._normalize_board_code(class_code)
         canon_tf, tf_mins = resolve_timeframe_minutes(timeframe)
         source_tf, iss_interval, max_chunk_days = TIMEFRAME_TO_MOEX_SOURCE.get(
             canon_tf, ("M1", 1, 14)
@@ -843,7 +1044,7 @@ class BacktestDataProvider:
                 cur_d = sp_s
                 while cur_d <= sp_e:
                     d_str = cur_d.isoformat()
-                    gz_bars = self.cache.load_m1_day(clean, d_str)
+                    gz_bars = self.cache.load_m1_day(clean, d_str, class_code=board)
                     if gz_bars is not None:
                         self.db.save_candles_and_coverage(
                             ticker=clean,
@@ -853,6 +1054,72 @@ class BacktestDataProvider:
                             class_code=board,
                         )
                     cur_d += timedelta(days=1)
+
+        # Если запрошен производный ТФ (например, M5/M15 из M1), но нативный source_tf уже есть в БД — агрегируем локально без сети
+        if canon_tf != source_tf:
+            pre_canon_missing, _, _ = self.db.compute_missing_date_spans(
+                ticker=clean,
+                timeframe=canon_tf,
+                start_msk_date=start_msk_day,
+                end_msk_date=eff_end_day,
+                class_code=board,
+            )
+            for sp_s, sp_e in pre_canon_missing:
+                src_missing, _, _ = self.db.compute_missing_date_spans(
+                    ticker=clean,
+                    timeframe=source_tf,
+                    start_msk_date=sp_s,
+                    end_msk_date=sp_e,
+                    class_code=board,
+                )
+                miss_days: set = set()
+                for ms_s, ms_e in src_missing:
+                    d_it = ms_s
+                    while d_it <= ms_e:
+                        miss_days.add(d_it)
+                        d_it += timedelta(days=1)
+
+                covered_sub_days: List[date] = []
+                d_it = sp_s
+                while d_it <= sp_e:
+                    if d_it not in miss_days:
+                        covered_sub_days.append(d_it)
+                    d_it += timedelta(days=1)
+
+                if covered_sub_days:
+                    range_start_utc = datetime(
+                        covered_sub_days[0].year,
+                        covered_sub_days[0].month,
+                        covered_sub_days[0].day,
+                        0,
+                        0,
+                        0,
+                        tzinfo=MSK_TZ,
+                    ).astimezone(timezone.utc)
+                    range_end_utc = datetime(
+                        covered_sub_days[-1].year,
+                        covered_sub_days[-1].month,
+                        covered_sub_days[-1].day,
+                        23,
+                        59,
+                        59,
+                        tzinfo=MSK_TZ,
+                    ).astimezone(timezone.utc)
+                    src_bars = self.db.load_candles_range(
+                        ticker=clean,
+                        timeframe=source_tf,
+                        start_dt_utc=range_start_utc,
+                        end_dt_utc=range_end_utc,
+                        class_code=board,
+                    )
+                    agg_bars = aggregate_candles(src_bars, tf_mins)
+                    self.db.save_candles_and_coverage(
+                        ticker=clean,
+                        timeframe=canon_tf,
+                        candles=agg_bars,
+                        covered_dates=covered_sub_days,
+                        class_code=board,
+                    )
 
         # 1. Проверяем покрытие в общей БД по целевому таймфрейму (или исходному нативному ТФ MOEX ISS)
         missing_spans, db_hits, db_misses = self.db.compute_missing_date_spans(
@@ -936,7 +1203,12 @@ class BacktestDataProvider:
                             by_msk_day.setdefault(d_k, []).append(bar)
                     for d_obj in covered_days_list:
                         d_k = d_obj.isoformat()
-                        self.cache.save_m1_day(clean, d_k, valid_indicator_candles(by_msk_day.get(d_k, [])))
+                        self.cache.save_m1_day(
+                            clean,
+                            d_k,
+                            valid_indicator_candles(by_msk_day.get(d_k, [])),
+                            class_code=board,
+                        )
 
         # 3. Загружаем полный готовый ряд из общей БД
         db_candles = self.db.load_candles_range(
@@ -1010,8 +1282,7 @@ class BacktestDataProvider:
         Загружает реальные тиковые сделки текущей/последней сессии из публичного MOEX ISS trades.json.
         """
         clean = ticker.strip().upper()
-        board = str(class_code or "TQBR").strip().lower()
-        url = f"{self.MOEX_BASE}/{board}/securities/{clean}/trades.json"
+        url = self._build_security_url(clean, class_code=class_code, suffix="trades.json")
         lot = max(1, int(lot_size or 1))
 
         ticks: List[BacktestTick] = []
@@ -1243,6 +1514,7 @@ class BacktestDataProvider:
           - в режимах 'm1_fast', 'm1_liquidity', 'ticks_real' загружает M1 и агрегирует в target timeframe.
         """
         clean = str(ticker or "SBER").strip().upper()
+        board = self._normalize_board_code(class_code)
         canon_tf, tf_mins = resolve_timeframe_minutes(timeframe)
         sub_tf, sub_mins = resolve_sub_timeframe(canon_tf)
         norm_mode = str(mode or "m1_fast").strip().lower()
@@ -1263,7 +1535,7 @@ class BacktestDataProvider:
 
         if progress_cb:
             progress_cb("Загрузка спецификации инструмента", 10)
-        info = self.get_ticker_info(clean, class_code=class_code)
+        info = self.get_ticker_info(clean, class_code=board)
 
         warmup_end = start_utc - timedelta(seconds=1)
         req_warmup = max(50, int(warmup_bars or 300))
@@ -1277,7 +1549,7 @@ class BacktestDataProvider:
                 timeframe=canon_tf,
                 start_dt_utc=start_utc,
                 end_dt_utc=end_utc,
-                class_code=class_code,
+                class_code=board,
                 use_cache=use_cache,
             )
 
@@ -1292,7 +1564,7 @@ class BacktestDataProvider:
                     timeframe=sub_tf,
                     start_dt_utc=start_utc,
                     end_dt_utc=end_utc,
-                    class_code=class_code,
+                    class_code=board,
                     use_cache=use_cache,
                 )
 
@@ -1312,7 +1584,7 @@ class BacktestDataProvider:
                 tf_mins=tf_mins,
                 warmup_end_utc=warmup_end,
                 req_warmup=req_warmup,
-                class_code=class_code,
+                class_code=board,
                 use_cache=use_cache,
             )
 
@@ -1335,6 +1607,9 @@ class BacktestDataProvider:
                             continue
                     clean_wu.append(wc)
                 warmup_tf = clean_wu
+
+            if info.is_futures:
+                self._infer_futures_precision_from_candles(info, aligned_main or raw_main or aligned_sub or warmup_tf)
 
             if progress_cb:
                 progress_cb("Исторические данные готовы", 100)
@@ -1377,7 +1652,7 @@ class BacktestDataProvider:
             clean,
             start_dt_utc=start_utc,
             end_dt_utc=end_utc,
-            class_code=class_code,
+            class_code=board,
             use_cache=use_cache,
         )
 
@@ -1389,7 +1664,7 @@ class BacktestDataProvider:
             tf_mins=tf_mins,
             warmup_end_utc=warmup_end,
             req_warmup=req_warmup,
-            class_code=class_code,
+            class_code=board,
             use_cache=use_cache,
         )
 
@@ -1401,6 +1676,8 @@ class BacktestDataProvider:
             main_minutes=tf_mins,
             sub_minutes=sub_mins,
         )
+        if info.is_futures:
+            self._infer_futures_precision_from_candles(info, m1_candles or tf_candles or warmup_m1)
 
         # 3. Загрузка / синтез тикового потока для Режимов 2 и 3
         ticks: List[BacktestTick] = []
@@ -1444,7 +1721,7 @@ class BacktestDataProvider:
                     cur_d += timedelta(days=1)
                     continue
                 d_str = cur_d.isoformat()
-                day_ticks = self.cache.load_ticks_day(clean, d_str) if use_cache else None
+                day_ticks = self.cache.load_ticks_day(clean, d_str, class_code=board) if use_cache else None
                 if day_ticks is not None:
                     ticks_hits += 1
                     real_day = [t for t in day_ticks if not t.is_synthetic]
@@ -1470,14 +1747,14 @@ class BacktestDataProvider:
                         real_ticks = self.fetch_moex_iss_trades(
                             clean,
                             target_msk_date=cur_d,
-                            class_code=class_code,
+                            class_code=board,
                             lot_size=info.lot_size,
                         )
 
                     if real_ticks:
                         has_real = True
                         if use_cache:
-                            self.cache.save_ticks_day(clean, d_str, real_ticks)
+                            self.cache.save_ticks_day(clean, d_str, real_ticks, class_code=board)
                         ticks.extend([t for t in real_ticks if start_ms <= t.ts_ms <= end_ms])
                     else:
                         day_m1 = m1_by_day.get(d_str, [])

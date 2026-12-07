@@ -7,6 +7,7 @@ export const INDICATOR_SOURCE_LABELS: Record<string, string> = {
   macd: 'MACD',
   macd_hist: 'MACD Hist',
   rsi: 'RSI',
+  expiration_guard: 'Защита экспирации',
 };
 
 const BASE_EXIT_REASON_LABELS: Record<string, string> = {
@@ -17,6 +18,7 @@ const BASE_EXIT_REASON_LABELS: Record<string, string> = {
   breakdown_cross: 'Слом веера MA',
   indicator: 'Сигнал индикатора',
   reverse: 'Переворот позиции',
+  expiration: 'Автозакрытие к экспирации',
 };
 
 export function formatIndicatorList(sources?: string[]): string {

@@ -60,7 +60,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   onBannerNavigate
 }) => {
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
-  const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'antigeil'>('all');
+  const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'futures' | 'antigeil'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'purchased' | 'on_sale'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
   const [marketplacePresets, setMarketplacePresets] = useState<PublicMarketplacePreset[]>([]);
@@ -99,7 +99,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       const missingOnServer = customPresets.filter((cp) => {
         const hasValidPnl = typeof cp.pnlPct === 'number' && !Number.isNaN(cp.pnlPct);
         const hasActivity =
-          cp.botType === 'multik'
+          (cp.botType === 'multik' || cp.botType === 'futures')
             ? (cp.tradesCount || 0) >= 1
             : (cp.cyclesCompleted || 0) >= 1 || (cp.tradesCount || 0) >= 1;
 
@@ -205,7 +205,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
   const filteredCustomPresets = useMemo(() => {
     const list = customPresets.filter((preset) => {
-      const pType = preset.botType === 'multik' ? 'multik' : 'antigeil';
+      const pType = preset.botType === 'futures' ? 'futures' : preset.botType === 'multik' ? 'multik' : 'antigeil';
       if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
         return false;
       }
@@ -232,7 +232,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
   const filteredSystemPresets = useMemo(() => {
     return DEFAULT_PRESETS.filter((preset) => {
-      const pType = preset.botType === 'multik' ? 'multik' : 'antigeil';
+      const pType = preset.botType === 'futures' ? 'futures' : preset.botType === 'multik' ? 'multik' : 'antigeil';
       if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
         return false;
       }
@@ -675,6 +675,17 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setBotTypeFilter(botTypeFilter === 'futures' ? 'all' : 'futures')}
+              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                botTypeFilter === 'futures'
+                  ? 'bg-cyan-600 text-white'
+                  : 'text-cyan-700 dark:text-cyan-400 hover:text-cyan-800'
+              }`}
+            >
+              FUTURES
+            </button>
+            <button
+              type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'antigeil' ? 'all' : 'antigeil')}
               className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'antigeil'
@@ -847,6 +858,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
               {filteredCustomPresets.map((preset) => {
                 const isMultik = preset.botType === 'multik';
+                const isFutures = preset.botType === 'futures';
+                const isTrendBot = isMultik || isFutures;
                 const isPurchasedCopy = Boolean(
                   (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
                     preset.id?.startsWith('purchased-')
@@ -855,9 +868,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   <div
                     key={preset.id}
                     className={`p-5 bg-white dark:bg-slate-900 border rounded-3xl space-y-3.5 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group ${
-                      isMultik
-                        ? 'border-purple-200/90 dark:border-purple-900/40'
-                        : 'border-emerald-200/90 dark:border-emerald-900/40'
+                      isFutures
+                        ? 'border-cyan-200/90 dark:border-cyan-900/40'
+                        : isMultik
+                          ? 'border-purple-200/90 dark:border-purple-900/40'
+                          : 'border-emerald-200/90 dark:border-emerald-900/40'
                     }`}
                   >
                     <div className="space-y-3">
@@ -866,9 +881,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
                           <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 border overflow-hidden ${
-                            isMultik
-                              ? 'bg-purple-50 dark:bg-purple-950/70 border-purple-100 dark:border-transparent text-purple-600 dark:text-purple-400'
-                              : 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-100 dark:border-transparent'
+                            isFutures
+                              ? 'bg-cyan-50 dark:bg-cyan-950/70 border-cyan-100 dark:border-transparent text-cyan-600 dark:text-cyan-400'
+                              : isMultik
+                                ? 'bg-purple-50 dark:bg-purple-950/70 border-purple-100 dark:border-transparent text-purple-600 dark:text-purple-400'
+                                : 'bg-emerald-50 dark:bg-emerald-950/70 border-emerald-100 dark:border-transparent'
                           }`}>
                             {getIcon(preset.icon, true, preset)}
                           </div>
@@ -877,7 +894,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                               {preset.name}
                             </h3>
                             <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-1">
-                              {preset.description || (isMultik ? `Шаблон Multik для ${preset.ticker}` : `Шаблон на базе параметров ${preset.ticker}`)}
+                              {preset.description || (isFutures ? `Шаблон Futures FORTS для ${preset.ticker}` : isMultik ? `Шаблон Multik для ${preset.ticker}` : `Шаблон на базе параметров ${preset.ticker}`)}
                             </span>
                           </div>
                         </div>
@@ -919,7 +936,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             <span>{preset.priceBonus || 0})</span>
                           </span>
                         )}
-                        {isMultik ? (
+                        {isFutures ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30">
+                            FUTURES FORTS
+                          </span>
+                        ) : isMultik ? (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30">
                             MULTIK PRO
                           </span>
@@ -929,9 +950,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           </span>
                         )}
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                          isMultik
-                            ? 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-transparent'
-                            : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent'
+                          isFutures
+                            ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-transparent'
+                            : isMultik
+                              ? 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-transparent'
+                              : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-transparent'
                         }`}>
                           {preset.badge || 'Мой сетап'}
                         </span>
@@ -939,19 +962,21 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
                       {/* EXPLANATION */}
                       <p className={`text-xs p-3 rounded-2xl border leading-relaxed ${
-                        isMultik
-                          ? 'text-purple-950 dark:text-purple-200 bg-purple-50/40 dark:bg-slate-800/60 border-purple-100/60 dark:border-transparent'
-                          : 'text-gray-600 dark:text-slate-300 bg-emerald-50/40 dark:bg-slate-800/60 border-emerald-100/60 dark:border-transparent'
+                        isFutures
+                          ? 'text-cyan-950 dark:text-cyan-200 bg-cyan-50/40 dark:bg-slate-800/60 border-cyan-100/60 dark:border-transparent'
+                          : isMultik
+                            ? 'text-purple-950 dark:text-purple-200 bg-purple-50/40 dark:bg-slate-800/60 border-purple-100/60 dark:border-transparent'
+                            : 'text-gray-600 dark:text-slate-300 bg-emerald-50/40 dark:bg-slate-800/60 border-emerald-100/60 dark:border-transparent'
                       }`}>
                         {preset.explanation}
                       </p>
 
                       {/* PARAMETER CHIPS: 2x2 COMPACT GRID FOR 3-COLUMN CARDS */}
-                      {isMultik ? (
+                      {isTrendBot ? (
                         <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
                             <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Режим:</span>
-                            <span className="text-purple-600 dark:text-purple-400 font-bold text-sm uppercase">{preset.tradeMode || 'BOTH'}</span>
+                            <span className={`${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'} font-bold text-sm uppercase`}>{preset.tradeMode || 'BOTH'}</span>
                           </div>
 
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
@@ -967,7 +992,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           </div>
 
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
-                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Лимит:</span>
+                            <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">{isFutures ? 'Лимит ГО:' : 'Лимит:'}</span>
                             <span className="text-emerald-600 dark:text-emerald-400 font-bold text-sm">{preset.maxPositionPercent || 50}%</span>
                           </div>
                         </div>
@@ -997,7 +1022,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
                       {/* QUICK PUBLISH TO MARKETPLACE BAR FOR UNPUBLISHED USER PRESETS */}
                       {!isPurchasedCopy && !preset.isMarketplace && (() => {
-                        const presetActivity = isMultik
+                        const presetActivity = isTrendBot
                           ? (preset.tradesCount || 0)
                           : Math.max(preset.cyclesCompleted || 0, preset.tradesCount || 0);
                         const isPresetEligible = presetActivity >= 1;
@@ -1037,7 +1062,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             <div className="flex items-center gap-1.5">
                               <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                               <span>
-                                Для продажи нужна минимум 1 {isMultik ? 'сделка' : 'сделка/цикл'} (сейчас: {isMultik ? `${preset.tradesCount || 0}` : `${preset.cyclesCompleted || 0}`}).
+                                Для продажи нужна минимум 1 {isTrendBot ? 'сделка' : 'сделка/цикл'} (сейчас: {isTrendBot ? `${preset.tradesCount || 0}` : `${preset.cyclesCompleted || 0}`}).
                               </span>
                             </div>
                           </div>
@@ -1084,9 +1109,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <span
                             key={t}
                             className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
-                              isMultik
-                                ? 'bg-purple-50 dark:bg-slate-800 text-purple-800 dark:text-purple-300 border-purple-100 dark:border-transparent'
-                                : 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-100 dark:border-transparent'
+                              isFutures
+                                ? 'bg-cyan-50 dark:bg-slate-800 text-cyan-800 dark:text-cyan-300 border-cyan-100 dark:border-transparent'
+                                : isMultik
+                                  ? 'bg-purple-50 dark:bg-slate-800 text-purple-800 dark:text-purple-300 border-purple-100 dark:border-transparent'
+                                  : 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-100 dark:border-transparent'
                             }`}
                           >
                             #{t}
@@ -1101,9 +1128,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                         type="button"
                         onClick={() => onApplyPreset(preset)}
                         className={`w-full py-2.5 px-4 rounded-xl text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-2xs transition-all cursor-pointer ${
-                          isMultik
-                            ? 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
-                            : 'bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500'
+                          isFutures
+                            ? 'bg-cyan-600 hover:bg-cyan-700 dark:bg-cyan-600 dark:hover:bg-cyan-500'
+                            : isMultik
+                              ? 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
+                              : 'bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500'
                         }`}
                       >
                         <span>Применить этот шаблон в мастере</span>
@@ -1302,10 +1331,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               </div>
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
                 <span className="text-[10px] text-gray-400 dark:text-slate-400 uppercase block">
-                  {selectedDetailsItem.botType === 'multik' ? 'Сделок' : 'Циклов'}
+                  {(selectedDetailsItem.botType === 'multik' || selectedDetailsItem.botType === 'futures') ? 'Сделок' : 'Циклов'}
                 </span>
                 <span className="font-bold text-sm text-gray-900 dark:text-white">
-                  {selectedDetailsItem.botType === 'multik' ? selectedDetailsItem.tradesCount : selectedDetailsItem.cyclesCompleted}
+                  {(selectedDetailsItem.botType === 'multik' || selectedDetailsItem.botType === 'futures') ? selectedDetailsItem.tradesCount : selectedDetailsItem.cyclesCompleted}
                 </span>
               </div>
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/70 dark:border-[#1E293B]">
@@ -1427,7 +1456,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     Редактировать шаблон
                   </h3>
                   <p className="text-xs text-gray-500 dark:text-slate-400">
-                    {editingPreset.ticker} • {editingPreset.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
+                    {editingPreset.ticker} • {editingPreset.botType === 'futures' ? 'FUTURES FORTS' : editingPreset.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
                   </p>
                 </div>
               </div>
@@ -1588,8 +1617,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <div className="p-4 rounded-2xl bg-gray-50 dark:bg-[#0F172A] border border-gray-200/80 dark:border-[#1E293B] space-y-2.5 text-xs">
               <div className="flex items-center justify-between">
                 <span className="text-gray-500 dark:text-slate-400">Тип стратегии:</span>
-                <span className="font-bold uppercase text-purple-600 dark:text-purple-400">
-                  {confirmBuyItem.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
+                <span className={`font-bold uppercase ${
+                  confirmBuyItem.botType === 'futures'
+                    ? 'text-cyan-600 dark:text-cyan-400'
+                    : confirmBuyItem.botType === 'multik'
+                      ? 'text-purple-600 dark:text-purple-400'
+                      : 'text-blue-600 dark:text-blue-400'
+                }`}>
+                  {confirmBuyItem.botType === 'futures' ? 'FUTURES (FORTS)' : confirmBuyItem.botType === 'multik' ? 'MULTIK PRO' : 'ANTIGEIL'}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -1624,7 +1659,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             </div>
 
             <p className="text-[11px] text-gray-500 dark:text-slate-400 leading-relaxed">
-              После подтверждения все скрытые параметры ({confirmBuyItem.botType === 'multik' ? 'индикаторы MA/MACD/RSI, периоды, таймфрейм и защитный стоп' : 'шаг падения P, тейк-профит Z, коэффициент C и тип заявок'}) навсегда появятся в разделе «Мои и купленные» и сразу откроются в Мастере.
+              После подтверждения все скрытые параметры ({(confirmBuyItem.botType === 'multik' || confirmBuyItem.botType === 'futures') ? 'индикаторы MA/MACD/RSI, периоды, таймфрейм, параметры риска и защитный стоп' : 'шаг падения P, тейк-профит Z, коэффициент C и тип заявок'}) навсегда появятся в разделе «Мои и купленные» и сразу откроются в Мастере.
             </p>
 
             {(currentUser?.bonusBalance ?? 0) < confirmBuyItem.priceBonus && (

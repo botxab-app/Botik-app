@@ -934,9 +934,17 @@ class TinkoffStreamSubscriber:
             except Exception:
                 dt = datetime.now(timezone.utc)
 
+            sub_cls = ""
+            for s in self._subscriptions:
+                if str(s.get("ticker") or "").strip().upper() == ticker and s.get("classCode"):
+                    sub_cls = str(s["classCode"]).strip().upper()
+                    break
+            if not sub_cls and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                sub_cls = str(getattr(self.adapter, "_ticker_class_cache", {}).get(ticker) or "").strip().upper()
+
             candle = Candle(
                 ticker=ticker,
-                class_code=str(c_data.get("classCode") or "TQBR"),
+                class_code=str(c_data.get("classCode") or sub_cls or "TQBR"),
                 interval=self.TF_TO_MINUTES.get(self._timeframe, 5),
                 open=o,
                 high=h,

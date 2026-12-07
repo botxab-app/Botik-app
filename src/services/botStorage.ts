@@ -128,10 +128,15 @@ export function normalizeBotConfigs(configs: BotConfig[]): BotConfig[] {
   if (!Array.isArray(configs)) return [];
   return configs.map((c) => {
     if (!c) return c;
-    if (c.botType === 'multik' && c.E !== 0) {
-      return { ...c, E: 0 };
+    const isTrendBot = c.botType === 'multik' || c.botType === 'futures';
+    let updated = c;
+    if (isTrendBot && c.E !== 0) {
+      updated = { ...updated, E: 0 };
     }
-    return c;
+    if (c.botType === 'futures' && !c.classCode) {
+      updated = { ...updated, classCode: 'SPBFUT' };
+    }
+    return updated;
   });
 }
 
@@ -272,8 +277,10 @@ export function loadBrokerKeysCache(userId?: string): BrokerApiKeyProfile[] {
 
 export function createInitialBotState(config: BotConfig, initialPrice: number = 269.52): BotState {
   const isMultik = config.botType === 'multik';
-  const targetTp = isMultik ? 0 : initialPrice * (1 + (config.Z ?? 0.8) / 100);
-  const dropThresh = isMultik ? 0 : initialPrice * (1 - (config.P ?? 1.5) / 100);
+  const isFutures = config.botType === 'futures';
+  const isTrendBot = isMultik || isFutures;
+  const targetTp = isTrendBot ? 0 : initialPrice * (1 + (config.Z ?? 0.8) / 100);
+  const dropThresh = isTrendBot ? 0 : initialPrice * (1 - (config.P ?? 1.5) / 100);
 
   return {
     configId: config.id,
@@ -297,7 +304,7 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
     currentAction: 'Готов к запуску',
     wsConnected: false,
     wsMode: 'full',
-    multikState: isMultik ? {
+    multikState: isTrendBot ? {
       trade_mode: config.tradeMode || 'both',
       position_side: 'flat',
       strategies: config.strategies || ['ma_cross'],
@@ -310,15 +317,30 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
       histogram: null,
       rsi_value: null,
     } : undefined,
+    futuresState: isFutures ? {
+      class_code: config.classCode || 'SPBFUT',
+      step_price: config.stepPrice ?? config.fallbackStepPrice,
+      effective_initial_margin: config.initialMargin ?? config.fallbackInitialMargin,
+      expiration_date: config.expirationDate,
+      basic_asset: config.basicAsset,
+      max_contracts: config.maxContracts ?? 0,
+      close_before_expiration_days: config.closeBeforeExpirationDays ?? 1,
+      auto_close_on_expiration: config.autoCloseOnExpiration ?? false,
+      avoid_clearing_minutes: config.avoidClearingMinutes ?? 2,
+      in_clearing_or_buffer: false,
+      expiration_entry_blocked: false,
+    } : undefined,
     lastUpdate: new Date().toISOString(),
     logs: [
       {
         id: 'init-1',
         timestamp: new Date().toLocaleTimeString(),
         level: 'info',
-        message: isMultik
-          ? `Робот Multik ${config.name} (${config.ticker}) инициализирован: режим ${config.tradeMode?.toUpperCase() || 'BOTH'}, ТФ ${config.timeframe || 'M5'}`
-          : `Робот ${config.name} (${config.ticker}) инициализирован с бюджетом ${(config.E || 50000).toLocaleString('ru-RU')} ₽`
+        message: isFutures
+          ? `Робот Futures ${config.name} (${config.ticker}, ${config.classCode || 'SPBFUT'}) инициализирован: режим ${config.tradeMode?.toUpperCase() || 'BOTH'}, ТФ ${config.timeframe || 'M5'}`
+          : isMultik
+            ? `Робот Multik ${config.name} (${config.ticker}) инициализирован: режим ${config.tradeMode?.toUpperCase() || 'BOTH'}, ТФ ${config.timeframe || 'M5'}`
+            : `Робот ${config.name} (${config.ticker}) инициализирован с бюджетом ${(config.E || 50000).toLocaleString('ru-RU')} ₽`
       }
     ]
   };

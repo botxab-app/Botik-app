@@ -39,8 +39,10 @@ from .base import (
     Position,
     TickerInfo,
     TradingSessionAvailability,
+    is_futures_class_code,
     parse_broker_datetime,
     classify_moex_msk_window,
+    classify_market_msk_window,
     adjust_price_to_step_decimal,
     adjust_quantity_to_lot,
 )
@@ -234,8 +236,28 @@ class BcsAdapter(BaseExchangeAdapter):
         self.session.mount("https://", retries)
 
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._ticker_class_cache: Dict[str, str] = {}
         self._price_cache_lock = threading.Lock()
         self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
+
+    def _resolve_class_code(self, ticker: Optional[str], class_code: Optional[str] = None) -> str:
+        """Возвращает код режима торгов (TQBR или SPBFUT) для тикера с учетом хинта и кэша."""
+        if class_code:
+            cc_up = str(class_code).strip().upper()
+            if is_futures_class_code(cc_up):
+                return "SPBFUT"
+            if cc_up:
+                return cc_up
+        clean = (ticker or "").strip().upper()
+        if clean:
+            cached_cc = self._ticker_class_cache.get(clean)
+            if cached_cc:
+                return "SPBFUT" if is_futures_class_code(cached_cc) else cached_cc
+            cached_info = self._ticker_info_cache.get(clean)
+            if cached_info and getattr(cached_info, "class_code", None):
+                cc_up = str(cached_info.class_code).strip().upper()
+                return "SPBFUT" if is_futures_class_code(cc_up) else cc_up
+        return "TQBR"
 
     def update_cached_stream_price(self, price: float, ticker: Optional[str] = None) -> None:
         """Обновляет потоковую цену БКС строго для указанного тикера."""
@@ -557,8 +579,42 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.error(f"[BCS Adapter] Ошибка получения позиций: {e}")
         return []
 
-    def _fetch_moex_instrument_info(self, ticker: str) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+        try:
+            from ..utils import get_futures_spec_moex
+        except ImportError:
+            try:
+                from utils import get_futures_spec_moex
+            except ImportError:
+                return None
+        try:
+            return get_futures_spec_moex(ticker)
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS FORTS {ticker}: {e}")
+            return None
+
+    def _fetch_moex_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         clean = ticker.strip().upper()
+        if is_futures_class_code(class_code):
+            spec = self._load_moex_futures_spec(clean)
+            if spec:
+                min_step = float(spec.get("price_step") or 0.0)
+                if min_step > 0:
+                    return {
+                        "min_step": min_step,
+                        "lot_size": max(1, int(spec.get("lot_size") or 1)),
+                        "scale": int(spec.get("price_scale", 2)),
+                        "name": str(spec.get("name") or clean),
+                        "class_code": "SPBFUT",
+                        "step_price": float(spec.get("step_price") or 0.0),
+                        "initial_margin_buy": float(spec.get("initial_margin_buy") or 0.0),
+                        "initial_margin_sell": float(spec.get("initial_margin_sell") or 0.0),
+                        "expiration_date": spec.get("expiration_date"),
+                        "basic_asset": spec.get("basic_asset"),
+                    }
+            return None
+
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -577,10 +633,29 @@ class BcsAdapter(BaseExchangeAdapter):
                             "min_step": min_step,
                             "lot_size": max(1, lot_size),
                             "scale": decimals,
-                            "name": name
+                            "name": name,
+                            "class_code": "TQBR",
                         }
         except Exception as e:
             logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS спецификации {ticker}: {e}")
+
+        if not class_code:
+            spec = self._load_moex_futures_spec(clean)
+            if spec:
+                min_step = float(spec.get("price_step") or 0.0)
+                if min_step > 0:
+                    return {
+                        "min_step": min_step,
+                        "lot_size": max(1, int(spec.get("lot_size") or 1)),
+                        "scale": int(spec.get("price_scale", 2)),
+                        "name": str(spec.get("name") or clean),
+                        "class_code": "SPBFUT",
+                        "step_price": float(spec.get("step_price") or 0.0),
+                        "initial_margin_buy": float(spec.get("initial_margin_buy") or 0.0),
+                        "initial_margin_sell": float(spec.get("initial_margin_sell") or 0.0),
+                        "expiration_date": spec.get("expiration_date"),
+                        "basic_asset": spec.get("basic_asset"),
+                    }
         return None
 
     @staticmethod
@@ -623,6 +698,49 @@ class BcsAdapter(BaseExchangeAdapter):
         return False
 
     @staticmethod
+    def _has_forts_board(item: Dict[str, Any]) -> bool:
+        """Проверяет наличие фьючерсной площадки SPBFUT / RFUD / FORTS в инструменте БКС."""
+        boards = item.get("boards")
+        if isinstance(boards, list):
+            for b in boards:
+                if isinstance(b, dict):
+                    cc = str(b.get("classCode") or "").strip().upper()
+                    ex = str(b.get("exchange") or "").strip().upper()
+                    if is_futures_class_code(cc) or ex == "FORTS":
+                        return True
+                elif isinstance(b, str) and is_futures_class_code(b.strip().upper()):
+                    return True
+        c_code = str(item.get("classCode") or "").strip().upper()
+        board = str(item.get("board") or "").strip().upper()
+        if is_futures_class_code(c_code) or is_futures_class_code(board):
+            return True
+        return False
+
+    @classmethod
+    def _extract_item_class_code(cls, item: Dict[str, Any], preferred_class_code: Optional[str] = None) -> str:
+        if cls._has_forts_board(item):
+            return "SPBFUT"
+        if cls._has_tqbr_board(item):
+            return "TQBR"
+        for b_key in ("classCode", "board"):
+            raw = str(item.get(b_key) or "").strip().upper()
+            if is_futures_class_code(raw):
+                return "SPBFUT"
+            if raw == "TQBR":
+                return "TQBR"
+        for sb in cls._extract_secondary_boards(item):
+            if is_futures_class_code(sb):
+                return "SPBFUT"
+            if sb == "TQBR":
+                return "TQBR"
+        itype = str(item.get("instrumentType") or item.get("type") or "").strip().upper()
+        if "FUT" in itype:
+            return "SPBFUT"
+        if preferred_class_code and is_futures_class_code(preferred_class_code):
+            return "SPBFUT"
+        return "TQBR"
+
+    @staticmethod
     def _is_small_or_spb(val: str) -> bool:
         v = str(val or "").upper().strip()
         return any(term in v for term in ("SMALL", "SMAL", "SPB", "SPBEX", "СПБ"))
@@ -634,17 +752,28 @@ class BcsAdapter(BaseExchangeAdapter):
             return False
         return v in ("MOEX", "TQBR") or "MOEX" in v.split("_") or "MOEX" in v.split()
 
-    def _select_moex_instrument(self, items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _select_moex_instrument(
+        self,
+        items: List[Dict[str, Any]],
+        preferred_class_code: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Выбирает спецификацию инструмента из ответа БКС /instruments/by-tickers:
-        - Если инструмент один (len(items) == 1) — берем его по умолчанию.
-        - Если инструментов несколько — ищем инструмент с торговой площадкой TQBR (MOEX) в массиве 'boards'
-          и берем из него все параметры (settleCode, scale, lotSize, minimumStep и др.).
+        - При явном запросе фьючерса (SPBFUT/RFUD/FORTS) приоритет отдается срочному рынку.
+        - По умолчанию для акций сохраняется приоритет TQBR (MOEX), с поддержкой SPBFUT если TQBR отсутствует.
         """
         if not items:
             return None
         if len(items) == 1:
             return items[0]
+
+        if preferred_class_code and is_futures_class_code(preferred_class_code):
+            for idx, it in enumerate(items, 1):
+                if isinstance(it, dict) and self._has_forts_board(it):
+                    logger.info(
+                        f"[BCS Adapter] Из {len(items)} инструментов выбран фьючерс #{idx} (SPBFUT/FORTS)"
+                    )
+                    return it
 
         # 1. Главный приоритет: массив boards содержит {'classCode': 'TQBR', 'exchange': 'MOEX'}
         for idx, it in enumerate(items, 1):
@@ -654,6 +783,14 @@ class BcsAdapter(BaseExchangeAdapter):
                 logger.info(
                     f"[BCS Adapter] Из {len(items)} инструментов выбран Инструмент #{idx} с площадкой TQBR (MOEX): "
                     f"lotSize={it.get('lotSize')}, scale={it.get('scale')}, minimumStep={it.get('minimumStep')}, settleCode={it.get('settleCode')}"
+                )
+                return it
+
+        # 1b. Фьючерсный инструмент (если TQBR отсутствует)
+        for idx, it in enumerate(items, 1):
+            if isinstance(it, dict) and self._has_forts_board(it):
+                logger.info(
+                    f"[BCS Adapter] Из {len(items)} инструментов выбран срочный инструмент #{idx} (SPBFUT/FORTS)"
                 )
                 return it
 
@@ -704,10 +841,13 @@ class BcsAdapter(BaseExchangeAdapter):
 
         return items[0]
 
-    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
+        hint_cc = "SPBFUT" if (class_code and is_futures_class_code(class_code)) else (str(class_code).strip().upper() if class_code else None)
         if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
+            cached_info = self._ticker_info_cache[clean]
+            if not hint_cc or cached_info.class_code == hint_cc or (is_futures_class_code(hint_cc) and cached_info.is_futures):
+                return cached_info
 
         info = None
         if self.authenticate():
@@ -723,20 +863,48 @@ class BcsAdapter(BaseExchangeAdapter):
                     data = resp.json()
                     items = data if isinstance(data, list) else data.get("instruments", [])
                     if items:
-                        item = self._select_moex_instrument(items) or items[0]
+                        item = self._select_moex_instrument(items, preferred_class_code=hint_cc) or items[0]
+                        item_cc = self._extract_item_class_code(item, preferred_class_code=hint_cc)
                         raw_step = item.get("minimumStep") if item.get("minimumStep") is not None else item.get("priceStep")
                         step = float(raw_step or 0.0)
                         raw_scale = item.get("scale")
                         scale = int(raw_scale) if raw_scale is not None else -1
                         lot = int(item.get("lotSize") or 0)
-                        settle_code = self._normalize_settle_code(item.get("settleCode") or "T1")
+                        settle_code = self._normalize_settle_code(item.get("settleCode") or ("T0" if is_futures_class_code(item_cc) else "T1"))
                         display_name = str(item.get("displayName") or item.get("shortName") or item.get("name") or clean)
                         # Сохраняем информационный флаг isCanShort, но НЕ используем его как блокировку шортов
                         is_can_short_raw = item.get("isCanShort") if item.get("isCanShort") is not None else item.get("canShort")
                         can_short_flag = bool(is_can_short_raw) if is_can_short_raw is not None else True
 
-                        if lot <= 0:
-                            moex_meta = self._fetch_moex_instrument_info(clean)
+                        step_price = 0.0
+                        im_buy = self._to_float(item.get("initialMarginOnBuy") or item.get("buyDepo") or item.get("initialMargin"))
+                        im_sell = self._to_float(item.get("initialMarginOnSell") or item.get("sellDepo") or item.get("initialMargin"))
+                        exp_date = str(item.get("expirationDate") or item.get("maturityDate") or "") or None
+                        basic_asset = str(item.get("basicAsset") or item.get("baseAsset") or item.get("underlying") or "") or None
+
+                        if is_futures_class_code(item_cc):
+                            moex_fut = self._load_moex_futures_spec(clean)
+                            if moex_fut:
+                                if step <= 0 and float(moex_fut.get("price_step") or 0) > 0:
+                                    step = float(moex_fut["price_step"])
+                                if scale < 0 and moex_fut.get("price_scale") is not None:
+                                    scale = int(moex_fut["price_scale"])
+                                if lot <= 0 and int(moex_fut.get("lot_size") or 0) > 0:
+                                    lot = int(moex_fut["lot_size"])
+                                step_price = float(moex_fut.get("step_price") or 0.0)
+                                if im_buy <= 0:
+                                    im_buy = float(moex_fut.get("initial_margin_buy") or 0.0)
+                                if im_sell <= 0:
+                                    im_sell = float(moex_fut.get("initial_margin_sell") or im_buy or 0.0)
+                                if not exp_date:
+                                    exp_date = moex_fut.get("expiration_date")
+                                if not basic_asset:
+                                    basic_asset = moex_fut.get("basic_asset")
+                                if display_name == clean and moex_fut.get("name"):
+                                    display_name = str(moex_fut["name"])
+                            lot = max(1, lot)
+                        elif lot <= 0:
+                            moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc)
                             if moex_meta and int(moex_meta.get("lot_size") or 0) > 0:
                                 lot = int(moex_meta["lot_size"])
                             else:
@@ -761,21 +929,27 @@ class BcsAdapter(BaseExchangeAdapter):
                             price_step=step,
                             price_scale=scale,
                             can_short=can_short_flag,
-                            class_code="TQBR",
+                            class_code=item_cc,
                             settle_code=settle_code,
-                            name=display_name
+                            name=display_name,
+                            step_price=step_price,
+                            initial_margin_buy=im_buy,
+                            initial_margin_sell=im_sell,
+                            expiration_date=exp_date,
+                            basic_asset=basic_asset,
                         )
             except Exception as e:
                 logger.debug(f"[BCS Adapter] Ошибка запроса инструментов БКС: {e}")
 
         # Fallback к MOEX ISS только если БКС API недоступен или не вернул инструмент
         if not info:
-            moex_meta = self._fetch_moex_instrument_info(clean)
+            moex_meta = self._fetch_moex_instrument_info(clean, class_code=hint_cc)
             if moex_meta:
                 moex_step = float(moex_meta.get("min_step") or 0.0)
                 moex_lot = int(moex_meta.get("lot_size") or 0)
+                resolved_cc = str(moex_meta.get("class_code") or hint_cc or "TQBR")
                 if moex_lot <= 0:
-                    moex_lot = KNOWN_LOT_SIZES.get(clean, 1)
+                    moex_lot = 1 if is_futures_class_code(resolved_cc) else KNOWN_LOT_SIZES.get(clean, 1)
                 if moex_step > 0:
                     info = TickerInfo(
                         ticker=clean,
@@ -783,25 +957,40 @@ class BcsAdapter(BaseExchangeAdapter):
                         price_step=moex_step,
                         price_scale=moex_meta.get("scale", 2),
                         can_short=True,
-                        class_code="TQBR",
-                        settle_code="T1",
-                        name=moex_meta.get("name", clean)
+                        class_code=resolved_cc,
+                        settle_code="T0" if is_futures_class_code(resolved_cc) else "T1",
+                        name=moex_meta.get("name", clean),
+                        step_price=float(moex_meta.get("step_price") or 0.0),
+                        initial_margin_buy=float(moex_meta.get("initial_margin_buy") or 0.0),
+                        initial_margin_sell=float(moex_meta.get("initial_margin_sell") or 0.0),
+                        expiration_date=moex_meta.get("expiration_date"),
+                        basic_asset=moex_meta.get("basic_asset"),
                     )
 
         if not info:
-            default_lot = KNOWN_LOT_SIZES.get(clean, 1)
-            info = TickerInfo(ticker=clean, lot_size=default_lot, price_step=0.01, price_scale=2, class_code="TQBR", settle_code="T1")
+            fallback_cc = hint_cc or "TQBR"
+            default_lot = 1 if is_futures_class_code(fallback_cc) else KNOWN_LOT_SIZES.get(clean, 1)
+            info = TickerInfo(
+                ticker=clean,
+                lot_size=default_lot,
+                price_step=1.0 if is_futures_class_code(fallback_cc) else 0.01,
+                price_scale=0 if is_futures_class_code(fallback_cc) else 2,
+                class_code=fallback_cc,
+                settle_code="T0" if is_futures_class_code(fallback_cc) else "T1",
+            )
 
+        self._ticker_class_cache[clean] = info.class_code
         self._ticker_info_cache[clean] = info
         return info
 
-    def get_ticker_price(self, ticker: str) -> Optional[float]:
+    def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
         # Стакан БКС (Market Data Trade API, 0 сек задержки) через авторизованный токен
         if self.authenticate():
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
-                params = {"classCode": "TQBR", "ticker": clean, "depth": 1}
+                params = {"classCode": eff_cc, "ticker": clean, "depth": 1}
                 resp = self.session.get(self.ORDERBOOK_URL, headers=headers, params=params, timeout=5)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -821,10 +1010,12 @@ class BcsAdapter(BaseExchangeAdapter):
             except Exception:
                 pass
 
-        # Резервный источник: MOEX ISS TQBR (LAST или LCURRENTPRICE)
+        # Резервный источник: MOEX ISS FORTS (RFUD) или TQBR
         try:
-            import requests
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            if is_futures_class_code(eff_cc):
+                url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{clean}.json"
+            else:
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
@@ -832,7 +1023,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 cols = data.get("marketdata", {}).get("columns", [])
                 if md and cols:
                     row = dict(zip(cols, md[0]))
-                    price = row.get("LAST") or row.get("LCURRENTPRICE")
+                    price = row.get("LAST") or row.get("LCURRENTPRICE") or row.get("CURRENTPRICE") or row.get("SETTLEPRICE")
                     if price and float(price) > 0:
                         return float(price)
         except Exception:
@@ -874,8 +1065,15 @@ class BcsAdapter(BaseExchangeAdapter):
         res.sort(key=lambda x: str(x.get("time") or ""))
         return res
 
-    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+    def get_candles(
+        self,
+        ticker: str,
+        interval_minutes: int = 5,
+        count: int = 100,
+        class_code: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
@@ -910,7 +1108,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 # чтобы гарантированно дойти до текущего момента (now)
                 for _ in range(4):
                     params = {
-                        "classCode": "TQBR",
+                        "classCode": eff_cc,
                         "ticker": clean,
                         "startDate": cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "endDate": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1103,6 +1301,7 @@ class BcsAdapter(BaseExchangeAdapter):
         type_code = "1" if order_type == OrderType.MARKET else "2"
 
         t_info = self.get_ticker_info(ticker)
+        eff_cc = self._resolve_class_code(ticker, getattr(t_info, "class_code", None))
         lot_sz = int(getattr(t_info, "lot_size", 1) or 1) if t_info else 1
         adj_quantity = adjust_quantity_to_lot(quantity, lot_sz)
 
@@ -1110,7 +1309,7 @@ class BcsAdapter(BaseExchangeAdapter):
         payload: Dict[str, Any] = {
             "clientOrderId": cid,
             "ticker": ticker.strip().upper(),
-            "classCode": "TQBR",
+            "classCode": eff_cc,
             "side": side_code,
             "orderType": type_code,
             "orderQuantity": int(adj_quantity),
@@ -1558,14 +1757,16 @@ class BcsAdapter(BaseExchangeAdapter):
             raw_data=data
         )
 
-    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def get_trading_schedule(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Запрашивает официальное расписание торгов БКС для указанного инструмента (кэш 60 сек)"""
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
         now_ts = time_module.time()
         if not hasattr(self, "_schedule_cache"):
             self._schedule_cache = {}
 
-        cached = self._schedule_cache.get(clean)
+        cache_key = f"{clean}:{eff_cc}"
+        cached = self._schedule_cache.get(cache_key)
         if cached and (now_ts - cached[0] < 60.0):
             return cached[1]
 
@@ -1573,14 +1774,14 @@ class BcsAdapter(BaseExchangeAdapter):
             return cached[1] if cached else None
         try:
             headers = {"Authorization": f"Bearer {self.access_token}"}
-            params = {"classCode": class_code, "ticker": clean}
+            params = {"classCode": eff_cc, "ticker": clean}
             resp = self.session.get(self.SCHEDULE_URL, headers=headers, params=params, timeout=6)
             if resp.status_code == 200:
                 data = resp.json()
-                self._schedule_cache[clean] = (now_ts, data)
+                self._schedule_cache[cache_key] = (now_ts, data)
                 return data
         except Exception as e:
-            logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean}: {e}")
+            logger.debug(f"[BCS Adapter] Ошибка получения расписания торгов {clean} ({eff_cc}): {e}")
         return cached[1] if cached else None
 
     def _normalize_schedule_data(self, sched: Optional[Dict[str, Any]], now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
@@ -1619,9 +1820,10 @@ class BcsAdapter(BaseExchangeAdapter):
             })
         return norm
 
-    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def get_normalized_schedule(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         clean = (ticker or "SBER").strip().upper()
-        sched = self.get_trading_schedule(clean, class_code)
+        eff_cc = self._resolve_class_code(clean, class_code)
+        sched = self.get_trading_schedule(clean, eff_cc)
         if not sched or not isinstance(sched, dict):
             return None
         is_work_day = sched.get("isWorkDay", sched.get("isWorkingDay"))
@@ -1630,26 +1832,33 @@ class BcsAdapter(BaseExchangeAdapter):
         norm_sessions = self._normalize_schedule_data(sched)
         return {"sessions": norm_sessions, "isWorkDay": is_work_day}
 
-    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+    def get_trading_availability(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> TradingSessionAvailability:
         """
-        Унифицированная проверка доступности торговой сессии БКС:
+        Унифицированная проверка доступности торговой сессии БКС (TQBR и FORTS SPBFUT):
         - Строгая конвертация UTC <-> МСК.
-        - Ночь (23:50–06:50 МСК) и нерабочие дни (isWorkDay=False) всегда закрыты.
-        - Аукционы, клиринг (18:50–19:00 МСК) и вечерняя сессия (19:05–23:50 МСК) принудительно разрешают только лимитные заявки.
-        - При пропуске вечерней сессии / клиринга в dailySchedule БКС выполняется fallback на MOEX ISS и МСК-окна.
+        - Ночной/межсессионный перерыв и нерабочие дни (isWorkDay=False) закрыты.
+        - Аукционы и клиринг (14:00–14:05, 18:50–19:05) блокируют рыночные/торговые заявки.
+        - Вечерняя сессия TQBR разрешает только лимитные, а вечерняя сессия FORTS — все типы заявок.
         """
         clean = (ticker or "SBER").strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_futures = is_futures_class_code(eff_cc)
         is_market = (order_type or "market").strip().lower() == "market"
         now_utc = datetime.now(timezone.utc)
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(now_utc, class_code=eff_cc)
 
-        sched = self.get_trading_schedule(clean, "TQBR")
+        sched = self.get_trading_schedule(clean, eff_cc)
         norm_sessions = self._normalize_schedule_data(sched, now_utc=now_utc)
 
         if not lim_win:
             return TradingSessionAvailability(
                 available=False,
-                reason=f"БКС API: ночной перерыв — {win_label}",
+                reason=f"БКС API: перерыв торгов — {win_label}",
                 market_available=False,
                 limit_available=False,
                 session_key=win_key,
@@ -1699,6 +1908,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
                 is_clearing = bool(matched_session.get("is_clearing"))
                 is_evening = ":EVENING" in win_key
+                block_evening_mkt = is_evening and not is_futures
 
                 if is_clearing and ("CLEARING" not in win_key and "CLEARING" not in s_type.upper() and "CLEARING" not in s_status):
                     return TradingSessionAvailability(
@@ -1711,7 +1921,7 @@ class BcsAdapter(BaseExchangeAdapter):
                     )
 
                 if s_status in ("OPEN", "AVAILABLE", "ACTIVE", "") or is_clearing:
-                    eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not is_evening)
+                    eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not block_evening_mkt)
                     eff_lim = bool(lim_win)
                     avail = eff_mkt if is_market else eff_lim
                     if not eff_mkt:
@@ -1750,7 +1960,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 get_moex_trading_status = None
 
         if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            moex_st, moex_sess = get_moex_trading_status(clean, eff_cc)
             if moex_st == "N":
                 return TradingSessionAvailability(
                     available=False,
@@ -1802,8 +2012,13 @@ class BcsAdapter(BaseExchangeAdapter):
             sessions=norm_sessions,
         )
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        res = self.get_trading_availability(ticker, order_type=order_type)
+    def is_trading_available(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
         return res.available, res.reason
 
     def search_orders(
@@ -1835,7 +2050,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 clean = ticker.strip().upper()
                 if clean:
                     body["tickers"] = [clean]
-                    body["classCodes"] = ["TQBR"]
+                    body["classCodes"] = [self._resolve_class_code(clean)]
             if order_status:
                 body["orderStatus"] = [int(s) for s in order_status]
             if side in (1, 2):
@@ -1925,7 +2140,7 @@ class BcsAdapter(BaseExchangeAdapter):
                 clean = ticker.strip().upper()
                 if clean:
                     body["tickers"] = [clean]
-                    body["classCodes"] = ["TQBR"]
+                    body["classCodes"] = [self._resolve_class_code(clean)]
             if side:
                 s_norm = str(side).strip().lower()
                 body["side"] = "1" if s_norm in ("1", "buy", "long") else "2"

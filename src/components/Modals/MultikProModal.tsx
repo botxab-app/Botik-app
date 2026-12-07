@@ -70,12 +70,12 @@ export const MultikProModal: React.FC<MultikProModalProps> = ({
                 Эксклюзив для PRO & Admin
               </span>
               <h2 className="text-xl font-bold text-white mt-0.5">
-                Запуск робота «Multik»
+                Запуск роботов «Multik / Futures»
               </h2>
             </div>
           </div>
           <p className="text-xs text-white/80 leading-relaxed max-w-sm">
-            Продвинутый мультистратегический алгоритм доступен только для пользователей с тарифом <strong>PRO</strong> или правами <strong>Администратора</strong>.
+            Продвинутые трендовые алгоритмы для акций (Multik) и фьючерсов FORTS (Futures) доступны пользователям с тарифом <strong>PRO</strong> или правами <strong>Администратора</strong>.
           </p>
         </div>
 
@@ -93,7 +93,7 @@ export const MultikProModal: React.FC<MultikProModalProps> = ({
 
           <div className="space-y-2.5">
             <div className="font-bold text-sm text-gray-900 dark:text-white">
-              Что входит в алгоритм Multik:
+              Что входит в PRO (Multik и Futures FORTS):
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800 flex items-start gap-2">
@@ -102,11 +102,11 @@ export const MultikProModal: React.FC<MultikProModalProps> = ({
               </div>
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800 flex items-start gap-2">
                 <Check className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
-                <span>MA Cross и Divergence V2 по цене (₽)</span>
+                <span>MA Cross, Divergence V2, MACD и RSI</span>
               </div>
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800 flex items-start gap-2">
-                <Check className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
-                <span>Фильтры импульса MACD и осциллятор RSI</span>
+                <Check className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
+                <span>Торговля фьючерсами FORTS (ГО, клиринг, экспирация)</span>
               </div>
               <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200/80 dark:border-slate-800 flex items-start gap-2">
                 <Check className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />

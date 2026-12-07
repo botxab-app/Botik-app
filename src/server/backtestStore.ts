@@ -38,6 +38,8 @@ const SAFE_DISPLAY_PARAM_KEYS: (keyof SavedBacktestDisplayParams)[] = [
   'strategy',
   'mode',
   'ticker',
+  'classCode',
+  'tradeMode',
   'timeframe',
   'broker',
   'startDate',
@@ -53,6 +55,49 @@ function isValidIdentifier(raw: unknown): raw is string {
   return typeof raw === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(raw.trim());
 }
 
+const SNAKE_TO_CAMEL_PARAM_MAP: Record<string, string> = {
+  bot_type: 'botType',
+  class_code: 'classCode',
+  trade_mode: 'tradeMode',
+  initial_cash: 'initialCash',
+  commission_percent: 'commissionPercent',
+  spread_steps: 'spreadSteps',
+  respect_moex_schedule: 'respectMoexSchedule',
+  order_type: 'orderType',
+  start_lots: 'startLots',
+  max_position_percent: 'maxPositionPercent',
+  signal_combine_mode: 'signalCombineMode',
+  strategy_weights: 'strategyWeights',
+  use_ma: 'useMa',
+  fast_period: 'fastPeriod',
+  slow_period: 'slowPeriod',
+  ma_strategy: 'maStrategy',
+  divergence_percent: 'divergencePercent',
+  divergence_entry_distance: 'divergenceEntryDistance',
+  use_macd: 'useMacd',
+  macd_fast: 'macdFast',
+  macd_slow: 'macdSlow',
+  macd_signal: 'macdSignal',
+  use_macd_hist: 'useMacdHist',
+  hist_bars_threshold: 'histBarsThreshold',
+  adverse_exit_percent: 'adverseExitPercent',
+  use_trailing_stop: 'useTrailingStop',
+  use_breakeven: 'useBreakeven',
+  breakeven_percent: 'breakevenPercent',
+  use_bias: 'useBias',
+  use_rsi: 'useRsi',
+  rsi_period: 'rsiPeriod',
+  rsi_overbought: 'rsiOverbought',
+  rsi_oversold: 'rsiOversold',
+  max_contracts: 'maxContracts',
+  close_before_expiration_days: 'closeBeforeExpirationDays',
+  auto_close_on_expiration: 'autoCloseOnExpiration',
+  avoid_clearing_minutes: 'avoidClearingMinutes',
+  fallback_step_price: 'fallbackStepPrice',
+  fallback_initial_margin: 'fallbackInitialMargin',
+  expiration_date: 'expirationDate',
+};
+
 function sanitizeParams(
   rawParams: unknown,
   report: BacktestReport
@@ -64,12 +109,23 @@ function sanitizeParams(
   const cleaned: Record<string, any> = {};
   for (const [k, v] of Object.entries(src)) {
     if (SENSITIVE_PARAM_KEYS.has(k)) continue;
-    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-    cleaned[k] = v;
+    if (v === undefined || v === null || typeof v === 'function' || typeof v === 'symbol') continue;
+    if (k === 'commission_rate') {
+      if (cleaned.commissionPercent === undefined && typeof v === 'number' && Number.isFinite(v)) {
+        cleaned.commissionPercent = Number((v * 100).toFixed(6));
+      }
+      continue;
+    }
+    const mappedKey = SNAKE_TO_CAMEL_PARAM_MAP[k] || k;
+    if (SNAKE_TO_CAMEL_PARAM_MAP[k] && src[mappedKey] !== undefined && src[mappedKey] !== null) {
+      continue;
+    }
+    cleaned[mappedKey] = v;
   }
 
+  const rawStrat = cleaned.strategy ?? report.strategy;
   const strategy: BacktestStrategyType =
-    cleaned.strategy === 'multik' || report.strategy === 'multik' ? 'multik' : 'antigeil';
+    rawStrat === 'futures' ? 'futures' : rawStrat === 'multik' ? 'multik' : 'antigeil';
   const allowedModes = new Set<BacktestModeId>(['tf_closed', 'm1_fast', 'm1_liquidity', 'ticks_real']);
   const mode: BacktestModeId = allowedModes.has(cleaned.mode)
     ? cleaned.mode
@@ -81,10 +137,22 @@ function sanitizeParams(
     .trim()
     .toUpperCase()
     .slice(0, 20);
+  const rawCc = cleaned.classCode || report.dataset?.class_code || (strategy === 'futures' ? 'SPBFUT' : undefined);
+  const classCode = rawCc ? String(rawCc).trim().toUpperCase().slice(0, 12) : undefined;
   const timeframe = String(cleaned.timeframe || report.dataset?.timeframe || 'M5')
     .trim()
     .toUpperCase()
     .slice(0, 12);
+
+  const rawTm = cleaned.tradeMode;
+  const tradeMode: 'long' | 'short' | 'both' | undefined =
+    rawTm === 'long' || rawTm === 'short' || rawTm === 'both'
+      ? rawTm
+      : strategy === 'futures'
+        ? 'both'
+        : strategy === 'multik'
+          ? 'long'
+          : undefined;
 
   const startDate = String(
     cleaned.startDate || (report.dataset?.start_utc ? report.dataset.start_utc.slice(0, 10) : '')
@@ -98,6 +166,8 @@ function sanitizeParams(
     strategy,
     mode,
     ticker,
+    ...(classCode ? { classCode } : {}),
+    ...(tradeMode ? { tradeMode } : {}),
     timeframe,
     broker: String(cleaned.broker || report.broker_profile || 'bcs').trim().toLowerCase().slice(0, 24),
     startDate,
@@ -203,7 +273,8 @@ function buildDefaultTitle(
   timeframe: string,
   report: BacktestReport
 ): string {
-  const stratLabel = strategy === 'multik' ? 'Multik' : 'Antigeil';
+  const stratLabel =
+    strategy === 'futures' ? 'Futures' : strategy === 'multik' ? 'Multik' : 'Antigeil';
   const pnl = Number(report.summary?.net_profit_pct ?? 0);
   const sign = pnl >= 0 ? '+' : '';
   return `${ticker} • ${stratLabel} (${timeframe}) • ${sign}${pnl.toFixed(2)}%`;

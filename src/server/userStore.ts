@@ -670,7 +670,7 @@ class UserStore {
                       const cmdPath = `/proc/${p}/cmdline`;
                       if (fs.existsSync(cmdPath)) {
                         const cmd = fs.readFileSync(cmdPath, 'utf-8');
-                        isBotProcess = cmd.includes('multik_runner.py') || cmd.includes('martingale_v3.py') || cmd.includes('python');
+                        isBotProcess = cmd.includes('multik_runner.py') || cmd.includes('futures_runner.py') || cmd.includes('martingale_v3.py') || cmd.includes('python');
                       }
                     }
                     if (isBotProcess) {
@@ -725,7 +725,7 @@ class UserStore {
 
           // Ensure Multik bots have E = 0 so no phantom budget appears
           let needsSync = afterKeysCount > beforeKeysCount;
-          if (cfg.botType === 'multik' && cfg.E !== 0) {
+          if ((cfg.botType === 'multik' || cfg.botType === 'futures') && cfg.E !== 0) {
             cfg.E = 0;
             needsSync = true;
           }
@@ -758,7 +758,7 @@ class UserStore {
                     id: st.bot_id,
                     ticker: st.ticker || 'UNKNOWN',
                     name: st.name || `Робот ${st.ticker || st.bot_id}`,
-                    botType: st.bot_type || (st.multik_state ? 'multik' : 'antigeil')
+                    botType: st.bot_type || (st.futures_state ? 'futures' : (st.multik_state ? 'multik' : 'antigeil'))
                   }, d);
                 }
               } catch (_) {}
@@ -775,7 +775,7 @@ class UserStore {
             // Only auto-heal if owner is explicitly known (never fallback to kravkin3)
             if (ownerId) {
               console.log(`[UserStore] Auto-healing active bot ${cfg.id} (${cfg.name || cfg.ticker}) to user ${ownerId} in PostgreSQL...`);
-              if (cfg.botType === 'multik' && cfg.E !== 0) {
+              if ((cfg.botType === 'multik' || cfg.botType === 'futures') && cfg.E !== 0) {
                 cfg.E = 0;
               }
               const list = botsByUserId.get(ownerId) || [];
@@ -1719,6 +1719,7 @@ class UserStore {
     let diskCfg: Record<string, any> = {};
     let fullStateFallback: Record<string, any> = {};
     let multikStateFallback: Record<string, any> = {};
+    let futuresStateFallback: Record<string, any> = {};
 
     if (resolvedId) {
       const cfgPath = path.join(process.cwd(), 'bot_data', resolvedId, 'config.json');
@@ -1737,6 +1738,9 @@ class UserStore {
         if (rawStateObj.multik_state && typeof rawStateObj.multik_state === 'object') {
           multikStateFallback = rawStateObj.multik_state;
         }
+        if (rawStateObj.futures_state && typeof rawStateObj.futures_state === 'object') {
+          futuresStateFallback = rawStateObj.futures_state;
+        }
       } else {
         const stPath = path.join(process.cwd(), 'bot_data', resolvedId, 'state.json');
         if (fs.existsSync(stPath)) {
@@ -1746,6 +1750,9 @@ class UserStore {
               fullStateFallback = st;
               if (st.multik_state && typeof st.multik_state === 'object') {
                 multikStateFallback = st.multik_state;
+              }
+              if (st.futures_state && typeof st.futures_state === 'object') {
+                futuresStateFallback = st.futures_state;
               }
             }
           } catch (_) {}
@@ -1781,6 +1788,7 @@ class UserStore {
         stateRecovered.startLots = Number(fullStateFallback.start_lots);
       }
       if (fullStateFallback.account_id) stateRecovered.brokerAccountId = fullStateFallback.account_id;
+      if (fullStateFallback.class_code) stateRecovered.classCode = fullStateFallback.class_code;
     }
 
     if (multikStateFallback && Object.keys(multikStateFallback).length > 0) {
@@ -1816,6 +1824,34 @@ class UserStore {
       if (multikStateFallback.use_bias !== undefined) stateRecovered.useBias = Boolean(multikStateFallback.use_bias);
     }
 
+    if (futuresStateFallback && Object.keys(futuresStateFallback).length > 0) {
+      if (futuresStateFallback.class_code) stateRecovered.classCode = futuresStateFallback.class_code;
+      if (futuresStateFallback.max_contracts !== undefined && futuresStateFallback.max_contracts !== null) {
+        stateRecovered.maxContracts = Number(futuresStateFallback.max_contracts);
+      }
+      if (futuresStateFallback.close_before_expiration_days !== undefined) {
+        stateRecovered.closeBeforeExpirationDays = Number(futuresStateFallback.close_before_expiration_days);
+      }
+      if (futuresStateFallback.auto_close_on_expiration !== undefined) {
+        stateRecovered.autoCloseOnExpiration = Boolean(futuresStateFallback.auto_close_on_expiration);
+      }
+      if (futuresStateFallback.avoid_clearing_minutes !== undefined) {
+        stateRecovered.avoidClearingMinutes = Number(futuresStateFallback.avoid_clearing_minutes);
+      }
+      if (futuresStateFallback.step_price !== undefined && Number(futuresStateFallback.step_price) > 0) {
+        stateRecovered.stepPrice = Number(futuresStateFallback.step_price);
+      }
+      if (futuresStateFallback.initial_margin !== undefined && Number(futuresStateFallback.initial_margin) > 0) {
+        stateRecovered.initialMargin = Number(futuresStateFallback.initial_margin);
+      }
+      if (futuresStateFallback.expiration_date) {
+        stateRecovered.expirationDate = String(futuresStateFallback.expiration_date);
+      }
+      if (futuresStateFallback.basic_asset) {
+        stateRecovered.basicAsset = String(futuresStateFallback.basic_asset);
+      }
+    }
+
     const merged: Record<string, any> = {
       ...stripUndefined(stateRecovered),
       ...stripUndefined(diskCfg),
@@ -1824,7 +1860,7 @@ class UserStore {
     };
 
     // Ensure strategy boolean flags are consistent with strategies array if missing
-    if (merged.botType === 'multik' && Array.isArray(merged.strategies)) {
+    if ((merged.botType === 'multik' || merged.botType === 'futures') && Array.isArray(merged.strategies)) {
       if (merged.useRsi === undefined) {
         merged.useRsi = merged.strategies.includes('rsi');
       }
@@ -1876,7 +1912,7 @@ class UserStore {
       openTestPosition: Boolean(bot.openTestPosition),
     };
 
-    if (botType === 'multik') {
+    if (botType === 'multik' || botType === 'futures') {
       Object.assign(sigObj, {
         tradeMode: String(bot.tradeMode || 'both').trim().toLowerCase(),
         timeframe: String(bot.timeframe || 'H1').trim().toUpperCase(),
@@ -1907,6 +1943,17 @@ class UserStore {
         breakevenPercent: num(bot.breakevenPercent, 1.5),
         useBias: Boolean(bot.useBias),
       });
+      if (botType === 'futures') {
+        Object.assign(sigObj, {
+          classCode: String(bot.classCode || 'SPBFUT').trim().toUpperCase(),
+          maxContracts: num(bot.maxContracts, 0),
+          closeBeforeExpirationDays: num(bot.closeBeforeExpirationDays, 1),
+          autoCloseOnExpiration: Boolean(bot.autoCloseOnExpiration),
+          avoidClearingMinutes: num(bot.avoidClearingMinutes, 2),
+          fallbackStepPrice: num(bot.fallbackStepPrice, 0),
+          fallbackInitialMargin: num(bot.fallbackInitialMargin, 0),
+        });
+      }
     } else {
       Object.assign(sigObj, {
         E: num(bot.E, 50000),
@@ -1971,6 +2018,9 @@ class UserStore {
             config_signature: null,
             updated_at: new Date().toISOString(),
           };
+          if (parsed.class_code) {
+            preservedState.class_code = parsed.class_code;
+          }
           if (parsed.multik_state && typeof parsed.multik_state === 'object') {
             preservedState.multik_state = {
               position_side: parsed.multik_state.position_side || parsed.position_side || 'LONG',
@@ -1982,6 +2032,11 @@ class UserStore {
               peak_position_price: null,
               last_entry_trade_ts: 0,
               last_adverse_exit_ts: 0,
+            };
+          }
+          if (parsed.futures_state && typeof parsed.futures_state === 'object') {
+            preservedState.futures_state = {
+              ...parsed.futures_state,
             };
           }
           fs.writeFileSync(statePath, JSON.stringify(preservedState, null, 2), { encoding: 'utf-8', mode: 0o600 });
@@ -2043,7 +2098,7 @@ class UserStore {
       userEmail: users[idx].email,
       name: String(mergedBot.name || `Робот ${mergedBot.ticker || 'SBER'}`).trim(),
       ticker: String(mergedBot.ticker || 'SBER').trim().toUpperCase(),
-      E: mergedBot.botType === 'multik' ? 0 : (mergedBot.E !== undefined && !isNaN(Number(mergedBot.E)) ? Number(mergedBot.E) : 50000),
+      E: (mergedBot.botType === 'multik' || mergedBot.botType === 'futures') ? 0 : (mergedBot.E !== undefined && !isNaN(Number(mergedBot.E)) ? Number(mergedBot.E) : 50000),
       C: Number(mergedBot.C) || 0.8,
       P: Number(mergedBot.P) || 1.5,
       Z: Number(mergedBot.Z) || 0.8,
@@ -2061,8 +2116,11 @@ class UserStore {
       const nextSig = this.computeBotTradingSettingsSignature(sanitizedBot);
       if (prevSig !== nextSig) {
         settingsChanged = true;
+        const prevClassCode = String(beforeNormalized.classCode || (beforeNormalized.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
+        const nextClassCode = String(sanitizedBot.classCode || (sanitizedBot.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
         const identityChanged =
           String(beforeNormalized.ticker || '').trim().toUpperCase() !== sanitizedBot.ticker ||
+          prevClassCode !== nextClassCode ||
           String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(sanitizedBot.broker || 'bcs').trim().toLowerCase() ||
           String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(sanitizedBot.brokerAccountId || sanitizedBot.accountId || '').trim() ||
           String(beforeNormalized.keyId || '').trim() !== String(sanitizedBot.keyId || '').trim() ||
@@ -2164,7 +2222,7 @@ class UserStore {
         const existingBot = existingBotsList.find((eb: any) => eb && eb.id === b.id);
         const beforeNormalized = existingBot ? this.mergeBotConfigPreservingDefined({}, existingBot, b.id) : null;
         const merged = this.mergeBotConfigPreservingDefined(existingBot || {}, b, b.id);
-        if (merged.botType === 'multik' && merged.E !== 0) {
+        if ((merged.botType === 'multik' || merged.botType === 'futures') && merged.E !== 0) {
           merged.E = 0;
         }
         merged.userId = users[idx].id;
@@ -2174,8 +2232,11 @@ class UserStore {
           const prevSig = this.computeBotTradingSettingsSignature(beforeNormalized);
           const nextSig = this.computeBotTradingSettingsSignature(merged);
           if (prevSig !== nextSig) {
+            const prevClassCode = String(beforeNormalized.classCode || (beforeNormalized.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
+            const nextClassCode = String(merged.classCode || (merged.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
             const identityChanged =
               String(beforeNormalized.ticker || '').trim().toUpperCase() !== String(merged.ticker || '').trim().toUpperCase() ||
+              prevClassCode !== nextClassCode ||
               String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(merged.broker || 'bcs').trim().toLowerCase() ||
               String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(merged.brokerAccountId || merged.accountId || '').trim() ||
               String(beforeNormalized.keyId || '').trim() !== String(merged.keyId || '').trim() ||
@@ -2436,13 +2497,23 @@ class UserStore {
                 : 0;
             totalRealizedProfit += realized;
 
-            if (
-              state.position_open &&
-              state.current_quantity > 0 &&
-              state.last_price > 0 &&
-              state.average_price > 0
-            ) {
-              const unrealized = (state.last_price - state.average_price) * state.current_quantity;
+            const posOpen = Boolean(state.position_open || state.short_position_open);
+            const posQty = Number(state.current_quantity || state.short_quantity || 0);
+            const avgP = Number(state.average_price || state.short_average_price || 0);
+            const lastP = Number(state.last_price || 0);
+            if (posOpen && posQty > 0 && lastP > 0 && avgP > 0) {
+              const isShortPos =
+                String(state.position_side || '').toUpperCase() === 'SHORT' ||
+                (!state.position_open && Boolean(state.short_position_open));
+              const isFuturesState =
+                state.bot_type === 'futures' ||
+                Boolean(state.futures_state) ||
+                b?.botType === 'futures';
+              const stepPrice = Number(state.futures_state?.step_price || state.step_price || b?.stepPrice || b?.fallbackStepPrice || 0);
+              const priceStep = Number(state.futures_state?.price_step || state.min_step || 0);
+              const pointMultiplier = isFuturesState && stepPrice > 0 && priceStep > 0 ? stepPrice / priceStep : 1;
+              const priceDelta = isShortPos ? avgP - lastP : lastP - avgP;
+              const unrealized = priceDelta * posQty * pointMultiplier;
               totalUnrealizedProfit += unrealized;
             }
           }

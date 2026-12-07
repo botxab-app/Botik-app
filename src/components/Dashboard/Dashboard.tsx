@@ -99,7 +99,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'stopped'>('all');
-  const [strategyFilter, setStrategyFilter] = useState<'all' | 'antigeil' | 'multik'>('all');
+  const [strategyFilter, setStrategyFilter] = useState<'all' | 'antigeil' | 'multik' | 'futures'>('all');
   const [sortBy, setSortBy] = useState<'status' | 'pnl_desc' | 'pnl_asc' | 'name' | 'ticker'>(() => {
     try {
       const saved = localStorage.getItem('botik_sort_by');
@@ -161,6 +161,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const stateList = Object.values(states || {}) as BotState[];
   const antigeilConfigs = (configs || []).filter(c => (c?.botType || 'antigeil') === 'antigeil');
   const multikConfigs = (configs || []).filter(c => c?.botType === 'multik');
+  const futuresConfigs = (configs || []).filter(c => c?.botType === 'futures');
   const totalAllocatedE = antigeilConfigs.reduce((acc, c) => acc + (c?.E || 0), 0);
   const totalInvested = stateList.reduce((acc, s) => acc + (s?.currentInvested || 0), 0);
   const totalPnlRub = stateList.reduce((acc, s) => acc + (s?.totalPnlRub || 0), 0);
@@ -177,6 +178,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const stoppedBots = Math.max(0, configs.length - activeBots);
   const antigeilCount = antigeilConfigs.length;
   const multikCount = multikConfigs.length;
+  const futuresCount = futuresConfigs.length;
 
   const runningPythonProcesses = (Object.values(processStatuses || {}) as BotProcessStatus[]).filter(p => p?.status === 'running').length;
 
@@ -272,9 +274,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span className="text-base sm:text-lg xl:text-xl font-bold text-gray-900 dark:text-white font-mono whitespace-nowrap">
                 {totalAllocatedE.toLocaleString('ru-RU')} ₽
               </span>
-              {multikConfigs.length > 0 && (
-                <span className="text-[10px] sm:text-[11px] text-gray-400 dark:text-slate-500 font-normal whitespace-nowrap" title={`${multikConfigs.length} ${multikConfigs.length === 1 ? 'робот торгует' : 'робота торгуют'} с лимитом от депозита`}>
-                  +{multikConfigs.length} Multik (% депо)
+              {(multikCount > 0 || futuresCount > 0) && (
+                <span className="text-[10px] sm:text-[11px] text-gray-400 dark:text-slate-500 font-normal whitespace-nowrap" title={`${multikCount + futuresCount} роботов торгуют с лимитом от депозита`}>
+                  {multikCount > 0 && futuresCount > 0
+                    ? `+${multikCount} Multik, +${futuresCount} Futures`
+                    : futuresCount > 0
+                      ? `+${futuresCount} Futures (% ГО)`
+                      : `+${multikCount} Multik (% депо)`}
                 </span>
               )}
             </div>
@@ -535,8 +541,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
           )}
 
-          {/* Strategy Filter (Antigeil vs Multik) */}
-          {(antigeilCount > 0 && multikCount > 0) && (
+          {/* Strategy Filter (Antigeil vs Multik vs Futures) */}
+          {[antigeilCount, multikCount, futuresCount].filter(cnt => cnt > 0).length >= 2 && (
             <div className="hidden xl:inline-flex items-center gap-1 shrink-0 pl-1 border-l border-gray-200 dark:border-slate-800">
               <button
                 type="button"
@@ -549,30 +555,48 @@ export const Dashboard: React.FC<DashboardProps> = ({
               >
                 Все типы
               </button>
-              <button
-                type="button"
-                onClick={() => setStrategyFilter('antigeil')}
-                className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
-                  strategyFilter === 'antigeil'
-                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <span>Antigeil</span>
-                <span className="text-[10px] opacity-75 font-mono">({antigeilCount})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setStrategyFilter('multik')}
-                className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
-                  strategyFilter === 'multik'
-                    ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <span>Multik</span>
-                <span className="text-[10px] opacity-75 font-mono">({multikCount})</span>
-              </button>
+              {antigeilCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('antigeil')}
+                  className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                    strategyFilter === 'antigeil'
+                      ? 'text-indigo-600 dark:text-indigo-400 font-semibold bg-indigo-50/80 dark:bg-indigo-950/60'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <span>Antigeil</span>
+                  <span className="text-[10px] opacity-75 font-mono">({antigeilCount})</span>
+                </button>
+              )}
+              {multikCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('multik')}
+                  className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                    strategyFilter === 'multik'
+                      ? 'text-purple-600 dark:text-purple-400 font-semibold bg-purple-50/80 dark:bg-purple-950/60'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <span>Multik</span>
+                  <span className="text-[10px] opacity-75 font-mono">({multikCount})</span>
+                </button>
+              )}
+              {futuresCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStrategyFilter('futures')}
+                  className={`px-2.5 py-1.5 text-xs rounded-xl transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                    strategyFilter === 'futures'
+                      ? 'text-cyan-700 dark:text-cyan-300 font-semibold bg-cyan-50/80 dark:bg-cyan-950/60'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100/70 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <span>Futures</span>
+                  <span className="text-[10px] opacity-75 font-mono">({futuresCount})</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -844,6 +868,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   const isRunning = proc?.status === 'running' || state?.status === 'running' || state?.status === 'take_profit';
                   const botType = config.botType || 'antigeil';
                   const isMultik = botType === 'multik';
+                  const isFutures = botType === 'futures';
+                  const isTrendBot = isMultik || isFutures;
                   const pnl = proc?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
                   const currentInvested = proc?.state?.current_invested ?? state?.currentInvested ?? 0;
                   const effectiveCap = proc?.state?.effective_capital ?? state?.lastTradeCapital ?? 0;
@@ -851,7 +877,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   const baseDeposit = config.E && config.E > 0
                     ? config.E
                     : (effectiveCap > 0 ? effectiveCap : (currentInvested > 0 ? currentInvested : 0));
-                  const pnlPct = isMultik && typeof directPnlPct === 'number' && directPnlPct !== 0
+                  const pnlPct = isTrendBot && typeof directPnlPct === 'number' && directPnlPct !== 0
                     ? directPnlPct
                     : baseDeposit > 0
                       ? (pnl / baseDeposit) * 100
@@ -860,6 +886,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   const price = proc?.state?.last_price || state?.currentPrice;
                   const cycles = proc?.state?.cycles_completed ?? state?.cyclesCompleted ?? 0;
                   const trades = proc?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0;
+                  const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
 
                   return (
                     <tr 
@@ -880,7 +907,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               {price !== undefined && price !== null && (
                                 <>
                                   <span className="font-mono text-gray-700 dark:text-slate-300 font-medium">
-                                    {price.toFixed(2)} ₽
+                                    {price.toFixed(2)} {isFutures ? 'пт.' : '₽'}
                                   </span>
                                   <span>•</span>
                                 </>
@@ -894,9 +921,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       </td>
                       <td className="py-3 px-4 font-sans">
                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
-                          botType === 'multik'
-                            ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-200/60 dark:border-purple-800/50'
-                            : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800/50'
+                          isFutures
+                            ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border border-cyan-200/60 dark:border-cyan-800/50'
+                            : isMultik
+                              ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-200/60 dark:border-purple-800/50'
+                              : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800/50'
                         }`}>
                           {botType}
                         </span>
@@ -936,7 +965,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         )}
                       </td>
                       <td className="py-3 px-4 font-mono text-gray-800 dark:text-slate-200">
-                        {state?.currentInvested ? `${state.currentInvested.toLocaleString('ru-RU')} ₽` : '0 ₽'}
+                        {currentInvested ? `${Math.round(currentInvested).toLocaleString('ru-RU')} ₽` : '0 ₽'}
                       </td>
                       <td className="py-3 px-4 font-mono font-semibold">
                         <div className="flex items-center gap-1.5">
@@ -982,7 +1011,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => onStart(config.id)}
+                              onClick={() => {
+                                if (isTrendBot && !isProOrAdmin) {
+                                  onRequireProModal?.(config.name || config.ticker);
+                                  return;
+                                }
+                                onStart(config.id);
+                              }}
                               className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 rounded-lg transition-colors cursor-pointer"
                               title="Запустить робота"
                             >

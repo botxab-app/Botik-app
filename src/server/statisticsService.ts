@@ -12,7 +12,7 @@ export interface BotTradeRecord {
   userId: string;
   botId: string;
   botName: string;
-  botType: 'antigeil' | 'multik';
+  botType: 'antigeil' | 'multik' | 'futures';
   broker: string;
   ticker: string;
   side: 'BUY' | 'SELL';
@@ -33,7 +33,7 @@ export interface BotDetailedStat {
   botId: string;
   name: string;
   ticker: string;
-  botType: 'antigeil' | 'multik';
+  botType: 'antigeil' | 'multik' | 'futures';
   broker: string;
   brokerName: string;
   status: 'running' | 'stopped' | 'error';
@@ -311,7 +311,7 @@ class StatisticsService {
             userId: r.user_id,
             botId: r.bot_id,
             botName: r.bot_name,
-            botType: (r.bot_type === 'multik' ? 'multik' : 'antigeil'),
+            botType: (r.bot_type === 'futures' ? 'futures' : (r.bot_type === 'multik' ? 'multik' : 'antigeil')),
             broker: r.broker || 'bcs',
             ticker: r.ticker,
             side: r.side === 'SELL' ? 'SELL' : 'BUY',
@@ -822,10 +822,12 @@ class StatisticsService {
       }
       if (!owner) return;
 
-      const botType: 'antigeil' | 'multik' =
-        botConfig?.botType === 'multik' || String(rawEvent.botName || '').toLowerCase().includes('multik')
-          ? 'multik'
-          : 'antigeil';
+      const botType: 'antigeil' | 'multik' | 'futures' =
+        botConfig?.botType === 'futures' || String(rawEvent.botName || '').toLowerCase().includes('futures')
+          ? 'futures'
+          : botConfig?.botType === 'multik' || String(rawEvent.botName || '').toLowerCase().includes('multik')
+            ? 'multik'
+            : 'antigeil';
 
       const broker = String(botConfig?.broker || rawEvent.broker || 'bcs').toLowerCase();
       const ticker = String(rawEvent.ticker || botConfig?.ticker || 'MOEX').toUpperCase();
@@ -867,9 +869,34 @@ class StatisticsService {
         if (step === null) step = 0;
       }
 
-      const volumeRub = Number((quantity * price).toFixed(2));
+      const isClosingEvent = tradeType === 'take_profit' || tradeType === 'close';
+      const rawSide = String(details.side || '').trim().toUpperCase();
+      if (rawSide === 'BUY' || rawSide === '1') {
+        side = 'BUY';
+      } else if (rawSide === 'SELL' || rawSide === '2') {
+        side = 'SELL';
+      }
+
+      const futState = botConfig?.state?.futures_state || botConfig?.futuresState;
+      const stepPrice = Number(
+        details.stepPrice || details.step_price || futState?.step_price || botConfig?.stepPrice || botConfig?.fallbackStepPrice || 0
+      );
+      const priceStep = Number(
+        details.priceStep || details.price_step || futState?.price_step || botConfig?.state?.min_step || 0
+      );
+      const initialMargin = Number(
+        details.initialMargin || details.initial_margin || futState?.initial_margin || botConfig?.initialMargin || botConfig?.fallbackInitialMargin || 0
+      );
+      const pointMultiplier = botType === 'futures' && stepPrice > 0 && priceStep > 0 ? stepPrice / priceStep : 1;
+      const tradeCapital = Number(details.capital || 0) > 0
+        ? Number(details.capital)
+        : (botType === 'futures' && initialMargin > 0
+            ? quantity * initialMargin
+            : quantity * price * pointMultiplier);
+
+      const volumeRub = Number(tradeCapital.toFixed(2));
       let realizedPnlRub = details.profitRub !== undefined ? Number(details.profitRub) : 0;
-      if (side === 'SELL' && realizedPnlRub === 0 && msgText) {
+      if (isClosingEvent && realizedPnlRub === 0 && msgText) {
         const pnlMatch = msgText.match(/(?:Профит|Прибыль|результат)[^:]*:\s*([+-]?[\d.,]+)\s*₽/i);
         if (pnlMatch) {
           realizedPnlRub = Number(pnlMatch[1].replace(/,/g, ''));
@@ -878,11 +905,22 @@ class StatisticsService {
       let realizedPnlPct = details.profitPercent !== undefined ? Number(details.profitPercent) : 0;
       let entryPrice: number | null = details.entryPrice ? Number(details.entryPrice) : null;
 
-      if (side === 'SELL' && !entryPrice && realizedPnlRub !== 0 && quantity > 0) {
-        entryPrice = Number((price - realizedPnlRub / quantity).toFixed(4));
+      if (isClosingEvent && !entryPrice && realizedPnlRub !== 0 && quantity > 0 && pointMultiplier > 0) {
+        const priceDeltaPts = realizedPnlRub / (quantity * pointMultiplier);
+        entryPrice = Number((side === 'SELL' ? price - priceDeltaPts : price + priceDeltaPts).toFixed(4));
       }
-      if (side === 'SELL' && realizedPnlPct === 0 && realizedPnlRub !== 0 && entryPrice && entryPrice > 0) {
-        realizedPnlPct = Number(((realizedPnlRub / (entryPrice * quantity)) * 100).toFixed(2));
+      if (isClosingEvent && realizedPnlPct === 0 && realizedPnlRub !== 0) {
+        const entryBasis =
+          Number(details.capital || 0) > 0
+            ? Number(details.capital)
+            : botType === 'futures' && initialMargin > 0
+              ? quantity * initialMargin
+              : entryPrice && entryPrice > 0
+                ? entryPrice * quantity * pointMultiplier
+                : 0;
+        if (entryBasis > 0) {
+          realizedPnlPct = Number(((realizedPnlRub / entryBasis) * 100).toFixed(2));
+        }
       }
 
       let orderId: string | undefined = details.orderId ? String(details.orderId) : undefined;
@@ -1066,7 +1104,8 @@ class StatisticsService {
         const botId = bot.id;
         if (!botId) continue;
 
-        const botType: 'antigeil' | 'multik' = bot.botType === 'multik' ? 'multik' : 'antigeil';
+        const botType: 'antigeil' | 'multik' | 'futures' =
+          bot.botType === 'futures' ? 'futures' : (bot.botType === 'multik' ? 'multik' : 'antigeil');
         const broker = String(bot.broker || 'bcs').toLowerCase();
         const ticker = String(bot.ticker || 'SBER').toUpperCase();
         const botName = String(bot.name || `Робот ${ticker}`);
@@ -1108,13 +1147,37 @@ class StatisticsService {
           } catch (_) {}
         }
 
-        // 2b. Multik realized_pl_state.json (execution_history)
+        // 2b. Multik / Futures realized_pl_state.json (execution_history)
         const plStatePath = path.join(workdir, 'realized_pl_state.json');
         if (fs.existsSync(plStatePath)) {
           try {
+            let diskState: any = bot.state || null;
+            const diskStatePath = path.join(workdir, 'state.json');
+            if (fs.existsSync(diskStatePath)) {
+              try {
+                diskState = JSON.parse(fs.readFileSync(diskStatePath, 'utf-8'));
+              } catch (_) {}
+            }
+            const futSt = diskState?.futures_state || bot.state?.futures_state || bot.futuresState;
+            const stateInitialMargin = Number(
+              futSt?.effective_initial_margin ||
+              futSt?.initial_margin ||
+              futSt?.fallback_initial_margin ||
+              diskState?.initial_margin ||
+              bot.initialMargin ||
+              bot.fallbackInitialMargin ||
+              0
+            );
+            const stateStepPrice = Number(
+              futSt?.step_price || diskState?.step_price || bot.stepPrice || bot.fallbackStepPrice || 0
+            );
+            const statePriceStep = Number(
+              futSt?.price_step || diskState?.min_step || bot.state?.min_step || 0
+            );
+
             const plState = JSON.parse(fs.readFileSync(plStatePath, 'utf-8'));
             const execHist = Array.isArray(plState?.execution_history) ? plState.execution_history : [];
-            const tradeModeCfg = String((bot as any).tradeMode || bot.state?.trade_mode || '').trim().toLowerCase();
+            const tradeModeCfg = String((bot as any).tradeMode || diskState?.trade_mode || bot.state?.trade_mode || '').trim().toLowerCase();
 
             const corruptedIndices = new Set<number>();
             const corruptedTs: number[] = [];
@@ -1126,12 +1189,16 @@ class StatisticsService {
               const qty = Number(ex?.quantity || 0);
               const pl = Number(ex?.pl || 0);
               const comm = Number(ex?.commission || 0);
+              const exStepPrice = Number(ex?.step_price || stateStepPrice || 0);
+              const exPriceStep = Number(ex?.price_step || statePriceStep || 0);
+              const hasFuturesPointSpec = exStepPrice > 0 && exPriceStep > 0;
+              const pointMult = botType === 'futures' && hasFuturesPointSpec ? exStepPrice / exPriceStep : 1;
               let isPhantom = false;
               if (tradeModeCfg === 'long' && side === '1') isPhantom = true;
               else if (tradeModeCfg === 'short' && side === '2') isPhantom = true;
               else if (entryPrice > 0 && exitPrice > 0 && Math.abs(entryPrice - exitPrice) / exitPrice > 0.30) isPhantom = true;
-              else if (entryPrice > 0 && exitPrice > 0 && qty > 0) {
-                const expectedRaw = qty * (side === '1' ? entryPrice - exitPrice : exitPrice - entryPrice);
+              else if ((botType !== 'futures' || hasFuturesPointSpec) && entryPrice > 0 && exitPrice > 0 && qty > 0) {
+                const expectedRaw = qty * (side === '1' ? entryPrice - exitPrice : exitPrice - entryPrice) * pointMult;
                 if (Math.abs(pl - (expectedRaw - comm)) > Math.max(50, Math.abs(expectedRaw) * 0.25)) {
                   isPhantom = true;
                 }
@@ -1183,7 +1250,24 @@ class StatisticsService {
               const ts = ex?.timestamp || new Date().toISOString();
               if (qty > 0 && exitPrice > 0) {
                 const isCloseSell = String(ex?.side) === '2' || String(ex?.side).toLowerCase() === 'sell';
-                const costBasis = qty * (entryPrice > 0 ? entryPrice : exitPrice);
+                const exCap = Number(ex?.capital || 0);
+                const exMargin = Number(ex?.initial_margin || stateInitialMargin || 0);
+                const exStepPrice = Number(ex?.step_price || stateStepPrice || 0);
+                const exPriceStep = Number(ex?.price_step || statePriceStep || 0);
+                const pointMult = botType === 'futures' && exStepPrice > 0 && exPriceStep > 0 ? exStepPrice / exPriceStep : 1;
+                const refEntryPrice = entryPrice > 0 ? entryPrice : exitPrice;
+                const costBasis =
+                  exCap > 0
+                    ? exCap
+                    : botType === 'futures' && exMargin > 0
+                      ? qty * exMargin
+                      : qty * refEntryPrice * pointMult;
+                const exitVolumeRub =
+                  exCap > 0
+                    ? exCap
+                    : botType === 'futures' && exMargin > 0
+                      ? qty * exMargin
+                      : qty * exitPrice * pointMult;
                 const pnlPct = costBasis > 0 ? Number(((pl / costBasis) * 100).toFixed(2)) : 0;
 
                 // Record the opening leg if not present
@@ -1204,7 +1288,7 @@ class StatisticsService {
                       step: 0,
                       quantity: qty,
                       price: entryPrice,
-                      volumeRub: Number((qty * entryPrice).toFixed(2)),
+                      volumeRub: Number(costBasis.toFixed(2)),
                       entryPrice: null,
                       realizedPnlRub: 0,
                       realizedPnlPct: 0,
@@ -1232,7 +1316,7 @@ class StatisticsService {
                     step: null,
                     quantity: qty,
                     price: exitPrice,
-                    volumeRub: Number((qty * exitPrice).toFixed(2)),
+                    volumeRub: Number(exitVolumeRub.toFixed(2)),
                     entryPrice: entryPrice > 0 ? entryPrice : null,
                     realizedPnlRub: Number(pl.toFixed(2)),
                     realizedPnlPct: pnlPct,
@@ -1252,6 +1336,7 @@ class StatisticsService {
           path.join(workdir, 'bot.log'),
           path.join(workdir, `long_bot_${ticker.toLowerCase()}.log`),
           path.join(workdir, `multik_${ticker.toLowerCase()}.log`),
+          path.join(workdir, `futures_${ticker.toLowerCase()}.log`),
           path.join(workdir, 'long_bot.log'),
           path.join(process.cwd(), 'logs', `bot_${botId}.log`),
           path.join(process.cwd(), 'logs', `long_bot_${ticker.toLowerCase()}.log`),
@@ -1483,6 +1568,24 @@ class StatisticsService {
                 st.updated_at ||
                 new Date().toISOString();
 
+              const isShortOpen =
+                String(st.position_side || st.multik_state?.position_side || 'LONG').toUpperCase() === 'SHORT';
+              const futOpenSt = st.futures_state || {};
+              const futOpenMargin = Number(
+                futOpenSt.effective_initial_margin ||
+                futOpenSt.initial_margin ||
+                futOpenSt.fallback_initial_margin ||
+                bot.initialMargin ||
+                bot.fallbackInitialMargin ||
+                0
+              );
+              const openVolumeRub =
+                botType === 'futures' && Number(st.current_invested) > 0
+                  ? Number(st.current_invested)
+                  : botType === 'futures' && futOpenMargin > 0
+                    ? stepQty * futOpenMargin
+                    : stepQty * stepPrice;
+
               this.saveTradeRecord(
                 {
                   id: canonicalOpenId,
@@ -1492,12 +1595,12 @@ class StatisticsService {
                   botType,
                   broker,
                   ticker,
-                  side: 'BUY',
+                  side: isShortOpen ? 'SELL' : 'BUY',
                   tradeType: currentStep > 0 ? 'averaging' : 'entry',
                   step: currentStep,
                   quantity: stepQty,
                   price: stepPrice,
-                  volumeRub: Number((stepQty * stepPrice).toFixed(2)),
+                  volumeRub: Number(openVolumeRub.toFixed(2)),
                   entryPrice: null,
                   realizedPnlRub: 0,
                   realizedPnlPct: 0,
@@ -1632,7 +1735,7 @@ class StatisticsService {
     userId: string,
     botId: string,
     botName: string,
-    botType: 'antigeil' | 'multik',
+    botType: 'antigeil' | 'multik' | 'futures',
     broker: string,
     ticker: string,
     logPath: string
@@ -1771,7 +1874,8 @@ class StatisticsService {
           line.includes('--ticker') &&
           (line.includes('Запуск Python процесса') ||
             line.includes('martingale_v3.py') ||
-            line.includes('multik_runner.py'))
+            line.includes('multik_runner.py') ||
+            line.includes('futures_runner.py'))
         ) {
           const tkMatch = line.match(/--ticker\s+([A-Z0-9._-]+)/i);
           if (tkMatch) {
@@ -2091,7 +2195,8 @@ class StatisticsService {
       const botId = botCfg.id;
       const ticker = String(botCfg.ticker || 'SBER').toUpperCase();
       const name = String(botCfg.name || `Робот ${ticker}`);
-      const botType: 'antigeil' | 'multik' = botCfg.botType === 'multik' ? 'multik' : 'antigeil';
+      const botType: 'antigeil' | 'multik' | 'futures' =
+        botCfg.botType === 'futures' ? 'futures' : (botCfg.botType === 'multik' ? 'multik' : 'antigeil');
       const broker = String(botCfg.broker || 'bcs').toLowerCase();
 
       if (brokerFilter !== 'all' && broker !== brokerFilter) continue;
@@ -2149,11 +2254,27 @@ class StatisticsService {
         averagePrice = 38.23;
       }
       const lastPrice = Number(st.last_price || averagePrice || 0);
+      const isFuturesBot = botType === 'futures';
+      const futState = st.futures_state || {};
+      const futMarginPerContract = Number(
+        futState.effective_initial_margin ||
+        futState.initial_margin ||
+        futState.fallback_initial_margin ||
+        botCfg.initialMargin ||
+        botCfg.fallbackInitialMargin ||
+        0
+      );
       const currentInvestedRub = positionOpen
-        ? Number((currentQuantity * averagePrice).toFixed(2))
+        ? Number((
+            isFuturesBot && st.current_invested !== undefined && Number(st.current_invested) > 0
+              ? Number(st.current_invested)
+              : isFuturesBot && futMarginPerContract > 0
+              ? currentQuantity * futMarginPerContract
+              : currentQuantity * averagePrice
+          ).toFixed(2))
         : 0;
 
-      // Budget rule: Antigeil uses fixed capital (E); Multik (% депо) uses 0 when out of position, or currentInvestedRub when open
+      // Budget rule: Antigeil uses fixed capital (E); Multik/Futures (% депо) uses 0 when out of position, or currentInvestedRub/margin when open
       const allocatedBudgetRub =
         botType === 'antigeil'
           ? Number(botCfg.E || st.effective_capital || currentInvestedRub || 0)
@@ -2168,9 +2289,13 @@ class StatisticsService {
           ? Number(((realizedPnlRub / allocatedBudgetRub) * 100).toFixed(2))
           : 0;
 
+      const futStepPrice = Number(futState.step_price || botCfg.stepPrice || botCfg.fallbackStepPrice || 0);
+      const futPriceStep = Number(futState.price_step || st.min_step || 0);
+      const futPointMult = isFuturesBot && futStepPrice > 0 && futPriceStep > 0 ? futStepPrice / futPriceStep : 1;
+      const isShortPos = String(st.position_side || st.multik_state?.position_side || 'LONG').toUpperCase() === 'SHORT';
       const unrealizedPnlRub =
         positionOpen && lastPrice > 0 && averagePrice > 0
-          ? Number(((lastPrice - averagePrice) * currentQuantity).toFixed(2))
+          ? Number((((isShortPos ? (averagePrice - lastPrice) : (lastPrice - averagePrice)) * currentQuantity) * futPointMult).toFixed(2))
           : 0;
       const unrealizedPnlPct =
         positionOpen && currentInvestedRub > 0
@@ -2224,13 +2349,14 @@ class StatisticsService {
       }
 
       let strategySummary = '';
-      if (botType === 'multik') {
+      if (botType === 'multik' || botType === 'futures') {
         const tf = botCfg.timeframe || 'M5';
         const mode = (botCfg.tradeMode || 'both').toUpperCase();
         const strats = Array.isArray(botCfg.strategies) && botCfg.strategies.length > 0
           ? botCfg.strategies.join(', ').toUpperCase()
           : 'MA / MACD';
-        strategySummary = `${tf} · ${mode} · ${strats}`;
+        const prefix = botType === 'futures' ? 'FORTS · ' : '';
+        strategySummary = `${prefix}${tf} · ${mode} · ${strats}`;
       } else {
         strategySummary = `Шаг P: -${botCfg.P ?? 1.5}% · Профит Z: +${botCfg.Z ?? 0.8}% · Коэф C: ${botCfg.C ?? 0.8}`;
       }

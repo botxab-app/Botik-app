@@ -35,7 +35,7 @@ import {
 import confetti from 'canvas-confetti';
 import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
 import { User } from '../../types/auth';
-import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
+import { POPULAR_MOEX_STOCKS, POPULAR_MOEX_FUTURES, fetchMoexTickerInfo, fetchMoexFuturesCatalog, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
@@ -80,11 +80,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   processInfo,
   onSaveAndRestart,
 }) => {
-  // Bot type: 'antigeil' (default) vs 'multik'
+  // Bot type: 'antigeil' (default) vs 'multik' vs 'futures'
   const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
-  const [botType, setBotType] = useState<'antigeil' | 'multik'>(
+  const [botType, setBotType] = useState<'antigeil' | 'multik' | 'futures'>(
     initialConfig?.botType || 'antigeil'
   );
+  const isTrendBot = botType === 'multik' || botType === 'futures';
+  const isFutures = botType === 'futures';
   const [hasChosenBotType, setHasChosenBotType] = useState<boolean>(
     Boolean(initialConfig?.id || initialConfig?.botType)
   );
@@ -93,7 +95,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     return (initialConfig?.id || initialConfig?.botType) ? 1 : 0;
   });
   
-  // Multik Specific States
+  // Multik & Futures Specific States
   const [tradeMode, setTradeMode] = useState<'long' | 'short' | 'both'>(
     initialConfig?.tradeMode || 'both'
   );
@@ -105,6 +107,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     return raw.map(s => s === 'ma_divergence' ? 'ma_divergence_v2_price' : s);
   });
   const liveMultikState = (initialConfig as any)?.state?.multik_state;
+  const liveFuturesState = (initialConfig as any)?.state?.futures_state;
 
   const [strategyWeights, setStrategyWeights] = useState<Record<string, number>>(() => {
     const rawWeights = initialConfig?.strategyWeights || liveMultikState?.strategy_weights;
@@ -205,16 +208,71 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [openTestPosition, setOpenTestPosition] = useState<boolean>(
     initialConfig?.openTestPosition ?? false
   );
+  // Futures FORTS Specific States
+  const [classCode, setClassCode] = useState<string>(
+    initialConfig?.classCode || liveFuturesState?.class_code || (initialConfig?.botType === 'futures' ? 'SPBFUT' : 'TQBR')
+  );
+  const [maxContracts, setMaxContracts] = useState<number | undefined>(() => {
+    const raw = initialConfig?.maxContracts ?? liveFuturesState?.max_contracts;
+    return raw && Number(raw) > 0 ? Number(raw) : undefined;
+  });
+  const [avoidClearingMinutes, setAvoidClearingMinutes] = useState<number>(
+    initialConfig?.avoidClearingMinutes ?? liveFuturesState?.avoid_clearing_minutes ?? 2
+  );
+  const [closeBeforeExpirationDays, setCloseBeforeExpirationDays] = useState<number>(
+    initialConfig?.closeBeforeExpirationDays ?? liveFuturesState?.close_before_expiration_days ?? 1
+  );
+  const [autoCloseOnExpiration, setAutoCloseOnExpiration] = useState<boolean>(
+    initialConfig?.autoCloseOnExpiration ?? liveFuturesState?.auto_close_on_expiration ?? false
+  );
+  const [fallbackStepPrice, setFallbackStepPrice] = useState<number | undefined>(() => {
+    const raw = initialConfig?.fallbackStepPrice;
+    return raw && Number(raw) > 0 ? Number(raw) : undefined;
+  });
+  const [fallbackInitialMargin, setFallbackInitialMargin] = useState<number | undefined>(() => {
+    const raw = initialConfig?.fallbackInitialMargin;
+    return raw && Number(raw) > 0 ? Number(raw) : undefined;
+  });
+  const [popularFutures, setPopularFutures] = useState<MoexSecurity[]>(POPULAR_MOEX_FUTURES);
+  const [isLoadingFuturesCatalog, setIsLoadingFuturesCatalog] = useState<boolean>(false);
   const [showBacktestModal, setShowBacktestModal] = useState<boolean>(false);
 
   // Form state
-  const [ticker, setTicker] = useState<string>(initialConfig?.ticker || 'SBER');
-  const [customTickerInput, setCustomTickerInput] = useState<string>('');
-  const [selectedSecurity, setSelectedSecurity] = useState<MoexSecurity | null>(
-    POPULAR_MOEX_STOCKS.find(s => s.ticker === (initialConfig?.ticker || 'SBER')) || POPULAR_MOEX_STOCKS[0]
+  const [ticker, setTicker] = useState<string>(
+    initialConfig?.ticker || (initialConfig?.botType === 'futures' ? POPULAR_MOEX_FUTURES[0].ticker : 'SBER')
   );
+  const [customTickerInput, setCustomTickerInput] = useState<string>('');
+  const [selectedSecurity, setSelectedSecurity] = useState<MoexSecurity | null>(() => {
+    const initTicker = initialConfig?.ticker || (initialConfig?.botType === 'futures' ? POPULAR_MOEX_FUTURES[0].ticker : 'SBER');
+    if (initialConfig?.botType === 'futures') {
+      return POPULAR_MOEX_FUTURES.find(s => s.ticker === initTicker) || POPULAR_MOEX_FUTURES[0];
+    }
+    return POPULAR_MOEX_STOCKS.find(s => s.ticker === initTicker) || POPULAR_MOEX_STOCKS[0];
+  });
   const [isLoadingTicker, setIsLoadingTicker] = useState<boolean>(false);
   const [tickerError, setTickerError] = useState<string | null>(null);
+
+  // Load live FORTS contracts catalog when user selects Futures bot
+  useEffect(() => {
+    if (botType !== 'futures') return;
+    let isMounted = true;
+    setIsLoadingFuturesCatalog(true);
+    fetchMoexFuturesCatalog(16)
+      .then((catalog) => {
+        if (!isMounted || !Array.isArray(catalog) || catalog.length === 0) return;
+        setPopularFutures(catalog);
+        // If user just switched into Futures wizard without initial ticker, prefer most liquid real contract
+        if (!initialConfig?.ticker && POPULAR_MOEX_STOCKS.some(s => s.ticker === ticker)) {
+          const top = catalog[0];
+          setTicker(top.ticker);
+          setSelectedSecurity(top);
+        }
+      })
+      .finally(() => {
+        if (isMounted) setIsLoadingFuturesCatalog(false);
+      });
+    return () => { isMounted = false; };
+  }, [botType]);
 
   // Autocomplete search state (Variant A - MOEX ISS API)
   const [searchResults, setSearchResults] = useState<MoexSearchResult[]>([]);
@@ -235,7 +293,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setIsSearching(true);
     const timer = setTimeout(async () => {
       try {
-        const results = await searchMoexSecurities(query);
+        const results = await searchMoexSecurities(
+          query,
+          botType === 'futures' ? { market: 'forts', classCode: 'SPBFUT' } : undefined
+        );
         setSearchResults(results);
         setShowDropdown(true);
       } catch (err) {
@@ -246,7 +307,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [customTickerInput]);
+  }, [customTickerInput, botType]);
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -264,12 +325,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [E, setE] = useState<number>(() => {
     if (initialConfig?.E !== undefined) return initialConfig.E;
     if (liveBotState?.E !== undefined) return Number(liveBotState.E);
-    return initialConfig?.botType === 'multik' ? 0 : 50000;
+    return (initialConfig?.botType === 'multik' || initialConfig?.botType === 'futures') ? 0 : 50000;
   });
   const [eInputValue, setEInputValue] = useState<string>(() => {
     if (initialConfig?.E !== undefined) return String(initialConfig.E);
     if (liveBotState?.E !== undefined) return String(liveBotState.E);
-    return initialConfig?.botType === 'multik' ? '0' : '50000';
+    return (initialConfig?.botType === 'multik' || initialConfig?.botType === 'futures') ? '0' : '50000';
   });
   const [C, setC] = useState<number>(initialConfig?.C ?? liveBotState?.C ?? 0.8);
   const [P, setP] = useState<number>(initialConfig?.P ?? liveBotState?.P ?? 1.5);
@@ -278,9 +339,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     initialConfig?.orderType || liveBotState?.order_type || 'market'
   );
   const [name, setName] = useState<string>(
-    initialConfig?.name || `Робот ${initialConfig?.ticker || 'SBER'} #1`
+    initialConfig?.name || `Робот ${initialConfig?.ticker || (initialConfig?.botType === 'futures' ? POPULAR_MOEX_FUTURES[0].ticker : 'SBER')} #1`
   );
-  const [color, setColor] = useState<string>(initialConfig?.color || '#10b981');
+  const [color, setColor] = useState<string>(
+    initialConfig?.color || (initialConfig?.botType === 'futures' ? '#0891b2' : initialConfig?.botType === 'multik' ? '#9333ea' : '#10b981')
+  );
   const [notes, setNotes] = useState<string>(initialConfig?.notes || '');
 
   // Named Broker Keys list (multiple keys per broker)
@@ -516,28 +579,38 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     isViable: false
   });
 
-  // Fetch security info when ticker changes
+  // Fetch security info when ticker or market changes
   useEffect(() => {
     let isMounted = true;
     const loadInfo = async () => {
       setIsLoadingTicker(true);
       setTickerError(null);
-      const sec = await fetchMoexTickerInfo(ticker);
+      const targetCc = botType === 'futures' ? 'SPBFUT' : 'TQBR';
+      const sec = await fetchMoexTickerInfo(ticker, targetCc);
       if (!isMounted) return;
       setIsLoadingTicker(false);
       if (sec) {
         setSelectedSecurity(sec);
+        if (sec.classCode) {
+          setClassCode(sec.classCode);
+        } else {
+          setClassCode(botType === 'futures' ? 'SPBFUT' : 'TQBR');
+        }
         // Default name update if default
         if (!initialConfig?.name || name.startsWith('Робот')) {
           setName(`Робот ${sec.ticker} (${sec.shortName})`);
         }
       } else {
-        setTickerError(`Тикер "${ticker}" не найден на Мосбирже (TQBR)`);
+        setTickerError(
+          botType === 'futures'
+            ? `Фьючерсный контракт "${ticker}" не найден на MOEX FORTS (SPBFUT / RFUD)`
+            : `Тикер "${ticker}" не найден на Мосбирже (TQBR)`
+        );
       }
     };
     loadInfo();
     return () => { isMounted = false; };
-  }, [ticker]);
+  }, [ticker, botType]);
 
   // Recalculate simulation whenever parameters change
   useEffect(() => {
@@ -609,10 +682,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   };
 
   const handleNextStep = () => {
-    if (currentStep === 2) {
+    if (botType === 'antigeil' && currentStep === 2) {
       handleEInputBlur();
     }
-    if (botType === 'multik' && currentStep === 3 && strategies.length === 0) {
+    if (isTrendBot && currentStep === 3 && strategies.length === 0) {
       return;
     }
     setCurrentStep((prev) => Math.min(5, prev + 1));
@@ -647,15 +720,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       origin: { y: 0.6 }
     });
 
+    const effectiveClassCode = isFutures ? (classCode || 'SPBFUT') : 'TQBR';
     const newConfig: BotConfig = {
       id: initialConfig?.id || `bot-${Date.now()}`,
-      name: name.trim() || `Робот ${ticker} ${botType === 'multik' ? '(Multik)' : ''}`,
+      name: name.trim() || `Робот ${ticker} ${isFutures ? '(Futures)' : botType === 'multik' ? '(Multik)' : ''}`,
       ticker,
       botType,
       broker: effectiveBroker,
       keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : undefined,
       brokerAccountId: brokerAccountId.trim() || undefined,
-      E: botType === 'multik' ? 0 : E,
+      E: isTrendBot ? 0 : E,
       C,
       P,
       Z,
@@ -668,7 +742,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       createdAt: initialConfig?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       autoRestart: initialConfig?.autoRestart ?? true,
-      ...(botType === 'multik' ? {
+      classCode: effectiveClassCode,
+      ...(isTrendBot ? {
         tradeMode,
         timeframe: timeframe as any,
         strategies,
@@ -698,6 +773,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         breakevenPercent,
         useBias,
         openTestPosition
+      } : {}),
+      ...(isFutures ? {
+        maxContracts: maxContracts && maxContracts > 0 ? maxContracts : undefined,
+        avoidClearingMinutes,
+        closeBeforeExpirationDays,
+        autoCloseOnExpiration,
+        fallbackStepPrice: fallbackStepPrice && fallbackStepPrice > 0 ? fallbackStepPrice : undefined,
+        fallbackInitialMargin: fallbackInitialMargin && fallbackInitialMargin > 0 ? fallbackInitialMargin : undefined,
+        stepPrice: selectedSecurity?.stepPrice ?? initialConfig?.stepPrice,
+        initialMargin: selectedSecurity?.initialMargin ?? initialConfig?.initialMargin,
+        expirationDate: selectedSecurity?.expirationDate ?? initialConfig?.expirationDate,
+        basicAsset: selectedSecurity?.basicAsset ?? initialConfig?.basicAsset,
       } : {})
     };
 
@@ -713,6 +800,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     ticker,
     botType,
     broker: tradingMode === 'simulation' ? 'paper' : broker,
+    classCode: isFutures ? (classCode || 'SPBFUT') : 'TQBR',
     E,
     C,
     P,
@@ -720,7 +808,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     orderType,
     ...(initialConfig?.startAmountM !== undefined ? { startAmountM: initialConfig.startAmountM } : {}),
     ...(initialConfig?.startLots !== undefined ? { startLots: initialConfig.startLots } : {}),
-    ...(botType === 'multik'
+    ...(isTrendBot
       ? {
           tradeMode,
           timeframe: timeframe as any,
@@ -752,13 +840,27 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           useBias,
         }
       : {}),
+    ...(isFutures
+      ? {
+          maxContracts,
+          avoidClearingMinutes,
+          closeBeforeExpirationDays,
+          autoCloseOnExpiration,
+          fallbackStepPrice,
+          fallbackInitialMargin,
+          stepPrice: selectedSecurity?.stepPrice,
+          initialMargin: selectedSecurity?.initialMargin,
+          expirationDate: selectedSecurity?.expirationDate,
+          basicAsset: selectedSecurity?.basicAsset,
+        }
+      : {}),
   });
 
-  const stepTitles = botType === 'multik' ? [
-    { num: 1, title: 'Акция', desc: 'Выбор тикера' },
+  const stepTitles = isTrendBot ? [
+    { num: 1, title: isFutures ? 'Фьючерс' : 'Акция', desc: isFutures ? 'Контракт FORTS' : 'Выбор тикера' },
     { num: 2, title: 'Режим & ТФ', desc: 'Long/Short/Both' },
     { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI' },
-    { num: 4, title: 'Сигналы & Риск', desc: 'Комбинация и лимиты' },
+    { num: 4, title: 'Сигналы & Риск', desc: isFutures ? 'ГО, лимиты, FORTS' : 'Комбинация и лимиты' },
     { num: 5, title: 'Готово', desc: 'Запуск экземпляра' }
   ] : [
     { num: 1, title: 'Акция', desc: 'Выбор тикера' },
@@ -782,17 +884,25 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </h1>
               {hasChosenBotType && (
                 <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
-                  botType === 'multik'
+                  botType === 'futures'
+                    ? 'bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800'
+                    : botType === 'multik'
                     ? 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
                     : 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
                 }`}>
-                  {botType === 'multik' ? 'Multik (MA/MACD/RSI)' : 'Antigeil (Мартингейл)'}
+                  {botType === 'futures'
+                    ? 'Futures (FORTS SPBFUT)'
+                    : botType === 'multik'
+                    ? 'Multik (MA/MACD/RSI)'
+                    : 'Antigeil (Мартингейл)'}
                 </span>
               )}
             </div>
             <p className="text-sm text-gray-500 dark:text-slate-400">
               {currentStep === 0
                 ? 'Выберите торговую архитектуру для создания нового робота'
+                : botType === 'futures'
+                ? 'Настройка трендового робота срочного рынка MOEX FORTS с учётом ГО, клиринга и экспирации'
                 : botType === 'multik'
                 ? 'Настройка мультистратегического алгоритма на базе MA, MACD и RSI'
                 : 'Настройте параметры оригинального робота Антимартингейл без написания кода'}
@@ -841,14 +951,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 <button
                   key={step.num}
                   onClick={() => {
-                    if (botType === 'multik' && currentStep === 3 && strategies.length === 0 && step.num > 3) {
+                    if (isTrendBot && currentStep === 3 && strategies.length === 0 && step.num > 3) {
                       return;
                     }
                     setCurrentStep(step.num);
                   }}
                   className={`flex flex-col items-center sm:items-start p-2.5 rounded-xl transition-all text-left cursor-pointer ${
                     isActive
-                      ? botType === 'multik'
+                      ? botType === 'futures'
+                        ? 'bg-cyan-50 dark:bg-cyan-950/70 border border-cyan-200 dark:border-transparent text-cyan-900 dark:text-cyan-200'
+                        : botType === 'multik'
                         ? 'bg-purple-50 dark:bg-purple-950/70 border border-purple-200 dark:border-transparent text-purple-900 dark:text-purple-200'
                         : 'bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-transparent text-indigo-900 dark:text-indigo-200'
                       : isDone
@@ -860,7 +972,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     <div
                       className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
                         isActive
-                          ? botType === 'multik' ? 'bg-purple-600 text-white shadow-xs' : 'bg-indigo-600 text-white shadow-xs'
+                          ? botType === 'futures'
+                            ? 'bg-cyan-600 text-white shadow-xs'
+                            : botType === 'multik'
+                            ? 'bg-purple-600 text-white shadow-xs'
+                            : 'bg-indigo-600 text-white shadow-xs'
                           : isDone
                           ? 'bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700'
                           : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400'
@@ -915,12 +1031,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         {/* STEP 0: CHOOSE ROBOT TYPE */}
         {currentStep === 0 && (
           <div className="py-1">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-3xl mx-auto">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 max-w-5xl mx-auto">
               {/* Option 1: Antigeil */}
               <div 
                 onClick={() => {
                   setBotType('antigeil');
+                  setClassCode('TQBR');
                   setHasChosenBotType(true);
+                  if (E === 0) updateE(50000);
+                  if (!initialConfig?.ticker && !POPULAR_MOEX_STOCKS.some(s => s.ticker === ticker)) {
+                    setTicker('SBER');
+                    setSelectedSecurity(POPULAR_MOEX_STOCKS[0]);
+                  }
                   setCurrentStep(1);
                 }}
                 className="p-6 rounded-3xl bg-white dark:bg-slate-800/80 border-2 border-indigo-200 dark:border-slate-700 hover:border-indigo-600 dark:hover:border-indigo-500 hover:shadow-lg transition-all cursor-pointer flex flex-col justify-between group"
@@ -968,7 +1090,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <div 
                 onClick={() => {
                   setBotType('multik');
+                  setClassCode('TQBR');
                   setHasChosenBotType(true);
+                  if (!initialConfig?.color) setColor('#9333ea');
+                  if (!initialConfig?.ticker && !POPULAR_MOEX_STOCKS.some(s => s.ticker === ticker)) {
+                    setTicker('SBER');
+                    setSelectedSecurity(POPULAR_MOEX_STOCKS[0]);
+                  }
                   setCurrentStep(1);
                 }}
                 className="p-6 rounded-3xl bg-white dark:bg-slate-800/80 border-2 border-purple-200 dark:border-slate-700 hover:border-purple-600 dark:hover:border-purple-500 hover:shadow-lg transition-all cursor-pointer flex flex-col justify-between group"
@@ -980,7 +1108,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5">
                       <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
-                        Мультистратегия
+                        Акции TQBR
                       </span>
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
                         <Crown className="w-3.5 h-3.5 text-amber-500" />
@@ -992,7 +1120,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     Робот "Multik"
                   </h3>
                   <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed mb-4">
-                    Индикаторный робот: скользящие средние (Cross и Divergence V2 по цене в рублях), индикаторы MACD и RSI с гибким объединением сигналов.
+                    Индикаторный робот для рынка акций: скользящие средние (Cross и Divergence V2 в ₽), MACD и RSI с гибким объединением сигналов.
                   </p>
                   <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-4">
                     <li className="flex items-center gap-2">
@@ -1011,7 +1139,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   {!isProOrAdmin && (
                     <div className="mb-4 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300">
                       <Lock className="w-3.5 h-3.5 shrink-0" />
-                      <span>Запуск Multik доступен только на тарифах PRO и Администратор. Вы можете настроить и сохранить шаблон.</span>
+                      <span>Запуск Multik доступен на тарифах PRO и Администратор. Шаблон можно сохранить бесплатно.</span>
                     </div>
                   )}
                 </div>
@@ -1023,30 +1151,113 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
+
+              {/* Option 3: Futures (FORTS SPBFUT) */}
+              <div 
+                onClick={() => {
+                  setBotType('futures');
+                  setClassCode('SPBFUT');
+                  setHasChosenBotType(true);
+                  if (!initialConfig?.color) setColor('#0891b2');
+                  if (!initialConfig?.ticker) {
+                    const topFuture = popularFutures[0] || POPULAR_MOEX_FUTURES[0];
+                    setTicker(topFuture.ticker);
+                    setSelectedSecurity(topFuture);
+                  }
+                  setCurrentStep(1);
+                }}
+                className="p-6 rounded-3xl bg-white dark:bg-slate-800/80 border-2 border-cyan-200 dark:border-slate-700 hover:border-cyan-600 dark:hover:border-cyan-500 hover:shadow-lg transition-all cursor-pointer flex flex-col justify-between group"
+              >
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-2xl bg-cyan-50 dark:bg-cyan-950 flex items-center justify-center text-cyan-600 dark:text-cyan-400 group-hover:scale-110 transition-transform">
+                      <Zap className="w-6 h-6" />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300">
+                        FORTS SPBFUT
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                        <Crown className="w-3.5 h-3.5 text-amber-500" />
+                        <span>PRO</span>
+                      </span>
+                    </div>
+                  </div>
+                  <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2 group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
+                    Робот "Futures"
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed mb-4">
+                    Срочный рынок MOEX FORTS на базе ядра Multik: расчёт позиций от ГО (SPBFUT), учёт шага цены, вариационной маржи, клиринга и экспирации.
+                  </p>
+                  <ul className="text-xs text-gray-600 dark:text-slate-300 space-y-2 mb-4">
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-cyan-500 shrink-0" />
+                      <span>Расчет контрактов от ГО и лимит maxContracts</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-cyan-500 shrink-0" />
+                      <span>Защита от клиринга (14:00 / 18:50 МСК) и экспирации</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 text-cyan-500 shrink-0" />
+                      <span>Long / Short / Both + MA, MACD, RSI, Трейлинг</span>
+                    </li>
+                  </ul>
+                  {!isProOrAdmin && (
+                    <div className="mb-4 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                      <span>Запуск Futures доступен на тарифах PRO и Администратор. Шаблон можно сохранить бесплатно.</span>
+                    </div>
+                  )}
+                </div>
+                <button 
+                  type="button"
+                  className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-cyan-600 hover:bg-cyan-700 text-white shadow-sm flex items-center justify-center gap-2 group-hover:shadow-md transition-all cursor-pointer"
+                >
+                  <span>Настроить Futures</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
         )}
         
-        {/* STEP 1: SELECT TICKER */}
+        {/* STEP 1: SELECT TICKER OR FUTURES CONTRACT */}
         {currentStep === 1 && (
           <div className="space-y-6">
             <div>
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
+              <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium mb-2 ${
+                isFutures
+                  ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border-cyan-100 dark:border-cyan-800/80'
+                  : 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border-indigo-100 dark:border-indigo-800/80'
+              }`}>
                 Шаг 1 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Выберите акцию для торговли</h2>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">
+                {isFutures ? 'Выберите фьючерсный контракт FORTS' : 'Выберите акцию для торговли'}
+              </h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                Выберите одну из популярных ликвидных акций Мосбиржи или введите свой тикер (режим торгов TQBR).
+                {isFutures
+                  ? 'Выберите ликвидный фьючерс срочного рынка MOEX (класс SPBFUT / RFUD) или найдите контракт по коду и базовому активу.'
+                  : 'Выберите одну из популярных ликвидных акций Мосбиржи или введите свой тикер (режим торгов TQBR).'}
               </p>
             </div>
 
-            {/* Popular stocks grid */}
+            {/* Popular instruments grid */}
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-3">
-                Популярные акции Мосбиржи (рекомендуемые):
-              </label>
+              <div className="flex items-center justify-between mb-3">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+                  {isFutures ? 'Ликвидные контракты MOEX FORTS (RFUD / SPBFUT):' : 'Популярные акции Мосбиржи (рекомендуемые):'}
+                </label>
+                {isFutures && isLoadingFuturesCatalog && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-cyan-600 dark:text-cyan-400 font-medium">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Обновление каталога...
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                {POPULAR_MOEX_STOCKS.slice(0, 8).map((sec) => {
+                {(isFutures ? popularFutures.slice(0, 8) : POPULAR_MOEX_STOCKS.slice(0, 8)).map((sec) => {
                   const isSelected = ticker === sec.ticker;
                   return (
                     <button
@@ -1055,14 +1266,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       onClick={() => handleSelectPopular(sec)}
                       className={`p-3.5 rounded-2xl border text-left transition-all relative overflow-hidden cursor-pointer ${
                         isSelected
-                          ? 'bg-indigo-50/70 dark:bg-indigo-950/70 border-indigo-500 dark:border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
+                          ? isFutures
+                            ? 'bg-cyan-50/80 dark:bg-cyan-950/70 border-cyan-500 dark:border-cyan-500 shadow-2xs ring-1 ring-cyan-500/20'
+                            : 'bg-indigo-50/70 dark:bg-indigo-950/70 border-indigo-500 dark:border-indigo-500 shadow-2xs ring-1 ring-indigo-500/20'
                           : 'bg-gray-50/70 dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:bg-gray-100/70 dark:hover:bg-slate-800 hover:border-gray-300 dark:hover:border-slate-600'
                       }`}
                     >
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-base text-gray-900 dark:text-white">{sec.ticker}</span>
                         {isSelected && (
-                          <div className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center">
+                          <div className={`w-5 h-5 rounded-full text-white flex items-center justify-center ${isFutures ? 'bg-cyan-600' : 'bg-indigo-600'}`}>
                             <Check className="w-3 h-3 stroke-[3]" />
                           </div>
                         )}
@@ -1070,12 +1283,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                       <div className="text-xs text-gray-500 dark:text-slate-400 truncate mt-0.5">{sec.shortName}</div>
                       <div className="mt-2 flex items-baseline justify-between">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white font-mono">
-                          {formatMoexPrice(sec.lastPrice, sec.scale ?? sec.decimals)} ₽
+                          {formatMoexPrice(sec.lastPrice, sec.scale ?? sec.decimals)} {isFutures ? 'пт.' : '₽'}
                         </span>
                         <span className={`text-[11px] font-medium ${sec.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {sec.changePct >= 0 ? '+' : ''}{sec.changePct.toFixed(2)}%
                         </span>
                       </div>
+                      {isFutures && (sec.initialMargin || sec.expirationDate) && (
+                        <div className="mt-1.5 pt-1.5 border-t border-gray-200/70 dark:border-slate-700/70 flex items-center justify-between text-[10px] text-gray-500 dark:text-slate-400 font-mono">
+                          <span>{sec.initialMargin ? `ГО ${Math.round(sec.initialMargin).toLocaleString('ru-RU')}₽` : 'SPBFUT'}</span>
+                          {sec.expirationDate && <span>{sec.expirationDate}</span>}
+                        </div>
+                      )}
                     </button>
                   );
                 })}
@@ -1085,13 +1304,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             {/* Custom ticker input with live MOEX autocomplete dropdown */}
             <div className="pt-2 relative" ref={searchContainerRef}>
               <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 mb-2">
-                Или введите другой тикер:
+                {isFutures ? 'Или найдите другой контракт FORTS:' : 'Или введите другой тикер:'}
               </label>
               <form onSubmit={handleCustomTickerSubmit} className="flex gap-2 relative">
                 <div className="relative flex-1">
                   <input
                     type="text"
-                    placeholder="Например: OZON, TATN, AFLT или название..."
+                    placeholder={isFutures ? 'Например: CNYRUBF, SiM6, BRM6, NG, RI, Золото...' : 'Например: OZON, TATN, AFLT или название...'}
                     value={customTickerInput}
                     onChange={(e) => {
                       setCustomTickerInput(e.target.value.toUpperCase());
@@ -1102,13 +1321,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                         setShowDropdown(true);
                       }
                     }}
-                    className="w-full pl-10 pr-10 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white dark:focus:bg-slate-800 focus:border-indigo-500 dark:focus:border-indigo-500 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500 placeholder:normal-case"
+                    className={`w-full pl-10 pr-10 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:bg-white dark:focus:bg-slate-800 uppercase transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500 placeholder:normal-case ${
+                      isFutures ? 'focus:ring-cyan-500 focus:border-cyan-500' : 'focus:ring-indigo-500 focus:border-indigo-500'
+                    }`}
                   />
                   <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 dark:text-slate-500 pointer-events-none">
                     <Search className="w-4 h-4" />
                   </div>
                   {isSearching && (
-                    <div className="absolute right-3.5 top-1/2 -translate-y-1/2 text-indigo-500 pointer-events-none">
+                    <div className={`absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none ${isFutures ? 'text-cyan-500' : 'text-indigo-500'}`}>
                       <Loader2 className="w-4 h-4 animate-spin" />
                     </div>
                   )}
@@ -1126,8 +1347,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                 <div className="absolute left-0 right-0 z-30 mt-1.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-transparent rounded-2xl shadow-xl overflow-hidden max-h-64 overflow-y-auto">
                   {isSearching && searchResults.length === 0 ? (
                     <div className="p-4 text-xs text-gray-500 dark:text-slate-400 flex items-center justify-center gap-2">
-                      <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
-                      <span>Поиск на Мосбирже (MOEX ISS)...</span>
+                      <Loader2 className={`w-4 h-4 animate-spin ${isFutures ? 'text-cyan-500' : 'text-indigo-500'}`} />
+                      <span>{isFutures ? 'Поиск контрактов на MOEX FORTS...' : 'Поиск на Мосбирже (MOEX ISS)...'}</span>
                     </div>
                   ) : searchResults.length > 0 ? (
                     <div className="divide-y divide-gray-100 dark:divide-slate-800/60">
@@ -1140,12 +1361,18 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                             onClick={() => handleSelectSearchResult(item)}
                             className={`w-full p-3 text-left flex items-center justify-between transition-colors cursor-pointer ${
                               isCurrent
-                                ? 'bg-indigo-50/80 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-200'
+                                ? isFutures
+                                  ? 'bg-cyan-50/80 dark:bg-cyan-950/70 text-cyan-900 dark:text-cyan-200'
+                                  : 'bg-indigo-50/80 dark:bg-indigo-950/70 text-indigo-900 dark:text-indigo-200'
                                 : 'hover:bg-gray-50 dark:hover:bg-slate-800/80 text-gray-900 dark:text-slate-100'
                             }`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
-                              <span className="px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-bold font-mono text-xs shrink-0">
+                              <span className={`px-2 py-0.5 rounded-md font-bold font-mono text-xs shrink-0 ${
+                                isFutures
+                                  ? 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300'
+                                  : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300'
+                              }`}>
                                 {item.ticker}
                               </span>
                               <div className="min-w-0">
@@ -1160,11 +1387,21 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                               </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0 ml-3">
+                              {isFutures && item.initialMargin && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300">
+                                  ГО {Math.round(item.initialMargin).toLocaleString('ru-RU')}₽
+                                </span>
+                              )}
+                              {isFutures && item.expirationDate && (
+                                <span className="text-[10px] font-mono text-gray-400 dark:text-slate-500 hidden sm:inline">
+                                  {item.expirationDate}
+                                </span>
+                              )}
                               <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-400">
-                                {item.boardId || 'TQBR'}
+                                {item.classCode || item.boardId || (isFutures ? 'SPBFUT' : 'TQBR')}
                               </span>
                               {isCurrent && (
-                                <Check className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 stroke-[3]" />
+                                <Check className={`w-3.5 h-3.5 stroke-[3] ${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-indigo-600 dark:text-indigo-400'}`} />
                               )}
                             </div>
                           </button>
@@ -1173,7 +1410,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     </div>
                   ) : (
                     <div className="p-4 text-xs text-gray-500 dark:text-slate-400 text-center">
-                      Бумага с тикером &laquo;{customTickerInput}&raquo; не найдена на Мосбирже
+                      {isFutures
+                        ? `Контракт "${customTickerInput}" не найден на MOEX FORTS`
+                        : `Бумага с тикером «${customTickerInput}» не найдена на Мосбирже`}
                     </div>
                   )}
                 </div>
@@ -1189,47 +1428,90 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
             {/* Selected Security Card */}
             {selectedSecurity && (
-              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/80 border border-indigo-200 dark:border-indigo-900/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className={`p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/80 border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
+                isFutures ? 'border-cyan-200 dark:border-cyan-900/60' : 'border-indigo-200 dark:border-indigo-900/60'
+              }`}>
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-bold text-sm font-mono">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className={`px-2.5 py-0.5 rounded-md font-bold text-sm font-mono ${
+                      isFutures
+                        ? 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300'
+                        : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300'
+                    }`}>
                       {selectedSecurity.ticker}
                     </span>
+                    {isFutures && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-mono text-[11px] font-bold">
+                        {selectedSecurity.classCode || 'SPBFUT'}
+                      </span>
+                    )}
                     <span className="text-gray-900 dark:text-white font-semibold text-base">
                       {selectedSecurity.fullName || selectedSecurity.shortName}
                     </span>
                   </div>
-                  <div className="text-xs text-gray-500 dark:text-slate-400 mt-1 flex items-center gap-3">
-                    <span>Сектор: <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.sector || 'Акции РФ'}</strong></span>
-                    <span>•</span>
-                    <span>1 лот = <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.lotSize} шт.</strong></span>
-                    <span>•</span>
-                    <span>Стоимость 1 лота: <strong className="text-emerald-700 dark:text-emerald-400">{(selectedSecurity.lotSize * selectedSecurity.lastPrice).toFixed(2)} ₽</strong></span>
-                  </div>
+                  {isFutures ? (
+                    <div className="text-xs text-gray-500 dark:text-slate-400 mt-1.5 flex items-center gap-2.5 flex-wrap">
+                      <span>Базовый актив: <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.basicAsset || selectedSecurity.sector || 'FORTS'}</strong></span>
+                      <span>•</span>
+                      <span>ГО 1 контр.: <strong className="text-cyan-700 dark:text-cyan-300">{selectedSecurity.initialMargin ? `${Math.round(selectedSecurity.initialMargin).toLocaleString('ru-RU')} ₽` : 'авто при запуске'}</strong></span>
+                      <span>•</span>
+                      <span>Шаг / ст. шага: <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.priceStep} / {selectedSecurity.stepPrice ? `${selectedSecurity.stepPrice} ₽` : 'авто'}</strong></span>
+                      {selectedSecurity.expirationDate && (
+                        <>
+                          <span>•</span>
+                          <span>Экспирация: <strong className="text-amber-700 dark:text-amber-300 font-mono">{selectedSecurity.expirationDate}</strong></span>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-gray-500 dark:text-slate-400 mt-1 flex items-center gap-3">
+                      <span>Сектор: <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.sector || 'Акции РФ'}</strong></span>
+                      <span>•</span>
+                      <span>1 лот = <strong className="text-gray-700 dark:text-slate-200">{selectedSecurity.lotSize} шт.</strong></span>
+                      <span>•</span>
+                      <span>Стоимость 1 лота: <strong className="text-emerald-700 dark:text-emerald-400">{(selectedSecurity.lotSize * selectedSecurity.lastPrice).toFixed(2)} ₽</strong></span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-right shrink-0">
-                  <div className="text-xs text-gray-500 dark:text-slate-400">Текущая котировка:</div>
+                  <div className="text-xs text-gray-500 dark:text-slate-400 flex items-center justify-end gap-1.5">
+                    {isLoadingTicker && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>Текущая котировка:</span>
+                  </div>
                   <div className="text-xl font-bold text-gray-900 dark:text-white font-mono">
-                    {formatMoexPrice(selectedSecurity.lastPrice, selectedSecurity.scale ?? selectedSecurity.decimals)} ₽
+                    {formatMoexPrice(selectedSecurity.lastPrice, selectedSecurity.scale ?? selectedSecurity.decimals)} {isFutures ? 'пт.' : '₽'}
                   </div>
                 </div>
               </div>
             )}
 
             {/* Hint */}
-            <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900/50 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
-              <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+            <div className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+              isFutures
+                ? 'bg-cyan-50/70 dark:bg-cyan-950/40 border-cyan-100 dark:border-cyan-900/50 text-cyan-900 dark:text-cyan-200'
+                : 'bg-blue-50/70 dark:bg-blue-950/40 border-blue-100 dark:border-blue-900/50 text-blue-900 dark:text-blue-200'
+            }`}>
+              <Info className={`w-4 h-4 shrink-0 mt-0.5 ${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-blue-600 dark:text-blue-400'}`} />
               <div>
-                <strong>Как робот выбирает акции?</strong> Лучше всего подходят надежные компании с большим объемом торгов (например, Сбербанк или Лукойл). Они не исчезнут, колеблются вверх-вниз и дают роботу регулярно зарабатывать на отскоках.
+                {isFutures ? (
+                  <>
+                    <strong>Особенности торговли на срочном рынке FORTS:</strong> объем позиции рассчитывается в целых контрактах исходя из гарантийного обеспечения (ГО), прибыль начисляется вариационной маржой через стоимость шага цены, а в дневной и вечерний клиринг (14:00 и 18:50 МСК) новые входы автоматически ставятся на паузу.
+                  </>
+                ) : (
+                  <>
+                    <strong>Как робот выбирает акции?</strong> Лучше всего подходят надежные компании с большим объемом торгов (например, Сбербанк или Лукойл). Они не исчезнут, колеблются вверх-вниз и дают роботу регулярно зарабатывать на отскоках.
+                  </>
+                )}
               </div>
             </div>
           </div>
         )}
 
-        {/* STEP 2: MULTIK (MODE & TIMEFRAME) */}
-        {currentStep === 2 && botType === 'multik' && (
+        {/* STEP 2: MULTIK & FUTURES (MODE & TIMEFRAME) */}
+        {currentStep === 2 && isTrendBot && (
           <MultikStep2ModeTimeframe
+            botType={isFutures ? 'futures' : 'multik'}
             tradeMode={tradeMode}
             setTradeMode={setTradeMode}
             timeframe={timeframe}
@@ -1364,9 +1646,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 3: MULTIK (INDICATORS & STRATEGIES) */}
-        {currentStep === 3 && botType === 'multik' && (
+        {/* STEP 3: MULTIK & FUTURES (INDICATORS & STRATEGIES) */}
+        {currentStep === 3 && isTrendBot && (
           <MultikStep3Indicators
+            botType={isFutures ? 'futures' : 'multik'}
             strategies={strategies}
             setStrategies={setStrategies}
             useMa={useMa}
@@ -1520,9 +1803,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 4: MULTIK (SIGNALS COMBINATION & RISK) */}
-        {currentStep === 4 && botType === 'multik' && (
+        {/* STEP 4: MULTIK & FUTURES (SIGNALS COMBINATION & RISK) */}
+        {currentStep === 4 && isTrendBot && (
           <MultikStep4SignalsRisk
+            botType={isFutures ? 'futures' : 'multik'}
             strategies={strategies}
             strategyWeights={strategyWeights}
             setStrategyWeights={setStrategyWeights}
@@ -1544,6 +1828,19 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setUseBias={setUseBias}
             openTestPosition={openTestPosition}
             setOpenTestPosition={setOpenTestPosition}
+            maxContracts={maxContracts}
+            setMaxContracts={setMaxContracts}
+            avoidClearingMinutes={avoidClearingMinutes}
+            setAvoidClearingMinutes={setAvoidClearingMinutes}
+            closeBeforeExpirationDays={closeBeforeExpirationDays}
+            setCloseBeforeExpirationDays={setCloseBeforeExpirationDays}
+            autoCloseOnExpiration={autoCloseOnExpiration}
+            setAutoCloseOnExpiration={setAutoCloseOnExpiration}
+            fallbackStepPrice={fallbackStepPrice}
+            setFallbackStepPrice={setFallbackStepPrice}
+            fallbackInitialMargin={fallbackInitialMargin}
+            setFallbackInitialMargin={setFallbackInitialMargin}
+            selectedSecurity={selectedSecurity}
           />
         )}
 
@@ -2057,13 +2354,19 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             </div>
 
             {/* Summary Box */}
-            {botType === 'multik' ? (
+            {isTrendBot ? (
               <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
-                <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Multik:</div>
+                <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">
+                  Итоговая конфигурация для {isFutures ? 'Futures (FORTS SPBFUT)' : 'Multik'}:
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
-                    <strong className="text-purple-600 dark:text-purple-400 text-sm">{ticker}</strong>
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">
+                      {isFutures ? 'Контракт:' : 'Тикер:'}
+                    </span>
+                    <strong className={`text-sm ${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'}`}>
+                      {ticker} {isFutures ? `(${classCode || 'SPBFUT'})` : ''}
+                    </strong>
                   </div>
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
                     <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Брокер:</span>
@@ -2074,13 +2377,36 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     <strong className="text-gray-900 dark:text-white text-sm">{strategies.join(', ') || 'MA Cross'}</strong>
                   </div>
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
-                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Макс. позиция:</span>
-                    <strong className="text-emerald-600 dark:text-emerald-400 text-sm">{maxPositionPercent}%</strong>
+                    <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">
+                      {isFutures ? 'Позиция ГО / Лимит:' : 'Макс. позиция:'}
+                    </span>
+                    <strong className="text-emerald-600 dark:text-emerald-400 text-sm">
+                      {maxPositionPercent}%{isFutures && maxContracts ? ` (≤ ${maxContracts} контр.)` : ''}
+                    </strong>
                   </div>
                 </div>
+                {isFutures && (
+                  <div className="pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center flex-wrap gap-2 text-[11px] font-mono text-cyan-700 dark:text-cyan-300">
+                    <span>Клиринг: -{avoidClearingMinutes} мин</span>
+                    <span>•</span>
+                    <span>До экспирации: {closeBeforeExpirationDays} дн.{autoCloseOnExpiration ? ' (автозакрытие)' : ''}</span>
+                    {selectedSecurity?.expirationDate && (
+                      <>
+                        <span>•</span>
+                        <span>Эксп.: {selectedSecurity.expirationDate}</span>
+                      </>
+                    )}
+                    {selectedSecurity?.initialMargin && (
+                      <>
+                        <span>•</span>
+                        <span>ГО: ~{Math.round(selectedSecurity.initialMargin).toLocaleString('ru-RU')} ₽</span>
+                      </>
+                    )}
+                  </div>
+                )}
                 <div className="mt-2 pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center justify-between text-[11px] flex-wrap gap-2">
                   <span className="text-gray-500 dark:text-slate-400">
-                    Режим объединения сигналов: <strong className="text-purple-700 dark:text-purple-300 uppercase">{signalCombineMode}</strong>
+                    Режим объединения сигналов: <strong className={`uppercase ${isFutures ? 'text-cyan-700 dark:text-cyan-300' : 'text-purple-700 dark:text-purple-300'}`}>{signalCombineMode}</strong>
                     {signalCombineMode === 'weighted' && (
                       <span className="text-gray-400 dark:text-slate-400 ml-1.5 font-mono">
                         ({strategies.map(s => `${s}: ${strategyWeights[s] || 1}`).join(', ')})
@@ -2190,17 +2516,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             ) : (
               <div className="pt-2 flex flex-col sm:flex-row gap-3">
-                {botType === 'multik' && !isProOrAdmin ? (
+                {isTrendBot && !isProOrAdmin ? (
                   <button
                     type="button"
                     onClick={() => {
                       if (onRequireProModal) {
-                        onRequireProModal(name.trim() || `Робот ${ticker} (Multik)`);
+                        onRequireProModal(name.trim() || `Робот ${ticker} (${isFutures ? 'Futures' : 'Multik'})`);
                       }
                       handleFinish(false);
                     }}
                     className="flex-1 py-3 px-6 rounded-xl text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700 active:scale-[0.98] transition-all cursor-pointer"
-                    title="Запуск Multik требует тариф PRO или Администратор. Настройки будут сохранены в список."
+                    title={`Запуск ${isFutures ? 'Futures' : 'Multik'} требует тариф PRO или Администратор. Настройки будут сохранены в список.`}
                   >
                     <Lock className="w-4 h-4 text-amber-300" />
                     <span>Запуск (Тариф PRO) • Сохранить в список</span>
@@ -2274,15 +2600,17 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <button
                 type="button"
                 onClick={handleNextStep}
-                disabled={botType === 'multik' && currentStep === 3 && strategies.length === 0}
+                disabled={isTrendBot && currentStep === 3 && strategies.length === 0}
                 className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium transition-all ${
-                  botType === 'multik' && currentStep === 3 && strategies.length === 0
+                  isTrendBot && currentStep === 3 && strategies.length === 0
                     ? 'bg-gray-300 dark:bg-slate-700 text-gray-500 dark:text-slate-400 cursor-not-allowed'
+                    : botType === 'futures'
+                    ? 'bg-cyan-600 hover:bg-cyan-700 text-white shadow-sm cursor-pointer'
                     : botType === 'multik'
                     ? 'bg-purple-600 hover:bg-purple-700 text-white shadow-sm cursor-pointer'
                     : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer'
                 }`}
-                title={botType === 'multik' && currentStep === 3 && strategies.length === 0 ? 'Включите хотя бы один индикатор для продолжения' : undefined}
+                title={isTrendBot && currentStep === 3 && strategies.length === 0 ? 'Включите хотя бы один индикатор для продолжения' : undefined}
               >
                 <span>Далее</span>
                 <ChevronRight className="w-4 h-4" />

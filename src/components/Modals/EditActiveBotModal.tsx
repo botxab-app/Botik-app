@@ -44,6 +44,7 @@ export const EditActiveBotModal: React.FC<EditActiveBotModalProps> = ({
   const brokerId = (config.broker || 'bcs') as BrokerType;
   const brokerInfo = SUPPORTED_BROKERS[brokerId] || SUPPORTED_BROKERS.bcs;
   const isMultik = config.botType === 'multik';
+  const isFutures = config.botType === 'futures';
   const pid = processInfo?.pid;
 
   return (
@@ -95,14 +96,14 @@ export const EditActiveBotModal: React.FC<EditActiveBotModalProps> = ({
             <div className="flex items-center gap-2.5 min-w-0">
               <span
                 className="w-3 h-3 rounded-full shrink-0 ring-4 ring-gray-100 dark:ring-slate-800/60"
-                style={{ backgroundColor: config.color || (isMultik ? '#9333ea' : '#4f46e5') }}
+                style={{ backgroundColor: config.color || (isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#4f46e5') }}
               />
               <div className="truncate">
                 <span className="font-bold text-gray-900 dark:text-white block truncate">
                   {config.name || config.ticker}
                 </span>
                 <span className="text-xs text-gray-500 dark:text-slate-400 font-mono">
-                  {config.ticker} • {isMultik ? 'Multik' : 'Antigeil'} • {brokerInfo.shortName}
+                  {config.ticker} • {isFutures ? 'Futures' : isMultik ? 'Multik' : 'Antigeil'} • {brokerInfo.shortName}
                 </span>
               </div>
             </div>

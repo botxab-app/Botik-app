@@ -178,10 +178,22 @@ export const BacktestPngCardModal: React.FC<BacktestPngCardModalProps> = ({
                   </span>
                 </div>
                 <div className="text-lg font-bold text-white truncate">
-                  {title || `${dataset.ticker} • ${report.strategy === 'multik' ? 'Multik' : 'Antigeil'}`}
+                  {title ||
+                    `${dataset.ticker} • ${
+                      report.strategy === 'futures'
+                        ? 'Futures'
+                        : report.strategy === 'multik'
+                          ? 'Multik'
+                          : 'Antigeil'
+                    }`}
                 </div>
                 <div className="text-xs text-slate-400 flex items-center gap-2 font-mono">
-                  <span className="text-slate-200 font-semibold">{dataset.ticker}</span>
+                  <span className="text-slate-200 font-semibold">
+                    {dataset.ticker}
+                    {dataset.is_futures || report.strategy === 'futures'
+                      ? ` (${dataset.class_code || 'SPBFUT'})`
+                      : ''}
+                  </span>
                   <span>·</span>
                   <span>{dataset.timeframe}</span>
                   {resolvedStart && resolvedEnd && (

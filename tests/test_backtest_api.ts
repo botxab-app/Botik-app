@@ -33,14 +33,16 @@ test('GET /api/backtest/capabilities returns modes, timeframes, limits, and comm
     const body = (await res.json()) as any;
     assert.equal(body.success, true);
     assert.ok(Array.isArray(body.data.modes));
-    assert.equal(body.data.modes.length, 3);
+    assert.equal(body.data.modes.length, 4);
     assert.deepEqual(
       body.data.modes.map((m: any) => m.id),
-      ['m1_fast', 'm1_liquidity', 'ticks_real']
+      ['tf_closed', 'm1_fast', 'm1_liquidity', 'ticks_real']
     );
     assert.ok(Array.isArray(body.data.timeframes));
     assert.ok(body.data.timeframes.includes('M5'));
     assert.equal(typeof body.data.brokerCommissions.bcs, 'number');
+    assert.equal(typeof body.data.brokerFuturesCommissions?.bcs, 'number');
+    assert.equal(body.data.brokerFuturesCommissions.bcs, 0.00005);
     assert.equal(body.data.limits.maxConcurrentPerUser, 1);
   } finally {
     server.close();
@@ -833,5 +835,278 @@ test('Marketplace verified backtest attachment enforces ownership and hides stra
     server.close();
   }
 });
+
+test('validateAndNormalizeBacktestRequest normalizes futures strategy, SPBFUT/both defaults, and FORTS params', () => {
+  const fakeUser: any = {
+    id: 'fut-user-1',
+    email: 'fut@example.com',
+    name: 'Futures Trader',
+    role: 'trader',
+    bots: [
+      {
+        id: 'fut-bot-1',
+        name: 'SiH7 Trend Futures',
+        ticker: 'SiH7',
+        classCode: 'SPBFUT',
+        botType: 'futures',
+        timeframe: 'M15',
+        tradeMode: 'both',
+        maxContracts: 5,
+        closeBeforeExpirationDays: 2,
+        autoCloseOnExpiration: true,
+        avoidClearingMinutes: 3,
+        fallbackStepPrice: 1.0,
+        fallbackInitialMargin: 12000,
+        brokerToken: 'SECRET_SHOULD_NOT_LEAK',
+      },
+    ],
+  };
+
+  const fromBot = validateAndNormalizeBacktestRequest(
+    {
+      botId: 'fut-bot-1',
+      mode: 'tf_closed',
+      startDate: '2026-04-01',
+      endDate: '2026-04-15',
+    },
+    fakeUser
+  );
+
+  assert.equal(fromBot.strategy, 'futures');
+  assert.equal(fromBot.ticker, 'SIH7');
+  assert.equal(fromBot.class_code, 'SPBFUT');
+  assert.equal(fromBot.trade_mode, 'both');
+  assert.equal(fromBot.max_contracts, 5);
+  assert.equal(fromBot.close_before_expiration_days, 2);
+  assert.equal(fromBot.auto_close_on_expiration, true);
+  assert.equal(fromBot.avoid_clearing_minutes, 3);
+  assert.equal(fromBot.fallback_step_price, 1);
+  assert.equal(fromBot.fallback_initial_margin, 12000);
+  assert.equal((fromBot as any).brokerToken, undefined);
+
+  // Auto-detect strategy='futures' and trade_mode='both' when classCode is SPBFUT
+  const directFutures = validateAndNormalizeBacktestRequest(
+    {
+      ticker: 'BRM7',
+      classCode: 'SPBFUT',
+      mode: 'm1_fast',
+      startDate: '2026-05-01',
+      endDate: '2026-05-07',
+    },
+    fakeUser
+  );
+
+  assert.equal(directFutures.strategy, 'futures');
+  assert.equal(directFutures.class_code, 'SPBFUT');
+  assert.equal(directFutures.trade_mode, 'both');
+});
+
+test('POST /api/backtest/run executes FORTS futures backtest end-to-end and saves with classCode=SPBFUT', async () => {
+  const ticker = 'ZZFUT';
+  const cacheKey = `${ticker}__SPBFUT`;
+  const cacheBase = path.join(process.cwd(), 'bot_data', 'backtest_cache');
+  const metaPath = path.join(cacheBase, 'meta', `${cacheKey}.json`);
+  const m1Dir = path.join(cacheBase, 'm1', cacheKey);
+
+  fs.mkdirSync(path.dirname(metaPath), { recursive: true });
+  fs.mkdirSync(m1Dir, { recursive: true });
+
+  fs.writeFileSync(
+    metaPath,
+    JSON.stringify({
+      ticker,
+      lot_size: 1,
+      price_step: 0.01,
+      price_scale: 2,
+      can_short: true,
+      class_code: 'SPBFUT',
+      settle_code: 'T0',
+      name: 'Test Futures BR',
+      currency: 'RUB',
+      step_price: 7.8,
+      initial_margin_buy: 15000,
+      initial_margin_sell: 15000,
+      expiration_date: '2026-06-01',
+      basic_asset: 'BR',
+    }),
+    'utf-8'
+  );
+
+  const buildM1Day = (mskDay: string, prices: number[]) => {
+    const out: any[] = [];
+    for (let i = 0; i < prices.length; i++) {
+      const totalMin = 10 * 60 + i;
+      const hhMsk = Math.floor(totalMin / 60);
+      const mm = totalMin % 60;
+      const hhUtc = hhMsk - 3;
+      const timeIso = `${mskDay}T${String(hhUtc).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00Z`;
+      const p = prices[i];
+      out.push({
+        time: timeIso,
+        open: p,
+        high: Number((p + 0.05).toFixed(2)),
+        low: Number((p - 0.05).toFixed(2)),
+        close: p,
+        volume: 5000,
+      });
+    }
+    return out;
+  };
+
+  for (let d = 1; d <= 12; d++) {
+    const dayStr = `2026-02-${String(d).padStart(2, '0')}`;
+    const candles =
+      d === 12
+        ? buildM1Day(dayStr, [70, 70.1, 70.3, 70.6, 71.0, 71.4, 71.8, 72.0, 71.5, 70.8, 70.2, 69.8])
+        : buildM1Day(dayStr, [70, 70, 70, 70, 70]);
+    fs.writeFileSync(path.join(m1Dir, `${dayStr}.json.gz`), zlib.gzipSync(JSON.stringify(candles)));
+  }
+
+  const users = userStore.getUsers();
+  const caller = users[0];
+  assert.ok(caller, 'Expected at least one user');
+  const token = signSessionToken(caller.id, caller.email, caller.role, caller.tokenVersion || 0);
+
+  const { server, baseUrl } = await startTestServer();
+  let savedId = '';
+  try {
+    const res = await fetch(`${baseUrl}/api/backtest/run`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ticker,
+        classCode: 'SPBFUT',
+        strategy: 'futures',
+        mode: 'm1_fast',
+        timeframe: 'M5',
+        broker: 'bcs',
+        startDate: '2026-02-12',
+        endDate: '2026-02-12',
+        initialCash: 150000,
+        tradeMode: 'both',
+        maxContracts: 3,
+        avoidClearingMinutes: 2,
+        closeBeforeExpirationDays: 1,
+        autoCloseOnExpiration: false,
+        strategies: ['ma_cross'],
+        fastPeriod: 2,
+        slowPeriod: 5,
+        adverseExitPercent: 0.8,
+        warmupBars: 20,
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as any;
+    assert.equal(body.success, true);
+    assert.equal(body.data.ok, true);
+    assert.equal(body.data.strategy, 'futures');
+    assert.equal(body.data.dataset.is_futures, true);
+    assert.equal(body.data.dataset.class_code, 'SPBFUT');
+    assert.equal(body.data.summary.step_price, 7.8);
+    assert.equal(body.data.summary.max_contracts, 3);
+
+    // Save solely by runId (no body.params) -> backtestStore must normalize snake_case storedParams to camelCase
+    const saveRes = await fetch(`${baseUrl}/api/backtests/saved`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        runId: body.data.runId,
+        isPublic: false,
+        includeConfig: true,
+      }),
+    });
+    assert.equal(saveRes.status, 201);
+    const saveJson = (await saveRes.json()) as any;
+    savedId = saveJson.data.id;
+    assert.equal(saveJson.data.params.strategy, 'futures');
+    assert.equal(saveJson.data.params.classCode, 'SPBFUT');
+    assert.equal(saveJson.data.params.tradeMode, 'both');
+    assert.equal(saveJson.data.params.maxContracts, 3);
+    assert.equal(saveJson.data.params.avoidClearingMinutes, 2);
+    assert.ok(saveJson.data.title.includes('Futures'));
+  } finally {
+    if (savedId) {
+      await fetch(`${baseUrl}/api/backtests/saved/${savedId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    server.close();
+    try {
+      fs.rmSync(metaPath, { force: true });
+      fs.rmSync(m1Dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+});
+
+test('validateAndNormalizeBacktestRequest clears bot FORTS overrides on explicit null and rejects invalid maxContracts', () => {
+  const fakeUser: any = {
+    id: 'fut-clear-user',
+    email: 'futclear@example.com',
+    name: 'Futures Clear',
+    role: 'trader',
+    bots: [
+      {
+        id: 'fut-bot-overrides',
+        name: 'BR Override Bot',
+        ticker: 'BRH7',
+        classCode: 'SPBFUT',
+        botType: 'futures',
+        maxContracts: 5,
+        fallbackStepPrice: 7.8,
+        fallbackInitialMargin: 15000,
+      },
+    ],
+  };
+
+  const cleared = validateAndNormalizeBacktestRequest(
+    {
+      botId: 'fut-bot-overrides',
+      mode: 'm1_fast',
+      startDate: '2026-04-01',
+      endDate: '2026-04-05',
+      maxContracts: null,
+      fallbackStepPrice: null,
+      fallbackInitialMargin: '',
+    },
+    fakeUser
+  );
+
+  assert.equal(cleared.max_contracts, undefined);
+  assert.equal(cleared.fallback_step_price, undefined);
+  assert.equal(cleared.fallback_initial_margin, undefined);
+
+  for (const badVal of [-5, 0, 'abc']) {
+    assert.throws(
+      () =>
+        validateAndNormalizeBacktestRequest(
+          {
+            ticker: 'BRH7',
+            classCode: 'SPBFUT',
+            strategy: 'futures',
+            mode: 'm1_fast',
+            startDate: '2026-04-01',
+            endDate: '2026-04-05',
+            maxContracts: badVal,
+          },
+          fakeUser
+        ),
+      (err: any) =>
+        err instanceof BacktestHttpError &&
+        err.status === 400 &&
+        (err.code === 'OUT_OF_RANGE' || err.code === 'INVALID_NUMBER')
+    );
+  }
+});
+
 
 

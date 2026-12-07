@@ -98,6 +98,8 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     (availableBots.length > 0 ? availableBots[0] : null);
 
   const isMultik = effectiveBot?.botType === 'multik';
+  const isFutures = effectiveBot?.botType === 'futures';
+  const isTrendBot = isMultik || isFutures;
   const currentBotState = effectiveBot ? botStates[effectiveBot.id] : undefined;
   const currentProcState = effectiveBot ? processStatuses[effectiveBot.id]?.state : undefined;
 
@@ -116,7 +118,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
           : 0;
 
   const computedPnlFromRub =
-    !isMultik && effectiveBot && effectiveBot.E > 0 && realizedProfitRub !== 0
+    !isTrendBot && effectiveBot && effectiveBot.E > 0 && realizedProfitRub !== 0
       ? Number(((realizedProfitRub / effectiveBot.E) * 100).toFixed(2))
       : typeof procTotalPnlPct === 'number' && procTotalPnlPct !== 0
         ? Number(procTotalPnlPct.toFixed(2))
@@ -152,7 +154,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         ? Math.max(0, Math.floor(currentBotState.cyclesCompleted))
         : 0;
 
-  const hasCompletedActivity = isMultik
+  const hasCompletedActivity = isTrendBot
     ? liveTradesCount >= 1
     : liveCyclesCompleted >= 1 || liveTradesCount >= 1;
 
@@ -174,13 +176,13 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
   useEffect(() => {
     if (isOpen && effectiveBot) {
-      const isBotMultik = effectiveBot.botType === 'multik';
+      const isBotTrend = effectiveBot.botType === 'multik' || effectiveBot.botType === 'futures';
       setName(`${effectiveBot.name}`);
       setDescription('');
       setSelectedBacktestId('');
       
-      if (isBotMultik) {
-        setBadge('Скальпинг');
+      if (isBotTrend) {
+        setBadge(effectiveBot.botType === 'futures' ? 'Проверенный' : 'Скальпинг');
         setSelectedIcon('UserAvatar');
         if (effectiveBot.timeframe === 'M1' || (effectiveBot.strategies?.length || 0) >= 3) {
           setRiskLevel('high');
@@ -244,10 +246,12 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     if (!effectiveBot) return;
 
     const isBotMultik = effectiveBot.botType === 'multik';
+    const isBotFutures = effectiveBot.botType === 'futures';
+    const isBotTrend = isBotMultik || isBotFutures;
     const trimmedName = name.trim() || `Шаблон ${effectiveBot.ticker}`;
-    const trimmedBadge = badge.trim() || (isBotMultik ? 'Multik Сетап' : 'Мой сетап');
+    const trimmedBadge = badge.trim() || (isBotFutures ? 'Futures Сетап' : isBotMultik ? 'Multik Сетап' : 'Мой сетап');
 
-    const tags = [effectiveBot.ticker, isBotMultik ? 'MULTIK' : 'ANTIGEIL', 'Мой шаблон'];
+    const tags = [effectiveBot.ticker, isBotFutures ? 'FUTURES' : isBotMultik ? 'MULTIK' : 'ANTIGEIL', 'Мой шаблон'];
     if (trimmedBadge && !tags.includes(trimmedBadge)) {
       tags.push(trimmedBadge);
     }
@@ -256,9 +260,11 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
     }
 
     const stratStr = formatStrategyNames(effectiveBot.strategies);
-    const explanationText = isBotMultik
-      ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
-      : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
+    const explanationText = isBotFutures
+      ? `Пользовательский шаблон срочного рынка FORTS (${effectiveBot.classCode || 'SPBFUT'}) для контракта ${effectiveBot.ticker}. Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, стратегии: ${stratStr}, лимит ГО: ${effectiveBot.maxPositionPercent || 50}%, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
+      : isBotMultik
+        ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
+        : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
 
     const effectivePublish = canPublishToMarketplace && publishToMarketplace;
     const attachedSummary: VerifiedBacktestSummary | undefined = selectedBacktest
@@ -315,7 +321,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
             verifiedBacktestSummary: attachedSummary,
           }
         : {}),
-      ...(isBotMultik ? {
+      ...(isBotTrend ? {
         tradeMode: effectiveBot.tradeMode || 'both',
         timeframe: effectiveBot.timeframe || 'M5',
         maxPositionPercent: effectiveBot.maxPositionPercent || 50,
@@ -345,6 +351,19 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         rsiOversold: effectiveBot.rsiOversold,
         useBias: effectiveBot.useBias,
         openTestPosition: effectiveBot.openTestPosition,
+      } : {}),
+      ...(isBotFutures ? {
+        classCode: effectiveBot.classCode || 'SPBFUT',
+        maxContracts: effectiveBot.maxContracts,
+        closeBeforeExpirationDays: effectiveBot.closeBeforeExpirationDays,
+        autoCloseOnExpiration: effectiveBot.autoCloseOnExpiration,
+        avoidClearingMinutes: effectiveBot.avoidClearingMinutes,
+        fallbackStepPrice: effectiveBot.fallbackStepPrice,
+        fallbackInitialMargin: effectiveBot.fallbackInitialMargin,
+        stepPrice: effectiveBot.stepPrice,
+        initialMargin: effectiveBot.initialMargin,
+        expirationDate: effectiveBot.expirationDate,
+        basicAsset: effectiveBot.basicAsset,
       } : {})
     };
 
@@ -366,16 +385,18 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         <div className="p-5 border-b border-gray-100 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
-              isMultik 
-                ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border-purple-100 dark:border-transparent' 
-                : 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border-indigo-100 dark:border-transparent'
+              isFutures
+                ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-600 dark:text-cyan-400 border-cyan-100 dark:border-transparent'
+                : isMultik 
+                  ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border-purple-100 dark:border-transparent' 
+                  : 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border-indigo-100 dark:border-transparent'
             }`}>
               <BookmarkPlus className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-lg font-bold text-gray-900 dark:text-white">Сохранить шаблон / Маркетплейс</h2>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Сохраните сетап {isMultik ? 'Multik' : 'Antigeil'} для себя или выставьте на продажу за бонусы
+                Сохраните сетап {isFutures ? 'Futures (FORTS)' : isMultik ? 'Multik' : 'Antigeil'} для себя или выставьте на продажу за бонусы
               </p>
             </div>
           </div>
@@ -420,46 +441,54 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                 >
                   {availableBots.map((b) => (
                     <option key={b.id} value={b.id}>
-                      [{b.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'}] {b.name} ({b.ticker}) — {b.botType === 'multik' ? `${b.timeframe || 'M5'} • ${b.tradeMode?.toUpperCase() || 'BOTH'}` : `P: -${b.P}%, Z: +${b.Z}%, C: ${b.C}x`}
+                      [{b.botType === 'futures' ? 'FUTURES' : b.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'}] {b.name} ({b.ticker}) — {(b.botType === 'multik' || b.botType === 'futures') ? `${b.timeframe || 'M5'} • ${b.tradeMode?.toUpperCase() || 'BOTH'}` : `P: -${b.P}%, Z: +${b.Z}%, C: ${b.C}x`}
                     </option>
                   ))}
                 </select>
               </div>
             )}
 
-            {/* PREVIEW OF INHERITED PARAMETERS (POLYMORPHIC: MULTIK VS ANTIGEIL) */}
-            {isMultik ? (
-              <div className="p-3.5 rounded-xl bg-purple-50/70 dark:bg-purple-950/40 border border-purple-100 dark:border-purple-900/40 space-y-2.5">
-                <div className="flex items-center justify-between text-purple-900 dark:text-purple-200 font-semibold">
+            {/* PREVIEW OF INHERITED PARAMETERS (POLYMORPHIC: FUTURES / MULTIK VS ANTIGEIL) */}
+            {isTrendBot ? (
+              <div className={`p-3.5 rounded-xl border space-y-2.5 ${
+                isFutures
+                  ? 'bg-cyan-50/70 dark:bg-cyan-950/40 border-cyan-100 dark:border-cyan-900/40'
+                  : 'bg-purple-50/70 dark:bg-purple-950/40 border-purple-100 dark:border-purple-900/40'
+              }`}>
+                <div className={`flex items-center justify-between font-semibold ${isFutures ? 'text-cyan-900 dark:text-cyan-200' : 'text-purple-900 dark:text-purple-200'}`}>
                   <span className="flex items-center gap-1.5 min-w-0">
                     <span
                       className="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: effectiveBot.color || '#9333ea' }}
+                      style={{ backgroundColor: effectiveBot.color || (isFutures ? '#0891b2' : '#9333ea') }}
                     />
                     <span className="truncate">Базовая конфигурация: {effectiveBot.name} ({effectiveBot.ticker})</span>
                   </span>
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-800 dark:text-purple-300 font-bold uppercase shrink-0">
-                    MULTIK PRO
+                  <span className={`text-[11px] font-mono px-2 py-0.5 rounded font-bold uppercase shrink-0 ${
+                    isFutures
+                      ? 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-800 dark:text-cyan-300'
+                      : 'bg-purple-100 dark:bg-purple-900/60 text-purple-800 dark:text-purple-300'
+                  }`}>
+                    {isFutures ? 'FUTURES FORTS' : 'MULTIK PRO'}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-4 gap-2 text-center font-mono">
-                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                  <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>
                     <span className="text-[9px] text-gray-400 block font-sans">Режим</span>
-                    <span className="font-bold text-purple-600 dark:text-purple-400 uppercase">{effectiveBot.tradeMode || 'BOTH'}</span>
+                    <span className={`font-bold uppercase ${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'}`}>{effectiveBot.tradeMode || 'BOTH'}</span>
                   </div>
-                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                  <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>
                     <span className="text-[9px] text-gray-400 block font-sans">Таймфрейм</span>
                     <span className="font-bold text-indigo-600 dark:text-indigo-400">{effectiveBot.timeframe || 'M5'}</span>
                   </div>
-                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
+                  <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>
                     <span className="text-[9px] text-gray-400 block font-sans">Защит. стоп</span>
                     <span className="font-bold text-rose-600 dark:text-rose-400">
                       {effectiveBot.adverseExitPercent ? `-${effectiveBot.adverseExitPercent}%` : 'Выкл'}
                     </span>
                   </div>
-                  <div className="p-1.5 bg-white dark:bg-slate-900 rounded-lg border border-purple-100 dark:border-slate-800">
-                    <span className="text-[9px] text-gray-400 block font-sans">Лимит</span>
+                  <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>
+                    <span className="text-[9px] text-gray-400 block font-sans">{isFutures ? 'Лимит ГО' : 'Лимит'}</span>
                     <span className="font-bold text-emerald-600 dark:text-emerald-400">{effectiveBot.maxPositionPercent || 50}%</span>
                   </div>
                 </div>
@@ -557,7 +586,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <div>
                     <span className="font-semibold">Публикация в Маркетплейсе пока недоступна: </span>
                     <span>
-                      у робота сейчас <strong>0 завершенных {isMultik ? 'сделок' : 'циклов/сделок'}</strong>. Выставить сетап на витрину можно сразу после того, как робот совершит хотя бы 1 реальную {isMultik ? 'сделку' : 'сделку/цикл'} (как с положительным, так и с отрицательным P&amp;L). Для себя шаблон можно сохранить прямо сейчас.
+                      у робота сейчас <strong>0 завершенных {isTrendBot ? 'сделок' : 'циклов/сделок'}</strong>. Выставить сетап на витрину можно сразу после того, как робот совершит хотя бы 1 реальную {isTrendBot ? 'сделку' : 'сделку/цикл'} (как с положительным, так и с отрицательным P&amp;L). Для себя шаблон можно сохранить прямо сейчас.
                     </span>
                   </div>
                 </div>
@@ -604,7 +633,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <div className="flex items-center gap-1.5 text-[11px] text-amber-800 dark:text-amber-300/90 bg-amber-100/60 dark:bg-amber-950/50 px-2.5 py-1.5 rounded-lg">
                     <Lock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                     <span>
-                      На витрине участники увидят реальный результат ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%, {isMultik ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}), тикер {effectiveBot.ticker}, без раскрытия параметров стратегии.
+                      На витрине участники увидят реальный результат ({livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(2)}%, {isTrendBot ? `${liveTradesCount} сделок` : `${liveCyclesCompleted} циклов`}), тикер {effectiveBot.ticker}, без раскрытия параметров стратегии.
                     </span>
                   </div>
                 </div>

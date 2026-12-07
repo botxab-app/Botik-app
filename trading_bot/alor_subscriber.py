@@ -28,9 +28,15 @@ except ImportError:
 try:
     from .candle_subscriber import Candle
     from .common import logger
+    from .adapters.base import is_futures_class_code
 except ImportError:
     from candle_subscriber import Candle
     from common import logger
+    try:
+        from adapters.base import is_futures_class_code
+    except ImportError:
+        def is_futures_class_code(class_code: Optional[str]) -> bool:
+            return str(class_code or "").strip().upper() in ("SPBFUT", "RFUD", "FORTS", "FUT")
 
 
 class AlorStreamSubscriber:
@@ -71,8 +77,15 @@ class AlorStreamSubscriber:
         self._timeframe: str = "M5"
         self._reconnect_delay = 5.0
         self._subscription_guids: Dict[str, Dict[str, Any]] = {}
+        self._ticker_class_codes: Dict[str, str] = {}
         self._last_jwt: Optional[str] = None
         self._jwt_connected_time: float = 0.0
+
+    def _resolve_class_code(self, ticker: Optional[str]) -> str:
+        clean = (ticker or "").strip().upper()
+        if clean and clean in self._ticker_class_codes:
+            return self._ticker_class_codes[clean]
+        return "TQBR"
 
     def start(self, instruments: List[Dict[str, str]], time_frame: str = "M5"):
         """Запуск фонового стрима котировок и свечей в отдельном потоке."""
@@ -80,6 +93,11 @@ class AlorStreamSubscriber:
             return
 
         self._subscriptions = instruments
+        for inst in (instruments or []):
+            t = (inst.get("ticker") or "").strip().upper()
+            cc = str(inst.get("classCode") or inst.get("class_code") or "TQBR").strip().upper() or "TQBR"
+            if t:
+                self._ticker_class_codes[t] = cc
         self._timeframe = time_frame.upper()
         self._is_running = True
 
@@ -185,10 +203,13 @@ class AlorStreamSubscriber:
             ticker = (inst.get("ticker") or "").strip().upper()
             if not ticker:
                 continue
+            cc = str(inst.get("classCode") or inst.get("class_code") or self._resolve_class_code(ticker) or "TQBR").strip().upper() or "TQBR"
+            self._ticker_class_codes[ticker] = cc
+            is_fut = is_futures_class_code(cc)
 
             # 1. Подписка на live-свечи (BarsGetAndSubscribe)
             bars_guid = str(uuid.uuid4())
-            bars_req = {
+            bars_req: Dict[str, Any] = {
                 "opcode": "BarsGetAndSubscribe",
                 "code": ticker,
                 "tf": tf_val,
@@ -198,20 +219,23 @@ class AlorStreamSubscriber:
                 "guid": bars_guid,
                 "token": token,
             }
+            if is_fut:
+                bars_req["instrumentGroup"] = "RFUD"
             try:
                 ws.send(json.dumps(bars_req))
                 self._subscription_guids[bars_guid] = {
                     "type": "bars",
                     "ticker": ticker,
+                    "class_code": cc,
                     "tf": tf_val,
                 }
-                logger.info(f"📡 [Алор Stream] Подписка BarsGetAndSubscribe отправлена для {ticker} (tf={tf_val})")
+                logger.info(f"📡 [Алор Stream] Подписка BarsGetAndSubscribe отправлена для {ticker} (tf={tf_val}, {cc})")
             except Exception as e:
                 logger.warning(f"❌ [Алор Stream] Не удалось отправить подписку Bars на {ticker}: {e}")
 
             # 2. Подписка на тиковые котировки (QuotesSubscribe)
             quotes_guid = str(uuid.uuid4())
-            quotes_req = {
+            quotes_req: Dict[str, Any] = {
                 "opcode": "QuotesSubscribe",
                 "code": ticker,
                 "exchange": "MOEX",
@@ -219,13 +243,16 @@ class AlorStreamSubscriber:
                 "guid": quotes_guid,
                 "token": token,
             }
+            if is_fut:
+                quotes_req["instrumentGroup"] = "RFUD"
             try:
                 ws.send(json.dumps(quotes_req))
                 self._subscription_guids[quotes_guid] = {
                     "type": "quotes",
                     "ticker": ticker,
+                    "class_code": cc,
                 }
-                logger.info(f"📡 [Алор Stream] Подписка QuotesSubscribe отправлена для {ticker}")
+                logger.info(f"📡 [Алор Stream] Подписка QuotesSubscribe отправлена для {ticker} ({cc})")
             except Exception as e:
                 logger.warning(f"❌ [Алор Stream] Не удалось отправить подписку Quotes на {ticker}: {e}")
 
@@ -250,18 +277,24 @@ class AlorStreamSubscriber:
         sub_info = self._subscription_guids.get(guid, {})
         sub_type = sub_info.get("type")
         ticker = sub_info.get("ticker")
+        sub_cc = sub_info.get("class_code")
 
         # Данные могут приходить в поле "data" либо прямо в корне
         payload = msg.get("data") if isinstance(msg.get("data"), dict) else msg
 
         # Обработка свечей
         if sub_type == "bars" or ("close" in payload and "open" in payload):
-            self._handle_bar_data(payload, ticker)
+            self._handle_bar_data(payload, ticker, sub_cc)
         # Обработка котировок (тиков)
         elif sub_type == "quotes" or "last_price" in payload or "lastPrice" in payload:
             self._handle_quote_data(payload, ticker)
 
-    def _handle_bar_data(self, data: Dict[str, Any], fallback_ticker: Optional[str] = None):
+    def _handle_bar_data(
+        self,
+        data: Dict[str, Any],
+        fallback_ticker: Optional[str] = None,
+        fallback_class_code: Optional[str] = None,
+    ):
         """Преобразование входящего бара Алор в модель Candle и оповещение слушателей."""
         try:
             close_p = float(data.get("close") or data.get("c") or 0.0)
@@ -280,6 +313,7 @@ class AlorStreamSubscriber:
                 dt = datetime.now(timezone.utc)
 
             ticker = fallback_ticker or str(data.get("symbol") or data.get("code") or "LKOH")
+            class_code = fallback_class_code or self._resolve_class_code(ticker)
             interval_mins = 5
             tf_num = self.TIMEFRAME_MAP.get(self._timeframe, 300)
             if isinstance(tf_num, int):
@@ -287,7 +321,7 @@ class AlorStreamSubscriber:
 
             candle = Candle(
                 ticker=ticker,
-                class_code="TQBR",
+                class_code=class_code,
                 interval=interval_mins,
                 open=open_p,
                 high=high_p,

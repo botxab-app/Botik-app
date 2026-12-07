@@ -521,12 +521,15 @@ def build_stream_classes(real_cls: type, candle_cls: type):
                 if cl > 0:
                     self.last_price = cl
                     self.last_update_time = time.time()
+                ad_cls = ""
+                if self.hub.adapter is not None and hasattr(self.hub.adapter, "_ticker_class_cache"):
+                    ad_cls = str(getattr(self.hub.adapter, "_ticker_class_cache", {}).get(ticker) or "").strip().upper()
                 self.hub.on_candle(
                     ticker,
                     minutes,
                     dict(
                         ticker=ticker,
-                        class_code=str(c.get("classCode") or "TQBR"),
+                        class_code=str(c.get("classCode") or ad_cls or "TQBR"),
                         open=o,
                         high=h,
                         low=l,
@@ -559,7 +562,10 @@ def build_stream_classes(real_cls: type, candle_cls: type):
                         return
                     ob = dict(ob)
                     ob["ticker"] = ticker
-                    ob.setdefault("classCode", "TQBR")
+                    ad_cls = ""
+                    if self.hub.adapter is not None and hasattr(self.hub.adapter, "_ticker_class_cache"):
+                        ad_cls = str(getattr(self.hub.adapter, "_ticker_class_cache", {}).get(ticker) or "").strip().upper()
+                    ob.setdefault("classCode", ad_cls or "TQBR")
                     self.hub.on_orderbook(ticker, ob)
                 return
 
@@ -1170,8 +1176,13 @@ def make_proxy_class(registry: HubRegistry):
             if md is not None:
                 for inst in instruments or []:
                     t = str(inst.get("ticker") or "").strip().upper()
+                    cc = str(inst.get("classCode") or "").strip().upper()
                     if not t:
                         continue
+                    if cc:
+                        for ad_ref in (self.adapter, getattr(md, "adapter", None)):
+                            if ad_ref is not None and hasattr(ad_ref, "_ticker_class_cache"):
+                                ad_ref._ticker_class_cache.setdefault(t, cc)
                     self._tickers.append(t)
                     md.register(
                         Registration(

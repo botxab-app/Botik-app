@@ -1,5 +1,5 @@
 export type BacktestModeId = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
-export type BacktestStrategyType = 'antigeil' | 'multik';
+export type BacktestStrategyType = 'antigeil' | 'multik' | 'futures';
 export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
 
 export interface BacktestModeMeta {
@@ -15,6 +15,7 @@ export interface BacktestCapabilities {
   modes: BacktestModeMeta[];
   timeframes: BacktestTimeframe[];
   brokerCommissions: Record<string, number>;
+  brokerFuturesCommissions?: Record<string, number>;
   limits: {
     maxConcurrentGlobal: number;
     maxConcurrentPerUser: number;
@@ -117,6 +118,13 @@ export interface BacktestDatasetMeta {
   lot_size: number;
   price_step: number;
   price_scale: number;
+  class_code?: string;
+  is_futures?: boolean;
+  step_price?: number;
+  initial_margin_buy?: number;
+  initial_margin_sell?: number;
+  expiration_date?: string | null;
+  basic_asset?: string | null;
   cache_hits?: {
     m1_days_hit?: number;
     m1_days_miss?: number;
@@ -175,6 +183,12 @@ export interface BacktestSummary {
   sub_timeframe?: string;
   sub_tf_descents?: number;
   sub_bars_evaluated?: number;
+  // Futures (FORTS) specific
+  step_price?: number | null;
+  price_step?: number | null;
+  initial_margin?: number | null;
+  expiration_date?: string | null;
+  max_contracts?: number;
 }
 
 export interface BacktestReport {
@@ -243,12 +257,23 @@ export interface BacktestRunRequest {
   rsiPeriod?: number;
   rsiOverbought?: number;
   rsiOversold?: number;
+  // Futures (FORTS)
+  classCode?: string;
+  maxContracts?: number | null;
+  closeBeforeExpirationDays?: number;
+  autoCloseOnExpiration?: boolean;
+  avoidClearingMinutes?: number;
+  fallbackStepPrice?: number | null;
+  fallbackInitialMargin?: number | null;
+  expirationDate?: string;
 }
 
 export interface SavedBacktestDisplayParams {
   strategy: BacktestStrategyType;
   mode: BacktestModeId;
   ticker: string;
+  classCode?: string;
+  tradeMode?: 'long' | 'short' | 'both';
   timeframe: string;
   broker?: string;
   startDate: string;

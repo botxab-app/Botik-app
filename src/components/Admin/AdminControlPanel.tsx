@@ -1172,10 +1172,14 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap text-[11px]">
-                        {bot.botType === 'multik' ? (
+                        {(bot.botType === 'multik' || bot.botType === 'futures') ? (
                           <div className="flex items-center gap-1.5 flex-wrap max-w-xs">
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-purple-100 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
-                              MULTIK
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                              bot.botType === 'futures'
+                                ? 'bg-cyan-100 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800'
+                                : 'bg-purple-100 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
+                            }`}>
+                              {bot.botType === 'futures' ? `FUTURES ${bot.classCode || 'SPBFUT'}` : 'MULTIK'}
                             </span>
                             <span className="font-semibold text-gray-700 dark:text-slate-300">
                               {bot.timeframe || 'H1'}
@@ -1186,8 +1190,16 @@ export const AdminControlPanel: React.FC<AdminControlPanelProps> = ({
                             </span>
                             <span className="text-gray-400">•</span>
                             <span className="text-gray-600 dark:text-slate-400" title={`Стратегии: ${(bot.strategies || []).join(', ')}`}>
-                              Поз:{bot.maxPositionPercent ?? 50}%
+                              {bot.botType === 'futures' ? 'ГО' : 'Поз'}:{bot.maxPositionPercent ?? 50}%
                             </span>
+                            {bot.botType === 'futures' && Boolean(bot.maxContracts && bot.maxContracts > 0) && (
+                              <>
+                                <span className="text-gray-400">•</span>
+                                <span className="text-cyan-700 dark:text-cyan-300">
+                                  Макс:{bot.maxContracts}к
+                                </span>
+                              </>
+                            )}
                             {Boolean(bot.dailyLossLimit && bot.dailyLossLimit > 0) && (
                               <>
                                 <span className="text-gray-400">•</span>

@@ -85,7 +85,7 @@ export interface BotConfig {
   keyId?: string; // ID привязанного именованного ключа (BrokerApiKeyProfile.id)
   brokerAccountId?: string;
   brokerToken?: string;
-  botType?: 'antigeil' | 'multik'; // 'antigeil' (default) или 'multik' (мультистратегия MA/MACD/RSI)
+  botType?: 'antigeil' | 'multik' | 'futures'; // 'antigeil' (default), 'multik' (акции MA/MACD/RSI) или 'futures' (фьючерсы FORTS)
   E: number; // Общий кошелек E (RUB)
   C: number; // Коэффициент мартингейла (0.1 - 1.0)
   P: number; // Процент падения для докупки (0.1 - 50.0%)
@@ -129,6 +129,18 @@ export interface BotConfig {
   rsiOversold?: number;
   useBias?: boolean;
   openTestPosition?: boolean;
+  // Специфичные настройки для робота "Futures" (FORTS / SPBFUT):
+  classCode?: string;
+  maxContracts?: number;
+  closeBeforeExpirationDays?: number;
+  autoCloseOnExpiration?: boolean;
+  avoidClearingMinutes?: number;
+  fallbackStepPrice?: number;
+  fallbackInitialMargin?: number;
+  stepPrice?: number;
+  initialMargin?: number;
+  expirationDate?: string;
+  basicAsset?: string;
 }
 
 export interface LogMessage {
@@ -164,10 +176,12 @@ export interface BotState {
   wsMode: 'full' | 'price_only';
   lastUpdate: string;
   startedAt?: string;
-  botType?: 'antigeil' | 'multik';
+  botType?: 'antigeil' | 'multik' | 'futures';
   broker?: BrokerType;
   brokerName?: string;
+  classCode?: string;
   multikState?: any;
+  futuresState?: any;
   logs: LogMessage[];
 }
 
@@ -185,15 +199,21 @@ export interface MoexSecurity {
   lowPrice: number;
   volume: number;
   boardId?: string;
+  classCode?: string;
   isPopular?: boolean;
   sector?: string;
+  stepPrice?: number;
+  initialMargin?: number;
+  expirationDate?: string;
+  basicAsset?: string;
+  isFutures?: boolean;
 }
 
 export interface VerifiedBacktestSummary {
   backtestId: string;
   title: string;
   ticker: string;
-  strategy: 'antigeil' | 'multik';
+  strategy: 'antigeil' | 'multik' | 'futures';
   timeframe: string;
   mode: string;
   startDate: string;
@@ -224,8 +244,8 @@ export interface PresetConfig {
   sourceBotId?: string;
   createdAt?: string;
   userId?: string;
-  botType?: 'antigeil' | 'multik';
-  // Multik configuration properties
+  botType?: 'antigeil' | 'multik' | 'futures';
+  // Multik & Futures configuration properties
   tradeMode?: 'long' | 'short' | 'both';
   timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
   maxPositionPercent?: number;
@@ -255,6 +275,18 @@ export interface PresetConfig {
   rsiOversold?: number;
   useBias?: boolean;
   openTestPosition?: boolean;
+  // Futures FORTS properties
+  classCode?: string;
+  maxContracts?: number;
+  closeBeforeExpirationDays?: number;
+  autoCloseOnExpiration?: boolean;
+  avoidClearingMinutes?: number;
+  fallbackStepPrice?: number;
+  fallbackInitialMargin?: number;
+  stepPrice?: number;
+  initialMargin?: number;
+  expirationDate?: string;
+  basicAsset?: string;
   // Marketplace fields
   isMarketplace?: boolean;
   marketplaceId?: string;
@@ -277,7 +309,7 @@ export interface PublicMarketplacePreset {
   id: string;
   name: string;
   icon: string;
-  botType: 'antigeil' | 'multik';
+  botType: 'antigeil' | 'multik' | 'futures';
   ticker: string;
   badge: string;
   description: string;

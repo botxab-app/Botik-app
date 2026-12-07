@@ -30,7 +30,7 @@ try:
         TradingSessionAvailability,
         adjust_price_to_step_decimal,
         adjust_quantity_to_lot,
-        classify_moex_msk_window,
+        classify_market_msk_window,
     )
     from ..backtest_data import (
         BacktestTick,
@@ -52,7 +52,7 @@ except ImportError:
         TradingSessionAvailability,
         adjust_price_to_step_decimal,
         adjust_quantity_to_lot,
-        classify_moex_msk_window,
+        classify_market_msk_window,
     )
     from trading_bot.backtest_data import (
         BacktestTick,
@@ -69,6 +69,15 @@ BROKER_DEFAULT_COMMISSION: Dict[str, float] = {
     "finam": 0.00035,    # 0.035%
     "alor": 0.0003,      # 0.03%
     "paper": 0.0004,     # 0.04%
+}
+
+BROKER_DEFAULT_FUTURES_COMMISSION: Dict[str, float] = {
+    "bcs": 0.00005,      # 0.005% от номинала контракта FORTS (~1-4 ₽/контракт)
+    "tinkoff": 0.00005,  # 0.005%
+    "tbank": 0.00005,    # 0.005%
+    "finam": 0.00005,    # 0.005%
+    "alor": 0.00005,     # 0.005%
+    "paper": 0.00005,    # 0.005%
 }
 
 
@@ -139,6 +148,8 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         allow_short: bool = True,
         warmup_candles: Optional[List[Dict[str, Any]]] = None,
         candle_timeframe_minutes: int = 5,
+        fallback_step_price: Optional[float] = None,
+        fallback_initial_margin: Optional[float] = None,
     ):
         self._broker_id = "backtest"
         self._broker_name = f"Бэктест ({mode})"
@@ -149,16 +160,36 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
 
         self.ticker_info = ticker_info
         self.ticker = ticker_info.ticker.strip().upper()
-        self.lot_size = max(1, int(ticker_info.lot_size or 1))
-        self.price_step = float(ticker_info.price_step or 0.01)
-        self.price_scale = int(ticker_info.price_scale if ticker_info.price_scale is not None else 2)
+        self.is_futures = bool(getattr(ticker_info, "is_futures", False))
+        self.lot_size = 1 if self.is_futures else max(1, int(ticker_info.lot_size or 1))
+        raw_step = float(ticker_info.price_step or 0.0)
+        self.price_step = raw_step if raw_step > 0 else (1.0 if self.is_futures else 0.01)
+        self.price_scale = int(
+            ticker_info.price_scale
+            if ticker_info.price_scale is not None
+            else (0 if (self.is_futures and self.price_step >= 1.0) else 2)
+        )
+        self.fallback_step_price: Optional[float] = (
+            float(fallback_step_price) if (fallback_step_price is not None and float(fallback_step_price) > 0) else None
+        )
+        self.fallback_initial_margin: Optional[float] = (
+            float(fallback_initial_margin)
+            if (fallback_initial_margin is not None and float(fallback_initial_margin) > 0)
+            else None
+        )
 
         self.initial_cash = max(0.0, float(initial_cash))
         self.cash = self.initial_cash
+        self.blocked_margin: float = 0.0
+        default_comm = (
+            BROKER_DEFAULT_FUTURES_COMMISSION.get(self.broker_profile, 0.00005)
+            if self.is_futures
+            else BROKER_DEFAULT_COMMISSION.get(self.broker_profile, 0.0004)
+        )
         self.commission_rate = float(
             commission_rate
             if commission_rate is not None
-            else BROKER_DEFAULT_COMMISSION.get(self.broker_profile, 0.0004)
+            else default_comm
         )
         self.spread_steps = int(
             spread_steps
@@ -204,6 +235,41 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self.min_equity: float = self.initial_cash
         self.max_drawdown_rub: float = 0.0
         self.max_drawdown_pct: float = 0.0
+
+    def _point_multiplier(self) -> float:
+        """Коэффициент перевода 1 пункта цены контракта в рубли (step_price / price_step)."""
+        if not self.is_futures:
+            return 1.0
+        sp = getattr(self.ticker_info, "step_price", None)
+        eff_sp = (
+            float(sp)
+            if (sp is not None and float(sp) > 0)
+            else float(self.fallback_step_price or self.price_step or 1.0)
+        )
+        ps = float(self.price_step or 1.0)
+        return eff_sp / ps
+
+    def _unit_notional_rub(self, price: float) -> float:
+        """Номинал 1 бумаги или 1 фьючерсного контракта в рублях по цене `price`."""
+        p = float(price or 0.0)
+        if p <= 0:
+            return 0.0
+        return p * self._point_multiplier()
+
+    def _unit_margin_rub(self, side: str = "buy", price: float = 0.0) -> float:
+        """Требуемое обеспечение (в рублях) за 1 контракт FORTS или полная стоимость акции на споте."""
+        if not self.is_futures:
+            return float(price or self.current_price or 0.0)
+        is_short = str(side or "").strip().lower() in ("sell", "short", "2")
+        eff_im = self.ticker_info.effective_initial_margin("sell" if is_short else "buy")
+        if eff_im is not None and float(eff_im) > 0:
+            return float(eff_im)
+        if self.fallback_initial_margin is not None and self.fallback_initial_margin > 0:
+            return float(self.fallback_initial_margin)
+        notional = self._unit_notional_rub(price or self.current_price or 0.0)
+        if notional > 0:
+            return round(notional * 0.25, 2)
+        return 0.0
 
     @property
     def broker_id(self) -> str:
@@ -268,14 +334,18 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             )
 
         is_mkt = (order_type or "market").strip().lower() == "market"
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(self.current_time_utc)
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(
+            self.current_time_utc,
+            class_code=getattr(self.ticker_info, "class_code", "TQBR"),
+        )
+        prefix = "FORTS" if self.is_futures else "MOEX"
         avail = mkt_win if is_mkt else lim_win
         if not lim_win:
-            reason = f"MOEX: торги закрыты ({win_label})"
+            reason = f"{prefix}: торги закрыты ({win_label})"
         elif not mkt_win and is_mkt:
-            reason = f"MOEX: {win_label} — разрешены только лимитные заявки"
+            reason = f"{prefix}: {win_label} — разрешены только лимитные заявки"
         else:
-            reason = f"MOEX: {win_label}"
+            reason = f"{prefix}: {win_label}"
         return TradingSessionAvailability(
             available=avail,
             reason=reason,
@@ -306,14 +376,20 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         with self._lock:
             p = float(mark_price if (mark_price and mark_price > 0) else self.current_price)
             if abs(self.position_qty) <= 1e-9 or p <= 0:
-                return float(self.cash)
+                return float(self.cash + self.blocked_margin)
+            if self.is_futures:
+                vm = (p - self.position_avg_price) * self.position_qty * self._point_multiplier()
+                return float(self.cash + self.blocked_margin + vm)
             return float(self.cash + self.position_qty * p)
 
     def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
         with self._lock:
             eq = self.get_equity()
             reserved_orders = self._reserved_buy_cash()
-            if self.position_qty >= -1e-9:
+            if self.is_futures:
+                avail = max(0.0, self.cash - reserved_orders)
+                blocked = self.blocked_margin + reserved_orders
+            elif self.position_qty >= -1e-9:
                 avail = max(0.0, self.cash - reserved_orders)
                 blocked = reserved_orders
             else:
@@ -344,7 +420,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             if abs(self.position_qty) <= 1e-9:
                 return []
             cur_p = float(self.current_price or self.position_avg_price)
-            pnl = (cur_p - self.position_avg_price) * self.position_qty
+            pnl = (cur_p - self.position_avg_price) * self.position_qty * self._point_multiplier()
             return [
                 Position(
                     ticker=self.ticker,
@@ -438,6 +514,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
     def _apply_fill(self, order: SimulatedOrder, fill_qty: int, fill_price: float) -> Tuple[int, float]:
         """
         Применяет частичное или полное исполнение к виртуальному портфелю, балансу и позиции.
+        Для срочного рынка FORTS (is_futures=True) учитывает ГО (blocked_margin) и вариационную маржу.
         Возвращает (фактически_исполненное_кол-во, комиссия).
         """
         if fill_qty <= 0 or fill_price <= 0:
@@ -446,6 +523,9 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         qty = min(int(fill_qty), order.remaining_qty)
         if qty <= 0:
             return 0, 0.0
+
+        if self.is_futures:
+            return self._apply_futures_fill(order, qty, fill_price)
 
         notional = float(qty) * float(fill_price)
         comm = round(notional * self.commission_rate, 6)
@@ -564,11 +644,171 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         })
         return qty, comm
 
+    def _apply_futures_fill(self, order: SimulatedOrder, qty: int, fill_price: float) -> Tuple[int, float]:
+        """Исполнение фьючерсной заявки FORTS с блокировкой/освобождением ГО и начислением вариационной маржи."""
+        mult = self._point_multiplier()
+        unit_notional = self._unit_notional_rub(fill_price)
+        unit_im = self._unit_margin_rub("buy" if order.side.is_buy() else "sell", fill_price)
+
+        if order.side.is_sell() and not self.allow_short:
+            closing_long = min(qty, max(0, int(round(self.position_qty)))) if self.position_qty > 0 else 0
+            qty = closing_long
+            if qty <= 0:
+                return 0, 0.0
+
+        # Сколько контрактов закрывает текущую противоположную позицию и сколько открывает новую
+        if order.side.is_buy():
+            closing_qty = min(qty, max(0, int(round(-self.position_qty)))) if self.position_qty < -1e-9 else 0
+        else:
+            closing_qty = min(qty, max(0, int(round(self.position_qty)))) if self.position_qty > 1e-9 else 0
+        opening_qty = qty - closing_qty
+
+        notional = float(qty) * unit_notional
+        comm = round(notional * self.commission_rate, 6)
+
+        if opening_qty > 0:
+            # Резервирование доступного кеша под ГО новой (или добираемой) позиции
+            released_margin_est = (
+                self.blocked_margin * (float(closing_qty) / abs(self.position_qty))
+                if (closing_qty > 0 and abs(self.position_qty) > 1e-9)
+                else 0.0
+            )
+            gross_vm_est = 0.0
+            if closing_qty > 0:
+                if order.side.is_buy():
+                    gross_vm_est = (self.position_avg_price - fill_price) * float(closing_qty) * mult
+                else:
+                    gross_vm_est = (fill_price - self.position_avg_price) * float(closing_qty) * mult
+            other_reserved = max(0.0, self._reserved_buy_cash() - order.reserved_cash)
+            avail_after_close = max(0.0, self.cash - other_reserved) + released_margin_est + gross_vm_est
+            per_contract_cost = unit_im + unit_notional * self.commission_rate
+            closing_comm_est = float(closing_qty) * unit_notional * self.commission_rate
+            if avail_after_close + 1e-6 < (opening_qty * per_contract_cost + closing_comm_est):
+                max_open = int(max(0.0, avail_after_close - closing_comm_est) // max(1e-6, per_contract_cost))
+                qty = closing_qty + max_open
+                if qty <= 0:
+                    return 0, 0.0
+                opening_qty = qty - closing_qty
+                notional = float(qty) * unit_notional
+                comm = round(notional * self.commission_rate, 6)
+
+        if order.reserved_cash > 0:
+            est_unit_res = self._unit_margin_rub("buy" if order.side.is_buy() else "sell", order.limit_price) + (
+                self._unit_notional_rub(order.limit_price) * self.commission_rate
+            )
+            release = min(order.reserved_cash, float(qty) * est_unit_res)
+            order.reserved_cash = max(0.0, order.reserved_cash - release)
+
+        prev_qty = self.position_qty
+        prev_avg = self.position_avg_price
+        margin_used_in_fill = float(opening_qty) * unit_im
+
+        if closing_qty > 0 and abs(prev_qty) > 1e-9:
+            close_ratio = min(1.0, float(closing_qty) / abs(prev_qty))
+            released_margin = self.blocked_margin * close_ratio
+            self.blocked_margin = max(0.0, self.blocked_margin - released_margin)
+            if prev_qty > 0:
+                gross_vm = (fill_price - prev_avg) * float(closing_qty) * mult
+            else:
+                gross_vm = (prev_avg - fill_price) * float(closing_qty) * mult
+            trade_pnl = gross_vm - comm
+            self.realized_pnl += trade_pnl
+            self.cash += released_margin + gross_vm - comm
+            if opening_qty > 0:
+                # Переворот через 0: блокируем ГО для открытой части в новую сторону
+                new_margin = float(opening_qty) * unit_im
+                self.cash -= new_margin
+                self.blocked_margin += new_margin
+                self.position_qty = float(opening_qty) if order.side.is_buy() else -float(opening_qty)
+                self.position_avg_price = float(fill_price)
+            else:
+                rem_qty = abs(prev_qty) - float(closing_qty)
+                if rem_qty <= 1e-9:
+                    self.position_qty = 0.0
+                    self.position_avg_price = 0.0
+                    self.blocked_margin = 0.0
+                else:
+                    self.position_qty = rem_qty if prev_qty > 0 else -rem_qty
+                    self.position_avg_price = prev_avg
+        else:
+            # Чистое открытие или усреднение в ту же сторону
+            new_margin = float(qty) * unit_im
+            self.cash -= (new_margin + comm)
+            self.blocked_margin += new_margin
+            abs_prev = abs(prev_qty)
+            abs_new = abs_prev + float(qty)
+            self.position_avg_price = ((abs_prev * prev_avg) + (float(qty) * float(fill_price))) / abs_new if abs_new > 0 else 0.0
+            self.position_qty = abs_new if order.side.is_buy() else -abs_new
+            trade_pnl = -comm
+
+        self.total_commission_paid += comm
+        order.executed_qty += qty
+        order.remaining_qty = max(0, order.remaining_qty - qty)
+        order.total_fill_value += notional
+        order.commission += comm
+        order.updated_at_utc = self.current_time_utc
+
+        if order.remaining_qty == 0:
+            order.status = OrderStatus.FILLED
+            order.reserved_cash = 0.0
+            if order.order_id in self._active_order_ids:
+                self._active_order_ids.remove(order.order_id)
+        else:
+            order.status = OrderStatus.PARTIALLY_FILLED
+
+        self.fills_log.append({
+            "ts_ms": int(self.current_time_utc.timestamp() * 1000),
+            "time": self.current_time_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "order_id": order.order_id,
+            "client_order_id": order.client_order_id,
+            "ticker": order.ticker,
+            "side": order.side.value,
+            "order_type": order.order_type.value,
+            "quantity": qty,
+            "price": round(fill_price, self.price_scale),
+            "notional": round(notional, 2),
+            "margin_used": round(margin_used_in_fill, 2),
+            "commission": round(comm, 4),
+            "realized_pnl": round(trade_pnl, 2),
+            "position_after": self.position_qty,
+            "avg_price_after": round(self.position_avg_price, self.price_scale),
+        })
+        return qty, comm
+
     def _new_order_ids(self, client_order_id: Optional[str]) -> Tuple[str, str]:
         self._order_seq += 1
         oid = f"bt_{self._order_seq}_{uuid.uuid4().hex[:6]}"
         cid = (client_order_id or "").strip() or f"cid_{oid}"
         return oid, cid
+
+    def _opening_qty_for_order(self, side: OrderSide, qty: int) -> int:
+        if side.is_buy():
+            closing = min(qty, max(0, int(round(-self.position_qty)))) if self.position_qty < -1e-9 else 0
+        else:
+            closing = min(qty, max(0, int(round(self.position_qty)))) if self.position_qty > 1e-9 else 0
+        return max(0, qty - closing)
+
+    def _estimate_futures_available_for_order(
+        self,
+        side: OrderSide,
+        closing_qty: int,
+        ref_price: float,
+    ) -> Tuple[float, float, float]:
+        """
+        Возвращает (available_total_with_close, released_margin_est, gross_vm_est),
+        учитывая освобождаемое ГО и вариационную маржу при перевороте одним ордером.
+        """
+        bal = self.get_balance()
+        avail_rub = bal.available if bal else max(0.0, self.cash - self._reserved_buy_cash())
+        if closing_qty <= 0 or abs(self.position_qty) <= 1e-9:
+            return avail_rub, 0.0, 0.0
+        released_margin = self.blocked_margin * min(1.0, float(closing_qty) / abs(self.position_qty))
+        mult = self._point_multiplier()
+        if side.is_buy():
+            gross_vm = (self.position_avg_price - float(ref_price)) * float(closing_qty) * mult
+        else:
+            gross_vm = (float(ref_price) - self.position_avg_price) * float(closing_qty) * mult
+        return max(0.0, avail_rub + released_margin + gross_vm), released_margin, gross_vm
 
     def place_market_order(
         self,
@@ -621,7 +861,38 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                 self._orders_by_cid[cid] = ord_obj
                 return ord_obj.to_order_result(self._broker_id)
 
-            if side.is_buy() and self.position_qty >= 0:
+            if self.is_futures:
+                opening_qty = self._opening_qty_for_order(side, adj_qty)
+                if opening_qty > 0:
+                    closing_qty = adj_qty - opening_qty
+                    avail_rub, _, _ = self._estimate_futures_available_for_order(side, closing_qty, exec_price)
+                    unit_im = self._unit_margin_rub("buy" if side.is_buy() else "sell", exec_price)
+                    unit_comm = self._unit_notional_rub(exec_price) * self.commission_rate
+                    per_contract = unit_im + unit_comm
+                    closing_comm = closing_qty * unit_comm
+                    needed = opening_qty * per_contract + closing_comm
+                    if avail_rub + 1e-6 < needed:
+                        max_open = int(max(0.0, avail_rub - closing_comm) // max(1e-6, per_contract))
+                        if closing_qty + max_open >= 1:
+                            adj_qty = closing_qty + max_open
+                        else:
+                            ord_obj = SimulatedOrder(
+                                order_id=oid,
+                                client_order_id=cid,
+                                ticker=clean,
+                                side=side,
+                                order_type=OrderType.MARKET,
+                                requested_qty=adj_qty,
+                                remaining_qty=0,
+                                limit_price=exec_price,
+                                created_at_utc=self.current_time_utc,
+                                status=OrderStatus.REJECTED,
+                                error_message=f"Недостаточно ГО: требуется {needed:.2f} ₽, доступно {avail_rub:.2f} ₽",
+                            )
+                            self._orders_by_id[oid] = ord_obj
+                            self._orders_by_cid[cid] = ord_obj
+                            return ord_obj.to_order_result(self._broker_id)
+            elif side.is_buy() and self.position_qty >= 0:
                 bal = self.get_balance()
                 avail_rub = bal.available if bal else self.cash
                 needed = adj_qty * exec_price * (1.0 + self.commission_rate)
@@ -720,7 +991,43 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                 return ord_obj.to_order_result(self._broker_id)
 
             reserved = 0.0
-            if side.is_buy() and self.position_qty >= 0:
+            if self.is_futures:
+                opening_qty = self._opening_qty_for_order(side, adj_qty)
+                if opening_qty > 0:
+                    closing_qty = adj_qty - opening_qty
+                    avail_rub, released_est, gross_vm_est = self._estimate_futures_available_for_order(
+                        side, closing_qty, adj_price
+                    )
+                    unit_im = self._unit_margin_rub("buy" if side.is_buy() else "sell", adj_price)
+                    unit_comm = self._unit_notional_rub(adj_price) * self.commission_rate
+                    per_contract = unit_im + unit_comm
+                    closing_comm = closing_qty * unit_comm
+                    needed = opening_qty * per_contract + closing_comm
+                    if avail_rub + 1e-6 < needed:
+                        max_open = int(max(0.0, avail_rub - closing_comm) // max(1e-6, per_contract))
+                        if closing_qty + max_open >= 1:
+                            adj_qty = closing_qty + max_open
+                            opening_qty = max_open
+                            needed = opening_qty * per_contract + closing_comm
+                        else:
+                            ord_obj = SimulatedOrder(
+                                order_id=oid,
+                                client_order_id=cid,
+                                ticker=clean,
+                                side=side,
+                                order_type=OrderType.LIMIT,
+                                requested_qty=adj_qty,
+                                remaining_qty=0,
+                                limit_price=adj_price,
+                                created_at_utc=self.current_time_utc,
+                                status=OrderStatus.REJECTED,
+                                error_message=f"Недостаточно ГО для лимитной заявки: требуется {needed:.2f} ₽, доступно {avail_rub:.2f} ₽",
+                            )
+                            self._orders_by_id[oid] = ord_obj
+                            self._orders_by_cid[cid] = ord_obj
+                            return ord_obj.to_order_result(self._broker_id)
+                    reserved = max(0.0, needed - released_est - gross_vm_est)
+            elif side.is_buy() and self.position_qty >= 0:
                 bal = self.get_balance()
                 avail_rub = bal.available if bal else self.cash
                 needed = adj_qty * adj_price * (1.0 + self.commission_rate)

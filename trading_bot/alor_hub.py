@@ -36,9 +36,15 @@ except ImportError:
 try:
     from .candle_subscriber import Candle
     from .tbank_hub import CTX, Dispatcher, norm_tf
+    from .adapters.base import is_futures_class_code
 except ImportError:
     from candle_subscriber import Candle
     from tbank_hub import CTX, Dispatcher, norm_tf
+    try:
+        from adapters.base import is_futures_class_code
+    except ImportError:
+        def is_futures_class_code(class_code: Optional[str]) -> bool:
+            return str(class_code or "").strip().upper() in ("SPBFUT", "RFUD", "FORTS", "FUT")
 
 log = logging.getLogger("AlorHub")
 
@@ -71,6 +77,7 @@ class AlorRegistration:
     candles: bool
     price: bool
     orderbook: bool
+    class_code: str = "TQBR"
 
 
 class AlorMarketDataHub:
@@ -108,6 +115,7 @@ class AlorMarketDataHub:
         self._active_bar_guids: Dict[Tuple[str, str], str] = {}
         self._active_quote_guids: Dict[str, str] = {}
         self._guid_info: Dict[str, Dict[str, Any]] = {}
+        self._ticker_class_codes: Dict[str, str] = {}
 
         # Кэш последних цен и свечей для мгновенного прогрева поздно присоединившихся роботов
         self.last: Dict[str, Tuple[float, float]] = {}
@@ -145,6 +153,9 @@ class AlorMarketDataHub:
 
         with self._lock:
             self._proxy_regs.setdefault(reg.proxy, []).append(reg)
+            cc = str(getattr(reg, "class_code", None) or "TQBR").strip().upper() or "TQBR"
+            if reg.ticker:
+                self._ticker_class_codes[reg.ticker] = cc
 
             if reg.candles:
                 bkey = (reg.ticker, reg.timeframe)
@@ -295,13 +306,26 @@ class AlorMarketDataHub:
             log.warning(f"[{self.client_id}] ошибка получения JWT Алор: {e}")
         return None
 
+    def _resolve_class_code(self, ticker: str) -> str:
+        clean = (ticker or "").strip().upper()
+        with self._lock:
+            cc = self._ticker_class_codes.get(clean)
+            if cc:
+                return cc
+        if self.adapter is not None:
+            cache = getattr(self.adapter, "_ticker_class_cache", None)
+            if isinstance(cache, dict) and cache.get(clean):
+                return str(cache[clean]).strip().upper()
+        return "TQBR"
+
     def _send_bar_subscribe(self, ws: Any, token: str, ticker: str, tf_str: str) -> None:
         bkey = (ticker, tf_str)
         if bkey in self._active_bar_guids:
             return
         tf_val = ALOR_TIMEFRAME_MAP.get(tf_str, 300)
+        cc = self._resolve_class_code(ticker)
         guid = str(uuid.uuid4())
-        req = {
+        req: Dict[str, Any] = {
             "opcode": "BarsGetAndSubscribe",
             "code": ticker,
             "tf": tf_val,
@@ -311,11 +335,19 @@ class AlorMarketDataHub:
             "guid": guid,
             "token": token,
         }
+        if is_futures_class_code(cc):
+            req["instrumentGroup"] = "RFUD"
         try:
             ws.send(json.dumps(req))
             self._active_bar_guids[bkey] = guid
-            self._guid_info[guid] = {"type": "bars", "ticker": ticker, "tf_str": tf_str, "tf_val": tf_val}
-            log.info(f"[{self.client_id}] 📡 BarsGetAndSubscribe {ticker} (tf={tf_str}/{tf_val}, guid={guid[:8]})")
+            self._guid_info[guid] = {
+                "type": "bars",
+                "ticker": ticker,
+                "class_code": cc,
+                "tf_str": tf_str,
+                "tf_val": tf_val,
+            }
+            log.info(f"[{self.client_id}] 📡 BarsGetAndSubscribe {ticker} (tf={tf_str}/{tf_val}, {cc}, guid={guid[:8]})")
         except Exception as e:
             log.warning(f"[{self.client_id}] ошибка подписки Bars {ticker} ({tf_str}): {e}")
             raise
@@ -323,8 +355,9 @@ class AlorMarketDataHub:
     def _send_quote_subscribe(self, ws: Any, token: str, ticker: str) -> None:
         if ticker in self._active_quote_guids:
             return
+        cc = self._resolve_class_code(ticker)
         guid = str(uuid.uuid4())
-        req = {
+        req: Dict[str, Any] = {
             "opcode": "QuotesSubscribe",
             "code": ticker,
             "exchange": "MOEX",
@@ -332,11 +365,13 @@ class AlorMarketDataHub:
             "guid": guid,
             "token": token,
         }
+        if is_futures_class_code(cc):
+            req["instrumentGroup"] = "RFUD"
         try:
             ws.send(json.dumps(req))
             self._active_quote_guids[ticker] = guid
-            self._guid_info[guid] = {"type": "quotes", "ticker": ticker}
-            log.info(f"[{self.client_id}] 📡 QuotesSubscribe {ticker} (guid={guid[:8]})")
+            self._guid_info[guid] = {"type": "quotes", "ticker": ticker, "class_code": cc}
+            log.info(f"[{self.client_id}] 📡 QuotesSubscribe {ticker} ({cc}, guid={guid[:8]})")
         except Exception as e:
             log.warning(f"[{self.client_id}] ошибка подписки Quotes {ticker}: {e}")
             raise
@@ -533,11 +568,12 @@ class AlorMarketDataHub:
         sub_type = sub_info.get("type")
         ticker = sub_info.get("ticker")
         tf_str = sub_info.get("tf_str")
+        sub_cc = sub_info.get("class_code")
 
         payload = msg.get("data") if isinstance(msg.get("data"), dict) else msg
 
         if sub_type == "bars" or (not sub_type and "close" in payload and "open" in payload):
-            self._handle_bar_data(payload, ticker, tf_str)
+            self._handle_bar_data(payload, ticker, tf_str, fallback_class_code=sub_cc)
         elif sub_type == "quotes" or (not sub_type and ("last_price" in payload or "lastPrice" in payload)):
             self._handle_quote_data(payload, ticker)
         return None
@@ -557,6 +593,7 @@ class AlorMarketDataHub:
         data: Dict[str, Any],
         fallback_ticker: Optional[str],
         fallback_tf: Optional[str],
+        fallback_class_code: Optional[str] = None,
     ) -> None:
         try:
             close_p = float(data.get("close") or data.get("c") or 0.0)
@@ -577,12 +614,13 @@ class AlorMarketDataHub:
             ticker = (fallback_ticker or str(data.get("symbol") or data.get("code") or "")).strip().upper()
             if not ticker:
                 return
+            class_code = fallback_class_code or self._resolve_class_code(ticker)
             tf_str = norm_tf(fallback_tf or "M5")
             interval_mins = ALOR_TF_MINUTES.get(tf_str, 5)
 
             candle = self.candle_cls(
                 ticker=ticker,
-                class_code="TQBR",
+                class_code=class_code,
                 interval=interval_mins,
                 open=open_p,
                 high=high_p,
@@ -805,6 +843,12 @@ def make_alor_proxy_class(registry: AlorHubRegistry):
                 t = str(inst.get("ticker") or "").strip().upper()
                 if not t:
                     continue
+                cc = str(inst.get("classCode") or inst.get("class_code") or "TQBR").strip().upper() or "TQBR"
+                if self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                    try:
+                        self.adapter._ticker_class_cache[t] = cc
+                    except Exception:
+                        pass
                 if t not in self._tickers:
                     self._tickers.append(t)
                 hub.register(
@@ -815,6 +859,7 @@ def make_alor_proxy_class(registry: AlorHubRegistry):
                         candles=bool(self.on_candle_update),
                         price=bool(self.on_price_update),
                         orderbook=bool(self.on_orderbook_update),
+                        class_code=cc,
                     )
                 )
 

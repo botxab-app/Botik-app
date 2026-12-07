@@ -375,7 +375,8 @@ def api_config_to_robot_spec(
         "token": token,
     }
 
-    if bot_type_raw in ("multik", "ma"):
+    is_futures = bot_type_raw in ("futures", "forts", "fut")
+    if bot_type_raw in ("multik", "ma") or is_futures:
         tf = str(cfg.get("timeframe") or cfg.get("candle_timeframe") or "M5").strip().upper()
         if tf not in TIMEFRAME_MINUTES:
             tf = "M5"
@@ -450,15 +451,76 @@ def api_config_to_robot_spec(
         if daily_loss > 0:
             params["daily_loss_limit_rub"] = daily_loss
 
-        robot_spec = {
-            "id": bot_id,
-            "type": "ma",
-            "ticker": ticker,
-            "name": cfg.get("name") or f"Робот {ticker} (Multik)",
-            "workdir": resolved_workdir,
-            "user_id": user_id or None,
-            "params": params,
-        }
+        if is_futures:
+            raw_cc = str(cfg.get("classCode") or cfg.get("class_code") or "SPBFUT").strip().upper() or "SPBFUT"
+            raw_max_contracts = cfg.get("maxContracts") if cfg.get("maxContracts") is not None else cfg.get("max_contracts")
+            max_contracts_val = None
+            if raw_max_contracts is not None:
+                try:
+                    if int(raw_max_contracts) > 0:
+                        max_contracts_val = int(raw_max_contracts)
+                except (TypeError, ValueError):
+                    pass
+
+            raw_fsp = cfg.get("fallbackStepPrice") if cfg.get("fallbackStepPrice") is not None else cfg.get("fallback_step_price")
+            fallback_sp = None
+            if raw_fsp is not None:
+                try:
+                    if float(raw_fsp) > 0:
+                        fallback_sp = float(raw_fsp)
+                except (TypeError, ValueError):
+                    pass
+
+            raw_fim = cfg.get("fallbackInitialMargin") if cfg.get("fallbackInitialMargin") is not None else cfg.get("fallback_initial_margin")
+            fallback_im = None
+            if raw_fim is not None:
+                try:
+                    if float(raw_fim) > 0:
+                        fallback_im = float(raw_fim)
+                except (TypeError, ValueError):
+                    pass
+
+            params.update({
+                "class_code": raw_cc,
+                "max_contracts": max_contracts_val,
+                "close_before_expiration_days": int(
+                    cfg.get("closeBeforeExpirationDays")
+                    if cfg.get("closeBeforeExpirationDays") is not None
+                    else cfg.get("close_before_expiration_days", 1)
+                ),
+                "auto_close_on_expiration": bool(
+                    cfg.get("autoCloseOnExpiration")
+                    if cfg.get("autoCloseOnExpiration") is not None
+                    else cfg.get("auto_close_on_expiration", False)
+                ),
+                "avoid_clearing_minutes": int(
+                    cfg.get("avoidClearingMinutes")
+                    if cfg.get("avoidClearingMinutes") is not None
+                    else cfg.get("avoid_clearing_minutes", 2)
+                ),
+                "fallback_step_price": fallback_sp,
+                "fallback_initial_margin": fallback_im,
+            })
+
+            robot_spec = {
+                "id": bot_id,
+                "type": "futures",
+                "ticker": ticker,
+                "name": cfg.get("name") or f"Робот {ticker} (Futures)",
+                "workdir": resolved_workdir,
+                "user_id": user_id or None,
+                "params": params,
+            }
+        else:
+            robot_spec = {
+                "id": bot_id,
+                "type": "ma",
+                "ticker": ticker,
+                "name": cfg.get("name") or f"Робот {ticker} (Multik)",
+                "workdir": resolved_workdir,
+                "user_id": user_id or None,
+                "params": params,
+            }
     else:
         mg_params: Dict[str, Any] = {
             "E": float(cfg.get("E") if cfg.get("E") is not None else 50000),
@@ -495,15 +557,21 @@ def api_config_to_robot_spec(
 # Импорт роботов и «хостовые» подклассы
 # ============================================================================
 class RobotModules:
-    def __init__(self, robots_path: str, need_ma: bool = True, need_mg: bool = True):
+    def __init__(self, robots_path: str, need_ma: bool = True, need_mg: bool = True, need_futures: bool = True):
         if robots_path and robots_path not in sys.path:
             sys.path.insert(0, robots_path)
         self.ma_mod = self._import(["trading_bot.ma_bot", "ma_bot"]) if need_ma else None
+        self.fut_mod = self._import(["trading_bot.futures_bot", "futures_bot"], required=False) if (need_ma or need_futures) else None
         self.mg_mod = self._import(["martingale_v3", "trading_bot.martingale_v3"]) if need_mg else None
         self.adapters_mod = self._import(["trading_bot.adapters", "adapters"], required=False)
         self._tls = threading.local()
         self.bcs_hub_reg: Optional[bcs_hub.BcsHubRegistry] = None
-        self.HostedMABot = self._make_hosted_ma() if self.ma_mod else None
+        self.HostedMABot = self._make_hosted_ma_class(self.ma_mod.MABot, "HostedMABot") if self.ma_mod else None
+        self.HostedFuturesBot = (
+            self._make_hosted_ma_class(self.fut_mod.FuturesBot, "HostedFuturesBot")
+            if self.fut_mod and hasattr(self.fut_mod, "FuturesBot")
+            else None
+        )
         self.HostedLongBot = self._make_hosted_longbot() if self.mg_mod else None
         if self.mg_mod is not None:
             self._install_mg_adapter_injection()
@@ -520,11 +588,10 @@ class RobotModules:
             raise ConfigError("не удалось импортировать робота: " + " | ".join(errors))
         return None
 
-    def _make_hosted_ma(self):
-        MABot = self.ma_mod.MABot
+    def _make_hosted_ma_class(self, BaseCls: Any, cls_name: str):
         mods_ref = self
 
-        class HostedMABot(MABot):
+        class _HostedBot(BaseCls):
             def __init__(self, *args, host_recovery_lock: threading.Lock, **kwargs):
                 self._host_recovery_lock = host_recovery_lock
                 self._host_client = getattr(tbank_hub.CTX, "client", None)
@@ -578,8 +645,8 @@ class RobotModules:
                     return
                 super()._start_orderbook_websocket()
 
-        HostedMABot.__name__ = "HostedMABot"
-        return HostedMABot
+        _HostedBot.__name__ = cls_name
+        return _HostedBot
 
     def _make_hosted_longbot(self):
         LongBot = self.mg_mod.LongBot
@@ -622,7 +689,7 @@ class RobotModules:
 
     def robot_loggers(self) -> List[logging.Logger]:
         out = []
-        for mod in (self.ma_mod, self.mg_mod):
+        for mod in (self.ma_mod, self.fut_mod, self.mg_mod):
             lg = getattr(mod, "logger", None) if mod else None
             if isinstance(lg, logging.Logger) and lg not in out:
                 out.append(lg)
@@ -821,21 +888,24 @@ class RobotRunner:
     def _build_factory(self) -> Tuple[Callable[[], Any], str, str]:
         params = dict(self.spec.get("params") or {})
 
-        if self.type == "ma":
-            if self.mods.HostedMABot is None:
-                raise ConfigError("модуль ma_bot не загружен")
+        if self.type in ("ma", "futures"):
+            is_fut = self.type == "futures"
+            hosted_cls = self.mods.HostedFuturesBot if is_fut else self.mods.HostedMABot
+            orig_cls = getattr(self.mods.fut_mod, "FuturesBot", None) if is_fut else getattr(self.mods.ma_mod, "MABot", None)
+            if hosted_cls is None or orig_cls is None:
+                raise ConfigError(f"модуль {'futures_bot' if is_fut else 'ma_bot'} не загружен")
             daily_loss = params.pop("daily_loss_limit_rub", None)
             bad = MA_RESERVED & set(params)
             if bad:
                 raise ConfigError(f"параметры {sorted(bad)} задаёт хост, уберите их из params")
             params = normalize_ma_params(params)
-            sig = inspect.signature(self.mods.ma_mod.MABot.__init__)
+            sig = inspect.signature(orig_cls.__init__)
             unknown = [k for k in params if k not in sig.parameters]
             if unknown:
-                raise ConfigError(f"неизвестные параметры MABot: {unknown}")
+                raise ConfigError(f"неизвестные параметры {orig_cls.__name__}: {unknown}")
 
             def factory():
-                bot = self.mods.HostedMABot(
+                bot = hosted_cls(
                     refresh_token=self.client.token,
                     ticker=self.ticker,
                     bot_id=self.id,
@@ -885,7 +955,7 @@ class RobotRunner:
 
             return factory, "run_loop", "is_running"
 
-        raise ConfigError(f"неизвестный type={self.type} (ожидается ma или martingale)")
+        raise ConfigError(f"неизвестный type={self.type} (ожидается ma, futures или martingale)")
 
     def start(self):
         self.thread = threading.Thread(
@@ -1758,10 +1828,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         robots_path = os.path.join(os.path.dirname(cfg_path) if cfg_path else base_dir, robots_path)
 
     clients = select_clients(cfg, args.shard, args.shards, only_ids) if cfg.get("clients") else []
-    need_ma = True if args.control_port else any(str(r.get("type", "")).lower() == "ma" for c in clients for r in (c.get("robots") or []))
+    need_ma = True if args.control_port else any(str(r.get("type", "")).lower() in ("ma", "futures") for c in clients for r in (c.get("robots") or []))
     need_mg = True if args.control_port else any(str(r.get("type", "")).lower() == "martingale" for c in clients for r in (c.get("robots") or []))
 
-    mods = RobotModules(robots_path, need_ma=need_ma, need_mg=need_mg)
+    mods = RobotModules(robots_path, need_ma=need_ma, need_mg=need_mg, need_futures=need_ma)
     attach_prefix_to_loggers(mods.robot_loggers())
 
     hcfg = cfg.get("tbank_hub") or {}

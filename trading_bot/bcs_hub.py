@@ -541,7 +541,10 @@ class BcsMarketDataHub:
                 return None, ""
             ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
             ticker = str(data.get("ticker") or "").strip().upper()
-            class_code = str(data.get("classCode") or "TQBR").strip().upper()
+            raw_cc = str(data.get("classCode") or "").strip().upper()
+            if not raw_cc and ticker and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                raw_cc = str(self.adapter._ticker_class_cache.get(ticker) or "").strip().upper()
+            class_code = raw_cc or "TQBR"
             if not ticker:
                 return None, ""
             tf_str = _norm_bcs_tf(data.get("timeFrame") or "M1")
@@ -572,7 +575,10 @@ class BcsMarketDataHub:
 
         if resp_type == "OrderBook":
             ticker = str(data.get("ticker") or "").strip().upper()
-            class_code = str(data.get("classCode") or "TQBR").strip().upper()
+            raw_cc = str(data.get("classCode") or "").strip().upper()
+            if not raw_cc and ticker and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                raw_cc = str(self.adapter._ticker_class_cache.get(ticker) or "").strip().upper()
+            class_code = raw_cc or "TQBR"
             if not ticker:
                 return
             okey = (ticker, class_code)
@@ -1015,6 +1021,8 @@ class BcsTradingBotProxy:
             return
         md_hub = self.registry.get_or_create_md_hub(self.client, getattr(self.bot, "adapter", None))
         self._md_hub = md_hub
+        if md_hub.adapter is not None and hasattr(md_hub.adapter, "_ticker_class_cache") and class_code:
+            md_hub.adapter._ticker_class_cache[ticker] = class_code
         md_hub.register(
             BcsMdRegistration(
                 proxy=self,
@@ -1217,7 +1225,12 @@ def make_bcs_candle_proxy_class(registry: BcsHubRegistry):
             self._hub = hub
             for inst in self._subscriptions:
                 ticker = str(inst.get("ticker") or "").strip().upper()
-                class_code = str(inst.get("classCode") or "TQBR").strip().upper()
+                explicit_cc = str(inst.get("classCode") or "").strip().upper()
+                if not explicit_cc and ticker and hub.adapter is not None and hasattr(hub.adapter, "_ticker_class_cache"):
+                    explicit_cc = str(hub.adapter._ticker_class_cache.get(ticker) or "").strip().upper()
+                class_code = explicit_cc or "TQBR"
+                if explicit_cc and ticker and hub.adapter is not None and hasattr(hub.adapter, "_ticker_class_cache"):
+                    hub.adapter._ticker_class_cache[ticker] = explicit_cc
                 if not ticker:
                     continue
                 hub.register(
@@ -1327,6 +1340,8 @@ def make_bcs_longbot_ws_proxy_class(registry: BcsHubRegistry):
             self.is_running = True
             hub = registry.get_or_create_md_hub(self.client, adapter=self.token_provider)
             self._hub = hub
+            if hub.adapter is not None and hasattr(hub.adapter, "_ticker_class_cache") and self.class_code:
+                hub.adapter._ticker_class_cache[self.ticker] = self.class_code
             hub.register(
                 BcsMdRegistration(
                     proxy=self,

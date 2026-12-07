@@ -30,7 +30,7 @@ import {
   loadBrokerKeysCache,
   setBrokerKeysCache
 } from './services/botStorage';
-import { POPULAR_MOEX_STOCKS, fetchBatchMoexQuotes } from './services/moexApi';
+import { POPULAR_MOEX_STOCKS, POPULAR_MOEX_FUTURES, fetchBatchMoexQuotes } from './services/moexApi';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard/Dashboard';
 import { 
@@ -180,7 +180,9 @@ export default function App() {
     const initialConfigs = loadSavedConfigs(user?.id);
     const initStates: Record<string, BotState> = {};
     initialConfigs.forEach((cfg) => {
-      const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
+      const popStock = (cfg.botType === 'futures' ? POPULAR_MOEX_FUTURES : POPULAR_MOEX_STOCKS).find(
+        (s) => s.ticker === cfg.ticker
+      );
       const initPrice = popStock ? popStock.lastPrice : 200;
       initStates[cfg.id] = createInitialBotState(cfg, initPrice);
     });
@@ -235,50 +237,71 @@ export default function App() {
     }
   };
 
-  const buildFullBotConfigFromPartial = (partial: Partial<BotConfig>): BotConfig => ({
-    id: partial.id || `bot-${Date.now()}`,
-    name: partial.name || `Робот ${partial.ticker || 'SBER'}`,
-    ticker: partial.ticker || 'SBER',
-    broker: partial.broker || 'bcs',
-    botType: partial.botType || 'antigeil',
-    E: partial.E || 50000,
-    C: partial.C ?? 0.8,
-    P: partial.P ?? 1.5,
-    Z: partial.Z ?? 0.8,
-    orderType: partial.orderType || 'market',
-    startAmountM: partial.startAmountM,
-    startLots: partial.startLots,
-    color: partial.color || (partial.botType === 'multik' ? '#9333ea' : '#10b981'),
-    tradeMode: partial.tradeMode || 'both',
-    timeframe: partial.timeframe || 'M5',
-    maxPositionPercent: partial.maxPositionPercent ?? 50,
-    adverseExitPercent: partial.adverseExitPercent ?? 0.7,
-    useTrailingStop: partial.useTrailingStop ?? false,
-    useBreakeven: partial.useBreakeven ?? false,
-    breakevenPercent: partial.breakevenPercent ?? 1.5,
-    strategies: partial.strategies || ['ma_cross'],
-    signalCombineMode: partial.signalCombineMode || 'any',
-    strategyWeights: partial.strategyWeights,
-    useMa: partial.useMa ?? true,
-    fastPeriod: partial.fastPeriod ?? 9,
-    slowPeriod: partial.slowPeriod ?? 21,
-    maStrategy: partial.maStrategy || 'cross',
-    divergencePercent: partial.divergencePercent ?? 0.5,
-    divergenceEntryDistance: partial.divergenceEntryDistance ?? 0.01,
-    useMacd: partial.useMacd ?? false,
-    macdFast: partial.macdFast ?? 12,
-    macdSlow: partial.macdSlow ?? 26,
-    macdSignal: partial.macdSignal ?? 9,
-    useMacdHist: partial.useMacdHist ?? false,
-    histBarsThreshold: partial.histBarsThreshold ?? 3,
-    useBias: partial.useBias ?? false,
-    useRsi: partial.useRsi ?? false,
-    rsiPeriod: partial.rsiPeriod ?? 14,
-    rsiOverbought: partial.rsiOverbought ?? 70,
-    rsiOversold: partial.rsiOversold ?? 30,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  });
+  const buildFullBotConfigFromPartial = (partial: Partial<BotConfig>): BotConfig => {
+    const isFutures = partial.botType === 'futures';
+    const isMultik = partial.botType === 'multik';
+    return {
+      id: partial.id || `bot-${Date.now()}`,
+      name: partial.name || `Робот ${partial.ticker || 'SBER'}`,
+      ticker: partial.ticker || (isFutures ? 'CNYRUBF' : 'SBER'),
+      broker: partial.broker || 'bcs',
+      botType: partial.botType || 'antigeil',
+      classCode: partial.classCode || (isFutures ? 'SPBFUT' : 'TQBR'),
+      E: partial.E ?? (isFutures || isMultik ? 0 : 50000),
+      C: partial.C ?? 0.8,
+      P: partial.P ?? 1.5,
+      Z: partial.Z ?? 0.8,
+      orderType: partial.orderType || 'market',
+      startAmountM: partial.startAmountM,
+      startLots: partial.startLots,
+      color: partial.color || (isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#10b981'),
+      tradeMode: partial.tradeMode || 'both',
+      timeframe: partial.timeframe || 'M5',
+      maxPositionPercent: partial.maxPositionPercent ?? 50,
+      dailyLossLimit: partial.dailyLossLimit ?? 0,
+      adverseExitPercent: partial.adverseExitPercent ?? 0.7,
+      useTrailingStop: partial.useTrailingStop ?? false,
+      useBreakeven: partial.useBreakeven ?? false,
+      breakevenPercent: partial.breakevenPercent ?? 1.5,
+      strategies: partial.strategies || ['ma_cross'],
+      signalCombineMode: partial.signalCombineMode || 'any',
+      strategyWeights: partial.strategyWeights,
+      useMa: partial.useMa ?? true,
+      fastPeriod: partial.fastPeriod ?? 9,
+      slowPeriod: partial.slowPeriod ?? 21,
+      maStrategy: partial.maStrategy || 'cross',
+      divergencePercent: partial.divergencePercent ?? 0.5,
+      divergenceEntryDistance: partial.divergenceEntryDistance ?? 0.01,
+      useMacd: partial.useMacd ?? false,
+      macdFast: partial.macdFast ?? 12,
+      macdSlow: partial.macdSlow ?? 26,
+      macdSignal: partial.macdSignal ?? 9,
+      useMacdHist: partial.useMacdHist ?? false,
+      histBarsThreshold: partial.histBarsThreshold ?? 3,
+      useBias: partial.useBias ?? false,
+      useRsi: partial.useRsi ?? false,
+      rsiPeriod: partial.rsiPeriod ?? 14,
+      rsiOverbought: partial.rsiOverbought ?? 70,
+      rsiOversold: partial.rsiOversold ?? 30,
+      openTestPosition: partial.openTestPosition ?? false,
+      ...(isFutures
+        ? {
+            maxContracts: partial.maxContracts ?? 5,
+            closeBeforeExpirationDays: partial.closeBeforeExpirationDays ?? 1,
+            autoCloseOnExpiration: partial.autoCloseOnExpiration ?? false,
+            avoidClearingMinutes: partial.avoidClearingMinutes ?? 2,
+            fallbackStepPrice: partial.fallbackStepPrice,
+            fallbackInitialMargin: partial.fallbackInitialMargin,
+            stepPrice: partial.stepPrice,
+            initialMargin: partial.initialMargin,
+            expirationDate: partial.expirationDate,
+            basicAsset: partial.basicAsset,
+          }
+        : {}),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  };
 
   // URL route & sessionStorage synchronization across all tabs (persists active section across F5 reloads)
   useEffect(() => {
@@ -400,7 +423,9 @@ export default function App() {
       const nextStates: Record<string, BotState> = { ...prevStates };
       configs.forEach((cfg) => {
         if (!nextStates[cfg.id]) {
-          const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
+          const popStock = (cfg.botType === 'futures' ? POPULAR_MOEX_FUTURES : POPULAR_MOEX_STOCKS).find(
+            (s) => s.ticker === cfg.ticker
+          );
           const initPrice = popStock ? popStock.lastPrice : 200;
           nextStates[cfg.id] = createInitialBotState(cfg, initPrice);
         }
@@ -442,7 +467,7 @@ export default function App() {
         ticker: c.ticker,
         botType: c.botType || 'antigeil',
         broker: c.broker,
-        classCode: 'TQBR',
+        classCode: c.classCode || (c.botType === 'futures' ? 'SPBFUT' : 'TQBR'),
         token: globalRefreshToken,
       }))
     };
@@ -466,13 +491,20 @@ export default function App() {
         const now = Date.now();
         const shouldSlowPoll = now - lastSlowPoll >= 5000;
         const tickers: string[] = Array.from(new Set(configs.map((c) => c.ticker)));
+        const classCodesMap: Record<string, string> = {};
+        configs.forEach((c) => {
+          if (c.ticker) {
+            const tk = c.ticker.trim().toUpperCase();
+            classCodesMap[tk] = c.classCode || (c.botType === 'futures' ? 'SPBFUT' : 'TQBR');
+          }
+        });
 
         // Fast query: local bot process statuses and state (<10ms)
         // Slow query: remote /api/system and external iss.moex.com
         const [botList, sys, quotes] = await Promise.all([
           botApiService.getAllBotStatuses(),
           shouldSlowPoll ? botApiService.getSystemInfo() : Promise.resolve(cachedSys),
-          shouldSlowPoll && tickers.length > 0 ? fetchBatchMoexQuotes(tickers) : Promise.resolve(cachedQuotes)
+          shouldSlowPoll && tickers.length > 0 ? fetchBatchMoexQuotes(tickers, classCodesMap) : Promise.resolve(cachedQuotes)
         ]);
 
         if (!isMounted) return;
@@ -531,6 +563,8 @@ export default function App() {
                   totalPnlRub: proc.state.total_realized_profit,
                   cyclesCompleted: procCycles,
                   tradesCount: procTrades,
+                  multikState: proc.state.multik_state ?? cur.multikState,
+                  futuresState: proc.state.futures_state ?? cur.futuresState,
                   currentPrice:
                     proc.state.last_price && proc.state.last_price > 0
                       ? proc.state.last_price
@@ -562,11 +596,12 @@ export default function App() {
                 if (Math.abs(cur.currentPrice - live.lastPrice) > 0.001) {
                   updated = true;
                   const newPrice = live.lastPrice;
+                  const isAntigeil = (cfg.botType || 'antigeil') === 'antigeil';
                   next[cfg.id] = {
                     ...cur,
                     currentPrice: newPrice,
-                    targetTakeProfitPrice: cur.currentQuantity > 0 ? cur.targetTakeProfitPrice : newPrice * (1 + cfg.Z / 100),
-                    dropThreshold: cur.currentQuantity > 0 ? cur.dropThreshold : newPrice * (1 - cfg.P / 100),
+                    targetTakeProfitPrice: !isAntigeil || cur.currentQuantity > 0 ? cur.targetTakeProfitPrice : newPrice * (1 + cfg.Z / 100),
+                    dropThreshold: !isAntigeil || cur.currentQuantity > 0 ? cur.dropThreshold : newPrice * (1 - cfg.P / 100),
                   };
                 }
               }
@@ -665,7 +700,9 @@ export default function App() {
     // Ensure initial state exists before logging
     setStates((prev) => {
       if (prev[configId]) return prev;
-      const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
+      const popStock = (cfg.botType === 'futures' ? POPULAR_MOEX_FUTURES : POPULAR_MOEX_STOCKS).find(
+        (s) => s.ticker === cfg.ticker
+      );
       return {
         ...prev,
         [configId]: createInitialBotState(cfg, popStock?.lastPrice || 100),
@@ -702,6 +739,23 @@ export default function App() {
 
     setStates((prev) => {
       const bState = prev[configId] || createInitialBotState(cfg);
+      const isTrendBot = cfg.botType === 'multik' || cfg.botType === 'futures';
+
+      if (isTrendBot) {
+        return {
+          ...prev,
+          [configId]: {
+            ...bState,
+            status: 'running',
+            currentQuantity: bState.currentQuantity || 0,
+            currentInvested: bState.currentInvested || 0,
+            currentAction: `Фоновый процесс Python активен (PID: ${res.pid || 'online'}). Ожидание сигналов и рыночных данных...`,
+            wsConnected: true,
+            startedAt: new Date().toISOString(),
+          },
+        };
+      }
+
       const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
       const price = bState.currentPrice || popStock?.lastPrice || 100;
       const lotSize = popStock?.lotSize || 1;
@@ -740,9 +794,9 @@ export default function App() {
       : configOrId;
     if (!cfg) return;
 
-    // Multik robot restriction: Only PRO and Admin users can run Multik
+    // Multik & Futures robot restriction: Only PRO and Admin users can run Multik/Futures
     const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
-    if (cfg.botType === 'multik' && !isProOrAdmin) {
+    if ((cfg.botType === 'multik' || cfg.botType === 'futures') && !isProOrAdmin) {
       setMultikProModalTarget({ isOpen: true, botName: cfg.name || cfg.ticker });
       return;
     }
@@ -845,9 +899,9 @@ export default function App() {
 
   const handleStartAll = async (skipTokenCheck = false) => {
     const isProOrAdmin = currentUser?.role === 'pro' || currentUser?.role === 'admin';
-    const multikBots = configs.filter(c => c.botType === 'multik');
-    if (!isProOrAdmin && multikBots.length > 0 && configs.length === multikBots.length) {
-      setMultikProModalTarget({ isOpen: true, botName: 'Все роботы Multik' });
+    const proOnlyBots = configs.filter(c => c.botType === 'multik' || c.botType === 'futures');
+    if (!isProOrAdmin && proOnlyBots.length > 0 && configs.length === proOnlyBots.length) {
+      setMultikProModalTarget({ isOpen: true, botName: 'Все роботы Multik / Futures' });
       return;
     }
 
@@ -878,7 +932,7 @@ export default function App() {
         name: c.name,
         ticker: c.ticker,
         botType: c.botType || 'antigeil',
-        classCode: 'TQBR',
+        classCode: c.classCode || (c.botType === 'futures' ? 'SPBFUT' : 'TQBR'),
         token: globalRefreshToken
       }))
     };
@@ -1104,19 +1158,21 @@ export default function App() {
 
   // Apply Preset
   const handleApplyPreset = (preset: PresetConfig) => {
+    const isFutures = preset.botType === 'futures';
     const isMultik = preset.botType === 'multik';
     setEditingConfig({
       id: `bot-${Date.now()}`,
       name: `${preset.name} (Экземпляр)`,
-      ticker: preset.ticker || 'SBER',
-      botType: isMultik ? 'multik' : 'antigeil',
-      E: preset.recommendedWallet,
+      ticker: preset.ticker || (isFutures ? 'CNYRUBF' : 'SBER'),
+      botType: isFutures ? 'futures' : isMultik ? 'multik' : 'antigeil',
+      classCode: preset.classCode || (isFutures ? 'SPBFUT' : 'TQBR'),
+      E: isFutures || isMultik ? (preset.recommendedWallet || 0) : preset.recommendedWallet,
       C: preset.C ?? 0.8,
       P: preset.P ?? 1.5,
       Z: preset.Z ?? 0.8,
       orderType: preset.orderType || 'market',
-      color: isMultik ? '#9333ea' : '#10b981',
-      // Multik strategy configuration:
+      color: isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#10b981',
+      // Multik & Futures strategy configuration:
       tradeMode: preset.tradeMode || 'both',
       timeframe: preset.timeframe || 'M5',
       maxPositionPercent: preset.maxPositionPercent ?? 50,
@@ -1146,6 +1202,20 @@ export default function App() {
       rsiOversold: preset.rsiOversold ?? 30,
       useBias: preset.useBias ?? false,
       openTestPosition: preset.openTestPosition ?? false,
+      ...(isFutures
+        ? {
+            maxContracts: preset.maxContracts ?? 5,
+            closeBeforeExpirationDays: preset.closeBeforeExpirationDays ?? 1,
+            autoCloseOnExpiration: preset.autoCloseOnExpiration ?? false,
+            avoidClearingMinutes: preset.avoidClearingMinutes ?? 2,
+            fallbackStepPrice: preset.fallbackStepPrice,
+            fallbackInitialMargin: preset.fallbackInitialMargin,
+            stepPrice: preset.stepPrice,
+            initialMargin: preset.initialMargin,
+            expirationDate: preset.expirationDate,
+            basicAsset: preset.basicAsset,
+          }
+        : {}),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });

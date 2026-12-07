@@ -31,7 +31,8 @@ from .base import (
     Position,
     TickerInfo,
     TradingSessionAvailability,
-    classify_moex_msk_window,
+    is_futures_class_code,
+    classify_market_msk_window,
     adjust_price_to_step_decimal,
     adjust_quantity_to_lot,
 )
@@ -49,12 +50,46 @@ class PaperAdapter(BaseExchangeAdapter):
         self._lock = threading.RLock()
 
         self.cash = float(initial_balance)
-        self.positions: Dict[str, Dict[str, float]] = {}  # ticker -> {'qty': float, 'avg_price': float}
+        self.positions: Dict[str, Dict[str, Any]] = {}  # ticker -> {'qty': float, 'avg_price': float, ...}
         self.orders: Dict[str, OrderResult] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._ticker_class_cache: Dict[str, str] = {}
         self._price_cache: Dict[str, Tuple[float, float]] = {}
 
         self._load_state()
+
+    def _resolve_class_code(self, ticker: str, class_code: Optional[str] = None) -> str:
+        clean = (ticker or "").strip().upper()
+        if class_code and str(class_code).strip():
+            cc = str(class_code).strip().upper()
+            if clean:
+                self._ticker_class_cache[clean] = cc
+            return cc
+        if clean:
+            cached_info = self._ticker_info_cache.get(clean)
+            if cached_info and getattr(cached_info, "class_code", None):
+                return str(cached_info.class_code).strip().upper() or "TQBR"
+            cached_cc = self._ticker_class_cache.get(clean)
+            if cached_cc:
+                return cached_cc
+        return "TQBR"
+
+    @staticmethod
+    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+        try:
+            from ..utils import get_futures_spec_moex
+        except ImportError:
+            try:
+                from utils import get_futures_spec_moex
+            except ImportError:
+                try:
+                    from trading_bot.utils import get_futures_spec_moex
+                except ImportError:
+                    return None
+        try:
+            return get_futures_spec_moex(ticker)
+        except Exception:
+            return None
 
     @property
     def broker_id(self) -> str:
@@ -83,6 +118,9 @@ class PaperAdapter(BaseExchangeAdapter):
                     self.cash = float(data.get('cash', self.cash))
                     raw_positions = data.get('positions', {})
                     self.positions = raw_positions if isinstance(raw_positions, dict) else {}
+                    for tkr, pdata in self.positions.items():
+                        if isinstance(pdata, dict) and pdata.get("class_code"):
+                            self._ticker_class_cache[str(tkr).strip().upper()] = str(pdata["class_code"]).strip().upper()
         except Exception:
             pass
 
@@ -129,9 +167,16 @@ class PaperAdapter(BaseExchangeAdapter):
         for ticker, data in snapshot:
             qty = float(data.get('qty', 0.0))
             if abs(qty) > 0.0001:
-                cur_price = self.get_ticker_price(ticker) or float(data.get('avg_price', 0.0))
+                pos_cc = str(data.get("class_code") or self._resolve_class_code(ticker)).strip().upper()
+                cur_price = self.get_ticker_price(ticker, class_code=pos_cc) or float(data.get('avg_price', 0.0))
                 avg_p = float(data.get('avg_price', 0.0))
-                pnl = (cur_price - avg_p) * qty
+                if is_futures_class_code(pos_cc):
+                    info = self.get_ticker_info(ticker, class_code=pos_cc)
+                    step = float(getattr(info, "price_step", 1.0) or 1.0) if info else 1.0
+                    step_pr = float(getattr(info, "step_price", None) or step) if info else step
+                    pnl = ((cur_price - avg_p) / step) * step_pr * qty if step > 0 else (cur_price - avg_p) * qty
+                else:
+                    pnl = (cur_price - avg_p) * qty
                 result.append(Position(
                     ticker=ticker,
                     quantity=qty,
@@ -143,12 +188,51 @@ class PaperAdapter(BaseExchangeAdapter):
                 ))
         return result
 
-    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+    def _build_futures_ticker_info(self, clean: str, spec: Optional[Dict[str, Any]]) -> TickerInfo:
+        if spec:
+            step = float(spec.get("price_step") or 1.0)
+            scale = int(spec.get("price_scale") if spec.get("price_scale") is not None else 0)
+            return TickerInfo(
+                ticker=clean,
+                lot_size=int(spec.get("lot_size") or 1),
+                price_step=step,
+                price_scale=scale,
+                can_short=True,
+                class_code="SPBFUT",
+                name=str(spec.get("shortname") or clean),
+                step_price=spec.get("step_price"),
+                initial_margin_buy=spec.get("initial_margin_buy"),
+                initial_margin_sell=spec.get("initial_margin_sell"),
+                expiration_date=spec.get("expiration_date"),
+                basic_asset=spec.get("basic_asset"),
+            )
+        return TickerInfo(
+            ticker=clean,
+            lot_size=1,
+            price_step=1.0,
+            price_scale=0,
+            can_short=True,
+            class_code="SPBFUT",
+            step_price=1.0,
+        )
+
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
+        hint_cc = self._resolve_class_code(clean, class_code)
+        want_futures = is_futures_class_code(hint_cc)
+
         with self._lock:
             cached = self._ticker_info_cache.get(clean)
-            if cached is not None:
+            if cached is not None and not (want_futures and not cached.is_futures):
                 return cached
+
+        if want_futures:
+            spec = self._load_moex_futures_spec(clean)
+            info = self._build_futures_ticker_info(clean, spec)
+            with self._lock:
+                self._ticker_class_cache[clean] = "SPBFUT"
+                self._ticker_info_cache[clean] = info
+            return info
 
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
@@ -169,18 +253,30 @@ class PaperAdapter(BaseExchangeAdapter):
                         name=str(row.get('SECNAME') or clean)
                     )
                     with self._lock:
+                        self._ticker_class_cache[clean] = "TQBR"
                         self._ticker_info_cache[clean] = info
                     return info
         except Exception:
             pass
+
+        if class_code is None:
+            spec = self._load_moex_futures_spec(clean)
+            if spec:
+                info = self._build_futures_ticker_info(clean, spec)
+                with self._lock:
+                    self._ticker_class_cache[clean] = "SPBFUT"
+                    self._ticker_info_cache[clean] = info
+                return info
 
         default_info = TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code="TQBR")
         with self._lock:
             self._ticker_info_cache[clean] = default_info
         return default_info
 
-    def get_ticker_price(self, ticker: str) -> Optional[float]:
+    def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_fut = is_futures_class_code(eff_cc)
         now_ts = time_module.time()
         with self._lock:
             cached = self._price_cache.get(clean)
@@ -188,7 +284,15 @@ class PaperAdapter(BaseExchangeAdapter):
                 return cached[0]
 
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            if is_fut:
+                url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/{clean}.json"
+                md_fields = ('LAST', 'LCURRENTPRICE', 'CURRENTPRICE', 'SETTLEPRICE', 'OPEN')
+                sec_fields = ('PREVSETTLEPRICE', 'SETTLEPRICE', 'PREVPRICE')
+            else:
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+                md_fields = ('LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN')
+                sec_fields = ('PREVPRICE', 'PREVWAPRICE', 'PREVLEGALCLOSEPRICE')
+
             resp = self.session.get(url, params={'iss.meta': 'off'}, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
@@ -198,7 +302,7 @@ class PaperAdapter(BaseExchangeAdapter):
                 md_cols = data.get('marketdata', {}).get('columns', [])
                 if md and md_cols:
                     row = dict(zip(md_cols, md[0]))
-                    for field in ('LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN'):
+                    for field in md_fields:
                         raw_val = row.get(field)
                         if raw_val is not None:
                             try:
@@ -214,7 +318,7 @@ class PaperAdapter(BaseExchangeAdapter):
                     sec_cols = data.get('securities', {}).get('columns', [])
                     if sec and sec_cols:
                         row = dict(zip(sec_cols, sec[0]))
-                        for field in ('PREVPRICE', 'PREVWAPRICE', 'PREVLEGALCLOSEPRICE'):
+                        for field in sec_fields:
                             raw_val = row.get(field)
                             if raw_val is not None:
                                 try:
@@ -297,8 +401,12 @@ class PaperAdapter(BaseExchangeAdapter):
         agg_minutes: int,
         calendar_days: int,
         max_pages: int = 30,
+        class_code: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
+        if is_futures_class_code(class_code):
+            url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/{clean}/candles.json"
+        else:
+            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}/candles.json"
         from_str = (datetime.now(MSK_TZ) - timedelta(days=calendar_days)).strftime("%Y-%m-%d")
 
         raw_rows: List[Tuple[datetime, float, float, float, float, int]] = []
@@ -382,8 +490,15 @@ class PaperAdapter(BaseExchangeAdapter):
         bars = [aggregated[k] for k in sorted(aggregated.keys())]
         return bars
 
-    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+    def get_candles(
+        self,
+        ticker: str,
+        interval_minutes: int = 5,
+        count: int = 100,
+        class_code: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
         req_count = max(1, int(count or 100))
         base_interval, agg_minutes = self._resolve_iss_interval(interval_minutes)
 
@@ -398,10 +513,10 @@ class PaperAdapter(BaseExchangeAdapter):
             calendar_days = max(4, int((needed_mins / 720.0 + 1.0) * 1.55) + 3)
 
         try:
-            bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days)
+            bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days, class_code=eff_cc)
             # Запасная догрузка на случай длинных праздничных выходных на MOEX
             if len(bars) < min(req_count, 30):
-                bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days + 12)
+                bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days + 12, class_code=eff_cc)
             if bars:
                 return bars[-req_count:] if len(bars) > req_count else bars
         except Exception:
@@ -463,6 +578,98 @@ class PaperAdapter(BaseExchangeAdapter):
             "price": adj_price,
             "quantity": adj_qty,
         }
+
+        is_futures = bool(info and getattr(info, "is_futures", False))
+        if is_futures:
+            step_pr = float(getattr(info, "step_price", None) or step or 1.0)
+            unit_go = info.effective_initial_margin("buy" if side.is_buy() else "sell")
+            if unit_go is None or unit_go <= 0:
+                notional_1 = ((adj_price / step) * step_pr) if (step > 0) else adj_price
+                unit_go = max(1.0, notional_1 * 0.15)
+            notional = (((adj_price / step) * step_pr) if step > 0 else adj_price) * adj_qty
+            commission = notional * 0.0004
+            delta = float(adj_qty) if side.is_buy() else -float(adj_qty)
+
+            with self._lock:
+                pos = self.positions.get(clean, {'qty': 0.0, 'avg_price': 0.0, 'margin_blocked': 0.0, 'class_code': 'SPBFUT'})
+                prev_qty = float(pos.get('qty', 0.0))
+                prev_avg = float(pos.get('avg_price', 0.0))
+                prev_margin = float(pos.get('margin_blocked', abs(prev_qty) * unit_go))
+
+                same_direction = (prev_qty == 0) or (prev_qty > 0 and delta > 0) or (prev_qty < 0 and delta < 0)
+                if same_direction:
+                    req_margin = adj_qty * unit_go
+                    if self.cash < req_margin + commission:
+                        res = OrderResult(
+                            success=False,
+                            order_id=oid,
+                            client_order_id=cid,
+                            status=OrderStatus.REJECTED,
+                            error_message=f"Недостаточно виртуального ГО: требуется {req_margin+commission:.2f} ₽, доступно {self.cash:.2f} ₽",
+                            raw_data=raw_meta,
+                            broker=self._broker_id
+                        )
+                        self.orders[cid] = res
+                        self.orders[oid] = res
+                        return res
+                    self.cash -= (req_margin + commission)
+                    new_qty = prev_qty + delta
+                    new_avg = ((abs(prev_qty) * prev_avg) + (adj_qty * adj_price)) / abs(new_qty) if abs(new_qty) > 0 else 0.0
+                    new_margin = prev_margin + req_margin
+                else:
+                    closed_qty = min(abs(prev_qty), float(adj_qty))
+                    rem_open_qty = float(adj_qty) - closed_qty
+                    released_margin = prev_margin * (closed_qty / abs(prev_qty)) if abs(prev_qty) > 0 else 0.0
+                    price_diff = (adj_price - prev_avg) if prev_qty > 0 else (prev_avg - adj_price)
+                    realized_pnl = ((price_diff / step) * step_pr if step > 0 else price_diff) * closed_qty
+                    new_open_margin = rem_open_qty * unit_go
+
+                    if self.cash + released_margin + realized_pnl < new_open_margin + commission:
+                        res = OrderResult(
+                            success=False,
+                            order_id=oid,
+                            client_order_id=cid,
+                            status=OrderStatus.REJECTED,
+                            error_message=f"Недостаточно виртуального ГО для разворота позиции: требуется {new_open_margin+commission:.2f} ₽",
+                            raw_data=raw_meta,
+                            broker=self._broker_id
+                        )
+                        self.orders[cid] = res
+                        self.orders[oid] = res
+                        return res
+
+                    self.cash += released_margin + realized_pnl - new_open_margin - commission
+                    new_qty = prev_qty + delta
+                    if rem_open_qty > 0:
+                        new_avg = adj_price
+                        new_margin = new_open_margin
+                    else:
+                        new_avg = prev_avg if abs(new_qty) > 1e-9 else 0.0
+                        new_margin = max(0.0, prev_margin - released_margin)
+
+                self.positions[clean] = {
+                    'qty': new_qty,
+                    'avg_price': new_avg,
+                    'margin_blocked': new_margin,
+                    'class_code': 'SPBFUT',
+                }
+
+                res = OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid,
+                    status=OrderStatus.FILLED,
+                    executed_qty=float(adj_qty),
+                    avg_price=adj_price,
+                    commission=commission,
+                    raw_data=raw_meta,
+                    broker=self._broker_id
+                )
+                self.orders[cid] = res
+                self.orders[oid] = res
+
+            self._save_state()
+            return res
 
         cost = adj_qty * adj_price
         commission = cost * 0.0004  # 0.04% commission simulation
@@ -563,17 +770,24 @@ class PaperAdapter(BaseExchangeAdapter):
                     res.append(ord_res)
         return res
 
-    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
-        """В режиме симуляции (Paper) статус торгов определяется общими правилами MOEX (UTC<->МСК + MOEX ISS)."""
+    def get_trading_availability(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> TradingSessionAvailability:
+        """В режиме симуляции (Paper) статус торгов определяется общими правилами MOEX (TQBR/FORTS + MOEX ISS)."""
         clean = (ticker or "SBER").strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        moex_board = "RFUD" if is_futures_class_code(eff_cc) else "TQBR"
         is_market = (order_type or "market").strip().lower() == "market"
         now_utc = datetime.now(timezone.utc)
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(now_utc, class_code=eff_cc)
 
         if not lim_win:
             return TradingSessionAvailability(
                 available=False,
-                reason=f"Paper: ночной перерыв — {win_label}",
+                reason=f"Paper: торги закрыты — {win_label}",
                 market_available=False,
                 limit_available=False,
                 session_key=win_key,
@@ -588,7 +802,7 @@ class PaperAdapter(BaseExchangeAdapter):
                 get_moex_trading_status = None
 
         if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            moex_st, moex_sess = get_moex_trading_status(clean, moex_board)
             if moex_st == "N":
                 return TradingSessionAvailability(
                     available=False,
@@ -636,6 +850,11 @@ class PaperAdapter(BaseExchangeAdapter):
             session_key=win_key,
         )
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        res = self.get_trading_availability(ticker, order_type=order_type)
+    def is_trading_available(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
         return res.available, res.reason

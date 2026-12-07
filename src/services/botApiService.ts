@@ -86,7 +86,7 @@ export interface BotProcessStatus {
   lastLog: string;
   logsCount: number;
   state?: {
-    bot_type?: 'antigeil' | 'multik';
+    bot_type?: 'antigeil' | 'multik' | 'futures';
     position_open: boolean;
     current_step: number;
     current_quantity: number;
@@ -104,6 +104,7 @@ export interface BotProcessStatus {
     scale?: number;
     updated_at: string;
     multik_state?: any;
+    futures_state?: any;
   };
 }
 
@@ -944,7 +945,7 @@ export interface ClientBotTradeRecord {
   userId: string;
   botId: string;
   botName: string;
-  botType: 'antigeil' | 'multik';
+  botType: 'antigeil' | 'multik' | 'futures';
   broker: string;
   ticker: string;
   side: 'BUY' | 'SELL';
@@ -965,7 +966,7 @@ export interface ClientBotDetailedStat {
   botId: string;
   name: string;
   ticker: string;
-  botType: 'antigeil' | 'multik';
+  botType: 'antigeil' | 'multik' | 'futures';
   broker: string;
   brokerName: string;
   status: 'running' | 'stopped' | 'error';

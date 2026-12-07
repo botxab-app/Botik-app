@@ -21,7 +21,7 @@ import { botApiService } from '../../services/botApiService';
 import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
 import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
-import { formatTradeReason } from '../../utils/backtestReason';
+import { formatExitReason, formatTradeReason } from '../../utils/backtestReason';
 
 interface SharedBacktestModalProps {
   shareToken?: string | null;
@@ -61,7 +61,9 @@ export function buildBotConfigFromBacktestParams(
   record: SavedBacktestRecord
 ): Partial<BotConfig> {
   const p = (record.params || {}) as Partial<BacktestRunRequest>;
-  const isMultik = record.strategy === 'multik' || p.strategy === 'multik';
+  const resolvedStrategy = record.strategy || p.strategy;
+  const isFutures = resolvedStrategy === 'futures';
+  const isMultik = resolvedStrategy === 'multik';
   const validBrokers = new Set(['bcs', 'tinkoff', 'finam', 'alor', 'paper']);
   const brokerRaw = p.broker === 'tbank' ? 'tinkoff' : p.broker || 'bcs';
   const broker = (validBrokers.has(brokerRaw) ? brokerRaw : 'bcs') as BrokerType;
@@ -73,7 +75,10 @@ export function buildBotConfigFromBacktestParams(
     name: `${record.ticker} (${record.title.slice(0, 32)})`,
     ticker: record.ticker || 'SBER',
     broker,
-    botType: isMultik ? 'multik' : 'antigeil',
+    botType: isFutures ? 'futures' : isMultik ? 'multik' : 'antigeil',
+    ...(isFutures || p.classCode
+      ? { classCode: p.classCode || record.dataset?.class_code || 'SPBFUT' }
+      : {}),
     E: Number(p.E ?? p.initialCash ?? 50000),
     C: Number(p.C ?? 0.8),
     P: Number(p.P ?? 1.5),
@@ -81,7 +86,7 @@ export function buildBotConfigFromBacktestParams(
     orderType: p.orderType === 'limit' ? 'limit' : 'market',
     startAmountM: p.startAmountM,
     startLots: p.startLots,
-    color: isMultik ? '#9333ea' : '#10b981',
+    color: isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#10b981',
     tradeMode: p.tradeMode || 'both',
     timeframe: tf,
     maxPositionPercent: p.maxPositionPercent ?? 50,
@@ -109,6 +114,16 @@ export function buildBotConfigFromBacktestParams(
     rsiPeriod: p.rsiPeriod ?? 14,
     rsiOverbought: p.rsiOverbought ?? 70,
     rsiOversold: p.rsiOversold ?? 30,
+    ...(isFutures
+      ? {
+          maxContracts: p.maxContracts,
+          closeBeforeExpirationDays: p.closeBeforeExpirationDays ?? 1,
+          autoCloseOnExpiration: p.autoCloseOnExpiration ?? false,
+          avoidClearingMinutes: p.avoidClearingMinutes ?? 2,
+          fallbackStepPrice: p.fallbackStepPrice,
+          fallbackInitialMargin: p.fallbackInitialMargin,
+        }
+      : {}),
   };
 }
 
@@ -168,6 +183,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
   const report = record?.report;
   const summary = report?.summary;
   const priceScale = report?.dataset?.price_scale ?? 2;
+  const isFuturesReport = record?.strategy === 'futures' || Boolean(report?.dataset?.is_futures);
   const canViewConfig = Boolean(record && (record.includeConfig || record.isOwner));
   const canCopyShareLink = Boolean(record && record.shareToken && (record.isPublic || record.isOwner));
 
@@ -188,7 +204,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
     const rows =
       tradesViewMode === 'trades'
         ? [
-            ['#', 'Сторона', 'Вход (UTC)', 'Выход (UTC)', 'Цена входа', 'Цена выхода', 'Кол-во', 'Причина', 'Комиссия (RUB)', 'P&L (RUB)', 'P&L (%)'],
+            ['#', 'Сторона', 'Вход (UTC)', 'Выход (UTC)', 'Цена входа', 'Цена выхода', 'Кол-во', 'Причина', 'Комиссия (RUB)', 'P&L (RUB)', isFuturesReport ? 'P&L (% ГО)' : 'P&L (%)'],
             ...report.trades.map((t) => [
               t.id,
               t.side,
@@ -256,7 +272,13 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                     {record.ticker} ({record.timeframe})
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{record.strategy === 'multik' ? 'Multik' : 'Antigeil'}</span>
+                  <span>
+                    {record.strategy === 'futures'
+                      ? 'Futures (FORTS)'
+                      : record.strategy === 'multik'
+                        ? 'Multik'
+                        : 'Antigeil'}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{MODE_LABELS[record.mode] || record.mode}</span>
                   <span aria-hidden="true">·</span>
@@ -352,6 +374,16 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                       ) : (
                         <span className="font-mono tabular-nums">
                           {(record.params.tradeMode || 'both').toUpperCase()} · {record.params.strategies?.join(' + ') || 'ma_cross'} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%
+                          {record.strategy === 'futures' && (
+                            <>
+                              {typeof record.params.maxContracts === 'number' && record.params.maxContracts > 0
+                                ? ` · Макс. контр.: ${record.params.maxContracts}`
+                                : ''}
+                              {` · Клиринг: ${record.params.avoidClearingMinutes ?? 2} мин`}
+                              {` · До эксп.: ${record.params.closeBeforeExpirationDays ?? 1} дн.`}
+                              {record.params.autoCloseOnExpiration ? ' · Автозакрытие к эксп.' : ''}
+                            </>
+                          )}
                         </span>
                       )}
                     </div>
@@ -455,6 +487,71 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                   </div>
                 </div>
 
+                {/* Strategy & FORTS Contract Summary Line */}
+                <div className="px-4 py-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  {record.strategy === 'antigeil' ? (
+                    <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
+                      <span>
+                        Макс. шаг сетки: <strong>#{summary.max_step_reached ?? 0}</strong>
+                      </span>
+                      <span>
+                        Ср. цикл: <strong>{(summary.avg_cycle_duration_hours ?? 0).toFixed(1)} ч</strong>
+                      </span>
+                      <span>
+                        Макс. цикл: <strong>{(summary.max_cycle_duration_hours ?? 0).toFixed(1)} ч</strong>
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
+                      <span>
+                        LONG: <strong>{summary.long_trades ?? 0}</strong> ({(summary.long_pnl_rub ?? 0) >= 0 ? '+' : ''}
+                        {(summary.long_pnl_rub ?? 0).toFixed(0)} ₽)
+                      </span>
+                      <span>
+                        SHORT: <strong>{summary.short_trades ?? 0}</strong> ({(summary.short_pnl_rub ?? 0) >= 0 ? '+' : ''}
+                        {(summary.short_pnl_rub ?? 0).toFixed(0)} ₽)
+                      </span>
+                      {isFuturesReport && (
+                        <>
+                          {typeof summary.initial_margin === 'number' && summary.initial_margin > 0 && (
+                            <span>
+                              ГО: <strong>{summary.initial_margin.toLocaleString('ru-RU', { maximumFractionDigits: 0 })} ₽</strong>
+                            </span>
+                          )}
+                          {typeof summary.step_price === 'number' && summary.step_price > 0 && (
+                            <span>
+                              Шаг/ст.шага: <strong>{summary.price_step ?? report.dataset.price_step}/{summary.step_price} ₽</strong>
+                            </span>
+                          )}
+                          {(summary.expiration_date || report.dataset.expiration_date) && (
+                            <span>
+                              Эксп.: <strong>{summary.expiration_date || report.dataset.expiration_date}</strong>
+                            </span>
+                          )}
+                        </>
+                      )}
+                      {summary.exit_reasons && Object.keys(summary.exit_reasons).length > 0 && (
+                        <span className="font-sans text-gray-500 dark:text-slate-400">
+                          Выходы:{' '}
+                          {Object.entries(summary.exit_reasons)
+                            .map(([r, cnt]) => `${formatExitReason(r)}: ${cnt}`)
+                            .join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {summary.open_position_at_end && (
+                    <div className="text-xs font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                      Открыта позиция на конец периода: {summary.open_position_at_end.side.toUpperCase()}{' '}
+                      {summary.open_position_at_end.quantity} {isFuturesReport ? 'контр.' : 'шт.'} @{' '}
+                      {formatMoexPrice(summary.open_position_at_end.average_price, priceScale)} {isFuturesReport ? 'пт.' : '₽'} (
+                      {summary.open_position_at_end.unrealized_pnl_rub >= 0 ? '+' : ''}
+                      {summary.open_position_at_end.unrealized_pnl_rub.toFixed(2)} ₽)
+                    </div>
+                  )}
+                </div>
+
                 {/* VIEW TABS */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
@@ -540,6 +637,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                       points={report.equity_curve}
                       initialCash={summary.initial_cash}
                       priceScale={priceScale}
+                      isFutures={isFuturesReport}
                     />
                   )}
 
@@ -570,10 +668,12 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                                 <th className="py-2.5 px-3">Выход (МСК)</th>
                                 <th className="py-2.5 px-3 text-right">Цена входа</th>
                                 <th className="py-2.5 px-3 text-right">Цена выхода</th>
-                                <th className="py-2.5 px-3 text-right">Шт.</th>
+                                <th className="py-2.5 px-3 text-right">{isFuturesReport ? 'Контр.' : 'Шт.'}</th>
                                 <th className="py-2.5 px-3">Причина</th>
                                 <th className="py-2.5 px-3 text-right">Комиссия</th>
-                                <th className="py-2.5 px-3 text-right">P&amp;L</th>
+                                <th className="py-2.5 px-3 text-right">
+                                  {isFuturesReport ? 'P&L (ROE ГО %)' : 'P&L'}
+                                </th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-gray-100 dark:divide-slate-800 font-mono tabular-nums">
@@ -648,7 +748,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                                   {fl.step !== undefined ? ` (шаг ${fl.step})` : ''}
                                 </td>
                                 <td className="py-2 px-3 text-right">
-                                  {formatMoexPrice(fl.price, priceScale)} ₽
+                                  {formatMoexPrice(fl.price, priceScale)} {isFuturesReport ? 'пт.' : '₽'}
                                 </td>
                                 <td className="py-2 px-3 text-right">{fl.quantity}</td>
                                 <td className="py-2 px-3 text-right">

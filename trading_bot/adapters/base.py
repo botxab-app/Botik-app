@@ -64,6 +64,14 @@ def parse_broker_datetime(raw_val: Any, now_utc: Optional[datetime] = None, defa
     return None
 
 
+FUTURES_CLASS_CODES = ("SPBFUT", "RFUD", "FORTS", "FUT")
+
+
+def is_futures_class_code(class_code: Optional[str]) -> bool:
+    """Возвращает True, если код площадки относится к срочному рынку FORTS."""
+    return str(class_code or "").strip().upper() in FUTURES_CLASS_CODES
+
+
 def classify_moex_msk_window(now_utc: Optional[datetime] = None) -> Tuple[str, bool, bool, str]:
     """
     Классифицирует текущее время по официальным фазам торгов MOEX TQBR в МСК (UTC+3).
@@ -98,6 +106,53 @@ def classify_moex_msk_window(now_utc: Optional[datetime] = None) -> Tuple[str, b
     if dt_time(19, 0) <= t < dt_time(19, 5):
         return f"{msk_day}:EVENING_AUCTION", False, True, "аукцион открытия вечерней сессии (19:00–19:05 МСК)"
     return f"{msk_day}:EVENING", False, True, "вечерняя торговая сессия (19:05–23:50 МСК)"
+
+
+def classify_forts_msk_window(now_utc: Optional[datetime] = None) -> Tuple[str, bool, bool, str]:
+    """
+    Классифицирует текущее время по официальным фазам торгов срочного рынка MOEX FORTS (SPBFUT/RFUD) в МСК (UTC+3).
+    Возвращает: (window_code, market_allowed, limit_allowed, human_label)
+      - Ночь (23:50–08:50 МСК): закрыто для всех заявок
+      - Предторговый период (08:50–09:00 МСК): только лимитные заявки
+      - Утренняя сессия (09:00–10:00 МСК): доступны рыночные и лимитные
+      - Основная сессия ч.1 (10:00–14:00 МСК): доступны рыночные и лимитные
+      - Дневной промежуточный клиринг (14:00–14:05 МСК): торги приостановлены
+      - Основная сессия ч.2 (14:05–18:50 МСК): доступны рыночные и лимитные
+      - Вечерний клиринг (18:50–19:05 МСК): торги приостановлены
+      - Вечерняя сессия (19:05–23:50 МСК): доступны рыночные и лимитные
+    """
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    msk_now = ref_utc.astimezone(MSK_TZ)
+    t = msk_now.time()
+    msk_day = msk_now.strftime("%Y-%m-%d")
+
+    if t < dt_time(8, 50) or t >= dt_time(23, 50):
+        return f"{msk_day}:FORTS_NIGHT", False, False, "ночной перерыв FORTS (23:50–08:50 МСК)"
+    if dt_time(8, 50) <= t < dt_time(9, 0):
+        return f"{msk_day}:FORTS_MORNING_AUCTION", False, True, "аукцион открытия утренней сессии FORTS (08:50–09:00 МСК)"
+    if dt_time(9, 0) <= t < dt_time(10, 0):
+        return f"{msk_day}:FORTS_MORNING", True, True, "утренняя торговая сессия FORTS (09:00–10:00 МСК)"
+    if dt_time(10, 0) <= t < dt_time(14, 0):
+        return f"{msk_day}:FORTS_MAIN", True, True, "основная торговая сессия FORTS (10:00–14:00 МСК)"
+    if dt_time(14, 0) <= t < dt_time(14, 5):
+        return f"{msk_day}:FORTS_DAY_CLEARING", False, False, "дневной клиринг FORTS (14:00–14:05 МСК)"
+    if dt_time(14, 5) <= t < dt_time(18, 50):
+        return f"{msk_day}:FORTS_MAIN", True, True, "основная торговая сессия FORTS (14:05–18:50 МСК)"
+    if dt_time(18, 50) <= t < dt_time(19, 5):
+        return f"{msk_day}:FORTS_EVENING_CLEARING", False, False, "вечерний клиринг FORTS (18:50–19:05 МСК)"
+    return f"{msk_day}:FORTS_EVENING", True, True, "вечерняя торговая сессия FORTS (19:05–23:50 МСК)"
+
+
+def classify_market_msk_window(
+    now_utc: Optional[datetime] = None,
+    class_code: Optional[str] = "TQBR",
+) -> Tuple[str, bool, bool, str]:
+    """Диспетчер расписания MOEX: FORTS (SPBFUT/RFUD) или фондовая секция (TQBR)."""
+    if is_futures_class_code(class_code):
+        return classify_forts_msk_window(now_utc)
+    return classify_moex_msk_window(now_utc)
 
 
 def adjust_price_to_step_decimal(price: float, price_step: float = 0.01, scale: Optional[int] = None) -> float:
@@ -246,7 +301,7 @@ class Position:
 
 @dataclass
 class TickerInfo:
-    """Спецификация торгового инструмента на бирже."""
+    """Спецификация торгового инструмента на бирже (акции TQBR и фьючерсы FORTS/SPBFUT)."""
     ticker: str
     lot_size: int = 1
     price_step: float = 0.01
@@ -256,6 +311,24 @@ class TickerInfo:
     settle_code: str = "T1"
     name: str = ""
     currency: str = "RUB"
+    # Поля срочного рынка (FORTS / SPBFUT):
+    step_price: Optional[float] = None
+    initial_margin_buy: Optional[float] = None
+    initial_margin_sell: Optional[float] = None
+    expiration_date: Optional[str] = None
+    basic_asset: Optional[str] = None
+
+    @property
+    def is_futures(self) -> bool:
+        return is_futures_class_code(self.class_code)
+
+    def effective_initial_margin(self, side: str = "buy") -> Optional[float]:
+        """Возвращает ГО (в рублях) для указанной стороны сделки (buy/sell)."""
+        s = str(side or "buy").strip().lower()
+        primary = self.initial_margin_sell if s in ("sell", "short", "2") else self.initial_margin_buy
+        secondary = self.initial_margin_buy if s in ("sell", "short", "2") else self.initial_margin_sell
+        val = primary if (primary is not None and primary > 0) else secondary
+        return float(val) if (val is not None and val > 0) else None
 
 
 @dataclass

@@ -117,6 +117,7 @@ class FinamRegistration:
     orders: bool
     trades: bool
     account: bool
+    class_code: str = "TQBR"
 
 
 class _BarsStreamHandle:
@@ -177,6 +178,7 @@ class FinamAccountHub:
         self._trade_proxies: Set[Any] = set()
         self._account_proxies: Set[Any] = set()
         self._proxy_regs: Dict[Any, List[FinamRegistration]] = {}
+        self._ticker_class_codes: Dict[str, str] = {}
 
         # Кэш последних цен и свечей (по тикеру / паре)
         self.last: Dict[str, Tuple[float, float]] = {}
@@ -234,6 +236,25 @@ class FinamAccountHub:
         self._master_thread.start()
         log.info(f"[{self.client_id}] запущен общий gRPC/WS-хаб Финам (счёт: {self._get_account_id() or 'авто'})")
 
+    def _resolve_ticker_class_code(self, ticker: str, symbol: str = "") -> str:
+        if "@RTSX" in str(symbol or "").upper():
+            return "SPBFUT"
+        clean = (ticker or "").split("@")[0].strip().upper()
+        if clean:
+            cc = self._ticker_class_codes.get(clean)
+            if cc:
+                return "SPBFUT" if cc in ("SPBFUT", "RFUD", "FORTS", "RTSX", "FUT", "FUTURES") else cc
+            if self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                acc_cc = str(getattr(self.adapter, "_ticker_class_cache", {}).get(clean) or "").strip().upper()
+                if acc_cc:
+                    return "SPBFUT" if acc_cc in ("SPBFUT", "RFUD", "FORTS", "RTSX", "FUT", "FUTURES") else acc_cc
+        return "TQBR"
+
+    def _resolve_finam_symbol(self, ticker: str) -> str:
+        clean = (ticker or "").split("@")[0].strip().upper()
+        cc = self._ticker_class_codes.get(clean)
+        return _format_finam_symbol(ticker, class_code=cc, adapter=self.adapter)
+
     def register(self, reg: FinamRegistration) -> None:
         need_bar_start = False
         need_quote_refresh = False
@@ -242,6 +263,15 @@ class FinamAccountHub:
 
         with self._lock:
             self._proxy_regs.setdefault(reg.proxy, []).append(reg)
+            reg_cc = str(getattr(reg, "class_code", "") or "").strip().upper()
+            if reg.ticker and reg_cc:
+                norm_cc = "SPBFUT" if reg_cc in ("SPBFUT", "RFUD", "FORTS", "RTSX", "FUT", "FUTURES") else reg_cc
+                if reg.ticker not in self._ticker_class_codes or norm_cc == "SPBFUT":
+                    self._ticker_class_codes[reg.ticker] = norm_cc
+                if self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache") and norm_cc == "SPBFUT":
+                    self.adapter._ticker_class_cache[reg.ticker] = "SPBFUT"
+                    if hasattr(self.adapter, "_ticker_symbol_cache"):
+                        self.adapter._ticker_symbol_cache[reg.ticker] = f"{reg.ticker}@RTSX"
 
             if reg.candles:
                 bkey = (reg.ticker, reg.timeframe)
@@ -708,7 +738,8 @@ class FinamAccountHub:
 
         handle = _BarsStreamHandle(ticker, tf_str)
         self._bars_handles[bkey] = handle
-        sym = _format_finam_symbol(ticker)
+        sym = self._resolve_finam_symbol(ticker)
+        bar_cc = self._resolve_ticker_class_code(ticker, sym)
         finam_tf_name = FINAM_TIMEFRAME_MAP.get(tf_str, "TIME_FRAME_M5")
         grpc_tf = getattr(GrpcTimeFrame, finam_tf_name, GrpcTimeFrame.TIME_FRAME_M5) if GrpcTimeFrame is not None else None
         interval_mins = FINAM_TIMEFRAME_MINUTES.get(finam_tf_name, 5)
@@ -729,7 +760,7 @@ class FinamAccountHub:
                             dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc) if b.timestamp else datetime.now(timezone.utc)
                             candle = self.candle_cls(
                                 ticker=ticker,
-                                class_code="TQBR",
+                                class_code=bar_cc,
                                 interval=interval_mins,
                                 open=_parse_finam_decimal(b.open, cl),
                                 high=_parse_finam_decimal(b.high, cl),
@@ -842,7 +873,7 @@ class FinamAccountHub:
                 with self._lock:
                     gen = self._quote_generation
                     tickers = sorted(self._quote_subs.keys())
-                symbols = [_format_finam_symbol(t) for t in tickers if t]
+                symbols = [self._resolve_finam_symbol(t) for t in tickers if t]
                 if not symbols:
                     time.sleep(0.5)
                     continue
@@ -890,7 +921,7 @@ class FinamAccountHub:
                                 if bid_p > 0 or ask_p > 0:
                                     ob_dict = {
                                         "ticker": q_tkr,
-                                        "classCode": "TQBR",
+                                        "classCode": self._resolve_ticker_class_code(q_tkr, q_sym_raw),
                                         "depth": 1,
                                         "dateTime": datetime.now(timezone.utc).isoformat(),
                                         "bids": [{"price": bid_p, "quantity": int(_parse_finam_decimal(getattr(q, "bid_size", 1), 1))}] if bid_p > 0 else [],
@@ -1104,7 +1135,7 @@ class FinamAccountHub:
             b_keys = list(self._bar_subs.keys())
 
         if q_tickers:
-            syms = [_format_finam_symbol(t) for t in q_tickers]
+            syms = [self._resolve_finam_symbol(t) for t in q_tickers]
             ws.send(json.dumps({
                 "action": "SUBSCRIBE",
                 "type": "QUOTES",
@@ -1118,7 +1149,7 @@ class FinamAccountHub:
             ws.send(json.dumps({
                 "action": "SUBSCRIBE",
                 "type": "BARS",
-                "data": {"symbol": _format_finam_symbol(tkr), "timeframe": finam_tf},
+                "data": {"symbol": self._resolve_finam_symbol(tkr), "timeframe": finam_tf},
                 "token": clean_token,
             }))
             self._ws_active_bars.add((tkr, tf_str))
@@ -1152,7 +1183,7 @@ class FinamAccountHub:
                     ws.send(json.dumps({
                         "action": "SUBSCRIBE",
                         "type": "QUOTES",
-                        "data": {"symbols": [_format_finam_symbol(tkr)]},
+                        "data": {"symbols": [self._resolve_finam_symbol(tkr)]},
                         "token": clean_token,
                     }))
                     self._ws_active_quotes.add(tkr)
@@ -1166,7 +1197,7 @@ class FinamAccountHub:
                         ws.send(json.dumps({
                             "action": "UNSUBSCRIBE",
                             "type": "QUOTES",
-                            "data": {"symbols": [_format_finam_symbol(tkr)]},
+                            "data": {"symbols": [self._resolve_finam_symbol(tkr)]},
                             "token": clean_token,
                         }))
                     except Exception:
@@ -1181,7 +1212,7 @@ class FinamAccountHub:
                     ws.send(json.dumps({
                         "action": "SUBSCRIBE",
                         "type": "BARS",
-                        "data": {"symbol": _format_finam_symbol(tkr), "timeframe": finam_tf},
+                        "data": {"symbol": self._resolve_finam_symbol(tkr), "timeframe": finam_tf},
                         "token": clean_token,
                     }))
                     self._ws_active_bars.add(bkey)
@@ -1197,7 +1228,7 @@ class FinamAccountHub:
                         ws.send(json.dumps({
                             "action": "UNSUBSCRIBE",
                             "type": "BARS",
-                            "data": {"symbol": _format_finam_symbol(tkr), "timeframe": finam_tf},
+                            "data": {"symbol": self._resolve_finam_symbol(tkr), "timeframe": finam_tf},
                             "token": clean_token,
                         }))
                     except Exception:
@@ -1349,6 +1380,7 @@ class FinamAccountHub:
                 with self._lock:
                     target_tfs = [tf for (t, tf) in self._bar_subs.keys() if t == ticker]
             bars_list = payload.get("bars", [])
+            bar_cc = self._resolve_ticker_class_code(ticker, symbol)
             if isinstance(bars_list, list):
                 for tf_str in target_tfs:
                     finam_tf = FINAM_TIMEFRAME_MAP.get(tf_str, "TIME_FRAME_M5")
@@ -1362,7 +1394,7 @@ class FinamAccountHub:
                         now_dt = datetime.now(timezone.utc)
                         candle = self.candle_cls(
                             ticker=ticker,
-                            class_code="TQBR",
+                            class_code=bar_cc,
                             interval=interval_mins,
                             open=_parse_finam_decimal(b.get("open"), cl),
                             high=_parse_finam_decimal(b.get("high"), cl),
@@ -1618,9 +1650,21 @@ def make_finam_proxy_class(registry: FinamHubRegistry):
             self._hub = hub
 
             for inst in instruments or []:
-                t = str(inst.get("ticker") or "").split("@")[0].strip().upper()
+                raw_sym = str(inst.get("ticker") or "").strip().upper()
+                t = raw_sym.split("@")[0].strip()
                 if not t:
                     continue
+                explicit_cc = str(inst.get("classCode") or "").strip().upper()
+                if "@RTSX" in raw_sym:
+                    explicit_cc = "SPBFUT"
+                elif not explicit_cc and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                    explicit_cc = str(getattr(self.adapter, "_ticker_class_cache", {}).get(t) or "").strip().upper()
+                if explicit_cc in ("SPBFUT", "RFUD", "FORTS", "RTSX", "FUT", "FUTURES"):
+                    explicit_cc = "SPBFUT"
+                if self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache") and explicit_cc:
+                    self.adapter._ticker_class_cache[t] = explicit_cc
+                    if hasattr(self.adapter, "_ticker_symbol_cache"):
+                        self.adapter._ticker_symbol_cache[t] = f"{t}@{'RTSX' if explicit_cc == 'SPBFUT' else 'MISX'}"
                 if t not in self._tickers:
                     self._tickers.append(t)
                 hub.register(
@@ -1634,6 +1678,7 @@ def make_finam_proxy_class(registry: FinamHubRegistry):
                         orders=bool(self.on_order_update),
                         trades=bool(self.on_trade_update),
                         account=bool(self.on_account_update),
+                        class_code=explicit_cc or "TQBR",
                     )
                 )
 

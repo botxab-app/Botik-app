@@ -91,13 +91,37 @@ def _parse_finam_decimal(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _format_finam_symbol(raw_ticker: str) -> str:
-    """Нормализует тикер к формату Финам ('SBER' -> 'SBER@MISX')."""
+_FUTURES_HINTS = {"SPBFUT", "RFUD", "FORTS", "FUT", "FUTURES", "RTSX"}
+
+
+def _is_futures_cc(class_code: Optional[str]) -> bool:
+    return bool(class_code and str(class_code).strip().upper() in _FUTURES_HINTS)
+
+
+def _format_finam_symbol(
+    raw_ticker: str,
+    class_code: Optional[str] = None,
+    adapter: Optional[Any] = None,
+) -> str:
+    """Нормализует тикер к формату Финам ('SBER@MISX' или 'SiM6@RTSX' для FORTS)."""
     clean = (raw_ticker or "").strip().upper()
     if not clean:
         return ""
     if "@" in clean:
         return clean
+    if adapter is not None and hasattr(adapter, "resolve_symbol"):
+        try:
+            resolved = adapter.resolve_symbol(clean, class_code=class_code)
+            if resolved:
+                return resolved
+        except Exception:
+            pass
+    if _is_futures_cc(class_code):
+        return f"{clean}@RTSX"
+    if adapter is not None and hasattr(adapter, "_ticker_class_cache"):
+        cached_cc = str(getattr(adapter, "_ticker_class_cache", {}).get(clean) or "").strip().upper()
+        if _is_futures_cc(cached_cc):
+            return f"{clean}@RTSX"
     return f"{clean}@MISX"
 
 
@@ -193,6 +217,7 @@ class FinamStreamSubscriber:
         self._grpc_threads: List[threading.Thread] = []
 
         self._subscriptions: List[Dict[str, str]] = []
+        self._ticker_class_codes: Dict[str, str] = {}
         self._timeframe_str: str = "M5"
         self._finam_timeframe: str = "TIME_FRAME_M5"
         self._reconnect_delay = 5.0
@@ -201,6 +226,20 @@ class FinamStreamSubscriber:
         self._last_price: Optional[float] = None
         self._using_grpc_stream = False
         self.transport_mode: str = "grpc"
+
+    def _resolve_ticker_class_code(self, ticker: str, symbol: str = "") -> str:
+        if "@RTSX" in str(symbol or "").upper():
+            return "SPBFUT"
+        clean = (ticker or "").split("@")[0].strip().upper()
+        if clean:
+            cc = self._ticker_class_codes.get(clean)
+            if cc:
+                return "SPBFUT" if _is_futures_cc(cc) else cc
+            if self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                acc_cc = str(getattr(self.adapter, "_ticker_class_cache", {}).get(clean) or "").strip().upper()
+                if acc_cc:
+                    return "SPBFUT" if _is_futures_cc(acc_cc) else acc_cc
+        return "TQBR"
 
     def _get_account_id(self) -> str:
         if self.account_id:
@@ -218,6 +257,22 @@ class FinamStreamSubscriber:
             return
 
         self._subscriptions = instruments
+        self._ticker_class_codes.clear()
+        for inst in instruments or []:
+            raw_tkr = str(inst.get("ticker") or "").strip().upper()
+            clean_tkr = raw_tkr.split("@")[0].strip()
+            explicit_cc = str(inst.get("classCode") or "").strip().upper()
+            if "@RTSX" in raw_tkr:
+                explicit_cc = "SPBFUT"
+            if clean_tkr and explicit_cc:
+                norm_cc = "SPBFUT" if _is_futures_cc(explicit_cc) else explicit_cc
+                self._ticker_class_codes[clean_tkr] = norm_cc
+                if self.adapter is not None:
+                    if hasattr(self.adapter, "_ticker_class_cache"):
+                        self.adapter._ticker_class_cache[clean_tkr] = norm_cc
+                    if hasattr(self.adapter, "_ticker_symbol_cache"):
+                        self.adapter._ticker_symbol_cache[clean_tkr] = f"{clean_tkr}@{'RTSX' if norm_cc == 'SPBFUT' else 'MISX'}"
+
         self._timeframe_str = time_frame.upper()
         self._finam_timeframe = self.TIMEFRAME_MAP.get(self._timeframe_str, "TIME_FRAME_M5")
         self._is_running = True
@@ -516,7 +571,11 @@ class FinamStreamSubscriber:
         symbols: List[str] = []
         for inst in self._subscriptions:
             raw_ticker = inst.get("ticker") or ""
-            sym = _format_finam_symbol(raw_ticker)
+            sym = _format_finam_symbol(
+                raw_ticker,
+                class_code=inst.get("classCode") or self._ticker_class_codes.get(str(raw_ticker).split("@")[0].strip().upper()),
+                adapter=self.adapter,
+            )
             if sym and sym not in symbols:
                 symbols.append(sym)
 
@@ -570,10 +629,12 @@ class FinamStreamSubscriber:
                                         pass
                             if (bid_p > 0 or ask_p > 0) and self.on_orderbook_update:
                                 try:
-                                    q_sym = str(getattr(q, "symbol", "") or symbols[0]).split("@")[0]
+                                    q_raw_sym = str(getattr(q, "symbol", "") or symbols[0])
+                                    q_sym = q_raw_sym.split("@")[0].strip().upper()
+                                    q_cc = self._resolve_ticker_class_code(q_sym, q_raw_sym)
                                     self.on_orderbook_update({
                                         "ticker": q_sym,
-                                        "classCode": "TQBR",
+                                        "classCode": q_cc,
                                         "depth": 1,
                                         "dateTime": datetime.now(timezone.utc).isoformat(),
                                         "bids": [{"price": bid_p, "quantity": int(_parse_finam_decimal(getattr(q, "bid_size", 1), 1))}] if bid_p > 0 else [],
@@ -600,6 +661,7 @@ class FinamStreamSubscriber:
                 bars_stream = client.market_data.SubscribeBars(SubscribeBarsRequest(symbol=sym, timeframe=grpc_tf))
                 interval_mins = self.TIMEFRAME_MINUTES.get(self._finam_timeframe, 5)
                 ticker = sym.split("@")[0]
+                bar_cc = self._resolve_ticker_class_code(ticker, sym)
                 for resp in bars_stream:
                     if not self._is_running or not self._using_grpc_stream:
                         break
@@ -611,7 +673,7 @@ class FinamStreamSubscriber:
                         dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc) if b.timestamp else datetime.now(timezone.utc)
                         candle = Candle(
                             ticker=ticker,
-                            class_code="TQBR",
+                            class_code=bar_cc,
                             interval=interval_mins,
                             open=_parse_finam_decimal(b.open, cl),
                             high=_parse_finam_decimal(b.high, cl),
@@ -877,7 +939,11 @@ class FinamStreamSubscriber:
 
         for inst in self._subscriptions:
             raw_ticker = inst.get("ticker") or ""
-            sym = _format_finam_symbol(raw_ticker)
+            sym = _format_finam_symbol(
+                raw_ticker,
+                class_code=inst.get("classCode") or self._ticker_class_codes.get(str(raw_ticker).split("@")[0].strip().upper()),
+                adapter=self.adapter,
+            )
             if sym and sym not in symbols:
                 symbols.append(sym)
 
@@ -967,6 +1033,7 @@ class FinamStreamSubscriber:
         elif sub_type == "BARS" or "bars" in payload:
             symbol = str(payload.get("symbol", "")).strip()
             ticker = symbol.split("@")[0] if symbol else ""
+            bar_cc = self._resolve_ticker_class_code(ticker, symbol)
             bars_list = payload.get("bars", [])
             interval_mins = self.TIMEFRAME_MINUTES.get(self._finam_timeframe, 5)
 
@@ -979,7 +1046,7 @@ class FinamStreamSubscriber:
                         continue
                     candle = Candle(
                         ticker=ticker or "FINAM",
-                        class_code="TQBR",
+                        class_code=bar_cc,
                         interval=interval_mins,
                         open=_parse_finam_decimal(b.get("open"), cl),
                         high=_parse_finam_decimal(b.get("high"), cl),

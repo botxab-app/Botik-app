@@ -47,7 +47,9 @@ export interface BotProcessInfo {
     broker_name?: string;
     bcs_ws_connected?: boolean;
     updated_at: string;
+    class_code?: string;
     multik_state?: any;
+    futures_state?: any;
   };
 }
 
@@ -66,7 +68,7 @@ export interface ActiveBotConfig {
   broker?: 'bcs' | 'tinkoff' | 'finam' | 'alor' | 'paper';
   brokerAccountId?: string;
   brokerToken?: string;
-  botType?: 'antigeil' | 'multik';
+  botType?: 'antigeil' | 'multik' | 'futures';
   E?: number;
   P?: number;
   Z?: number;
@@ -101,6 +103,13 @@ export interface ActiveBotConfig {
   breakevenPercent?: number;
   useBias?: boolean;
   openTestPosition?: boolean;
+  classCode?: string;
+  maxContracts?: number;
+  closeBeforeExpirationDays?: number;
+  autoCloseOnExpiration?: boolean;
+  avoidClearingMinutes?: number;
+  fallbackStepPrice?: number;
+  fallbackInitialMargin?: number;
   [key: string]: any;
 }
 
@@ -451,6 +460,7 @@ class BotProcessManager {
             return (
               cmd.includes('robot_host.py') ||
               cmd.includes('multik_runner.py') ||
+              cmd.includes('futures_runner.py') ||
               cmd.includes('martingale_v3.py') ||
               cmd.includes('python')
             );
@@ -1336,16 +1346,20 @@ class BotProcessManager {
       // =========================================================================
       let args: string[] = [];
 
-      if (config.botType === 'multik') {
+      if (config.botType === 'multik' || config.botType === 'futures') {
+        const isFutures = config.botType === 'futures';
         const strategiesArg = (Array.isArray(config.strategies) && config.strategies.length > 0)
           ? config.strategies.join(',')
           : 'ma_cross';
+        const defaultTicker = isFutures ? 'SiM6' : 'SBER';
+        const defaultLabel = isFutures ? 'Futures' : 'Multik';
 
         args = [
-          'multik_runner.py',
+          isFutures ? 'futures_runner.py' : 'multik_runner.py',
           '--bot-id', botId,
-          '--ticker', config.ticker || 'SBER',
-          '--name', config.name || `Робот ${config.ticker || 'SBER'} (Multik)`,
+          '--bot-type', isFutures ? 'futures' : 'multik',
+          '--ticker', config.ticker || defaultTicker,
+          '--name', config.name || `Робот ${config.ticker || defaultTicker} (${defaultLabel})`,
           '--workdir', workdir,
           '--trade-mode', config.tradeMode || 'both',
           '--order-type', config.orderType || 'market',
@@ -1370,6 +1384,30 @@ class BotProcessManager {
           '--breakeven-percent', String(config.breakevenPercent ?? 1.5),
           '--broker', broker,
         ];
+
+        if (isFutures) {
+          args.push('--class-code', String(config.classCode || 'SPBFUT').trim().toUpperCase());
+          if (config.maxContracts !== undefined && Number(config.maxContracts) > 0) {
+            args.push('--max-contracts', String(Math.floor(Number(config.maxContracts))));
+          }
+          if (config.closeBeforeExpirationDays !== undefined && Number(config.closeBeforeExpirationDays) >= 0) {
+            args.push('--close-before-expiration-days', String(Math.floor(Number(config.closeBeforeExpirationDays))));
+          }
+          if (config.autoCloseOnExpiration) {
+            args.push('--auto-close-on-expiration');
+          }
+          if (config.avoidClearingMinutes !== undefined && Number(config.avoidClearingMinutes) >= 0) {
+            args.push('--avoid-clearing-minutes', String(Math.floor(Number(config.avoidClearingMinutes))));
+          }
+          if (config.fallbackStepPrice !== undefined && Number(config.fallbackStepPrice) > 0) {
+            args.push('--fallback-step-price', String(Number(config.fallbackStepPrice)));
+          }
+          if (config.fallbackInitialMargin !== undefined && Number(config.fallbackInitialMargin) > 0) {
+            args.push('--fallback-initial-margin', String(Number(config.fallbackInitialMargin)));
+          }
+        } else if (config.classCode) {
+          args.push('--class-code', String(config.classCode).trim().toUpperCase());
+        }
 
         if (activeAccountId) {
           args.push('--account-id', activeAccountId);
@@ -1801,11 +1839,15 @@ class BotProcessManager {
             let totalPct = 0;
             let validTrades = 0;
             const tradeCaps: number[] = [];
+            const isFuturesState = state.bot_type === 'futures' || Boolean(state.futures_state);
+            const stateMarginPerContract = Number(state.futures_state?.initial_margin || state.initial_margin || 0);
             for (const item of hist) {
               const q = Number(item?.quantity || 0);
               const ep = Number(item?.entry_price || item?.price || 0);
               const plVal = Number(item?.pl || 0);
-              const cap = q * ep;
+              const itemCap = Number(item?.capital || 0);
+              const itemMargin = Number(item?.initial_margin || stateMarginPerContract || 0);
+              const cap = itemCap > 0 ? itemCap : (isFuturesState && itemMargin > 0 ? q * itemMargin : q * ep);
               if (cap > 0) {
                 totalPct += (plVal / cap) * 100;
                 tradeCaps.push(cap);
@@ -1876,11 +1918,23 @@ class BotProcessManager {
     if (!resolvedTicker) resolvedTicker = ticker || 'UNKNOWN';
     if (!resolvedName) resolvedName = name || `Робот ${resolvedTicker}`;
 
-    // Авто-восстановление состояния после ошибки деления цены лота
+    // Авто-восстановление состояния после ошибки деления цены лота (только для сеточного Antigeil)
     if (state && typeof state === 'object') {
       let stateRepaired = false;
+      const isFuturesBotState =
+        state.bot_type === 'futures' ||
+        Boolean(state.futures_state) ||
+        userBot?.botType === 'futures' ||
+        item?.config?.botType === 'futures';
+      const isMultikBotState =
+        state.bot_type === 'multik' ||
+        Boolean(state.multik_state) ||
+        userBot?.botType === 'multik' ||
+        item?.config?.botType === 'multik';
 
       if (
+        !isFuturesBotState &&
+        !isMultikBotState &&
         state.position_open &&
         typeof state.current_quantity === 'number' &&
         state.current_quantity > 1 &&
@@ -1935,12 +1989,16 @@ class BotProcessManager {
               const qty = Number(ex.quantity || 0);
               const plVal = Number(ex.pl || 0);
               const comm = Number(ex.commission || 0);
+              const stepPrice = Number(ex.step_price || state.futures_state?.step_price || state.step_price || 0);
+              const priceStep = Number(ex.price_step || state.futures_state?.price_step || state.min_step || 0);
+              const hasFuturesPointSpec = stepPrice > 0 && priceStep > 0;
+              const pointMultiplier = isFuturesBotState && hasFuturesPointSpec ? stepPrice / priceStep : 1;
               let isPhantom = false;
               if (tradeModeCfg === 'long' && side === '1') isPhantom = true;
               else if (tradeModeCfg === 'short' && side === '2') isPhantom = true;
               else if (ep > 0 && xp > 0 && Math.abs(ep - xp) / xp > 0.30) isPhantom = true;
-              else if (ep > 0 && xp > 0 && qty > 0) {
-                const expectedRaw = qty * (side === '1' ? ep - xp : xp - ep);
+              else if ((!isFuturesBotState || hasFuturesPointSpec) && ep > 0 && xp > 0 && qty > 0) {
+                const expectedRaw = qty * (side === '1' ? ep - xp : xp - ep) * pointMultiplier;
                 if (Math.abs(plVal - (expectedRaw - comm)) > Math.max(50, Math.abs(expectedRaw) * 0.25)) {
                   isPhantom = true;
                 }

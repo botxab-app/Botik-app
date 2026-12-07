@@ -581,6 +581,46 @@ def decode_instrument_resp(buf: bytes) -> Dict[str, Any]:
     }
 
 
+def decode_future_resp(buf: bytes) -> Dict[str, Any]:
+    """Декодирует FutureResponse (InstrumentsService.FutureBy) из T-Invest API v1."""
+    f = _parse_proto_fields(buf)
+    inst_buf = _get_bytes(f, 1)
+    if not inst_buf:
+        return {}
+    inf = _parse_proto_fields(inst_buf)
+    ts_enum = _get_int32(inf, 25, 0)
+    return {
+        "instrument": {
+            "figi": _get_str(inf, 1),
+            "ticker": _get_str(inf, 2),
+            "classCode": _get_str(inf, 3),
+            "lot": _get_int32(inf, 4, 1) or 1,
+            "currency": _get_str(inf, 5, "rub"),
+            "shortEnabledFlag": _get_bool(inf, 12, True),
+            "name": _get_str(inf, 13),
+            "exchange": _get_str(inf, 14),
+            "futuresType": _get_str(inf, 17),
+            "assetType": _get_str(inf, 18),
+            "basicAsset": _get_str(inf, 19),
+            "basicAssetSize": decode_quotation(_get_bytes(inf, 20)),
+            "expirationDate": decode_timestamp_iso(_get_bytes(inf, 24)),
+            "tradingStatus": SECURITY_TRADING_STATUS_MAP.get(ts_enum, "SECURITY_TRADING_STATUS_UNSPECIFIED"),
+            "buyAvailableFlag": _get_bool(inf, 27, True),
+            "sellAvailableFlag": _get_bool(inf, 28, True),
+            "minPriceIncrement": decode_quotation(_get_bytes(inf, 29)),
+            "apiTradeAvailableFlag": _get_bool(inf, 30, True),
+            "uid": _get_str(inf, 31),
+            "positionUid": _get_str(inf, 33),
+            "forQualInvestorFlag": _get_bool(inf, 36, False),
+            "weekendFlag": _get_bool(inf, 37, False),
+            "initialMarginOnBuy": decode_money_value(_get_bytes(inf, 39)),
+            "initialMarginOnSell": decode_money_value(_get_bytes(inf, 40)),
+            "minPriceIncrementAmount": decode_quotation(_get_bytes(inf, 41)),
+            "instrumentType": "futures",
+        }
+    }
+
+
 def encode_trading_schedules_req(exchange: str = "MOEX", from_dt: Any = None, to_dt: Any = None) -> bytes:
     out = _encode_string_field(1, exchange)
     if from_dt:
@@ -1578,6 +1618,15 @@ class TinkoffGrpcClient:
             "GetInstrumentBy",
             encode_instrument_req(id_type, class_code, instrument_id),
             decode_instrument_resp,
+            timeout=timeout,
+        )
+
+    def get_future_by(self, id_type: int, class_code: str, instrument_id: str, timeout: float = 10.0) -> Dict[str, Any]:
+        return self._unary_call(
+            "InstrumentsService",
+            "FutureBy",
+            encode_instrument_req(id_type, class_code, instrument_id),
+            decode_future_resp,
             timeout=timeout,
         )
 

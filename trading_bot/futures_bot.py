@@ -1,0 +1,727 @@
+# trading_bot/futures_bot.py
+# Торговый бот "Futures" для срочного рынка MOEX FORTS (SPBFUT / RFUD) на базе ядра MABot
+
+import time as time_module
+from datetime import datetime, date, time as dt_time, timedelta, timezone
+from typing import Dict, Optional, List, Any, Tuple
+
+try:
+    from .common import logger, emit_trading_event
+    from .ma_bot import MABot
+    from .adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window
+    from .utils import get_futures_spec_moex
+except ImportError:
+    from common import logger, emit_trading_event
+    from ma_bot import MABot
+    from adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window
+    from utils import get_futures_spec_moex
+
+
+class FuturesBot(MABot):
+    """
+    Торговый бот "Futures" для фьючерсных контрактов MOEX FORTS (SPBFUT / RFUD).
+    Наследует всю сигнальную, ордерную, защитную и WS/REST-инфраструктуру MABot ("Multik"),
+    добавляя:
+    - Расчет размера позиции от Гарантийного Обеспечения (ГО / initial_margin) в целых контрактах
+    - Расчет вариационной маржи (P&L) и задействованного капитала в рублях через step_price / price_step
+    - Оценку ROE % доходности по заблокированному ГО и общего эквити портфеля
+    - Защиту от клиринга FORTS (буфер avoid_clearing_minutes перед 14:00 и 18:50 МСК)
+    - Контроль экспирации контракта (блокировка новых входов и опциональное автозакрытие)
+    - Ограничение максимального объема позиции в контрактах (max_contracts)
+    """
+
+    def __init__(
+        self,
+        refresh_token: str,
+        ticker: str,
+        fast_period: int = 9,
+        slow_period: int = 21,
+        interval_minutes: int = 5,
+        max_position_percent: float = 50,
+        trade_mode: str = "both",
+        order_type: str = "market",
+        clear_console: bool = True,
+        open_test_position: bool = False,
+        strategies: Optional[List[str]] = None,
+        signal_combine_mode: str = "any",
+        strategy_weights: Optional[Dict[str, float]] = None,
+        ma_strategy: str = "cross",
+        divergence_percent: float = 0.5,
+        divergence_entry_distance: float = 0.01,
+        use_ma: bool = True,
+        use_macd: bool = False,
+        use_macd_hist: bool = False,
+        macd_fast: int = 12,
+        macd_slow: int = 26,
+        macd_signal: int = 9,
+        hist_bars_threshold: int = 3,
+        adverse_exit_percent: float = 0.7,
+        use_trailing_stop: bool = False,
+        use_breakeven: bool = False,
+        breakeven_percent: float = 1.5,
+        use_bias: bool = False,
+        use_rsi: bool = False,
+        rsi_period: int = 14,
+        rsi_overbought: int = 70,
+        rsi_oversold: int = 30,
+        use_candle_subscription: bool = True,
+        candle_timeframe: str = "M5",
+        bot_id: Optional[str] = None,
+        name: Optional[str] = None,
+        workdir: str = ".",
+        adapter: Optional[Any] = None,
+        broker: str = "bcs",
+        account_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        backtest_mode: bool = False,
+        closed_candles_only: bool = False,
+        class_code: str = "SPBFUT",
+        bot_type: str = "futures",
+        max_contracts: Optional[int] = None,
+        close_before_expiration_days: int = 1,
+        auto_close_on_expiration: bool = False,
+        avoid_clearing_minutes: int = 2,
+        fallback_step_price: Optional[float] = None,
+        fallback_initial_margin: Optional[float] = None,
+    ):
+        norm_cc = str(class_code or "SPBFUT").strip().upper() or "SPBFUT"
+        if not is_futures_class_code(norm_cc):
+            norm_cc = "SPBFUT"
+
+        self.max_contracts: Optional[int] = (
+            int(max_contracts) if (max_contracts is not None and int(max_contracts) > 0) else None
+        )
+        self.close_before_expiration_days: int = max(
+            0, int(close_before_expiration_days if close_before_expiration_days is not None else 1)
+        )
+        self.auto_close_on_expiration: bool = bool(auto_close_on_expiration)
+        self.avoid_clearing_minutes: int = max(
+            0, min(15, int(avoid_clearing_minutes if avoid_clearing_minutes is not None else 2))
+        )
+        self.fallback_step_price: Optional[float] = (
+            float(fallback_step_price)
+            if (fallback_step_price is not None and float(fallback_step_price) > 0)
+            else None
+        )
+        self.fallback_initial_margin: Optional[float] = (
+            float(fallback_initial_margin)
+            if (fallback_initial_margin is not None and float(fallback_initial_margin) > 0)
+            else None
+        )
+
+        # Откладываем сверку/санацию realized_pl_state до загрузки step_price и price_step инструмента
+        self._futures_spec_ready: bool = False
+        self._expiration_warned_key: Optional[str] = None
+        self._expiration_auto_closed: bool = False
+        self._last_clearing_guard_log: float = 0.0
+        self._last_expiration_guard_log: float = 0.0
+        self._last_max_contracts_log: float = 0.0
+
+        super().__init__(
+            refresh_token=refresh_token,
+            ticker=ticker,
+            fast_period=fast_period,
+            slow_period=slow_period,
+            interval_minutes=interval_minutes,
+            max_position_percent=max_position_percent,
+            trade_mode=trade_mode,
+            order_type=order_type,
+            clear_console=clear_console,
+            open_test_position=open_test_position,
+            strategies=strategies,
+            signal_combine_mode=signal_combine_mode,
+            strategy_weights=strategy_weights,
+            ma_strategy=ma_strategy,
+            divergence_percent=divergence_percent,
+            divergence_entry_distance=divergence_entry_distance,
+            use_ma=use_ma,
+            use_macd=use_macd,
+            use_macd_hist=use_macd_hist,
+            macd_fast=macd_fast,
+            macd_slow=macd_slow,
+            macd_signal=macd_signal,
+            hist_bars_threshold=hist_bars_threshold,
+            adverse_exit_percent=adverse_exit_percent,
+            use_trailing_stop=use_trailing_stop,
+            use_breakeven=use_breakeven,
+            breakeven_percent=breakeven_percent,
+            use_bias=use_bias,
+            use_rsi=use_rsi,
+            rsi_period=rsi_period,
+            rsi_overbought=rsi_overbought,
+            rsi_oversold=rsi_oversold,
+            use_candle_subscription=use_candle_subscription,
+            candle_timeframe=candle_timeframe,
+            bot_id=bot_id,
+            name=name,
+            workdir=workdir,
+            adapter=adapter,
+            broker=broker,
+            account_id=account_id,
+            user_id=user_id,
+            backtest_mode=backtest_mode,
+            closed_candles_only=closed_candles_only,
+            class_code=norm_cc,
+            bot_type="futures",
+        )
+
+        # Страховка параметров на случай неполных данных от адаптера при инициализации
+        self._apply_futures_spec_fallbacks()
+        self._futures_spec_ready = True
+
+        # Пересчитываем задействованный капитал (ГО) для восстановленных с диска позиций
+        if self.position_open and self.current_quantity > 0:
+            self.current_invested = self._compute_position_invested(
+                self.current_quantity, self.average_price, side="long"
+            )
+        if self.short_position_open and self.short_quantity > 0:
+            self.short_invested = self._compute_position_invested(
+                self.short_quantity, self.short_average_price, side="short"
+            )
+
+        if not self.backtest_mode:
+            if self.execution_history:
+                self._sanitize_corrupted_pl_history()
+            self.save_state()
+
+    @staticmethod
+    def _get_bot_label() -> str:
+        return "Futures"
+
+    def _sanitize_corrupted_pl_history(self):
+        # Пока спецификация фьючерса (step_price / price_step) не загружена,
+        # базовый чек ожидает 1:1 рубли-пункты и удалил бы валидные фьючерсные сделки.
+        if not getattr(self, "_futures_spec_ready", False):
+            return
+        return super()._sanitize_corrupted_pl_history()
+
+    def _apply_futures_spec_fallbacks(self) -> None:
+        if (not self.step_price or float(self.step_price) <= 0) and self.fallback_step_price:
+            self.step_price = float(self.fallback_step_price)
+        if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and self.fallback_initial_margin:
+            self.initial_margin_buy = float(self.fallback_initial_margin)
+        if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and self.fallback_initial_margin:
+            self.initial_margin_sell = float(self.fallback_initial_margin)
+        if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and (
+            self.initial_margin_buy and float(self.initial_margin_buy) > 0
+        ):
+            self.initial_margin_sell = float(self.initial_margin_buy)
+        if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and (
+            self.initial_margin_sell and float(self.initial_margin_sell) > 0
+        ):
+            self.initial_margin_buy = float(self.initial_margin_sell)
+        if not is_futures_class_code(getattr(self, "class_code", None)):
+            self.class_code = "SPBFUT"
+        self.is_can_short = True
+        if not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0:
+            self.price_step = 1.0
+            self.minimum_step = 1.0
+        if getattr(self, "price_scale", None) is None:
+            self.price_scale = 0 if self.price_step >= 1.0 else 2
+
+    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict]:
+        target_cc = str(class_code or getattr(self, "class_code", "SPBFUT") or "SPBFUT").strip().upper() or "SPBFUT"
+        if not is_futures_class_code(target_cc):
+            target_cc = "SPBFUT"
+        res = super().get_instrument_info(ticker, class_code=target_cc)
+
+        needs_moex_enrich = (
+            (not getattr(self, "step_price", None) or float(self.step_price or 0.0) <= 0)
+            or (not getattr(self, "initial_margin_buy", None) or float(self.initial_margin_buy or 0.0) <= 0)
+            or (not getattr(self, "initial_margin_sell", None) or float(self.initial_margin_sell or 0.0) <= 0)
+            or not getattr(self, "expiration_date", None)
+        )
+        if needs_moex_enrich and not getattr(self, "backtest_mode", False):
+            try:
+                moex_spec = get_futures_spec_moex(ticker)
+            except Exception:
+                moex_spec = None
+            if moex_spec:
+                if (not self.step_price or float(self.step_price) <= 0) and moex_spec.get("step_price"):
+                    self.step_price = float(moex_spec["step_price"])
+                if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and moex_spec.get("initial_margin_buy"):
+                    self.initial_margin_buy = float(moex_spec["initial_margin_buy"])
+                if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and moex_spec.get("initial_margin_sell"):
+                    self.initial_margin_sell = float(moex_spec["initial_margin_sell"])
+                if not self.expiration_date and moex_spec.get("expiration_date"):
+                    self.expiration_date = str(moex_spec["expiration_date"])
+                if not self.basic_asset and moex_spec.get("basic_asset"):
+                    self.basic_asset = str(moex_spec["basic_asset"])
+                if (not self.price_step or float(self.price_step) <= 0) and moex_spec.get("price_step"):
+                    self.price_step = float(moex_spec["price_step"])
+                    self.minimum_step = self.price_step
+
+        self._apply_futures_spec_fallbacks()
+
+        if isinstance(res, dict):
+            res["classCode"] = self.class_code
+            res["stepPrice"] = self.step_price
+            res["initialMarginBuy"] = self.initial_margin_buy
+            res["initialMarginSell"] = self.initial_margin_sell
+            res["expirationDate"] = self.expiration_date
+            res["basicAsset"] = self.basic_asset
+            res["canShort"] = True
+        elif getattr(self, "step_price", None) or getattr(self, "initial_margin_buy", None):
+            res = {
+                "ticker": str(ticker or "").strip().upper(),
+                "classCode": self.class_code,
+                "lotSize": self.lot_size,
+                "priceStep": self.price_step,
+                "minimumStep": self.minimum_step,
+                "stepPrice": self.step_price,
+                "initialMarginBuy": self.initial_margin_buy,
+                "initialMarginSell": self.initial_margin_sell,
+                "expirationDate": self.expiration_date,
+                "basicAsset": self.basic_asset,
+                "scale": self.price_scale,
+                "settleCode": self.settle_code or "T0",
+                "canShort": True,
+            }
+        return res
+
+    # ---------- Контрактная математика FORTS (шаг цены, стоимость шага, ГО, вариационная маржа) ----------
+
+    def get_effective_step_price(self) -> float:
+        sp = getattr(self, "step_price", None)
+        if sp is not None and float(sp) > 0:
+            return float(sp)
+        fb = getattr(self, "fallback_step_price", None)
+        if fb is not None and float(fb) > 0:
+            return float(fb)
+        ps = getattr(self, "price_step", None)
+        return float(ps) if (ps is not None and float(ps) > 0) else 1.0
+
+    def points_to_rubles(self, points: float, contracts: float = 1.0) -> float:
+        """Переводит изменение цены контракта в пунктах/котировке в рубли вариационной маржи."""
+        step = float(getattr(self, "price_step", 0.0) or 0.0)
+        if step <= 0:
+            step = 1.0
+        sp = self.get_effective_step_price()
+        return (float(points) / step) * sp * float(contracts or 0.0)
+
+    def get_contract_notional_rub(self, price: Optional[float] = None) -> float:
+        """Номинальная стоимость 1 фьючерсного контракта в рублях = (price / price_step) * step_price."""
+        p = float(
+            price
+            or getattr(self, "cached_price", None)
+            or getattr(self, "average_price", None)
+            or getattr(self, "short_average_price", None)
+            or 0.0
+        )
+        if p <= 0:
+            return 0.0
+        step = float(getattr(self, "price_step", 0.0) or 0.0)
+        if step <= 0:
+            step = 1.0
+        return (p / step) * self.get_effective_step_price()
+
+    def get_effective_initial_margin(self, side: str = "buy", ref_price: Optional[float] = None) -> float:
+        """
+        Возвращает ГО (начальную маржу в ₽) за 1 контракт с учетом направления сделки.
+        Приоритет: initial_margin_{buy|sell} -> противоположная сторона -> fallback_initial_margin -> 25% номинала.
+        """
+        is_short = str(side or "").strip().lower() in ("sell", "short", "2")
+        primary = self.initial_margin_sell if is_short else self.initial_margin_buy
+        secondary = self.initial_margin_buy if is_short else self.initial_margin_sell
+        if primary is not None and float(primary) > 0:
+            return float(primary)
+        if secondary is not None and float(secondary) > 0:
+            return float(secondary)
+        fb = getattr(self, "fallback_initial_margin", None)
+        if fb is not None and float(fb) > 0:
+            return float(fb)
+        notional = self.get_contract_notional_rub(ref_price)
+        if notional > 0:
+            return round(notional * 0.25, 2)
+        return 0.0
+
+    def _calculate_raw_trade_pl(self, side: str, qty: float, entry_price: float, exit_price: float) -> float:
+        pts = (float(entry_price) - float(exit_price)) if str(side) == "1" else (float(exit_price) - float(entry_price))
+        return self.points_to_rubles(pts, contracts=float(qty or 0.0))
+
+    def _compute_position_invested(self, qty: float, avg_price: float, side: str = "long") -> float:
+        q = float(qty or 0.0)
+        if q <= 0:
+            return 0.0
+        side_norm = "sell" if str(side or "").strip().lower() in ("short", "sell", "2") else "buy"
+        margin = self.get_effective_initial_margin(side=side_norm, ref_price=avg_price)
+        if margin > 0:
+            return q * margin
+        return q * self.get_contract_notional_rub(avg_price)
+
+    def _get_min_order_cash_cost(self, side: str, price: float) -> float:
+        lot = float(max(1, int(getattr(self, "lot_size", 1) or 1)))
+        margin = self.get_effective_initial_margin(side=side, ref_price=price)
+        if margin > 0:
+            return lot * margin
+        return lot * self.get_contract_notional_rub(price)
+
+    def _get_unit_notional_rub(self, price: float) -> float:
+        notional = self.get_contract_notional_rub(price)
+        return notional if notional > 0 else float(price or 0.0)
+
+    def _get_position_invested_rub(self, side: str, ref_price: float) -> float:
+        is_short = str(side or "").strip().lower() in ("sell", "short", "2")
+        if is_short:
+            if self.short_position_open and self.short_quantity > 0:
+                return self._compute_position_invested(self.short_quantity, ref_price, side="short")
+            return 0.0
+        if self.position_open and self.current_quantity > 0:
+            return self._compute_position_invested(self.current_quantity, ref_price, side="long")
+        return 0.0
+
+    def calculate_quantity(self, price: float, size_percent: float, side: str = "buy") -> int:
+        if price <= 0 or float(size_percent or 0.0) <= 0:
+            return 0
+        cash = self.get_available_cash()
+        if cash is None or cash <= 0:
+            return 0
+
+        lot = max(1, int(getattr(self, "lot_size", 1) or 1))
+        margin = self.get_effective_initial_margin(side=side, ref_price=price)
+        if margin <= 0:
+            margin = self.get_contract_notional_rub(price)
+        if margin <= 0:
+            return 0
+
+        min_req = lot * margin
+        if cash < min_req:
+            return 0
+
+        target_margin = cash * (min(100.0, float(size_percent)) / 100.0)
+        lots = int(target_margin // min_req)
+        if lots <= 0:
+            lots = 1
+        contracts = lots * lot
+
+        if self.max_contracts is not None and self.max_contracts > 0:
+            is_short = str(side or "").strip().lower() in ("sell", "short", "2")
+            existing_qty = (
+                int(self.short_quantity or 0)
+                if (is_short and self.short_position_open)
+                else (int(self.current_quantity or 0) if (not is_short and self.position_open) else 0)
+            )
+            allowed_more = max(0, int(self.max_contracts) - existing_qty)
+            max_lots = allowed_more // lot
+            contracts = min(contracts, max_lots * lot)
+        return max(0, int(contracts))
+
+    # ---------- Доходность ROE % и эквити портфеля на ГО ----------
+
+    def get_unrealized_pnl_rub(self, current_price: Optional[float] = None) -> float:
+        curr = float(current_price or self.cached_price or 0.0)
+        if curr <= 0:
+            return 0.0
+        if self.position_open and self.current_quantity > 0 and self.average_price > 0:
+            return self.points_to_rubles(curr - float(self.average_price), contracts=float(self.current_quantity))
+        if self.short_position_open and self.short_quantity > 0 and self.short_average_price > 0:
+            return self.points_to_rubles(float(self.short_average_price) - curr, contracts=float(self.short_quantity))
+        return 0.0
+
+    def get_unrealized_pnl_pct(self, current_price: Optional[float] = None) -> float:
+        pnl_rub = self.get_unrealized_pnl_rub(current_price=current_price)
+        if self.position_open and self.current_quantity > 0:
+            margin_used = (
+                float(self.current_invested)
+                if float(self.current_invested or 0.0) > 0
+                else self._compute_position_invested(self.current_quantity, self.average_price, side="long")
+            )
+        elif self.short_position_open and self.short_quantity > 0:
+            margin_used = (
+                float(self.short_invested)
+                if float(self.short_invested or 0.0) > 0
+                else self._compute_position_invested(self.short_quantity, self.short_average_price, side="short")
+            )
+        else:
+            return 0.0
+        if margin_used <= 0:
+            return 0.0
+        return round((pnl_rub / margin_used) * 100.0, 2)
+
+    def get_effective_capital(self) -> float:
+        """Рабочий капитал по фьючерсам: среднее заблокированное ГО по сделкам или текущей позиции."""
+        try:
+            if isinstance(self.execution_history, list) and self.execution_history:
+                trade_capitals = []
+                for item in self.execution_history:
+                    if not isinstance(item, dict):
+                        continue
+                    cap = float(item.get("capital") or 0.0)
+                    if cap <= 0:
+                        q = float(item.get("quantity") or 0.0)
+                        ep = float(item.get("entry_price") or item.get("price") or 0.0)
+                        side_code = str(item.get("side") or "").strip()
+                        pos_side = "short" if side_code == "1" else "long"
+                        if q > 0:
+                            cap = self._compute_position_invested(q, ep, side=pos_side)
+                    if cap > 0:
+                        trade_capitals.append(cap)
+                if trade_capitals:
+                    return round(sum(trade_capitals) / len(trade_capitals), 2)
+
+            if self.position_open and self.current_quantity > 0:
+                inv = float(self.current_invested or 0.0)
+                if inv <= 0:
+                    inv = self._compute_position_invested(self.current_quantity, self.average_price, side="long")
+                if inv > 0:
+                    return round(inv, 2)
+            if self.short_position_open and self.short_quantity > 0:
+                inv = float(self.short_invested or 0.0)
+                if inv <= 0:
+                    inv = self._compute_position_invested(self.short_quantity, self.short_average_price, side="short")
+                if inv > 0:
+                    return round(inv, 2)
+
+            cash = float(self.available_cash or self.free_cash or 0.0)
+            if cash > 0:
+                max_pct = float(getattr(self, "max_position_percent", 50.0) or 50.0)
+                return round(cash * (min(100.0, max(1.0, max_pct)) / 100.0), 2)
+        except Exception:
+            pass
+        return 0.0
+
+    def get_realized_pnl_pct(self) -> float:
+        """ROE % по фьючерсной стратегии: сумма (pl_i / blocked_margin_i * 100)."""
+        try:
+            if isinstance(self.execution_history, list) and self.execution_history:
+                total_pct = 0.0
+                valid_trades = 0
+                for item in self.execution_history:
+                    if not isinstance(item, dict):
+                        continue
+                    cap = float(item.get("capital") or 0.0)
+                    if cap <= 0:
+                        q = float(item.get("quantity") or 0.0)
+                        ep = float(item.get("entry_price") or item.get("price") or 0.0)
+                        side_code = str(item.get("side") or "").strip()
+                        pos_side = "short" if side_code == "1" else "long"
+                        if q > 0:
+                            cap = self._compute_position_invested(q, ep, side=pos_side)
+                    pl_val = float(item.get("pl") or 0.0)
+                    if cap > 0:
+                        total_pct += (pl_val / cap) * 100.0
+                        valid_trades += 1
+                if valid_trades > 0:
+                    return round(total_pct, 2)
+
+            if self.realized_pl != 0:
+                eff_cap = self.get_effective_capital()
+                if eff_cap > 0:
+                    return round((float(self.realized_pl) / eff_cap) * 100.0, 2)
+        except Exception:
+            pass
+        return 0.0
+
+    def _calculate_total_equity(self) -> float:
+        """Эквити фьючерсного счета = свободные средства + заблокированное ГО + нереализованная ВМ."""
+        cash = float(self.free_cash or 0.0)
+        blocked_margin = 0.0
+        if self.position_open and self.current_quantity > 0:
+            blocked_margin = (
+                float(self.current_invested)
+                if float(self.current_invested or 0.0) > 0
+                else self._compute_position_invested(self.current_quantity, self.average_price, side="long")
+            )
+        elif self.short_position_open and self.short_quantity > 0:
+            blocked_margin = (
+                float(self.short_invested)
+                if float(self.short_invested or 0.0) > 0
+                else self._compute_position_invested(self.short_quantity, self.short_average_price, side="short")
+            )
+        return cash + blocked_margin + self.get_unrealized_pnl_rub()
+
+    # ---------- Защита от клиринга FORTS и экспирации контракта ----------
+
+    def get_days_to_expiration(self, ref_date: Optional[date] = None) -> Optional[int]:
+        raw_exp = str(getattr(self, "expiration_date", None) or "").strip()
+        if not raw_exp:
+            return None
+        try:
+            date_part = raw_exp.split("T")[0].split(" ")[0]
+            exp_dt = date.fromisoformat(date_part)
+            today_msk = ref_date or datetime.now(timezone.utc).astimezone(MSK_TZ).date()
+            return (exp_dt - today_msk).days
+        except Exception:
+            return None
+
+    def is_expiration_entry_blocked(self, ref_date: Optional[date] = None) -> bool:
+        days = self.get_days_to_expiration(ref_date=ref_date)
+        return days is not None and days <= self.close_before_expiration_days
+
+    def is_in_clearing_or_buffer(self, now_utc: Optional[datetime] = None) -> Tuple[bool, str]:
+        """
+        Возвращает (True, reason), если текущее время (МСК) попадает в клиринг FORTS
+        (14:00–14:05 или 18:50–19:05) либо в защитный буфер avoid_clearing_minutes до его начала.
+        """
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        win_key, _, _, _ = classify_forts_msk_window(ref_utc)
+        if ":FORTS_DAY_CLEARING" in win_key:
+            return True, "day_clearing"
+        if ":FORTS_EVENING_CLEARING" in win_key:
+            return True, "evening_clearing"
+
+        buf_min = max(0, int(getattr(self, "avoid_clearing_minutes", 2) or 0))
+        if buf_min > 0:
+            msk_now = ref_utc.astimezone(MSK_TZ)
+            day_base = datetime(msk_now.year, msk_now.month, msk_now.day, tzinfo=MSK_TZ)
+            day_clr_start = day_base + timedelta(hours=14, minutes=0)
+            evn_clr_start = day_base + timedelta(hours=18, minutes=50)
+            buf_delta = timedelta(minutes=buf_min)
+            if (day_clr_start - buf_delta) <= msk_now < day_clr_start:
+                return True, f"pre_day_clearing_buffer_{buf_min}m"
+            if (evn_clr_start - buf_delta) <= msk_now < evn_clr_start:
+                return True, f"pre_evening_clearing_buffer_{buf_min}m"
+        return False, ""
+
+    def can_open_new_position(self, is_short: bool = False) -> bool:
+        if not super().can_open_new_position(is_short=is_short):
+            return False
+        now_ts = time_module.time()
+
+        if self.is_expiration_entry_blocked():
+            days = self.get_days_to_expiration()
+            if now_ts - getattr(self, "_last_expiration_guard_log", 0.0) >= 300.0:
+                self._last_expiration_guard_log = now_ts
+                logger.warning(
+                    f"⏳ [Futures Expiration] Вход в новую позицию по {self.ticker} заблокирован: "
+                    f"до экспирации ({self.expiration_date}) осталось {days} дн. (порог: <= {self.close_before_expiration_days} дн.)."
+                )
+            return False
+
+        in_clearing, clr_reason = self.is_in_clearing_or_buffer()
+        if in_clearing:
+            if now_ts - getattr(self, "_last_clearing_guard_log", 0.0) >= 60.0:
+                self._last_clearing_guard_log = now_ts
+                logger.info(
+                    f"⏸️ [Futures Clearing Guard] Открытие новой позиции по {self.ticker} приостановлено "
+                    f"({clr_reason}). Защитное закрытие при этом остается активным."
+                )
+            return False
+
+        if self.max_contracts is not None and self.max_contracts > 0:
+            cur_qty = (
+                int(self.short_quantity or 0)
+                if (is_short and self.short_position_open)
+                else (int(self.current_quantity or 0) if (not is_short and self.position_open) else 0)
+            )
+            if cur_qty >= self.max_contracts:
+                if now_ts - getattr(self, "_last_max_contracts_log", 0.0) >= 120.0:
+                    self._last_max_contracts_log = now_ts
+                    logger.info(
+                        f"🛑 [Futures Max Contracts] Достигнут лимит контрактов по {self.ticker}: "
+                        f"{cur_qty} / {self.max_contracts} шт."
+                    )
+                return False
+
+        return True
+
+    def _pre_tick_guard(self, now_loop: float, curr_p: Optional[float], market_open: bool) -> Optional[float]:
+        if not self.position_open and not self.short_position_open:
+            self._expiration_auto_closed = False
+
+        days = self.get_days_to_expiration()
+        if days is not None:
+            today_str = datetime.now(timezone.utc).astimezone(MSK_TZ).date().isoformat()
+            warn_key = f"{today_str}:{days}:{self.expiration_date}"
+            if 0 <= days <= 3 and self._expiration_warned_key != warn_key:
+                self._expiration_warned_key = warn_key
+                logger.warning(
+                    f"📅 [Futures Expiration] Внимание: контракт {self.ticker} экспирируется {self.expiration_date} "
+                    f"(осталось {days} дн.)."
+                )
+
+            if (
+                days <= 0
+                and self.auto_close_on_expiration
+                and market_open
+                and (self.position_open or self.short_position_open)
+                and not self._expiration_auto_closed
+            ):
+                if self.has_pending_orders():
+                    logger.debug(f"⏳ [Futures Expiration] Ожидание исполнения активной заявки перед автозакрытием {self.ticker}...")
+                    return 2.0
+                if getattr(self, "deferred_order", None) and not self.deferred_order.get("is_closing"):
+                    self.clear_deferred_order("Автозакрытие перед экспирацией контракта")
+                self._last_close_reason = "expiration"
+                self._last_close_sources = ["expiration_guard"]
+                self._next_order_context = {"reason": "expiration", "sources": ["expiration_guard"]}
+                closed_ok = False
+                try:
+                    if self.position_open and self.current_quantity > 0:
+                        logger.warning(
+                            f"🚨 [Futures Expiration] Наступил день экспирации {self.ticker} ({self.expiration_date}). "
+                            f"Автоматическое закрытие LONG ({self.current_quantity:.0f} контр.)."
+                        )
+                        closed_ok = self.close_long()
+                    elif self.short_position_open and self.short_quantity > 0:
+                        logger.warning(
+                            f"🚨 [Futures Expiration] Наступил день экспирации {self.ticker} ({self.expiration_date}). "
+                            f"Автоматическое закрытие SHORT ({self.short_quantity:.0f} контр.)."
+                        )
+                        closed_ok = self.close_short()
+                finally:
+                    self._next_order_context = None
+
+                if closed_ok:
+                    self._expiration_auto_closed = True
+                    self._peak_position_price = None
+                    emit_trading_event(
+                        bot_id=getattr(self, "bot_id", self.ticker),
+                        user_id=getattr(self, "user_id", None),
+                        category="risk_alerts",
+                        severity="warn",
+                        title=f"📅 {getattr(self, 'name', self.ticker)}: Автозакрытие к экспирации",
+                        message=f"Позиция по фьючерсу {self.ticker} автоматически закрыта в день экспирации ({self.expiration_date}).",
+                        ticker=self.ticker,
+                        bot_name=getattr(self, "name", self.ticker),
+                        broker=getattr(self, "broker_name", "БКС"),
+                        details={"expirationDate": self.expiration_date, "daysToExpiration": days, "price": curr_p},
+                    )
+                return 2.0
+        return None
+
+    # ---------- Расширение config_signature и state.json для UI/раннера ----------
+
+    def _extra_signature_fields(self) -> Dict[str, Any]:
+        return {
+            "bot_type": getattr(self, "bot_type", "futures"),
+            "class_code": getattr(self, "class_code", "SPBFUT"),
+            "max_contracts": self.max_contracts,
+            "close_before_expiration_days": self.close_before_expiration_days,
+            "auto_close_on_expiration": self.auto_close_on_expiration,
+            "avoid_clearing_minutes": self.avoid_clearing_minutes,
+        }
+
+    def _extra_state_data(self) -> Dict[str, Any]:
+        in_clr, clr_reason = self.is_in_clearing_or_buffer()
+        days_exp = self.get_days_to_expiration()
+        pos_side = "sell" if self.short_position_open else "buy"
+        eff_margin = self.get_effective_initial_margin(side=pos_side, ref_price=self.cached_price)
+        notional_rub = self.get_contract_notional_rub(self.cached_price)
+        unr_rub = self.get_unrealized_pnl_rub()
+        unr_pct = self.get_unrealized_pnl_pct()
+        return {
+            "futures_state": {
+                "class_code": getattr(self, "class_code", "SPBFUT"),
+                "step_price": self.get_effective_step_price(),
+                "price_step": getattr(self, "price_step", None),
+                "initial_margin_buy": getattr(self, "initial_margin_buy", None),
+                "initial_margin_sell": getattr(self, "initial_margin_sell", None),
+                "effective_initial_margin": round(eff_margin, 2) if eff_margin > 0 else None,
+                "contract_notional_rub": round(notional_rub, 2) if notional_rub > 0 else None,
+                "expiration_date": getattr(self, "expiration_date", None),
+                "days_to_expiration": days_exp,
+                "basic_asset": getattr(self, "basic_asset", None),
+                "max_contracts": self.max_contracts,
+                "close_before_expiration_days": self.close_before_expiration_days,
+                "auto_close_on_expiration": self.auto_close_on_expiration,
+                "avoid_clearing_minutes": self.avoid_clearing_minutes,
+                "in_clearing_or_buffer": bool(in_clr),
+                "clearing_guard_reason": clr_reason or None,
+                "expiration_entry_blocked": bool(self.is_expiration_entry_blocked()),
+                "unrealized_pnl_rub": round(unr_rub, 2),
+                "unrealized_pnl_pct": round(unr_pct, 2),
+            }
+        }

@@ -74,8 +74,10 @@ from .base import (
     Position,
     TickerInfo,
     TradingSessionAvailability,
+    is_futures_class_code,
     parse_broker_datetime,
     classify_moex_msk_window,
+    classify_market_msk_window,
     adjust_price_to_step_decimal,
     adjust_quantity_to_lot,
 )
@@ -370,11 +372,74 @@ class FinamAdapter(BaseExchangeAdapter):
         retries = HTTPAdapter(max_retries=2)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._ticker_class_cache: Dict[str, str] = {}
+        self._ticker_symbol_cache: Dict[str, str] = {}
         self._price_cache_lock = threading.Lock()
         self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
         self._cached_stream_price: Optional[float] = None
         self._cached_stream_price_time: float = 0.0
         self.stream_subscriber: Optional[Any] = None
+
+    def _record_symbol_hint(self, raw_symbol: Optional[str]) -> None:
+        sym = str(raw_symbol or "").strip().upper()
+        if "@" not in sym:
+            return
+        base, mic = sym.split("@", 1)
+        if not base or not mic:
+            return
+        full_sym = f"{base}@{mic}"
+        self._ticker_symbol_cache[base] = full_sym
+        if mic == "RTSX":
+            self._ticker_class_cache[base] = "SPBFUT"
+        elif mic == "MISX":
+            self._ticker_class_cache.setdefault(base, "TQBR")
+
+    def _resolve_class_code(self, ticker: Optional[str], class_code: Optional[str] = None) -> str:
+        raw = str(ticker or "").strip().upper()
+        if "@" in raw:
+            base, mic = raw.split("@", 1)
+            if mic == "RTSX":
+                return "SPBFUT"
+            if mic == "MISX":
+                return "TQBR"
+        if class_code:
+            cc_up = str(class_code).strip().upper()
+            if is_futures_class_code(cc_up) or cc_up == "RTSX":
+                return "SPBFUT"
+            if cc_up:
+                return cc_up
+        clean = raw.split("@")[0].strip().upper()
+        if clean:
+            cached_cc = self._ticker_class_cache.get(clean)
+            if cached_cc:
+                return "SPBFUT" if is_futures_class_code(cached_cc) else cached_cc
+            cached_info = self._ticker_info_cache.get(clean)
+            if cached_info and getattr(cached_info, "class_code", None):
+                cc_up = str(cached_info.class_code).strip().upper()
+                return "SPBFUT" if is_futures_class_code(cc_up) else cc_up
+        return "TQBR"
+
+    def resolve_symbol(self, ticker: str, class_code: Optional[str] = None) -> str:
+        """Возвращает полный символ Финам ('SBER@MISX' для акций, 'SiM6@RTSX' для фьючерсов FORTS)."""
+        raw = (ticker or "").strip().upper()
+        if not raw:
+            return ""
+        if "@" in raw:
+            self._record_symbol_hint(raw)
+            return raw
+        if class_code:
+            cc_up = str(class_code).strip().upper()
+            if is_futures_class_code(cc_up) or cc_up == "RTSX":
+                return f"{raw}@RTSX"
+            if cc_up in ("TQBR", "MISX"):
+                return f"{raw}@MISX"
+        cached_sym = self._ticker_symbol_cache.get(raw)
+        if cached_sym:
+            return cached_sym
+        eff_cc = self._resolve_class_code(raw)
+        if is_futures_class_code(eff_cc):
+            return f"{raw}@RTSX"
+        return f"{raw}@MISX"
 
     def mark_transaq_disconnected(self, reason: str = "") -> None:
         """
@@ -415,7 +480,10 @@ class FinamAdapter(BaseExchangeAdapter):
             if positions_data is not None:
                 pos_list: List[Position] = []
                 for p in positions_data:
-                    ticker = str(p.get("ticker") or "").strip().upper()
+                    raw_sym = str(p.get("symbol") or "").strip().upper()
+                    if raw_sym:
+                        self._record_symbol_hint(raw_sym)
+                    ticker = str(p.get("ticker") or "").split("@")[0].strip().upper()
                     if not ticker:
                         continue
                     pos_list.append(
@@ -939,7 +1007,8 @@ class FinamAdapter(BaseExchangeAdapter):
         path: str,
         json_data: Any = None,
         timeout: int = 10,
-        extra_headers: Optional[Dict[str, str]] = None
+        extra_headers: Optional[Dict[str, str]] = None,
+        params: Optional[Dict[str, Any]] = None,
     ) -> Optional[requests.Response]:
         """Выполняет HTTP запрос к REST API Финам с защитой от сброса Keep-Alive Envoy."""
         self._last_error = None
@@ -953,14 +1022,14 @@ class FinamAdapter(BaseExchangeAdapter):
 
         for attempt in range(2):
             try:
-                resp = self.session.request(method, url, json=json_data, headers=headers, timeout=timeout)
+                resp = self.session.request(method, url, json=json_data, params=params, headers=headers, timeout=timeout)
                 if resp.status_code == 401:
                     logger.warning("⚠️ [Финам REST] HTTP 401 Unauthorized, обновление токена...")
                     if self.authenticate(force=True):
                         headers = self._headers()
                         if extra_headers:
                             headers.update(extra_headers)
-                        resp = self.session.request(method, url, json=json_data, headers=headers, timeout=timeout)
+                        resp = self.session.request(method, url, json=json_data, params=params, headers=headers, timeout=timeout)
                 return resp
             except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as conn_err:
                 err_msg = f"{type(conn_err).__name__}: {conn_err}"
@@ -1048,6 +1117,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     parsed_pos: List[Dict[str, Any]] = []
                     for pos in getattr(acc_resp, "positions", []) or []:
                         sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+                        self._record_symbol_hint(sym)
                         tkr = sym.split("@")[0]
                         if tkr:
                             q_val = _proto_decimal_to_float(getattr(pos, "quantity", 0))
@@ -1056,6 +1126,7 @@ class FinamAdapter(BaseExchangeAdapter):
                             pnl_val = _proto_decimal_to_float(getattr(pos, "unrealized_pnl", 0))
                             parsed_pos.append({
                                 "ticker": tkr,
+                                "symbol": sym,
                                 "quantity": q_val,
                                 "average_price": ap_val,
                                 "current_price": cp_val,
@@ -1172,6 +1243,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     parsed_pos: List[Dict[str, Any]] = []
                     for pos in acc_resp.positions:
                         sym = str(pos.symbol or "").strip().upper()
+                        self._record_symbol_hint(sym)
                         ticker = sym.split("@")[0]
                         if not ticker:
                             continue
@@ -1190,6 +1262,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         ))
                         parsed_pos.append({
                             "ticker": ticker,
+                            "symbol": sym,
                             "quantity": qty,
                             "average_price": avg_p,
                             "current_price": cur_p,
@@ -1249,6 +1322,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         if not isinstance(pos, dict):
                             continue
                         raw_sym = str(pos.get("symbol") or pos.get("securityCode") or "").strip().upper()
+                        self._record_symbol_hint(raw_sym)
                         ticker = raw_sym.split("@")[0]
                         if not ticker:
                             continue
@@ -1275,14 +1349,110 @@ class FinamAdapter(BaseExchangeAdapter):
 
         return None
 
-    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+    @staticmethod
+    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+        try:
+            from ..utils import get_futures_spec_moex
+        except ImportError:
+            try:
+                from utils import get_futures_spec_moex
+            except ImportError:
+                return None
+        try:
+            return get_futures_spec_moex(ticker)
+        except Exception as e:
+            logger.debug(f"[Финам Adapter] Ошибка запроса MOEX ISS FORTS {ticker}: {e}")
+            return None
+
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+        self._record_symbol_hint(ticker)
         clean = ticker.split("@")[0].strip().upper()
+        hint_cc: Optional[str] = None
+        if "@" in ticker:
+            hint_cc = "SPBFUT" if "@RTSX" in ticker.upper() else "TQBR"
+        elif class_code:
+            hint_cc = "SPBFUT" if (is_futures_class_code(class_code) or str(class_code).strip().upper() == "RTSX") else "TQBR"
+        elif clean in self._ticker_class_cache:
+            hint_cc = self._ticker_class_cache[clean]
+
         if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
+            cached = self._ticker_info_cache[clean]
+            if not hint_cc or cached.class_code == hint_cc or (is_futures_class_code(hint_cc) and cached.is_futures):
+                return cached
 
         known_lot = KNOWN_LOT_SIZES.get(clean)
 
-        # 1. Приоритетный источник актуальной спецификации — официальный MOEX ISS API
+        def _cache_and_return(ti: TickerInfo) -> TickerInfo:
+            self._ticker_info_cache[clean] = ti
+            self._ticker_class_cache[clean] = ti.class_code
+            self._ticker_symbol_cache[clean] = f"{clean}@{'RTSX' if ti.is_futures else 'MISX'}"
+            return ti
+
+        # 0. Если явно указан фьючерс FORTS — сначала MOEX ISS FORTS + gRPC GetAsset(symbol@RTSX)
+        if hint_cc and is_futures_class_code(hint_cc):
+            moex_fut = self._load_moex_futures_spec(clean)
+            grpc_asset = None
+            if self._use_grpc and self._grpc_client:
+                try:
+                    req = GetAssetRequest(symbol=f"{clean}@RTSX", account_id=self.client_id or "")
+                    ast = self._grpc_client.assets.GetAsset(req)
+                    if ast and getattr(ast, "asset", None):
+                        grpc_asset = ast.asset
+                except Exception:
+                    pass
+
+            if moex_fut or grpc_asset:
+                lot_val = max(
+                    1,
+                    int(getattr(grpc_asset, "lot_size", 0) or (moex_fut.get("lot_size") if moex_fut else 1) or 1),
+                )
+                step_val = (
+                    _proto_decimal_to_float(getattr(grpc_asset, "min_step", None), 0.0)
+                    if grpc_asset is not None
+                    else 0.0
+                )
+                if step_val <= 0 and moex_fut:
+                    step_val = float(moex_fut.get("price_step") or 0.0)
+                if step_val <= 0:
+                    step_val = 1.0
+                scale_val = (
+                    int(getattr(grpc_asset, "decimals", -1))
+                    if grpc_asset is not None and getattr(grpc_asset, "decimals", None) is not None
+                    else (int(moex_fut.get("price_scale", 2)) if moex_fut else 0)
+                )
+                name_val = (
+                    str(getattr(grpc_asset, "name", "") or "")
+                    or (str(moex_fut.get("name") or "") if moex_fut else "")
+                    or clean
+                )
+                return _cache_and_return(TickerInfo(
+                    ticker=clean,
+                    lot_size=lot_val,
+                    price_step=step_val,
+                    price_scale=max(0, scale_val),
+                    can_short=True,
+                    class_code="SPBFUT",
+                    settle_code="T0",
+                    name=name_val,
+                    step_price=float(moex_fut.get("step_price") or 0.0) if moex_fut else 0.0,
+                    initial_margin_buy=float(moex_fut.get("initial_margin_buy") or 0.0) if moex_fut else 0.0,
+                    initial_margin_sell=float(moex_fut.get("initial_margin_sell") or 0.0) if moex_fut else 0.0,
+                    expiration_date=moex_fut.get("expiration_date") if moex_fut else None,
+                    basic_asset=moex_fut.get("basic_asset") if moex_fut else None,
+                ))
+
+            return _cache_and_return(TickerInfo(
+                ticker=clean,
+                lot_size=1,
+                price_step=1.0,
+                price_scale=0,
+                can_short=True,
+                class_code="SPBFUT",
+                settle_code="T0",
+                name=clean,
+            ))
+
+        # 1. Приоритетный источник актуальной спецификации акций TQBR — официальный MOEX ISS API
         try:
             url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
@@ -1297,7 +1467,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     step = float(row.get("MINSTEP", 0.01))
                     scale = int(row.get("DECIMALS", 2))
                     short_name = str(row.get("SHORTNAME") or clean)
-                    info = TickerInfo(
+                    return _cache_and_return(TickerInfo(
                         ticker=clean,
                         lot_size=lot,
                         price_step=step,
@@ -1305,37 +1475,56 @@ class FinamAdapter(BaseExchangeAdapter):
                         can_short=True,
                         class_code="TQBR",
                         name=short_name
-                    )
-                    self._ticker_info_cache[clean] = info
-                    return info
+                    ))
         except Exception:
             pass
 
+        # 1b. Если TQBR не дал результата и class_code не задан — проверяем MOEX ISS FORTS (RFUD)
+        if not hint_cc:
+            moex_fut = self._load_moex_futures_spec(clean)
+            if moex_fut and float(moex_fut.get("price_step") or 0) > 0:
+                return _cache_and_return(TickerInfo(
+                    ticker=clean,
+                    lot_size=max(1, int(moex_fut.get("lot_size") or 1)),
+                    price_step=float(moex_fut["price_step"]),
+                    price_scale=int(moex_fut.get("price_scale", 2)),
+                    can_short=True,
+                    class_code="SPBFUT",
+                    settle_code="T0",
+                    name=str(moex_fut.get("name") or clean),
+                    step_price=float(moex_fut.get("step_price") or 0.0),
+                    initial_margin_buy=float(moex_fut.get("initial_margin_buy") or 0.0),
+                    initial_margin_sell=float(moex_fut.get("initial_margin_sell") or 0.0),
+                    expiration_date=moex_fut.get("expiration_date"),
+                    basic_asset=moex_fut.get("basic_asset"),
+                ))
+
         # 2. Попытка через gRPC AssetsService.GetAsset
         if self._use_grpc and self._grpc_client:
-            try:
-                symbol = f"{clean}@MISX"
-                req = GetAssetRequest(symbol=symbol, account_id=self.client_id or "")
-                ast = self._grpc_client.assets.GetAsset(req)
-                if ast and ast.asset:
-                    lot_val = int(ast.asset.lot_size) if ast.asset.lot_size > 0 else (known_lot or 1)
-                    info = TickerInfo(
-                        ticker=clean,
-                        lot_size=lot_val,
-                        price_step=_proto_decimal_to_float(ast.asset.min_step, 0.01),
-                        price_scale=int(ast.asset.decimals or 2),
-                        can_short=True,
-                        class_code="TQBR",
-                        name=str(ast.asset.name or clean)
-                    )
-                    self._ticker_info_cache[clean] = info
-                    return info
-            except Exception:
-                pass
+            for suffix, cc_label in (("@MISX", "TQBR"), ("@RTSX", "SPBFUT")):
+                if hint_cc and ((hint_cc == "TQBR" and suffix == "@RTSX") or (is_futures_class_code(hint_cc) and suffix == "@MISX")):
+                    continue
+                try:
+                    symbol = f"{clean}{suffix}"
+                    req = GetAssetRequest(symbol=symbol, account_id=self.client_id or "")
+                    ast = self._grpc_client.assets.GetAsset(req)
+                    if ast and ast.asset:
+                        lot_val = int(ast.asset.lot_size) if ast.asset.lot_size > 0 else (1 if suffix == "@RTSX" else (known_lot or 1))
+                        return _cache_and_return(TickerInfo(
+                            ticker=clean,
+                            lot_size=lot_val,
+                            price_step=_proto_decimal_to_float(ast.asset.min_step, 0.01),
+                            price_scale=int(ast.asset.decimals or 2),
+                            can_short=True,
+                            class_code=cc_label,
+                            settle_code="T0" if cc_label == "SPBFUT" else "T1",
+                            name=str(ast.asset.name or clean)
+                        ))
+                except Exception:
+                    pass
 
-        default_info = TickerInfo(ticker=clean, lot_size=known_lot or 1, price_step=0.01, price_scale=2, class_code="TQBR")
-        self._ticker_info_cache[clean] = default_info
-        return default_info
+        default_info = TickerInfo(ticker=clean, lot_size=known_lot or 1, price_step=0.01, price_scale=2, class_code=hint_cc or "TQBR")
+        return _cache_and_return(default_info)
 
     def invalidate_price_cache(self, ticker: Optional[str] = None) -> None:
         """Сбрасывает кэш последней цены стрима (вызывается сразу после выставления/исполнения ордера)."""
@@ -1347,9 +1536,10 @@ class FinamAdapter(BaseExchangeAdapter):
                 self._cached_stream_prices_by_ticker.clear()
                 self._cached_stream_price_time = 0.0
 
-    def get_ticker_price(self, ticker: str) -> Optional[float]:
+    def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.split("@")[0].strip().upper()
-        symbol = f"{clean}@MISX"
+        symbol = self.resolve_symbol(ticker, class_code)
+        eff_cc = self._resolve_class_code(ticker, class_code)
 
         # 0. Приоритетный источник: мгновенная цена из стрима Финам строго по тикеру (TTL 2.0 сек)
         cached_fresh = self.get_cached_stream_price(clean, max_age=2.0)
@@ -1393,9 +1583,12 @@ class FinamAdapter(BaseExchangeAdapter):
             except Exception:
                 pass
 
-        # 3. Резервный источник: котировка MOEX ISS
+        # 3. Резервный источник: котировка MOEX ISS (FORTS RFUD или TQBR)
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            if is_futures_class_code(eff_cc):
+                url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{clean}.json"
+            else:
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
@@ -1403,7 +1596,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 cols = data.get("marketdata", {}).get("columns", [])
                 if md and cols:
                     row = dict(zip(cols, md[0]))
-                    p = row.get("LAST") or row.get("LCURRENTPRICE")
+                    p = row.get("LAST") or row.get("LCURRENTPRICE") or row.get("CURRENTPRICE") or row.get("SETTLEPRICE")
                     if p and float(p) > 0:
                         return float(p)
         except Exception:
@@ -1411,9 +1604,15 @@ class FinamAdapter(BaseExchangeAdapter):
 
         return None
 
-    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+    def get_candles(
+        self,
+        ticker: str,
+        interval_minutes: int = 5,
+        count: int = 100,
+        class_code: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.split("@")[0].strip().upper()
-        symbol = f"{clean}@MISX"
+        symbol = self.resolve_symbol(ticker, class_code)
 
         end_date = datetime.now(timezone.utc)
         if interval_minutes <= 1:
@@ -1606,9 +1805,9 @@ class FinamAdapter(BaseExchangeAdapter):
         cid = self._normalize_client_order_id(raw_cid)
 
         clean = ticker.split("@")[0].strip().upper()
-        symbol = f"{clean}@MISX" if "@" not in ticker else ticker
-
-        info = self.get_ticker_info(clean)
+        info = self.get_ticker_info(ticker)
+        eff_cc = getattr(info, "class_code", None) if info else None
+        symbol = self.resolve_symbol(ticker, eff_cc)
         scale = info.price_scale if info else 2
         price_step = float(getattr(info, "price_step", 0.01) or 0.01) if info else 0.01
         lot_sz = max(1, int(info.lot_size or 1)) if info else 1
@@ -2212,18 +2411,19 @@ class FinamAdapter(BaseExchangeAdapter):
 
         return []
 
-    def get_trading_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def get_trading_schedule(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Запрашивает расписание торгов инструмента через gRPC AssetsService.Schedule или REST."""
         if not self.authenticate():
             return None
         clean = ticker.split("@")[0].strip().upper()
-        symbol = f"{clean}@MISX"
+        symbol = self.resolve_symbol(ticker, class_code)
 
         if not hasattr(self, "_schedule_cache"):
             self._schedule_cache = {}
 
         now_ts = time_module.time()
-        cached = self._schedule_cache.get(clean)
+        cache_key = f"{clean}:{symbol}"
+        cached = self._schedule_cache.get(cache_key)
         if cached and (now_ts - cached[0] < 60.0):
             return cached[1]
 
@@ -2251,7 +2451,7 @@ class FinamAdapter(BaseExchangeAdapter):
                             "end": et_dt.isoformat() if et_dt else ""
                         })
                     res = {"symbol": symbol, "sessions": sessions}
-                    self._schedule_cache[clean] = (now_ts, res)
+                    self._schedule_cache[cache_key] = (now_ts, res)
                     return res
             except Exception:
                 pass
@@ -2261,7 +2461,7 @@ class FinamAdapter(BaseExchangeAdapter):
             resp = self._request_api("GET", f"assets/{symbol}/schedule", timeout=6)
             if resp and resp.status_code == 200:
                 data = resp.json()
-                self._schedule_cache[clean] = (now_ts, data)
+                self._schedule_cache[cache_key] = (now_ts, data)
                 return data
         except Exception:
             pass
@@ -2306,28 +2506,36 @@ class FinamAdapter(BaseExchangeAdapter):
             })
         return norm
 
-    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def get_normalized_schedule(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         clean = (ticker or "SBER").split("@")[0].strip().upper()
-        sched = self.get_trading_schedule(clean, class_code)
+        eff_cc = self._resolve_class_code(ticker, class_code)
+        sched = self.get_trading_schedule(clean, eff_cc)
         if not sched or not isinstance(sched, dict):
             return None
         return {"sessions": self._normalize_schedule_data(sched)}
 
-    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
-        """Проверяет доступность торговой сессии Финам в UTC/МСК с учётом лимитных фаз и вечерней сессии."""
+    def get_trading_availability(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> TradingSessionAvailability:
+        """Проверяет доступность торговой сессии Финам (TQBR и FORTS @RTSX) в UTC/МСК с учётом клиринга и вечерней сессии."""
         clean = (ticker or "SBER").split("@")[0].strip().upper()
+        eff_cc = self._resolve_class_code(ticker, class_code)
+        is_futures = is_futures_class_code(eff_cc)
         is_market = (order_type or "market").strip().lower() == "market"
 
         now_utc = datetime.now(timezone.utc)
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(now_utc, class_code=eff_cc)
 
-        sched = self.get_trading_schedule(clean, "TQBR")
+        sched = self.get_trading_schedule(clean, eff_cc)
         norm_sessions = self._normalize_schedule_data(sched, now_utc=now_utc)
 
         if not lim_win:
             return TradingSessionAvailability(
                 available=False,
-                reason=f"Финам Trade API: ночной перерыв — {win_label}",
+                reason=f"Финам Trade API: перерыв торгов — {win_label}",
                 market_available=False,
                 limit_available=False,
                 session_key=win_key,
@@ -2358,7 +2566,8 @@ class FinamAdapter(BaseExchangeAdapter):
                     )
                 is_auction = any(k in s_type.lower() for k in ("аукцион", "auction"))
                 is_evening = ":EVENING" in win_key
-                eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not is_evening)
+                block_evening_mkt = is_evening and not is_futures
+                eff_mkt = bool(mkt_win and not is_auction and not is_clearing and not block_evening_mkt)
                 eff_lim = bool(lim_win)
                 avail = eff_mkt if is_market else eff_lim
                 if not eff_mkt:
@@ -2388,7 +2597,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 get_moex_trading_status = None
 
         if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            moex_st, moex_sess = get_moex_trading_status(clean, eff_cc)
             if moex_st == "N":
                 return TradingSessionAvailability(
                     available=False,
@@ -2440,6 +2649,11 @@ class FinamAdapter(BaseExchangeAdapter):
             sessions=norm_sessions,
         )
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        res = self.get_trading_availability(ticker, order_type=order_type)
+    def is_trading_available(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
         return res.available, res.reason

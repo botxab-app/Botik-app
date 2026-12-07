@@ -201,16 +201,304 @@ export const POPULAR_MOEX_STOCKS: MoexSecurity[] = [
   }
 ];
 
+export const POPULAR_MOEX_FUTURES: MoexSecurity[] = [
+  {
+    ticker: 'CNYRUBF',
+    shortName: 'CNYRUBF (вечный)',
+    fullName: 'Однодневный фьючерсный контракт на курс CNY/RUB',
+    lotSize: 1,
+    priceStep: 0.01,
+    lastPrice: 12.15,
+    scale: 2,
+    decimals: 2,
+    changePct: 0.25,
+    highPrice: 12.25,
+    lowPrice: 12.05,
+    volume: 12000000000,
+    boardId: 'RFUD',
+    classCode: 'SPBFUT',
+    stepPrice: 10,
+    initialMargin: 1950,
+    basicAsset: 'CNYRUBF',
+    isPopular: true,
+    isFutures: true,
+    sector: 'CNY/RUB (вечн.)'
+  },
+  {
+    ticker: 'IMOEXF',
+    shortName: 'IMOEXF (вечный)',
+    fullName: 'Однодневный фьючерсный контракт на Индекс МосБиржи',
+    lotSize: 1,
+    priceStep: 0.5,
+    lastPrice: 2850.0,
+    scale: 1,
+    decimals: 1,
+    changePct: 0.42,
+    highPrice: 2880.0,
+    lowPrice: 2820.0,
+    volume: 8500000000,
+    boardId: 'RFUD',
+    classCode: 'SPBFUT',
+    stepPrice: 5,
+    initialMargin: 4200,
+    basicAsset: 'IMOEXF',
+    isPopular: true,
+    isFutures: true,
+    sector: 'Индекс МосБиржи (вечн.)'
+  },
+  {
+    ticker: 'GLDRUBF',
+    shortName: 'GLDRUBF (вечный)',
+    fullName: 'Однодневный фьючерсный контракт на золото в рублях',
+    lotSize: 1,
+    priceStep: 1,
+    lastPrice: 8250,
+    scale: 0,
+    decimals: 0,
+    changePct: 0.65,
+    highPrice: 8310,
+    lowPrice: 8190,
+    volume: 4200000000,
+    boardId: 'RFUD',
+    classCode: 'SPBFUT',
+    stepPrice: 1,
+    initialMargin: 1250,
+    basicAsset: 'GLDRUBF',
+    isPopular: true,
+    isFutures: true,
+    sector: 'Золото RUB (вечн.)'
+  },
+  {
+    ticker: 'USDRUBF',
+    shortName: 'USDRUBF (вечный)',
+    fullName: 'Однодневный фьючерсный контракт на курс USD/RUB',
+    lotSize: 1,
+    priceStep: 0.01,
+    lastPrice: 88.5,
+    scale: 2,
+    decimals: 2,
+    changePct: -0.18,
+    highPrice: 89.2,
+    lowPrice: 87.9,
+    volume: 6500000000,
+    boardId: 'RFUD',
+    classCode: 'SPBFUT',
+    stepPrice: 10,
+    initialMargin: 11500,
+    basicAsset: 'USDRUBF',
+    isPopular: true,
+    isFutures: true,
+    sector: 'USD/RUB (вечн.)'
+  }
+];
+
+function isFortsClassCode(classCode?: string): boolean {
+  const cc = (classCode || '').trim().toUpperCase();
+  return cc === 'SPBFUT' || cc === 'RFUD' || cc === 'FORTS' || cc === 'FUT';
+}
+
+function sanitizeTicker(ticker: string): string {
+  return String(ticker || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_.-]/g, '');
+}
+
+function parseDirectIssSecurity(
+  cleanTicker: string,
+  data: any,
+  isFutures: boolean
+): MoexSecurity | null {
+  const secData = data?.securities;
+  const mktData = data?.marketdata;
+  if (!secData || !secData.data || secData.data.length === 0) {
+    return null;
+  }
+
+  const secCols = secData.columns as string[];
+  const secRow = secData.data[0];
+
+  const getSec = (name: string) => {
+    const idx = secCols.indexOf(name);
+    return idx !== -1 ? secRow[idx] : undefined;
+  };
+
+  const lotSizeRaw = Number(getSec('LOTSIZE'));
+  const lotSize = isFutures ? 1 : (Number.isFinite(lotSizeRaw) && lotSizeRaw > 0 ? lotSizeRaw : 1);
+  const priceStepRaw = Number(getSec('MINSTEP'));
+  const priceStep = Number.isFinite(priceStepRaw) && priceStepRaw > 0 ? priceStepRaw : (isFutures ? 1 : 0.01);
+  const decimalsRaw = getSec('DECIMALS');
+  const decimals = decimalsRaw !== undefined && decimalsRaw !== null ? Number(decimalsRaw) : undefined;
+  const shortName = getSec('SHORTNAME') ? String(getSec('SHORTNAME')) : cleanTicker;
+  const fullName = getSec('SECNAME') ? String(getSec('SECNAME')) : cleanTicker;
+  const prevPriceRaw = Number(isFutures ? (getSec('PREVSETTLEPRICE') ?? getSec('PREVPRICE')) : getSec('PREVPRICE'));
+  const prevPrice = Number.isFinite(prevPriceRaw) && prevPriceRaw > 0 ? prevPriceRaw : 0;
+
+  let lastPrice = prevPrice > 0 ? prevPrice : 100;
+  let changePct = 0;
+  let highPrice = lastPrice * 1.02;
+  let lowPrice = lastPrice * 0.98;
+  let volume = 0;
+
+  if (mktData && mktData.data && mktData.data.length > 0) {
+    const mktCols = mktData.columns as string[];
+    const mktRow = mktData.data[0];
+
+    const priceFields = isFutures
+      ? ['LAST', 'LCURRENTPRICE', 'SETTLEPRICE', 'MARKETPRICE', 'OPEN']
+      : ['LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN'];
+
+    for (const field of priceFields) {
+      const idx = mktCols.indexOf(field);
+      if (idx !== -1 && mktRow[idx] !== null && mktRow[idx] !== undefined && Number(mktRow[idx]) > 0) {
+        lastPrice = Number(mktRow[idx]);
+        break;
+      }
+    }
+
+    const changeIdx = mktCols.indexOf('LASTTOPREVPRICE');
+    const highIdx = mktCols.indexOf('HIGH');
+    const lowIdx = mktCols.indexOf('LOW');
+    const volIdx = mktCols.indexOf('VALTODAY');
+
+    if (changeIdx !== -1 && mktRow[changeIdx] !== null && mktRow[changeIdx] !== undefined) {
+      changePct = Number(mktRow[changeIdx]);
+    } else if (prevPrice > 0 && lastPrice > 0) {
+      changePct = Number((((lastPrice - prevPrice) / prevPrice) * 100).toFixed(2));
+    }
+
+    if (highIdx !== -1 && mktRow[highIdx]) highPrice = Number(mktRow[highIdx]);
+    if (lowIdx !== -1 && mktRow[lowIdx]) lowPrice = Number(mktRow[lowIdx]);
+    if (volIdx !== -1 && mktRow[volIdx]) volume = Number(mktRow[volIdx]);
+  }
+
+  if (isFutures) {
+    const stepPriceRaw = Number(getSec('STEPPRICE'));
+    const initMarginRaw = Number(getSec('INITIALMARGIN'));
+    const lastTradeDate = getSec('LASTTRADEDATE') || getSec('MATDATE');
+    const basicAsset = getSec('ASSETCODE') ? String(getSec('ASSETCODE')).trim() : undefined;
+
+    return {
+      ticker: cleanTicker,
+      shortName,
+      fullName,
+      lotSize: 1,
+      priceStep,
+      scale: decimals,
+      decimals,
+      lastPrice,
+      changePct,
+      highPrice,
+      lowPrice,
+      volume,
+      boardId: 'RFUD',
+      classCode: 'SPBFUT',
+      stepPrice: Number.isFinite(stepPriceRaw) && stepPriceRaw > 0 ? stepPriceRaw : undefined,
+      initialMargin: Number.isFinite(initMarginRaw) && initMarginRaw > 0 ? initMarginRaw : undefined,
+      expirationDate: lastTradeDate ? String(lastTradeDate).slice(0, 10) : undefined,
+      basicAsset,
+      isFutures: true,
+    };
+  }
+
+  return {
+    ticker: cleanTicker,
+    shortName,
+    fullName,
+    lotSize,
+    priceStep,
+    scale: decimals,
+    decimals,
+    lastPrice,
+    changePct,
+    highPrice,
+    lowPrice,
+    volume,
+    boardId: 'TQBR',
+    classCode: 'TQBR',
+    isFutures: false,
+  };
+}
+
 /**
- * Fetches real stock information from server proxy or fallback to MOEX ISS directly
+ * Fetches live active MOEX FORTS futures contracts (RFUD / SPBFUT), sorted by liquidity
  */
-export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity | null> {
-  const cleanTicker = ticker.trim().toUpperCase();
+export async function fetchMoexFuturesCatalog(limit: number = 24): Promise<MoexSecurity[]> {
+  // 1. Server proxy cache first
+  try {
+    const res = await fetch(`/api/moex/futures?limit=${limit}`, {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data) && json.data.length > 0) {
+        return json.data as MoexSecurity[];
+      }
+    }
+  } catch (_) {}
+
+  // 2. Direct browser ISS fallback
+  try {
+    const url = 'https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities.json?iss.meta=off&iss.only=securities,marketdata';
+    const response = await fetch(url, { signal: AbortSignal.timeout(7000) });
+    if (response.ok) {
+      const data = await response.json();
+      const secData = data?.securities;
+      const mktData = data?.marketdata;
+      if (secData?.columns && Array.isArray(secData.data)) {
+        const secCols = secData.columns as string[];
+        const mktCols = (mktData?.columns || []) as string[];
+        const mktMap = new Map<string, any[]>();
+        if (mktData && Array.isArray(mktData.data)) {
+          const idx = mktCols.indexOf('SECID');
+          for (const row of mktData.data) {
+            const t = idx !== -1 && row[idx] ? String(row[idx]).trim().toUpperCase() : '';
+            if (t) mktMap.set(t, row);
+          }
+        }
+        const todayIso = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const secIdIdx = secCols.indexOf('SECID');
+        const list: MoexSecurity[] = [];
+        for (const row of secData.data) {
+          const t = secIdIdx !== -1 && row[secIdIdx] ? sanitizeTicker(String(row[secIdIdx])) : '';
+          if (!t) continue;
+          const mRow = mktMap.get(t);
+          const item = parseDirectIssSecurity(
+            t,
+            {
+              securities: { columns: secCols, data: [row] },
+              marketdata: mRow ? { columns: mktCols, data: [mRow] } : { columns: mktCols, data: [] },
+            },
+            true
+          );
+          if (!item || !item.lastPrice || item.lastPrice <= 0) continue;
+          if (item.expirationDate && item.expirationDate < todayIso) continue;
+          list.push(item);
+        }
+        if (list.length > 0) {
+          list.sort((a, b) => (b.volume || 0) - (a.volume || 0));
+          return list.slice(0, limit);
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 3. Static offline fallback
+  return POPULAR_MOEX_FUTURES.slice(0, limit);
+}
+
+/**
+ * Fetches real stock or futures information from server proxy or fallback to MOEX ISS directly
+ */
+export async function fetchMoexTickerInfo(ticker: string, classCode?: string): Promise<MoexSecurity | null> {
+  const cleanTicker = sanitizeTicker(ticker);
   if (!cleanTicker) return null;
+  const normClassCode = classCode ? classCode.trim().toUpperCase() : undefined;
 
   // 1. Try server proxy endpoint first
   try {
-    const res = await fetch(`/api/moex/ticker/${cleanTicker}`);
+    const qs = normClassCode ? `?classCode=${encodeURIComponent(normClassCode)}` : '';
+    const res = await fetch(`/api/moex/ticker/${encodeURIComponent(cleanTicker)}${qs}`);
     if (res.ok) {
       const body = await res.json();
       if (body.success && body.data) {
@@ -222,90 +510,32 @@ export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity 
   }
 
   // 2. Direct browser fallback to MOEX ISS API
-  try {
-    const url = `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`;
-    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    
-    if (response.ok) {
-      const data = await response.json();
-      const secData = data.securities;
-      const mktData = data.marketdata;
+  const tryFuturesFirst = isFortsClassCode(normClassCode);
+  const endpoints = tryFuturesFirst
+    ? [{ url: `https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/${cleanTicker}.json?iss.meta=off`, isFutures: true }]
+    : normClassCode === 'TQBR'
+    ? [{ url: `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`, isFutures: false }]
+    : [
+        { url: `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`, isFutures: false },
+        { url: `https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/${cleanTicker}.json?iss.meta=off`, isFutures: true },
+      ];
 
-      if (secData && secData.data && secData.data.length > 0) {
-        const secCols = secData.columns as string[];
-        const secRow = secData.data[0];
-
-        const lotSizeIdx = secCols.indexOf('LOTSIZE');
-        const shortNameIdx = secCols.indexOf('SHORTNAME');
-        const secNameIdx = secCols.indexOf('SECNAME');
-        const minStepIdx = secCols.indexOf('MINSTEP');
-        const decimalsIdx = secCols.indexOf('DECIMALS');
-        const prevPriceIdx = secCols.indexOf('PREVPRICE');
-
-        const prevPrice = prevPriceIdx !== -1 && secRow[prevPriceIdx] ? Number(secRow[prevPriceIdx]) : 0;
-        let lastPrice = prevPrice > 0 ? prevPrice : 100;
-        let changePct = 0;
-        let highPrice = lastPrice * 1.02;
-        let lowPrice = lastPrice * 0.98;
-        let volume = 500000000;
-
-        if (mktData && mktData.data && mktData.data.length > 0) {
-          const mktCols = mktData.columns as string[];
-          const mktRow = mktData.data[0];
-          
-          for (const field of ['LAST', 'LCURRENTPRICE', 'LCLOSEPRICE', 'WAPRICE', 'MARKETPRICE2', 'MARKETPRICETODAY', 'MARKETPRICE', 'OPEN']) {
-            const idx = mktCols.indexOf(field);
-            if (idx !== -1 && mktRow[idx] !== null && mktRow[idx] !== undefined && Number(mktRow[idx]) > 0) {
-              lastPrice = Number(mktRow[idx]);
-              break;
-            }
-          }
-
-          const changeIdx = mktCols.indexOf('LASTTOPREVPRICE');
-          const highIdx = mktCols.indexOf('HIGH');
-          const lowIdx = mktCols.indexOf('LOW');
-          const volIdx = mktCols.indexOf('VALTODAY');
-
-          if (changeIdx !== -1 && mktRow[changeIdx] !== null && mktRow[changeIdx] !== undefined) {
-            changePct = Number(mktRow[changeIdx]);
-          } else if (prevPrice > 0 && lastPrice > 0) {
-            changePct = Number((((lastPrice - prevPrice) / prevPrice) * 100).toFixed(2));
-          }
-
-          if (highIdx !== -1 && mktRow[highIdx]) highPrice = Number(mktRow[highIdx]);
-          if (lowIdx !== -1 && mktRow[lowIdx]) lowPrice = Number(mktRow[lowIdx]);
-          if (volIdx !== -1 && mktRow[volIdx]) volume = Number(mktRow[volIdx]);
-        }
-
-        const lotSize = lotSizeIdx !== -1 && secRow[lotSizeIdx] ? Number(secRow[lotSizeIdx]) : 1;
-        const priceStep = minStepIdx !== -1 && secRow[minStepIdx] ? Number(secRow[minStepIdx]) : 0.01;
-        const decimals = decimalsIdx !== -1 && secRow[decimalsIdx] ? Number(secRow[decimalsIdx]) : undefined;
-        const shortName = shortNameIdx !== -1 && secRow[shortNameIdx] ? String(secRow[shortNameIdx]) : cleanTicker;
-        const fullName = secNameIdx !== -1 && secRow[secNameIdx] ? String(secRow[secNameIdx]) : cleanTicker;
-
-        return {
-          ticker: cleanTicker,
-          shortName,
-          fullName,
-          lotSize,
-          priceStep,
-          scale: decimals,
-          decimals,
-          lastPrice,
-          changePct,
-          highPrice,
-          lowPrice,
-          volume,
-          boardId: 'TQBR',
-        };
+  for (const ep of endpoints) {
+    try {
+      const response = await fetch(ep.url, { signal: AbortSignal.timeout(5000) });
+      if (response.ok) {
+        const data = await response.json();
+        const parsed = parseDirectIssSecurity(cleanTicker, data, ep.isFutures);
+        if (parsed) return parsed;
       }
+    } catch (err) {
+      console.warn(`[MOEX Fetch] Error fetching ticker ${cleanTicker} via ISS:`, err);
     }
-  } catch (err) {
-    console.warn(`[MOEX Fetch] Error fetching ticker ${cleanTicker} via ISS:`, err);
   }
 
   // 3. Fallback to popular mock item if network is offline
-  const foundPopular = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cleanTicker);
+  const foundPopular = (tryFuturesFirst ? POPULAR_MOEX_FUTURES : [...POPULAR_MOEX_STOCKS, ...POPULAR_MOEX_FUTURES])
+    .find((s) => s.ticker === cleanTicker);
   if (foundPopular) {
     return foundPopular;
   }
@@ -314,14 +544,27 @@ export async function fetchMoexTickerInfo(ticker: string): Promise<MoexSecurity 
 }
 
 /**
- * Batch fetch live quotes for multiple tickers
+ * Batch fetch live quotes for multiple tickers (supports optional ticker->classCode mapping)
  */
-export async function fetchBatchMoexQuotes(tickers: string[]): Promise<Record<string, MoexSecurity>> {
+export async function fetchBatchMoexQuotes(
+  tickers: string[],
+  classCodesMap?: Record<string, string>
+): Promise<Record<string, MoexSecurity>> {
   if (!tickers || tickers.length === 0) return {};
-  const cleanList = Array.from(new Set(tickers.map((t) => t.trim().toUpperCase()))).filter(Boolean);
-  
+  const cleanList = Array.from(new Set(tickers.map((t) => sanitizeTicker(t)))).filter(Boolean);
+  if (cleanList.length === 0) return {};
+
+  const ccPairs = cleanList
+    .map((t) => {
+      const cc = classCodesMap?.[t];
+      return cc ? `${t}:${cc.trim().toUpperCase()}` : '';
+    })
+    .filter(Boolean);
+
   try {
-    const res = await fetch(`/api/moex/quotes?tickers=${cleanList.join(',')}`);
+    const qs = new URLSearchParams({ tickers: cleanList.join(',') });
+    if (ccPairs.length > 0) qs.set('classCodes', ccPairs.join(','));
+    const res = await fetch(`/api/moex/quotes?${qs.toString()}`);
     if (res.ok) {
       const body = await res.json();
       if (body.success && body.data) {
@@ -334,7 +577,7 @@ export async function fetchBatchMoexQuotes(tickers: string[]): Promise<Record<st
   const result: Record<string, MoexSecurity> = {};
   await Promise.all(
     cleanList.map(async (t) => {
-      const sec = await fetchMoexTickerInfo(t);
+      const sec = await fetchMoexTickerInfo(t, classCodesMap?.[t]);
       if (sec) {
         result[t] = sec;
       }
@@ -350,45 +593,66 @@ export interface MoexSearchResult {
   fullName: string;
   boardId: string;
   group: string;
+  classCode?: string;
+  stepPrice?: number;
+  initialMargin?: number;
+  expirationDate?: string;
+  basicAsset?: string;
+  lastPrice?: number;
+  isFutures?: boolean;
 }
 
 /**
  * Search MOEX securities by ticker or name with ISS API and local cache
  */
-export async function searchMoexSecurities(query: string): Promise<MoexSearchResult[]> {
+export async function searchMoexSecurities(
+  query: string,
+  options?: { market?: 'shares' | 'forts'; classCode?: string }
+): Promise<MoexSearchResult[]> {
   const q = (query || '').trim();
   if (!q) return [];
   const upperQ = q.toUpperCase();
+  const isForts = options?.market === 'forts' || isFortsClassCode(options?.classCode);
 
-  // Local matches from POPULAR_MOEX_STOCKS
-  const localMatches: MoexSearchResult[] = POPULAR_MOEX_STOCKS
+  const localPool = isForts ? POPULAR_MOEX_FUTURES : POPULAR_MOEX_STOCKS;
+  const localMatches: MoexSearchResult[] = localPool
     .filter(
       (s) =>
         s.ticker.toUpperCase().includes(upperQ) ||
         s.shortName.toLowerCase().includes(q.toLowerCase()) ||
-        s.fullName.toLowerCase().includes(q.toLowerCase())
+        s.fullName.toLowerCase().includes(q.toLowerCase()) ||
+        (s.basicAsset && s.basicAsset.toUpperCase().includes(upperQ))
     )
     .map((s) => ({
       ticker: s.ticker,
       shortName: s.shortName,
       fullName: s.fullName,
-      boardId: s.boardId || 'TQBR',
-      group: 'stock_shares',
+      boardId: s.boardId || (isForts ? 'RFUD' : 'TQBR'),
+      classCode: s.classCode || (isForts ? 'SPBFUT' : 'TQBR'),
+      group: isForts ? 'futures_forts' : 'stock_shares',
+      stepPrice: s.stepPrice,
+      initialMargin: s.initialMargin,
+      expirationDate: s.expirationDate,
+      basicAsset: s.basicAsset,
+      lastPrice: s.lastPrice,
+      isFutures: isForts,
     }));
 
   // 1. Try server-side MOEX proxy endpoint
   try {
-    const res = await fetch(`/api/moex/search?q=${encodeURIComponent(q)}`, {
-      signal: AbortSignal.timeout(4000),
+    const qs = new URLSearchParams({ q });
+    if (isForts) {
+      qs.set('market', 'forts');
+      qs.set('classCode', 'SPBFUT');
+    }
+    const res = await fetch(`/api/moex/search?${qs.toString()}`, {
+      signal: AbortSignal.timeout(5000),
     });
     if (res.ok) {
       const json = await res.json();
       if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-        // Merge with local results, avoiding duplicates
         const seen = new Set<string>();
         const merged: MoexSearchResult[] = [];
-
-        // Exact match first
         for (const item of [...json.data, ...localMatches]) {
           const key = item.ticker.toUpperCase();
           if (!seen.has(key)) {
@@ -396,7 +660,7 @@ export async function searchMoexSecurities(query: string): Promise<MoexSearchRes
             merged.push(item);
           }
         }
-        return merged.slice(0, 10);
+        return merged.slice(0, 12);
       }
     }
   } catch (_) {
@@ -404,6 +668,38 @@ export async function searchMoexSecurities(query: string): Promise<MoexSearchRes
   }
 
   // 2. Direct browser fallback to MOEX ISS API
+  if (isForts) {
+    try {
+      const catalog = await fetchMoexFuturesCatalog(80);
+      const filtered = catalog
+        .filter(
+          (item) =>
+            item.ticker.toUpperCase().includes(upperQ) ||
+            item.shortName.toLowerCase().includes(q.toLowerCase()) ||
+            item.fullName.toLowerCase().includes(q.toLowerCase()) ||
+            (item.basicAsset && item.basicAsset.toUpperCase().includes(upperQ))
+        )
+        .map((item): MoexSearchResult => ({
+          ticker: item.ticker,
+          shortName: item.shortName,
+          fullName: item.fullName,
+          boardId: 'RFUD',
+          classCode: 'SPBFUT',
+          group: 'futures_forts',
+          stepPrice: item.stepPrice,
+          initialMargin: item.initialMargin,
+          expirationDate: item.expirationDate,
+          basicAsset: item.basicAsset,
+          lastPrice: item.lastPrice,
+          isFutures: true,
+        }));
+      if (filtered.length > 0) {
+        return filtered.slice(0, 12);
+      }
+    } catch (_) {}
+    return localMatches.slice(0, 10);
+  }
+
   try {
     const directUrl = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
     const directRes = await fetch(directUrl, { signal: AbortSignal.timeout(4000) });
@@ -439,7 +735,6 @@ export async function searchMoexSecurities(query: string): Promise<MoexSearchRes
           if (directList.length >= 10) break;
         }
 
-        // Merge with local matches
         const finalMerged: MoexSearchResult[] = [];
         const finalSeen = new Set<string>();
         for (const item of [...directList, ...localMatches]) {
@@ -456,4 +751,3 @@ export async function searchMoexSecurities(query: string): Promise<MoexSearchRes
   // 3. Fallback: local matches
   return localMatches.slice(0, 10);
 }
-

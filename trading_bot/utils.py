@@ -18,96 +18,228 @@ except ImportError:
     from common import logger
 
 
-def check_ticker_exists(ticker: str) -> Tuple[bool, Optional[Dict]]:
-    """Проверяет существование тикера на MOEX."""
+_FUTURES_BOARD_ALIASES = ("SPBFUT", "RFUD", "FORTS", "FUT")
+_MOEX_FUTURES_SPEC_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_MOEX_FUTURES_SPEC_TTL = 300.0  # 5 минут
+
+
+def _is_futures_board(class_code: Optional[str]) -> bool:
+    return str(class_code or "").strip().upper() in _FUTURES_BOARD_ALIASES
+
+
+def _calc_decimals_from_step(step: Optional[float], fallback: int = 2) -> int:
+    if not step or step <= 0:
+        return fallback
+    s = f"{float(step):.8f}".rstrip("0")
+    if "." in s:
+        return len(s.split(".")[1])
+    return 0
+
+
+def _build_moex_iss_security_url(ticker: str, class_code: str = "TQBR") -> str:
+    clean = str(ticker or "").strip().upper()
+    if _is_futures_board(class_code):
+        return f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/{clean}.json"
+    board = str(class_code or "tqbr").strip().lower() or "tqbr"
+    return f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/{board}/securities/{clean}.json"
+
+
+def _build_moex_iss_list_url(class_code: str = "TQBR") -> str:
+    if _is_futures_board(class_code):
+        return "https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities.json"
+    board = str(class_code or "tqbr").strip().lower() or "tqbr"
+    return f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/{board}/securities.json"
+
+
+def get_futures_spec_moex(ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    Загружает официальную спецификацию фьючерса FORTS из MOEX ISS (boards/RFUD):
+    - price_step (MINSTEP), step_price (STEPPRICE в ₽), price_scale (DECIMALS)
+    - initial_margin_buy / initial_margin_sell (INITIALMARGIN в ₽)
+    - expiration_date (LASTTRADEDATE / MATDATE), basic_asset (ASSETCODE)
+    - last_price / settle_price, trading_status
+    Кэшируется на 5 минут.
+    """
+    clean = str(ticker or "").strip().upper()
+    if not clean:
+        return None
+    now_ts = time_module.time()
+    cached = _MOEX_FUTURES_SPEC_CACHE.get(clean)
+    if not force_refresh and cached and (now_ts - cached[0]) < _MOEX_FUTURES_SPEC_TTL:
+        return dict(cached[1])
+
+    url = _build_moex_iss_security_url(clean, class_code="SPBFUT")
     try:
-        url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/{ticker}.json"
-        params = {'iss.meta': 'off', 'iss.only': 'securities'}
-        response = requests.get(url, params=params, timeout=10)
-        
-        if response.status_code == 200:
-            data = response.json()
-            securities = data.get('securities', {})
-            rows = securities.get('data', [])
-            
-            if rows and len(rows) > 0:
-                columns = securities.get('columns', [])
-                info = {}
-                
-                if 'SHORTNAME' in columns:
-                    idx = columns.index('SHORTNAME')
-                    info['shortname'] = rows[0][idx] if rows[0][idx] else ticker
-                
-                if 'LOTSIZE' in columns:
-                    idx = columns.index('LOTSIZE')
-                    info['lotSize'] = int(rows[0][idx]) if rows[0][idx] else 1
-                
-                if 'STEPPRICET' in columns:
-                    idx = columns.index('STEPPRICET')
-                    info['priceStep'] = float(rows[0][idx]) if rows[0][idx] else None
-                
-                if 'BOARDID' in columns:
-                    idx = columns.index('BOARDID')
-                    info['board'] = rows[0][idx] if rows[0][idx] else 'TQBR'
-                
-                return True, info
-        
-        return False, None
-        
+        resp = requests.get(
+            url,
+            params={"iss.meta": "off", "iss.only": "securities,marketdata"},
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return dict(cached[1]) if cached else None
+        data = resp.json()
+        sec_block = data.get("securities", {})
+        sec_cols = sec_block.get("columns", [])
+        sec_rows = sec_block.get("data", [])
+        if not sec_rows or not sec_cols:
+            return None
+
+        sec = dict(zip(sec_cols, sec_rows[0]))
+        md_block = data.get("marketdata", {})
+        md_cols = md_block.get("columns", [])
+        md_rows = md_block.get("data", [])
+        md = dict(zip(md_cols, md_rows[0])) if (md_rows and md_cols) else {}
+
+        min_step = safe_float(sec.get("MINSTEP"), 0.0)
+        if min_step <= 0:
+            min_step = 1.0
+        step_price = safe_float(sec.get("STEPPRICE"), 0.0)
+        if step_price <= 0:
+            step_price = min_step
+        raw_decimals = sec.get("DECIMALS")
+        decimals = int(raw_decimals) if raw_decimals is not None else _calc_decimals_from_step(min_step, 0)
+        initial_margin = safe_float(sec.get("INITIALMARGIN"), 0.0)
+        exp_date = str(sec.get("LASTTRADEDATE") or sec.get("MATDATE") or "").strip() or None
+        basic_asset = str(sec.get("ASSETCODE") or "").strip().upper() or None
+        shortname = str(sec.get("SHORTNAME") or sec.get("SECNAME") or clean).strip()
+        last_price = safe_float(md.get("LAST") or md.get("LCURRENTPRICE") or sec.get("PREVSETTLEPRICE"), 0.0)
+        settle_price = safe_float(sec.get("PREVSETTLEPRICE") or md.get("SETTLEPRICE"), 0.0)
+        trading_status = str(md.get("TRADINGSTATUS") or "").strip().upper() or None
+
+        spec = {
+            "ticker": clean,
+            "shortname": shortname,
+            "class_code": "SPBFUT",
+            "board": str(sec.get("BOARDID") or "RFUD").strip().upper() or "RFUD",
+            "lot_size": 1,  # Заявки на FORTS выставляются в контрактах (1 контракт = 1 лот)
+            "lot_volume": max(1, safe_int(sec.get("LOTVOLUME"), 1)),
+            "price_step": min_step,
+            "step_price": step_price,
+            "price_scale": max(0, decimals),
+            "initial_margin_buy": initial_margin if initial_margin > 0 else None,
+            "initial_margin_sell": initial_margin if initial_margin > 0 else None,
+            "expiration_date": exp_date,
+            "basic_asset": basic_asset,
+            "last_price": last_price if last_price > 0 else None,
+            "settle_price": settle_price if settle_price > 0 else None,
+            "trading_status": trading_status,
+        }
+        _MOEX_FUTURES_SPEC_CACHE[clean] = (now_ts, spec)
+        return dict(spec)
     except Exception as e:
-        logger.error(f"Ошибка при проверке тикера {ticker}: {e}")
+        logger.debug(f"[MOEX ISS FORTS] Ошибка загрузки спецификации {clean}: {e}")
+        return dict(cached[1]) if cached else None
+
+
+def check_ticker_exists(ticker: str, class_code: str = "TQBR") -> Tuple[bool, Optional[Dict]]:
+    """
+    Проверяет существование тикера на MOEX.
+    Поддерживает акции (TQBR) и фьючерсы FORTS (SPBFUT/RFUD), а также режим AUTO.
+    """
+    clean = str(ticker or "").strip().upper()
+    if not clean:
         return False, None
 
+    mode = str(class_code or "TQBR").strip().upper()
+    boards_to_check = ["TQBR", "SPBFUT"] if mode == "AUTO" else [mode]
 
-def suggest_similar_tickers(ticker: str) -> List[str]:
-    """Предлагает похожие тикеры для исправления опечаток."""
+    for board_code in boards_to_check:
+        if _is_futures_board(board_code):
+            spec = get_futures_spec_moex(clean)
+            if spec:
+                return True, {
+                    "shortname": spec["shortname"],
+                    "lotSize": spec["lot_size"],
+                    "priceStep": spec["price_step"],
+                    "stepPrice": spec["step_price"],
+                    "decimals": spec["price_scale"],
+                    "initialMargin": spec["initial_margin_buy"],
+                    "expirationDate": spec["expiration_date"],
+                    "basicAsset": spec["basic_asset"],
+                    "board": spec["board"],
+                    "classCode": "SPBFUT",
+                }
+            continue
+
+        try:
+            url = _build_moex_iss_security_url(clean, class_code=board_code)
+            params = {'iss.meta': 'off', 'iss.only': 'securities'}
+            response = requests.get(url, params=params, timeout=10)
+
+            if response.status_code == 200:
+                data = response.json()
+                securities = data.get('securities', {})
+                rows = securities.get('data', [])
+
+                if rows and len(rows) > 0:
+                    columns = securities.get('columns', [])
+                    row = dict(zip(columns, rows[0]))
+                    info: Dict[str, Any] = {
+                        'shortname': row.get('SHORTNAME') or clean,
+                        'lotSize': int(row.get('LOTSIZE')) if row.get('LOTSIZE') else 1,
+                        'board': row.get('BOARDID') or board_code or 'TQBR',
+                        'classCode': str(row.get('BOARDID') or board_code or 'TQBR').upper(),
+                    }
+                    raw_step = row.get('MINSTEP') or row.get('STEPPRICET')
+                    info['priceStep'] = float(raw_step) if raw_step else None
+                    if row.get('DECIMALS') is not None:
+                        info['decimals'] = int(row['DECIMALS'])
+                    return True, info
+        except Exception as e:
+            logger.error(f"Ошибка при проверке тикера {clean} ({board_code}): {e}")
+
+    return False, None
+
+
+def suggest_similar_tickers(ticker: str, class_code: str = "TQBR") -> List[str]:
+    """Предлагает похожие тикеры для исправления опечаток (TQBR или FORTS RFUD)."""
     try:
-        url = "https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities.json"
-        params = {'iss.meta': 'off', 'iss.only': 'securities', 'limit': 100}
+        url = _build_moex_iss_list_url(class_code=class_code)
+        params = {'iss.meta': 'off', 'iss.only': 'securities', 'limit': 150}
         response = requests.get(url, params=params, timeout=10)
-        
+
         if response.status_code == 200:
             data = response.json()
             securities = data.get('securities', {})
             rows = securities.get('data', [])
             columns = securities.get('columns', [])
-            
+
             if rows and 'SECID' in columns:
                 idx = columns.index('SECID')
                 all_tickers = [row[idx] for row in rows if row[idx]]
-                
+
                 ticker_upper = ticker.upper()
                 suggestions = []
-                
+
                 if ticker_upper in all_tickers:
                     return [ticker_upper]
-                
+
                 for t in all_tickers:
                     if t.startswith(ticker_upper[:2]) and t != ticker_upper:
                         suggestions.append(t)
-                
+
                 if len(suggestions) < 3:
                     for t in all_tickers:
                         if ticker_upper in t and t not in suggestions and t != ticker_upper:
                             suggestions.append(t)
-                
+
                 if len(suggestions) < 5:
                     for t in all_tickers:
-                        if (len(t) == len(ticker_upper) and 
+                        if (len(t) == len(ticker_upper) and
                             sum(1 for a, b in zip(t, ticker_upper) if a == b) >= len(ticker_upper) - 1):
                             if t not in suggestions and t != ticker_upper:
                                 suggestions.append(t)
-                
+
                 return suggestions[:5]
-                
+
     except Exception as e:
         logger.error(f"Ошибка при поиске похожих тикеров: {e}")
-    
+
     return []
 
 
-def get_ticker_info(ticker: str) -> Optional[Dict]:
-    exists, info = check_ticker_exists(ticker)
+def get_ticker_info(ticker: str, class_code: str = "TQBR") -> Optional[Dict]:
+    exists, info = check_ticker_exists(ticker, class_code=class_code)
     return info if exists else None
 
 
@@ -140,13 +272,15 @@ _MOEX_STATUS_TTL = 30.0  # seconds
 def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> Tuple[Optional[str], Optional[str]]:
     """
     Запрашивает актуальный статус торгов инструмента на Московской бирже через официальный ISS API.
+    Поддерживает секцию акций (TQBR) и срочный рынок FORTS (SPBFUT/RFUD).
     Возвращает (TRADINGSTATUS, TRADINGSESSION):
       TRADINGSTATUS: 'T' (активно торгуется), 'N' (не торгуется), 'A' (аукцион)
       TRADINGSESSION: '1' (основная сессия), '2' (вечерняя сессия), '0' или None (закрыта)
     Кэшируется на 30 секунд.
     """
     clean_ticker = (ticker or "SBER").strip().upper()
-    clean_board = (class_code or "TQBR").strip().lower()
+    is_fut = _is_futures_board(class_code)
+    clean_board = "rfud" if is_fut else ((class_code or "TQBR").strip().lower() or "tqbr")
     cache_key = f"{clean_ticker}_{clean_board}"
     now_ts = time_module.time() if 'time_module' in globals() else datetime.now().timestamp()
 
@@ -154,7 +288,7 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
     if cached and (now_ts - cached[0] < _MOEX_STATUS_TTL):
         return cached[1], cached[2]
 
-    url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/{clean_board}/securities/{clean_ticker}.json?iss.meta=off&iss.only=marketdata"
+    url = f"{_build_moex_iss_security_url(clean_ticker, class_code=class_code)}?iss.meta=off&iss.only=marketdata"
     try:
         resp = requests.get(url, timeout=4)
         if resp.status_code == 200:
@@ -169,7 +303,7 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
                 _MOEX_STATUS_CACHE[cache_key] = (now_ts, status, session)
                 return status, session
     except Exception as e:
-        logger.debug(f"[MOEX ISS] Ошибка запроса статуса торгов {clean_ticker}: {e}")
+        logger.debug(f"[MOEX ISS] Ошибка запроса статуса торгов {clean_ticker} ({clean_board}): {e}")
 
     # При сбое возвращаем ранее сохраненный кэш или None
     if cached:
@@ -185,16 +319,16 @@ def get_market_availability(
     order_type: str = "market",
 ):
     """
-    Единая точка проверки доступности торгов для Мультика и Мартингейла:
+    Единая точка проверки доступности торгов для Мультика, Futures и Мартингейла:
     - Возвращает TradingSessionAvailability(available, reason, market_available, limit_available, session_key, sessions).
     - При переданном adapter делегирует в adapter.get_trading_availability(..., order_type=order_type).
-    - Без адаптера (или с target_dt) использует единые правила MOEX TQBR (МСК <-> UTC) + MOEX ISS статус.
+    - Без адаптера (или с target_dt) использует единые правила MOEX TQBR / FORTS (МСК <-> UTC) + MOEX ISS статус.
     """
     from datetime import timezone
     try:
-        from .adapters.base import TradingSessionAvailability, classify_moex_msk_window
+        from .adapters.base import TradingSessionAvailability, classify_market_msk_window
     except ImportError:
-        from trading_bot.adapters.base import TradingSessionAvailability, classify_moex_msk_window
+        from trading_bot.adapters.base import TradingSessionAvailability, classify_market_msk_window
 
     is_market = (order_type or "market").strip().lower() == "market"
 
@@ -202,16 +336,22 @@ def get_market_availability(
     if target_dt is None and adapter is not None:
         if hasattr(adapter, "get_trading_availability"):
             try:
-                return adapter.get_trading_availability(ticker, order_type=order_type)
+                try:
+                    return adapter.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
+                except TypeError:
+                    return adapter.get_trading_availability(ticker, order_type=order_type)
             except Exception as e:
                 logger.debug(f"[get_market_availability] Ошибка get_trading_availability адаптера: {e}")
         if hasattr(adapter, "is_trading_available"):
             try:
                 try:
-                    avail, reason = adapter.is_trading_available(ticker, order_type=order_type)
+                    avail, reason = adapter.is_trading_available(ticker, order_type=order_type, class_code=class_code)
                 except TypeError:
-                    avail, reason = adapter.is_trading_available(ticker)
-                win_key, mkt_win, lim_win, _ = classify_moex_msk_window()
+                    try:
+                        avail, reason = adapter.is_trading_available(ticker, order_type=order_type)
+                    except TypeError:
+                        avail, reason = adapter.is_trading_available(ticker)
+                win_key, mkt_win, lim_win, _ = classify_market_msk_window(class_code=class_code)
                 return TradingSessionAvailability(
                     available=bool(avail),
                     reason=str(reason),
@@ -222,13 +362,13 @@ def get_market_availability(
             except Exception as e:
                 logger.debug(f"[get_market_availability] Ошибка is_trading_available адаптера: {e}")
 
-    # 2. Оценка фазы торгов по МСК (UTC+3)
+    # 2. Оценка фазы торгов по МСК (UTC+3) с учетом площадки (TQBR или FORTS)
     ref_utc = target_dt
     if ref_utc is not None and ref_utc.tzinfo is None:
         ref_utc = ref_utc.replace(tzinfo=timezone.utc)
-    win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(ref_utc)
+    win_key, mkt_win, lim_win, win_label = classify_market_msk_window(ref_utc, class_code=class_code)
 
-    # Ночь (23:50–06:50 МСК): торги закрыты для всех заявок
+    # Ночь или клиринг FORTS: торги закрыты для всех заявок
     if not lim_win:
         return TradingSessionAvailability(
             available=False,
@@ -297,8 +437,8 @@ def is_market_open(
     order_type: str = "market",
 ) -> bool:
     """
-    Унифицированная проверка доступности торгов на Московской бирже (TQBR) с учётом типа заявки.
-    Используется и в Мультике, и в Мартингейле.
+    Унифицированная проверка доступности торгов на Московской бирже (TQBR / FORTS) с учётом типа заявки.
+    Используется в Мультике, Futures и Мартингейле.
     """
     return bool(
         get_market_availability(

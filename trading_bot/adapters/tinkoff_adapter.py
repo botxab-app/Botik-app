@@ -37,6 +37,8 @@ try:
         INSTRUMENT_ID_TYPE_UID,
         ORDER_ID_TYPE_EXCHANGE,
         ORDER_ID_TYPE_REQUEST,
+        PRICE_TYPE_POINT,
+        PRICE_TYPE_CURRENCY,
         detect_order_id_type,
         float_to_quotation_dict,
         quotation_to_float,
@@ -50,6 +52,8 @@ except ImportError:
         INSTRUMENT_ID_TYPE_UID,
         ORDER_ID_TYPE_EXCHANGE,
         ORDER_ID_TYPE_REQUEST,
+        PRICE_TYPE_POINT,
+        PRICE_TYPE_CURRENCY,
         detect_order_id_type,
         float_to_quotation_dict,
         quotation_to_float,
@@ -68,6 +72,8 @@ from .base import (
     TradingSessionAvailability,
     parse_broker_datetime,
     classify_moex_msk_window,
+    classify_market_msk_window,
+    is_futures_class_code,
     adjust_price_to_step_decimal,
     adjust_quantity_to_lot,
 )
@@ -195,6 +201,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._uid_cache: Dict[str, str] = {}
         self._id_to_ticker: Dict[str, str] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._ticker_class_cache: Dict[str, str] = {}
 
         # Кэш потоковой цены из TinkoffStreamSubscriber (изолирован по тикерам для общего адаптера)
         self._price_cache_lock = threading.Lock()
@@ -445,16 +452,124 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         return bool(self.account_id and self._auth_verified)
 
+    def _resolve_class_code(self, ticker: str, class_code: Optional[str] = None) -> str:
+        clean = (ticker or "").strip().upper()
+        if class_code and str(class_code).strip():
+            cc = str(class_code).strip().upper()
+            return "SPBFUT" if is_futures_class_code(cc) else cc
+        if clean in self._ticker_class_cache:
+            return self._ticker_class_cache[clean]
+        cached = self._ticker_info_cache.get(clean)
+        if cached and getattr(cached, "class_code", None):
+            return str(cached.class_code).strip().upper()
+        return "TQBR"
+
+    @staticmethod
+    def _load_moex_futures_spec(clean_ticker: str) -> Optional[Dict[str, Any]]:
+        try:
+            from ..utils import get_futures_spec_moex
+        except ImportError:
+            try:
+                from utils import get_futures_spec_moex
+            except ImportError:
+                return None
+        try:
+            return get_futures_spec_moex(clean_ticker)
+        except Exception:
+            return None
+
+    def _fetch_future_by(
+        self,
+        id_type: Any,
+        class_code: str,
+        instrument_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Запрашивает расширенную спецификацию фьючерса через InstrumentsService/FutureBy."""
+        try:
+            if self._use_grpc and self._grpc_client:
+                res = self._grpc_client.get_future_by(
+                    id_type=id_type,
+                    class_code=class_code,
+                    instrument_id=instrument_id,
+                    timeout=6.0,
+                )
+                return res.get("instrument") if isinstance(res, dict) else None
+            else:
+                id_type_str = (
+                    "INSTRUMENT_ID_TYPE_UID"
+                    if id_type in (INSTRUMENT_ID_TYPE_UID, "INSTRUMENT_ID_TYPE_UID")
+                    else (
+                        "INSTRUMENT_ID_TYPE_FIGI"
+                        if id_type in (INSTRUMENT_ID_TYPE_FIGI, "INSTRUMENT_ID_TYPE_FIGI")
+                        else "INSTRUMENT_ID_TYPE_TICKER"
+                    )
+                )
+                payload = {
+                    "idType": id_type_str,
+                    "classCode": class_code or "SPBFUT",
+                    "id": instrument_id,
+                }
+                sc, data, _ = self._rest_post("InstrumentsService", "FutureBy", payload, timeout=6.0)
+                if sc == 200 and isinstance(data, dict):
+                    return data.get("instrument")
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка FutureBy({instrument_id}, {class_code}): {e}")
+        return None
+
     def _cache_instrument_details(self, clean_ticker: str, inst: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
-        """Сохраняет figi, uid и спецификацию инструмента (lot, minPriceIncrement, shortEnabledFlag) в кэш."""
+        """Сохраняет figi, uid и спецификацию инструмента (включая ГО, step_price и экспирацию для фьючерсов) в кэш."""
         figi = str(inst.get("figi") or "").strip()
         uid = str(inst.get("uid") or inst.get("instrumentUid") or "").strip()
-        class_code = str(inst.get("classCode") or "TQBR").strip() or "TQBR"
-        lot = int(inst.get("lot") or KNOWN_LOT_SIZES.get(clean_ticker, 1) or 1)
+        raw_cc = str(inst.get("classCode") or "").strip().upper()
+        inst_type = str(inst.get("instrumentType") or "").strip().lower()
+        is_fut = is_futures_class_code(raw_cc) or inst_type in ("futures", "future")
+        class_code = ("SPBFUT" if (not raw_cc or is_futures_class_code(raw_cc)) else raw_cc) if is_fut else (raw_cc or "TQBR")
+        lot = int(inst.get("lot") or (1 if is_fut else KNOWN_LOT_SIZES.get(clean_ticker, 1)) or 1)
         min_inc = quotation_to_float(inst.get("minPriceIncrement")) or 0.01
-        scale = _calc_price_scale(min_inc)
         can_short = bool(inst.get("shortEnabledFlag", True))
         name = str(inst.get("name") or clean_ticker)
+
+        step_price: Optional[float] = None
+        margin_buy: Optional[float] = None
+        margin_sell: Optional[float] = None
+        expiration_date: Optional[str] = None
+        basic_asset: Optional[str] = None
+
+        if is_fut:
+            sp_val = quotation_to_float(inst.get("minPriceIncrementAmount"))
+            if sp_val > 0:
+                step_price = sp_val
+            mb_val = quotation_to_float(inst.get("initialMarginOnBuy"))
+            if mb_val > 0:
+                margin_buy = mb_val
+            ms_val = quotation_to_float(inst.get("initialMarginOnSell"))
+            if ms_val > 0:
+                margin_sell = ms_val
+            raw_exp = str(inst.get("expirationDate") or "").strip()
+            if raw_exp:
+                expiration_date = raw_exp[:10]
+            raw_ba = str(inst.get("basicAsset") or "").strip().upper()
+            if raw_ba:
+                basic_asset = raw_ba
+
+            # Если каких-то фьючерсных полей нет (например, пришло только из GetInstrumentBy / FindInstrument), добираем с MOEX ISS
+            if not step_price or (not margin_buy and not margin_sell) or not expiration_date:
+                moex_fut = self._load_moex_futures_spec(clean_ticker)
+                if moex_fut:
+                    if not step_price and float(moex_fut.get("step_price") or 0) > 0:
+                        step_price = float(moex_fut["step_price"])
+                    if not margin_buy and float(moex_fut.get("initial_margin") or 0) > 0:
+                        margin_buy = float(moex_fut["initial_margin"])
+                    if not margin_sell and float(moex_fut.get("initial_margin") or 0) > 0:
+                        margin_sell = float(moex_fut["initial_margin"])
+                    if not expiration_date and moex_fut.get("expiration_date"):
+                        expiration_date = str(moex_fut["expiration_date"])[:10]
+                    if not basic_asset and moex_fut.get("basic_asset"):
+                        basic_asset = str(moex_fut["basic_asset"]).upper()
+                    if min_inc == 0.01 and float(moex_fut.get("price_step") or 0) > 0:
+                        min_inc = float(moex_fut["price_step"])
+
+        scale = _calc_price_scale(min_inc)
 
         if figi:
             self._figi_cache[clean_ticker] = figi
@@ -462,6 +577,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if uid:
             self._uid_cache[clean_ticker] = uid
             self._id_to_ticker[uid] = clean_ticker
+        self._ticker_class_cache[clean_ticker] = class_code
 
         exchange_val = str(inst.get("exchange") or "").strip().upper()
         if exchange_val:
@@ -477,49 +593,76 @@ class TinkoffAdapter(BaseExchangeAdapter):
             can_short=can_short,
             class_code=class_code,
             name=name,
+            step_price=step_price,
+            initial_margin_buy=margin_buy,
+            initial_margin_sell=margin_sell,
+            expiration_date=expiration_date,
+            basic_asset=basic_asset,
         )
         return (uid or figi or None), (figi or uid or None)
 
-    def resolve_instrument_id(self, ticker: str) -> Optional[str]:
+    def resolve_instrument_id(self, ticker: str, class_code: Optional[str] = None) -> Optional[str]:
         """
         Возвращает актуальный instrument_id (предпочтительно UID, иначе FIGI) для методов T-Invest API v1.
-        Приоритет 1: GetInstrumentBy (возвращает точную спецификацию с minPriceIncrement и shortEnabledFlag).
+        Приоритет 1: FutureBy (для SPBFUT) / GetInstrumentBy (для TQBR/TQTF).
         Приоритет 2: FindInstrument (поиск по строке тикера среди TQBR / TQTF / SPBFUT).
         """
         clean = (ticker or "").strip().upper()
         if not clean:
             return None
-        if clean in self._uid_cache:
-            return self._uid_cache[clean]
-        if clean in self._figi_cache:
-            return self._figi_cache[clean]
 
-        # 1. Пробуем точный запрос InstrumentsService/GetInstrumentBy по тикеру в режиме TQBR
-        for board in ("TQBR", "TQTF", "SPBFUT"):
+        hint_fut = is_futures_class_code(class_code) if class_code else None
+        cached_cc = self._ticker_class_cache.get(clean)
+        cache_matches = (hint_fut is None) or (cached_cc is not None and is_futures_class_code(cached_cc) == hint_fut)
+
+        if cache_matches:
+            if clean in self._uid_cache:
+                return self._uid_cache[clean]
+            if clean in self._figi_cache:
+                return self._figi_cache[clean]
+
+        boards = ("SPBFUT", "TQBR", "TQTF") if hint_fut else ("TQBR", "TQTF", "SPBFUT")
+
+        # 1. Точный запрос InstrumentsService/FutureBy (для SPBFUT) и GetInstrumentBy
+        for board in boards:
             try:
-                if self._use_grpc and self._grpc_client:
-                    data = self._grpc_client.get_instrument_by(
-                        id_type=INSTRUMENT_ID_TYPE_TICKER,
-                        class_code=board,
-                        instrument_id=clean,
-                        timeout=6.0,
-                    )
-                    inst = data.get("instrument")
-                    if inst and (inst.get("uid") or inst.get("figi")):
-                        iid, _ = self._cache_instrument_details(clean, inst)
-                        if iid:
-                            return iid
-                else:
-                    payload = {
-                        "idType": "INSTRUMENT_ID_TYPE_TICKER",
-                        "classCode": board,
-                        "id": clean,
-                    }
-                    sc, data, _ = self._rest_post("InstrumentsService", "GetInstrumentBy", payload, timeout=6.0)
-                    if sc == 200 and data.get("instrument"):
-                        iid, _ = self._cache_instrument_details(clean, data["instrument"])
-                        if iid:
-                            return iid
+                inst: Optional[Dict[str, Any]] = None
+                if board == "SPBFUT":
+                    fut_inst = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, board, clean)
+                    if fut_inst and (fut_inst.get("uid") or fut_inst.get("figi")):
+                        inst = fut_inst
+
+                if inst is None:
+                    if self._use_grpc and self._grpc_client:
+                        data = self._grpc_client.get_instrument_by(
+                            id_type=INSTRUMENT_ID_TYPE_TICKER,
+                            class_code=board,
+                            instrument_id=clean,
+                            timeout=6.0,
+                        )
+                        cand = data.get("instrument")
+                        if cand and (cand.get("uid") or cand.get("figi")):
+                            inst = dict(cand)
+                    else:
+                        payload = {
+                            "idType": "INSTRUMENT_ID_TYPE_TICKER",
+                            "classCode": board,
+                            "id": clean,
+                        }
+                        sc, data, _ = self._rest_post("InstrumentsService", "GetInstrumentBy", payload, timeout=6.0)
+                        if sc == 200 and data.get("instrument"):
+                            inst = dict(data["instrument"])
+
+                if inst and (inst.get("uid") or inst.get("figi")):
+                    if (board == "SPBFUT" or is_futures_class_code(inst.get("classCode"))) and not inst.get("initialMarginOnBuy"):
+                        fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, "SPBFUT", clean)
+                        if fut_extra:
+                            for k, v in fut_extra.items():
+                                if v not in (None, "", 0):
+                                    inst[k] = v
+                    iid, _ = self._cache_instrument_details(clean, inst)
+                    if iid:
+                        return iid
             except Exception:
                 continue
 
@@ -537,11 +680,31 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 )
                 instruments = data.get("instruments", []) if sc == 200 else []
 
-            for inst in instruments:
-                if inst.get("ticker") == clean and inst.get("classCode") in ("TQBR", "TQTF", "SPBFUT", ""):
-                    iid, _ = self._cache_instrument_details(clean, inst)
-                    if iid:
-                        return iid
+            matched_list = [
+                i for i in instruments
+                if str(i.get("ticker") or "").strip().upper() == clean
+                and str(i.get("classCode") or "").strip().upper() in ("TQBR", "TQTF", "SPBFUT", "")
+            ]
+            if hint_fut is True:
+                matched_list.sort(key=lambda x: 0 if is_futures_class_code(x.get("classCode")) else 1)
+            elif hint_fut is False:
+                matched_list.sort(key=lambda x: 1 if is_futures_class_code(x.get("classCode")) else 0)
+
+            for inst in matched_list:
+                inst_copy = dict(inst)
+                if is_futures_class_code(inst_copy.get("classCode")) or str(inst_copy.get("instrumentType") or "").lower() == "futures":
+                    fut_extra = None
+                    if inst_copy.get("uid"):
+                        fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_UID, "", str(inst_copy["uid"]))
+                    if not fut_extra:
+                        fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, "SPBFUT", clean)
+                    if fut_extra:
+                        for k, v in fut_extra.items():
+                            if v not in (None, "", 0):
+                                inst_copy[k] = v
+                iid, _ = self._cache_instrument_details(clean, inst_copy)
+                if iid:
+                    return iid
         except Exception as e:
             logger.error(f"[Т-Банк Adapter] Ошибка разрешения instrument_id/FIGI для {clean}: {e}")
 
@@ -675,21 +838,54 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
         return []
 
-    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
         clean = (ticker or "").strip().upper()
-        if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
-        self.resolve_instrument_id(clean)
-        if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
+        hint_fut = is_futures_class_code(class_code) if class_code else None
+        cached = self._ticker_info_cache.get(clean)
+        if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
+            return cached
+
+        self.resolve_instrument_id(clean, class_code=class_code)
+        cached = self._ticker_info_cache.get(clean)
+        if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
+            return cached
+
+        # Резерв спецификации фьючерса через MOEX ISS FORTS RFUD
+        if hint_fut or (hint_fut is None and clean not in KNOWN_LOT_SIZES):
+            moex_fut = self._load_moex_futures_spec(clean)
+            if moex_fut:
+                step = float(moex_fut.get("price_step") or 0.01)
+                scale = int(moex_fut.get("price_scale") if moex_fut.get("price_scale") is not None else _calc_price_scale(step))
+                margin = float(moex_fut.get("initial_margin") or 0.0) or None
+                sp = float(moex_fut.get("step_price") or 0.0) or None
+                info = TickerInfo(
+                    ticker=clean,
+                    lot_size=int(moex_fut.get("lot_size") or 1),
+                    price_step=step,
+                    price_scale=scale,
+                    can_short=True,
+                    class_code="SPBFUT",
+                    name=str(moex_fut.get("name") or clean),
+                    step_price=sp,
+                    initial_margin_buy=margin,
+                    initial_margin_sell=margin,
+                    expiration_date=moex_fut.get("expiration_date"),
+                    basic_asset=moex_fut.get("basic_asset"),
+                )
+                self._ticker_class_cache[clean] = "SPBFUT"
+                self._ticker_info_cache[clean] = info
+                return info
+
+        eff_cc = "SPBFUT" if hint_fut else "TQBR"
         return TickerInfo(
             ticker=clean,
-            lot_size=KNOWN_LOT_SIZES.get(clean, 1),
+            lot_size=1 if hint_fut else KNOWN_LOT_SIZES.get(clean, 1),
             price_step=0.01,
             price_scale=2,
+            class_code=eff_cc,
         )
 
-    def get_ticker_price(self, ticker: str) -> Optional[float]:
+    def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = (ticker or "").strip().upper()
 
         # 1. Мгновенная цена из активного gRPC / WebSocket потока MarketDataStream строго по тикеру (если свежее 15с)
@@ -697,7 +893,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if cached and cached > 0:
             return cached
 
-        instrument_id = self.resolve_instrument_id(clean)
+        instrument_id = self.resolve_instrument_id(clean, class_code=class_code)
         figi = self._figi_cache.get(clean) or instrument_id
 
         # 2. Запрос через MarketDataService/GetLastPrices (gRPC или REST)
@@ -724,9 +920,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
             except Exception:
                 pass
 
-        # 3. Fallback to MOEX ISS TQBR
+        # 3. Fallback to MOEX ISS (FORTS RFUD или TQBR)
+        eff_cc = self._resolve_class_code(clean, class_code)
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            if is_futures_class_code(eff_cc):
+                url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{clean}.json"
+            else:
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
@@ -1158,9 +1358,11 @@ class TinkoffAdapter(BaseExchangeAdapter):
         lot_size = 1
         step = 0.01
         scale = 2
+        is_fut = False
         if clean:
             info = self.get_ticker_info(clean)
             if info:
+                is_fut = bool(getattr(info, "is_futures", False))
                 if info.lot_size > 0:
                     lot_size = info.lot_size
                 if info.price_step and info.price_step > 0:
@@ -1169,6 +1371,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         adj_qty = adjust_quantity_to_lot(quantity, lot_size)
         lots = max(1, adj_qty // lot_size)
         adj_price = adjust_price_to_step_decimal(price, step, scale) if price and price > 0 else price
+        grpc_price_type = PRICE_TYPE_POINT if is_fut else PRICE_TYPE_CURRENCY
+        rest_price_type = "PRICE_TYPE_POINT" if is_fut else "PRICE_TYPE_CURRENCY"
 
         if self._use_grpc and self._grpc_client:
             try:
@@ -1178,6 +1382,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     idempotency_key=cid,
                     quantity=lots,
                     price=adj_price,
+                    price_type=grpc_price_type,
                     timeout=10.0,
                 )
                 new_oid = str(res.get("orderId") or order_id)
@@ -1221,7 +1426,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             "idempotencyKey": cid,
             "quantity": str(lots),
             "price": float_to_quotation(adj_price),
-            "priceType": "PRICE_TYPE_CURRENCY",
+            "priceType": rest_price_type,
         }
         try:
             sc, res, err_msg = self._rest_post(service, method, payload, timeout=10.0)
@@ -1641,21 +1846,30 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return False
 
     @staticmethod
-    def _current_msk_window_session(now_utc: datetime) -> Optional[Dict[str, Any]]:
-        """Возвращает текущее торговое окно MOEX в МСК как нормализованную OPEN-сессию."""
+    def _current_msk_window_session(now_utc: datetime, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+        """Возвращает текущее торговое окно MOEX / FORTS в МСК как нормализованную OPEN-сессию."""
         msk_now = now_utc.astimezone(MSK_TZ)
         d = msk_now.date()
         t = msk_now.time()
-        windows = [
-            (dt_time(6, 50), dt_time(7, 0), "Аукцион открытия утренней сессии (МСК)"),
-            (dt_time(7, 0), dt_time(9, 50), "Утренняя торговая сессия (МСК)"),
-            (dt_time(9, 50), dt_time(10, 0), "Аукцион открытия основной сессии (МСК)"),
-            (dt_time(10, 0), dt_time(18, 40), "Основная торговая сессия (МСК)"),
-            (dt_time(18, 40), dt_time(18, 50), "Аукцион закрытия основной сессии (МСК)"),
-            (dt_time(18, 50), dt_time(19, 0), "Вечерний клиринг MOEX (МСК)"),
-            (dt_time(19, 0), dt_time(19, 5), "Аукцион открытия вечерней сессии (МСК)"),
-            (dt_time(19, 5), dt_time(23, 50), "Вечерняя торговая сессия (МСК)"),
-        ]
+        if is_futures_class_code(class_code):
+            windows = [
+                (dt_time(8, 50), dt_time(9, 0), "Аукцион открытия утренней сессии FORTS (МСК)"),
+                (dt_time(9, 0), dt_time(10, 0), "Утренняя торговая сессия FORTS (МСК)"),
+                (dt_time(10, 0), dt_time(14, 0), "Основная дневная сессия FORTS (МСК)"),
+                (dt_time(14, 5), dt_time(18, 50), "Основная сессия FORTS после клиринга (МСК)"),
+                (dt_time(19, 5), dt_time(23, 50), "Вечерняя торговая сессия FORTS (МСК)"),
+            ]
+        else:
+            windows = [
+                (dt_time(6, 50), dt_time(7, 0), "Аукцион открытия утренней сессии (МСК)"),
+                (dt_time(7, 0), dt_time(9, 50), "Утренняя торговая сессия (МСК)"),
+                (dt_time(9, 50), dt_time(10, 0), "Аукцион открытия основной сессии (МСК)"),
+                (dt_time(10, 0), dt_time(18, 40), "Основная торговая сессия (МСК)"),
+                (dt_time(18, 40), dt_time(18, 50), "Аукцион закрытия основной сессии (МСК)"),
+                (dt_time(18, 50), dt_time(19, 0), "Вечерний клиринг MOEX (МСК)"),
+                (dt_time(19, 0), dt_time(19, 5), "Аукцион открытия вечерней сессии (МСК)"),
+                (dt_time(19, 5), dt_time(23, 50), "Вечерняя торговая сессия (МСК)"),
+            ]
         for s_t, e_t, label in windows:
             if s_t <= t < e_t:
                 st_utc = datetime(d.year, d.month, d.day, s_t.hour, s_t.minute, 0, tzinfo=MSK_TZ).astimezone(timezone.utc)
@@ -1663,20 +1877,28 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 return {"start": st_utc, "end": et_utc, "status": "OPEN", "type": label}
         return None
 
-    def get_normalized_schedule(self, ticker: str, class_code: str = "TQBR") -> Optional[Dict[str, Any]]:
+    def get_normalized_schedule(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         clean = (ticker or "SBER").strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
         now_utc = datetime.now(timezone.utc)
         msk_now = now_utc.astimezone(MSK_TZ)
         msk_weekday = msk_now.weekday()
 
         inst_exchange = str(self._exchange_cache.get(clean) or "").strip()
-        moex_sched = self._fetch_exchange_schedule("MOEX")
+        is_fut = is_futures_class_code(eff_cc)
+        primary_exchange = (inst_exchange if ("FORTS" in inst_exchange or "MOEX" in inst_exchange) else "FORTS") if is_fut else "MOEX"
+        primary_sched = self._fetch_exchange_schedule(primary_exchange)
 
-        sched_list: List[Optional[Dict[str, Any]]] = [moex_sched]
-        if inst_exchange and inst_exchange not in ("MOEX", "MOEX_WEEKEND"):
-            sched_list.append(self._fetch_exchange_schedule(inst_exchange))
-        if msk_weekday >= 5 or not (moex_sched and moex_sched.get("isWorkDay")) or self._weekend_flag_cache.get(clean):
-            sched_list.append(self._fetch_exchange_schedule("MOEX_WEEKEND"))
+        sched_list: List[Optional[Dict[str, Any]]] = [primary_sched]
+        if is_fut and primary_exchange != "MOEX":
+            moex_fallback = self._fetch_exchange_schedule("MOEX")
+            if moex_fallback and not (primary_sched and primary_sched.get("dailySchedule")):
+                sched_list.append(moex_fallback)
+        elif not is_fut:
+            if inst_exchange and inst_exchange not in ("MOEX", "MOEX_WEEKEND"):
+                sched_list.append(self._fetch_exchange_schedule(inst_exchange))
+            if msk_weekday >= 5 or not (primary_sched and primary_sched.get("isWorkDay")) or self._weekend_flag_cache.get(clean):
+                sched_list.append(self._fetch_exchange_schedule("MOEX_WEEKEND"))
 
         norm_sessions: List[Dict[str, Any]] = []
         seen_intervals = set()
@@ -1700,9 +1922,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         "type": str(session.get("tradingSessionType") or "Сессия"),
                     })
 
-        # На вечерней сессии (19:00–23:50 МСК), если основное расписание MOEX её пропустило,
-        # добираем отдельное расписание MOEX_EVENING_WEEKEND (если оно доступно в T-Invest API)
-        if msk_now.time() >= dt_time(19, 0) and not any(s["start"] <= now_utc <= s["end"] for s in norm_sessions):
+        # На вечерней сессии (19:00–23:50 МСК) для фондового рынка добираем MOEX_EVENING_WEEKEND при необходимости
+        if not is_fut and msk_now.time() >= dt_time(19, 0) and not any(s["start"] <= now_utc <= s["end"] for s in norm_sessions):
             eve_sched = self._fetch_exchange_schedule("MOEX_EVENING_WEEKEND")
             if eve_sched and eve_sched.get("isWorkDay"):
                 any_work_day = True
@@ -1720,26 +1941,31 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         return {"sessions": norm_sessions, "isWorkDay": any_work_day}
 
-    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
+    def get_trading_availability(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> TradingSessionAvailability:
         """
-        Унифицированная проверка доступности официальной биржевой торговой сессии Т-Банка:
+        Унифицированная проверка доступности официальной биржевой торговой сессии Т-Банка (MOEX TQBR и FORTS SPBFUT):
         - DEALER_* (внебиржевой дилерский режим) блокируется безоговорочно для всех заявок.
+        - Для FORTS учитывает утренний аукцион (08:50–09:00), клиринги (14:00–14:05 и 18:50–19:05) и вечернюю сессию.
         - Во время клиринга / BREAK_IN_TRADING доверяет apiTradeAvailableFlag & limitOrderAvailableFlag (при False — не пускает).
-        - Ночное время (23:50–06:50 МСК) всегда закрыто.
-        - Вечерняя сессия (19:05–23:50 МСК), аукционы и клиринги принудительно разрешают только лимитные заявки.
         """
         clean = (ticker or "SBER").strip().upper()
         is_market = (order_type or "market").strip().lower() == "market"
+        eff_cc = self._resolve_class_code(clean, class_code)
 
         now_utc = datetime.now(timezone.utc)
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
-        norm_sched = self.get_normalized_schedule(clean, "TQBR")
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(now_utc, class_code=eff_cc)
+        norm_sched = self.get_normalized_schedule(clean, eff_cc)
         norm_sessions = list(norm_sched.get("sessions", []) if norm_sched else [])
 
         def _ensure_open_session_for_now(sessions_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if any(s.get("status") == "OPEN" and s["start"] <= now_utc <= s["end"] for s in sessions_list):
                 return sessions_list
-            cur_win = self._current_msk_window_session(now_utc)
+            cur_win = self._current_msk_window_session(now_utc, class_code=eff_cc)
             if cur_win is not None:
                 return sessions_list + [cur_win]
             return sessions_list
@@ -1771,7 +1997,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if not lim_win:
                 return TradingSessionAvailability(
                     available=False,
-                    reason=f"Т-Банк API: ночной перерыв — {win_label}",
+                    reason=f"Т-Банк API: перерыв/клиринг — {win_label}",
                     market_available=False,
                     limit_available=False,
                     session_key=win_key,
@@ -1927,8 +2153,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
             sessions=norm_sessions,
         )
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        res = self.get_trading_availability(ticker, order_type=order_type)
+    def is_trading_available(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
         return res.available, res.reason
 
 

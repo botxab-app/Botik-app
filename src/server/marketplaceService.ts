@@ -434,7 +434,7 @@ class MarketplaceService {
     if (typeof metrics.pnlPct !== 'number' || Number.isNaN(metrics.pnlPct)) {
       return false;
     }
-    if (botType === 'multik') {
+    if (botType === 'multik' || botType === 'futures') {
       return (metrics.tradesCount || 0) >= 1;
     }
     return (metrics.cyclesCompleted || 0) >= 1 || (metrics.tradesCount || 0) >= 1;
@@ -475,7 +475,9 @@ class MarketplaceService {
           const raw = fs.readFileSync(statePath, 'utf-8');
           const st = JSON.parse(raw);
           if (st) {
-            const isMultikBot = st.bot_type === 'multik' || Boolean(st.multik_state);
+            const isFuturesBot = st.bot_type === 'futures' || Boolean(st.futures_state);
+            const isMultikBot = st.bot_type === 'multik' || isFuturesBot || Boolean(st.multik_state);
+            const stateMarginPerContract = Number(st.futures_state?.initial_margin || st.initial_margin || 0);
             const realizedRub = parseFloat(st.total_realized_profit ?? st.totalPnlRub ?? 0) || 0;
             const investedRub = parseFloat(st.current_invested ?? st.currentInvested ?? 0) || 0;
             const effectiveCapRub = parseFloat(st.effective_capital ?? st.effectiveCapital ?? 0) || 0;
@@ -498,7 +500,9 @@ class MarketplaceService {
                     const q = Number(item?.quantity || 0);
                     const ep = Number(item?.entry_price || item?.price || 0);
                     const plVal = Number(item?.pl || 0);
-                    const cap = q * ep;
+                    const itemCap = Number(item?.capital || 0);
+                    const itemMargin = Number(item?.initial_margin || stateMarginPerContract || 0);
+                    const cap = itemCap > 0 ? itemCap : (isFuturesBot && itemMargin > 0 ? q * itemMargin : q * ep);
                     sumRub += plVal;
                     if (!isMultikBot && walletE > 0) {
                       cumulativeSeries.push(Number(((sumRub / walletE) * 100).toFixed(2)));
@@ -794,10 +798,10 @@ class MarketplaceService {
       const pub: PublicMarketplacePreset = {
         id: rec.id,
         name: cfg.name || 'Торговый сетап',
-        icon: cfg.icon || (cfg.botType === 'multik' ? 'Zap' : 'UserAvatar'),
-        botType: cfg.botType === 'multik' ? 'multik' : 'antigeil',
+        icon: cfg.icon || (cfg.botType === 'futures' ? 'Activity' : cfg.botType === 'multik' ? 'Zap' : 'UserAvatar'),
+        botType: cfg.botType === 'futures' ? 'futures' : cfg.botType === 'multik' ? 'multik' : 'antigeil',
         ticker: cfg.ticker || 'SBER',
-        badge: cfg.badge || (cfg.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'),
+        badge: cfg.badge || (cfg.botType === 'futures' ? 'FUTURES' : cfg.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'),
         description: cfg.description || '',
         authorId: rec.authorId,
         authorName: authorUser?.name || rec.authorName,
@@ -886,7 +890,7 @@ class MarketplaceService {
     );
 
     if (!this.hasVerifiedPerformance(preset.botType, metrics)) {
-      const reqAction = preset.botType === 'multik' ? 'минимум 1 исполненную сделку' : 'минимум 1 завершенный цикл или сделку';
+      const reqAction = (preset.botType === 'multik' || preset.botType === 'futures') ? 'минимум 1 исполненную сделку' : 'минимум 1 завершенный цикл или сделку';
       return {
         success: false,
         status: 400,

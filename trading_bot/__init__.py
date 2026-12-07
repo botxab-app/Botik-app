@@ -12,6 +12,7 @@ __all__ = [
     'DivergenceTrackerPrice',
     'StrategyType',
     'MABot',
+    'FuturesBot',
     'check_ticker_exists',
     'suggest_similar_tickers',
     'LastCandleSubscriber',
@@ -40,6 +41,12 @@ def __getattr__(name: str):
         except ImportError:
             from ma_bot import MABot
         return MABot
+    if name == "FuturesBot":
+        try:
+            from .futures_bot import FuturesBot
+        except ImportError:
+            from futures_bot import FuturesBot
+        return FuturesBot
     if name in ("check_ticker_exists", "suggest_similar_tickers"):
         try:
             from . import utils as _utils

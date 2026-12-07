@@ -31,6 +31,9 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
 }) => {
   const [isDetailsExpanded, setIsDetailsExpanded] = useState(false);
   const isServerProcessRunning = processInfo?.status === 'running';
+  const isFutures = config.botType === 'futures';
+  const qtyUnit = isFutures ? 'контр.' : 'шт.';
+  const quoteUnit = isFutures ? 'пт.' : '₽';
 
   // Extract price metrics
   const price = processInfo?.state?.last_price || state?.currentPrice || 100;
@@ -41,10 +44,24 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   const tradesCount = processInfo?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0;
   const avg = processInfo?.state?.average_price || state?.averagePrice || 0;
 
-  // Extract multik specific state provided by Python ma_bot.py
+  // Extract multik/futures specific state provided by Python ma_bot.py / futures_bot.py
   const multikState = processInfo?.state?.multik_state || state?.multikState || {};
+  const futuresState = processInfo?.state?.futures_state || state?.futuresState || {};
   const positionSide: 'long' | 'short' | 'flat' = multikState.position_side || (currentQuantity > 0 ? 'long' : 'flat');
   const activeInvested = positionSide !== 'flat' && currentQuantity > 0 ? currentInvested : 0;
+
+  // FORTS specs & guards (exact keys emitted by trading_bot/futures_bot.py)
+  const fortsClassCode = futuresState.class_code || config.classCode || 'SPBFUT';
+  const stepPriceVal = Number(futuresState.step_price ?? config.stepPrice ?? config.fallbackStepPrice ?? 0);
+  const effectiveMarginVal = Number(futuresState.effective_initial_margin ?? config.initialMargin ?? config.fallbackInitialMargin ?? 0);
+  const expirationDate = futuresState.expiration_date ?? config.expirationDate;
+  const daysToExpiration = futuresState.days_to_expiration !== undefined && futuresState.days_to_expiration !== null
+    ? Number(futuresState.days_to_expiration)
+    : null;
+  const maxContractsLimit = Number(futuresState.max_contracts ?? config.maxContracts ?? 0);
+  const inClearingOrBuffer = Boolean(futuresState.in_clearing_or_buffer);
+  const clearingGuardReason = futuresState.clearing_guard_reason as string | undefined;
+  const expirationEntryBlocked = Boolean(futuresState.expiration_entry_blocked);
 
   const dailyRealizedPl = multikState.daily_realized_pl !== undefined && multikState.daily_realized_pl !== null 
     ? Number(multikState.daily_realized_pl) 
@@ -84,6 +101,90 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
 
   const hasLiveIndicatorData = fastMa !== null || slowMa !== null || macdLine !== null || rsiValue !== null;
 
+  // Theme tokens: cyan for FuturesBot, purple for Multik
+  const radarBoxClass = isFutures
+    ? 'bg-cyan-50/40 dark:bg-cyan-950/20 border border-cyan-100/90 dark:border-cyan-900/40'
+    : 'bg-purple-50/50 dark:bg-purple-950/20 border border-purple-100 dark:border-purple-900/40';
+  const radarTitleClass = isFutures
+    ? 'text-cyan-900 dark:text-cyan-200'
+    : 'text-purple-900 dark:text-purple-200';
+  const radarIconClass = isFutures
+    ? 'text-cyan-600 dark:text-cyan-400'
+    : 'text-purple-600 dark:text-purple-400';
+  const radarBadgeClass = isFutures
+    ? 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300'
+    : 'bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300';
+  const chipBorderClass = isFutures
+    ? 'border-cyan-100/70 dark:border-cyan-900/30'
+    : 'border-purple-100/70 dark:border-purple-900/30';
+  const accordionBtnClass = isFutures
+    ? 'bg-cyan-100/70 hover:bg-cyan-200/70 dark:bg-cyan-900/30 dark:hover:bg-cyan-900/50 text-cyan-900 dark:text-cyan-200'
+    : 'bg-purple-100/70 hover:bg-purple-200/70 dark:bg-purple-900/30 dark:hover:bg-purple-900/50 text-purple-900 dark:text-purple-200';
+  const drawerCardBorderClass = isFutures
+    ? 'border-cyan-100 dark:border-slate-800'
+    : 'border-purple-100 dark:border-slate-800';
+  const rsiNeutralTextClass = isFutures
+    ? 'text-cyan-700 dark:text-cyan-300'
+    : 'text-purple-700 dark:text-purple-300';
+
+  const renderFortsStripAndAlerts = () => {
+    if (!isFutures) return null;
+    const hasSpecs = effectiveMarginVal > 0 || stepPriceVal > 0 || Boolean(expirationDate) || maxContractsLimit > 0;
+    return (
+      <div className="space-y-1.5">
+        {hasSpecs && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+            <span className="px-1.5 py-0.5 rounded-md bg-cyan-50 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 border border-cyan-200/70 dark:border-cyan-800/50 font-semibold">
+              {fortsClassCode}
+            </span>
+            {effectiveMarginVal > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-gray-50 dark:bg-slate-800/70 text-gray-700 dark:text-slate-300 border border-gray-200/70 dark:border-slate-700/60">
+                ГО: {Math.round(effectiveMarginVal).toLocaleString('ru-RU')} ₽
+              </span>
+            )}
+            {stepPriceVal > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-gray-50 dark:bg-slate-800/70 text-gray-700 dark:text-slate-300 border border-gray-200/70 dark:border-slate-700/60">
+                Ст. шага: {stepPriceVal.toFixed(2)} ₽
+              </span>
+            )}
+            {maxContractsLimit > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-gray-50 dark:bg-slate-800/70 text-gray-700 dark:text-slate-300 border border-gray-200/70 dark:border-slate-700/60">
+                Лимит: {maxContractsLimit} контр.
+              </span>
+            )}
+            {expirationDate && (
+              <span className={`px-1.5 py-0.5 rounded-md border ${
+                daysToExpiration !== null && daysToExpiration <= (config.closeBeforeExpirationDays ?? 1)
+                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/60'
+                  : 'bg-gray-50 dark:bg-slate-800/70 text-gray-700 dark:text-slate-300 border-gray-200/70 dark:border-slate-700/60'
+              }`}>
+                Эксп: {expirationDate}{daysToExpiration !== null ? ` (${daysToExpiration} дн.)` : ''}
+              </span>
+            )}
+          </div>
+        )}
+
+        {inClearingOrBuffer && (
+          <div className="flex items-center gap-1.5 p-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 text-[11px] font-medium">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              {clearingGuardReason || 'Клиринговое окно FORTS: новые входы временно приостановлены.'}
+            </span>
+          </div>
+        )}
+
+        {expirationEntryBlocked && (
+          <div className="flex items-center gap-1.5 p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-[11px] font-medium">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span>
+              Близка экспирация контракта{expirationDate ? ` (${expirationDate})` : ''}: открытие новых позиций заблокировано.
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // ==========================================
   // 1. CLASSIC TEMPLATE (PREVIOUS VERSION)
   // ==========================================
@@ -95,7 +196,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           <div className="p-3 rounded-xl bg-gray-50/80 dark:bg-slate-800/60 border border-gray-200/80 dark:border-transparent">
             <span className="text-[11px] text-gray-500 dark:text-slate-400 block">Текущая котировка:</span>
             <div className="text-lg font-bold text-gray-900 dark:text-white font-mono mt-0.5">
-              {formatMoexPrice(price, scale)} ₽
+              {formatMoexPrice(price, scale)} {quoteUnit}
             </div>
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
               {isServerProcessRunning
@@ -112,12 +213,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               {positionSide === 'long' ? (
                 <span className="inline-flex items-center gap-1 text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
                   <TrendingUp className="w-4 h-4" />
-                  LONG ({currentQuantity} шт.)
+                  LONG ({currentQuantity} {qtyUnit})
                 </span>
               ) : positionSide === 'short' ? (
                 <span className="inline-flex items-center gap-1 text-sm font-bold text-rose-600 dark:text-rose-400 font-mono">
                   <TrendingDown className="w-4 h-4" />
-                  SHORT ({currentQuantity} шт.)
+                  SHORT ({currentQuantity} {qtyUnit})
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 text-sm font-medium text-gray-500 dark:text-slate-400">
@@ -128,17 +229,17 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </div>
             <span className="text-[10px] text-gray-400 dark:text-slate-400 font-medium">
               {currentQuantity > 0 && avg > 0
-                ? `Вход: ${formatMoexPrice(avg, scale)} ₽`
+                ? `Вход: ${formatMoexPrice(avg, scale)} ${quoteUnit}`
                 : 'Ожидание сигнала входа'}
             </span>
           </div>
         </div>
 
         {/* 2. TECHNICAL INDICATORS DASHBOARD WITH ACCORDION */}
-        <div className="rounded-2xl bg-purple-50/40 dark:bg-purple-950/20 border border-purple-100/90 dark:border-purple-900/40 p-3 space-y-2.5">
+        <div className={`rounded-2xl ${radarBoxClass} p-3 space-y-2.5`}>
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-purple-900 dark:text-purple-200">
-              <Activity className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+            <div className={`flex items-center gap-1.5 text-xs font-semibold ${radarTitleClass}`}>
+              <Activity className={`w-3.5 h-3.5 ${radarIconClass}`} />
               <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
             </div>
             <div className="flex items-center gap-1">
@@ -147,15 +248,15 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                   BIAS
                 </span>
               )}
-              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase ${radarBadgeClass}`}>
                 {config.signalCombineMode?.toUpperCase() || 'ANY'}
               </span>
             </div>
           </div>
 
           {!hasLiveIndicatorData && !isServerProcessRunning ? (
-            <div className="py-2.5 px-3 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-purple-100/70 dark:border-purple-900/30 text-center space-y-1">
-              <div className="text-[11px] font-semibold text-purple-900 dark:text-purple-200">
+            <div className={`py-2.5 px-3 rounded-xl bg-white/70 dark:bg-slate-900/60 border ${chipBorderClass} text-center space-y-1`}>
+              <div className={`text-[11px] font-semibold ${radarTitleClass}`}>
                 Стратегия: {config.strategies?.join(' + ') || 'MA Cross'} ({multikState.timeframe || config.timeframe || 'M5'})
               </div>
               <div className="text-[10px] text-gray-500 dark:text-slate-400">
@@ -164,12 +265,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-              <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+              <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
                 <span className="text-[9px] font-medium text-gray-400 dark:text-slate-400 uppercase tracking-wider block">MA Спред</span>
                 <div className="my-0.5 font-bold font-mono text-xs">
                   {maSpread !== null ? (
                     <span className={maSpread > 0 ? 'text-emerald-600 dark:text-emerald-400' : maSpread < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-gray-700 dark:text-slate-300'}>
-                      {maSpread > 0 ? `+${formatIndicatorValue(maSpread, price)} ₽` : `${formatIndicatorValue(maSpread, price)} ₽`}
+                      {maSpread > 0 ? `+${formatIndicatorValue(maSpread, price)} ${quoteUnit}` : `${formatIndicatorValue(maSpread, price)} ${quoteUnit}`}
                     </span>
                   ) : <span className="text-gray-400">—</span>}
                 </div>
@@ -178,7 +279,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 </span>
               </div>
 
-              <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+              <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
                 <span className="text-[9px] font-medium text-gray-400 dark:text-slate-400 uppercase tracking-wider block">MACD Импульс</span>
                 <div className="my-0.5 font-bold font-mono text-xs">
                   {histogram !== null ? (
@@ -192,17 +293,17 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 </span>
               </div>
 
-              <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+              <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
                 <span className="text-[9px] font-medium text-gray-400 dark:text-slate-400 uppercase tracking-wider block">RSI Осциллятор</span>
                 <div className="my-0.5 font-bold font-mono text-xs">
                   {rsiValue !== null ? (
-                    <span className={rsiValue >= (config.rsiOverbought || 70) ? 'text-rose-600 dark:text-rose-400' : rsiValue <= (config.rsiOversold || 30) ? 'text-emerald-600 dark:text-emerald-400' : 'text-purple-700 dark:text-purple-300'}>
+                    <span className={rsiValue >= (config.rsiOverbought || 70) ? 'text-rose-600 dark:text-rose-400' : rsiValue <= (config.rsiOversold || 30) ? 'text-emerald-600 dark:text-emerald-400' : rsiNeutralTextClass}>
                       {rsiValue.toFixed(1)}
                     </span>
                   ) : <span className="text-gray-400">—</span>}
                 </div>
                 <span className="text-[9px] text-gray-500 dark:text-slate-400 truncate">
-                  {rsiValue !== null ? (rsiValue >= (config.rsiOverbought || 70) ? '🔴 Перекуплен' : rsiValue <= (config.rsiOversold || 30) ? '🟢 Перепродан' : '🟣 В норме') : 'ожидание'}
+                  {rsiValue !== null ? (rsiValue >= (config.rsiOverbought || 70) ? '🔴 Перекуплен' : rsiValue <= (config.rsiOversold || 30) ? '🟢 Перепродан' : isFutures ? '🔵 В норме' : '🟣 В норме') : 'ожидание'}
                 </span>
               </div>
             </div>
@@ -211,13 +312,13 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           <button
             type="button"
             onClick={() => setIsDetailsExpanded(!isDetailsExpanded)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-purple-100/70 hover:bg-purple-200/70 dark:bg-purple-900/30 dark:hover:bg-purple-900/50 text-[11px] font-semibold text-purple-800 dark:text-purple-200 transition-colors cursor-pointer"
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl ${accordionBtnClass} text-[11px] font-semibold transition-colors cursor-pointer`}
           >
             <span className="flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+              <Activity className={`w-3.5 h-3.5 ${radarIconClass}`} />
               <span>Детализация индикаторов</span>
             </span>
-            <span className="flex items-center gap-1 text-[10px] text-purple-700 dark:text-purple-300 font-medium">
+            <span className={`flex items-center gap-1 text-[10px] ${rsiNeutralTextClass} font-medium`}>
               <span>{isDetailsExpanded ? 'Скрыть параметры' : 'Раскрыть подробности'}</span>
               <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isDetailsExpanded ? 'rotate-180' : ''}`} />
             </span>
@@ -226,7 +327,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           {isDetailsExpanded && (
             <div className="space-y-2 pt-1 animate-in fade-in slide-in-from-top-1 duration-150 text-xs">
               {hasMa && (
-                <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 space-y-1.5">
+                <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-1.5`}>
                   <div className="text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                     Скользящие средние (MA)
                   </div>
@@ -254,7 +355,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               )}
 
               {hasMacd && (
-                <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 space-y-1.5">
+                <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-1.5`}>
                   <div className="flex items-center justify-between text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                     <span>MACD ({multikState.macd_fast || config.macdFast || 12}, {multikState.macd_slow || config.macdSlow || 26}, {multikState.macd_signal || config.macdSignal || 9})</span>
                   </div>
@@ -282,7 +383,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               )}
 
               {hasRsi && (
-                <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 flex items-center justify-between">
+                <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} flex items-center justify-between`}>
                   <div>
                     <div className="text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                       Индекс RSI ({config.rsiPeriod || 14})
@@ -291,7 +392,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                       Уровни: ≤{config.rsiOversold || 30} • ≥{config.rsiOverbought || 70}
                     </div>
                   </div>
-                  <span className="font-mono font-bold text-sm text-purple-700 dark:text-purple-300">
+                  <span className={`font-mono font-bold text-sm ${rsiNeutralTextClass}`}>
                     {rsiValue !== null ? rsiValue.toFixed(2) : 'Расчет...'}
                   </span>
                 </div>
@@ -300,12 +401,15 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           )}
         </div>
 
+        {/* FORTS SPECS & SAFETY BANNERS */}
+        {renderFortsStripAndAlerts()}
+
         {/* 3. RISK MANAGEMENT */}
         <div className="space-y-1.5 text-xs">
           <div className="flex justify-between items-center text-gray-500 dark:text-slate-400">
-            <span>Объем в сделке: <strong className="text-gray-900 dark:text-slate-200 font-mono">{activeInvested.toFixed(0)} ₽</strong></span>
+            <span>{isFutures ? 'ГО в сделке:' : 'Объем в сделке:'} <strong className="text-gray-900 dark:text-slate-200 font-mono">{activeInvested.toFixed(0)} ₽</strong></span>
             <span className="text-[11px]">
-              Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> депо • Защита: <strong className="text-purple-600 dark:text-purple-400 font-mono">{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{useTrailingStop ? ' (Трейлинг)' : ''}</strong>
+              Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> {isFutures ? 'ГО' : 'депо'} • Защита: <strong className={`${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'} font-mono`}>{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{useTrailingStop ? ' (Трейлинг)' : ''}</strong>
               {useBreakeven && (
                 <> • Breakeven: <strong className="text-emerald-600 dark:text-emerald-400 font-mono">+{breakevenPercent}%</strong></>
               )}
@@ -363,12 +467,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     <div className="p-4 sm:p-5 space-y-3">
       
       {/* 1. SIGNAL READINESS & INTERACTIVE ENGINEERING DRAWER */}
-      <div className="rounded-2xl bg-purple-50/50 dark:bg-purple-950/20 border border-purple-100 dark:border-purple-900/40 p-3 space-y-2.5">
+      <div className={`rounded-2xl ${radarBoxClass} p-3 space-y-2.5`}>
         
         {/* Readiness Header */}
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-purple-900 dark:text-purple-200">
-            <Zap className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 fill-current" />
+          <div className={`flex items-center gap-1.5 text-xs font-bold ${radarTitleClass}`}>
+            <Zap className={`w-3.5 h-3.5 ${radarIconClass} fill-current`} />
             <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
           </div>
           <div className="flex items-center gap-1 flex-wrap justify-end">
@@ -387,7 +491,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 BIAS
               </span>
             )}
-            <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
+            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase ${radarBadgeClass}`}>
               {config.signalCombineMode?.toUpperCase() || 'ANY'}
             </span>
           </div>
@@ -395,7 +499,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
 
         {/* 3 Live Indicator Status Chips */}
         {!hasLiveIndicatorData && !isServerProcessRunning ? (
-          <div className="py-2 px-3 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-purple-100/70 dark:border-purple-900/30 text-center">
+          <div className={`py-2 px-3 rounded-xl bg-white/70 dark:bg-slate-900/60 border ${chipBorderClass} text-center`}>
             <span className="text-[11px] text-gray-500 dark:text-slate-400">
               Запустите робота для сбора данных и расчёта живых сигналов
             </span>
@@ -403,12 +507,12 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         ) : (
           <div className="grid grid-cols-3 gap-1.5 text-[11px]">
             {/* MA Status */}
-            <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+            <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
               <span className="text-[9px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider block">MA Спред</span>
               <div className="my-0.5 font-bold font-mono text-xs">
                 {maSpread !== null ? (
                   <span className={maSpread > 0 ? 'text-emerald-600 dark:text-emerald-400' : maSpread < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-gray-700 dark:text-slate-300'}>
-                    {maSpread > 0 ? `+${formatIndicatorValue(maSpread, price)} ₽` : `${formatIndicatorValue(maSpread, price)} ₽`}
+                    {maSpread > 0 ? `+${formatIndicatorValue(maSpread, price)} ${quoteUnit}` : `${formatIndicatorValue(maSpread, price)} ${quoteUnit}`}
                   </span>
                 ) : <span className="text-gray-400">—</span>}
               </div>
@@ -418,7 +522,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </div>
 
             {/* MACD Status */}
-            <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+            <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
               <span className="text-[9px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider block">MACD Импульс</span>
               <div className="my-0.5 font-bold font-mono text-xs">
                 {histogram !== null ? (
@@ -433,14 +537,14 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </div>
 
             {/* RSI Status */}
-            <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100/70 dark:border-purple-900/30 flex flex-col justify-between">
+            <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex flex-col justify-between`}>
               <span className="text-[9px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider block">RSI Осциллятор</span>
               <div className="my-0.5 font-bold font-mono text-xs">
                 {rsiValue !== null ? (
                   <span className={
                     rsiValue >= (config.rsiOverbought || 70) ? 'text-rose-600 dark:text-rose-400' :
                     rsiValue <= (config.rsiOversold || 30) ? 'text-emerald-600 dark:text-emerald-400' :
-                    'text-purple-700 dark:text-purple-300'
+                    rsiNeutralTextClass
                   }>
                     {rsiValue.toFixed(1)}
                   </span>
@@ -450,7 +554,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 {rsiValue !== null ? (
                   rsiValue >= (config.rsiOverbought || 70) ? '🔴 Перекуплен' :
                   rsiValue <= (config.rsiOversold || 30) ? '🟢 Перепродан' :
-                  '🟣 В норме'
+                  isFutures ? '🔵 В норме' : '🟣 В норме'
                 ) : 'ожидание'}
               </span>
             </div>
@@ -461,13 +565,13 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         <button
           type="button"
           onClick={() => setIsDetailsExpanded(!isDetailsExpanded)}
-          className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-purple-100/70 hover:bg-purple-200/70 dark:bg-purple-900/30 dark:hover:bg-purple-900/50 text-[11px] font-semibold text-purple-900 dark:text-purple-200 transition-colors cursor-pointer"
+          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl ${accordionBtnClass} text-[11px] font-semibold transition-colors cursor-pointer`}
         >
           <span className="flex items-center gap-1.5">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+            <SlidersHorizontal className={`w-3.5 h-3.5 ${radarIconClass}`} />
             <span>Инженерный пульт индикаторов</span>
           </span>
-          <span className="flex items-center gap-1 text-[10px] text-purple-700 dark:text-purple-300 font-medium">
+          <span className={`flex items-center gap-1 text-[10px] ${rsiNeutralTextClass} font-medium`}>
             <span>{isDetailsExpanded ? 'Скрыть параметры' : 'Раскрыть подробности'}</span>
             <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isDetailsExpanded ? 'rotate-180' : ''}`} />
           </span>
@@ -477,7 +581,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         {isDetailsExpanded && (
           <div className="space-y-2 pt-1 animate-in fade-in slide-in-from-top-1 duration-150 text-xs">
             {hasMa && (
-              <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 space-y-1.5">
+              <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-1.5`}>
                 <div className="text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                   Скользящие средние (Fast / Slow MA)
                 </div>
@@ -505,7 +609,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             )}
 
             {hasMacd && (
-              <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 space-y-1.5">
+              <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-1.5`}>
                 <div className="flex items-center justify-between text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                   <span>MACD ({multikState.macd_fast || config.macdFast || 12}, {multikState.macd_slow || config.macdSlow || 26}, {multikState.macd_signal || config.macdSignal || 9})</span>
                 </div>
@@ -533,7 +637,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             )}
 
             {hasRsi && (
-              <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-100 dark:border-slate-800 flex items-center justify-between">
+              <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} flex items-center justify-between`}>
                 <div>
                   <div className="text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
                     Индекс RSI ({config.rsiPeriod || 14})
@@ -542,14 +646,14 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                     Уровни: ≤{config.rsiOversold || 30} • ≥{config.rsiOverbought || 70}
                   </div>
                 </div>
-                <span className="font-mono font-bold text-sm text-purple-700 dark:text-purple-300">
+                <span className={`font-mono font-bold text-sm ${rsiNeutralTextClass}`}>
                   {rsiValue !== null ? rsiValue.toFixed(2) : 'Расчет...'}
                 </span>
               </div>
             )}
 
             {config.signalCombineMode === 'weighted' && config.strategyWeights && Object.keys(config.strategyWeights).length > 0 && (
-              <div className="p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-purple-100 dark:border-slate-800 text-[10px] text-gray-600 dark:text-slate-300 flex items-center justify-between">
+              <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${drawerCardBorderClass} text-[10px] text-gray-600 dark:text-slate-300 flex items-center justify-between`}>
                 <span>Веса сигналов:</span>
                 <span className="font-mono font-semibold">
                   {Object.entries(config.strategyWeights).map(([k, v]) => `${k.replace('ma_', '')}: ${v}`).join(' | ')}
@@ -560,13 +664,20 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         )}
       </div>
 
+      {/* FORTS SPECS & SAFETY BANNERS */}
+      {renderFortsStripAndAlerts()}
+
       {/* 2. ACTIVE POSITION & DAILY STATUS (IF ACTIVE) */}
       {(activeInvested > 0 || dailyRealizedPl !== 0) && (
         <div className="flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
             {activeInvested > 0 && (
-              <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-900/40 font-mono">
-                В сделке: {activeInvested.toFixed(0)} ₽
+              <span className={`px-2 py-0.5 rounded-lg font-mono border ${
+                isFutures
+                  ? 'bg-cyan-50 dark:bg-cyan-950/40 text-cyan-700 dark:text-cyan-300 border-cyan-200/60 dark:border-cyan-900/40'
+                  : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200/60 dark:border-indigo-900/40'
+              }`}>
+                {isFutures ? 'ГО в сделке:' : 'В сделке:'} {activeInvested.toFixed(0)} ₽
               </span>
             )}
           </div>

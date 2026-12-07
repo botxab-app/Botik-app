@@ -42,7 +42,7 @@ from dataclasses import dataclass, asdict
 try:
     from .common import logger, clean_emoji, emit_trading_event
     from .candle_subscriber import LastCandleSubscriber
-    from .utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability
+    from .utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex
     from .adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
@@ -55,11 +55,12 @@ try:
         Position,
         TickerInfo,
         TradingSessionAvailability,
+        is_futures_class_code,
     )
 except ImportError:
     from common import logger, clean_emoji, emit_trading_event
     from candle_subscriber import LastCandleSubscriber
-    from utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability
+    from utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex
     from adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
@@ -72,6 +73,7 @@ except ImportError:
         Position,
         TickerInfo,
         TradingSessionAvailability,
+        is_futures_class_code,
     )
 
 
@@ -161,6 +163,7 @@ class BCSBaseBot:
         account_id: Optional[str] = None,
         user_id: Optional[str] = None,
         backtest_mode: bool = False,
+        class_code: str = "TQBR",
     ):
         self.workdir = workdir
         self.user_id: Optional[str] = (str(user_id).strip() if user_id else None) or (os.environ.get("USER_ID", "").strip() or None)
@@ -234,7 +237,12 @@ class BCSBaseBot:
         self.price_scale: Optional[int] = None
         self.is_can_short: Optional[bool] = None
         self.is_qualified_only: Optional[bool] = None
-        self.class_code: str = "TQBR"
+        self.class_code: str = str(class_code or "TQBR").strip().upper() or "TQBR"
+        self.step_price: Optional[float] = None
+        self.initial_margin_buy: Optional[float] = None
+        self.initial_margin_sell: Optional[float] = None
+        self.expiration_date: Optional[str] = None
+        self.basic_asset: Optional[str] = None
         self._position_data_unknown: bool = False
 
         self.current_quantity: float = 0.0
@@ -1667,10 +1675,7 @@ class BCSBaseBot:
                     h_side = str(matched_hist.get("side") or "")
 
                     if closing_qty > 0 and entry_avg > 0 and (abs(old_price - agg_avg_price) > 1e-6 or abs(old_comm - agg_comm) > 1e-6):
-                        if h_side == "1":
-                            new_pl = closing_qty * (entry_avg - agg_avg_price) - agg_comm
-                        else:
-                            new_pl = closing_qty * (agg_avg_price - entry_avg) - agg_comm
+                        new_pl = self._calculate_raw_trade_pl(h_side, closing_qty, entry_avg, agg_avg_price) - agg_comm
                         pl_diff = new_pl - old_pl
                         self.realized_pl += pl_diff
                         self.daily_realized_pl += pl_diff
@@ -1692,10 +1697,14 @@ class BCSBaseBot:
                     with self._position_lock:
                         if recent_info.get("side_code") == "1" and self.position_open and self.current_quantity > 0:
                             self.average_price = agg_avg_price
-                            self.current_invested = self.current_quantity * self.average_price
+                            self.current_invested = self._compute_position_invested(
+                                self.current_quantity, self.average_price, side="long"
+                            )
                         elif recent_info.get("side_code") == "2" and self.short_position_open and self.short_quantity > 0:
                             self.short_average_price = agg_avg_price
-                            self.short_invested = self.short_quantity * self.short_average_price
+                            self.short_invested = self._compute_position_invested(
+                                self.short_quantity, self.short_average_price, side="short"
+                            )
                     recent_info["applied_price"] = agg_avg_price
                     recent_info["used_fallback_price"] = False
         except Exception as e:
@@ -1722,7 +1731,7 @@ class BCSBaseBot:
                         "subscribeType": 0,
                         "dataType": 0,
                         "depth": self.order_book_depth,
-                        "instruments": [{"ticker": self.ticker, "classCode": "TQBR"}]
+                        "instruments": [{"ticker": self.ticker, "classCode": getattr(self, 'class_code', 'TQBR') or 'TQBR'}]
                     }
 
                     connect_kwargs = {
@@ -1921,7 +1930,7 @@ class BCSBaseBot:
             "subscribeType": 0,
             "dataType": 0,
             "depth": self.order_book_depth,
-            "instruments": [{"ticker": self.ticker, "classCode": "TQBR"}]
+            "instruments": [{"ticker": self.ticker, "classCode": getattr(self, 'class_code', 'TQBR') or 'TQBR'}]
         }
         async def _send():
             try:
@@ -2533,7 +2542,7 @@ class BCSBaseBot:
                     self.average_price = p
                 self.current_quantity = new_signed
                 self.position_open = True
-                self.current_invested = self.current_quantity * self.average_price
+                self.current_invested = self._compute_position_invested(self.current_quantity, self.average_price, side='long')
                 self.short_quantity = 0.0
                 self.short_position_open = False
                 self.short_average_price = 0.0
@@ -2560,7 +2569,7 @@ class BCSBaseBot:
                     self.short_average_price = p
                 self.short_quantity = abs_short
                 self.short_position_open = True
-                self.short_invested = self.short_quantity * self.short_average_price
+                self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
                 self.current_quantity = 0.0
                 self.position_open = False
                 self.average_price = 0.0
@@ -2638,11 +2647,11 @@ class BCSBaseBot:
                 if self.position_open and self.average_price <= 0 and avg > 0:
                     self.average_price = avg
                     self._own_average_price = avg
-                    self.current_invested = self.current_quantity * self.average_price
+                    self.current_invested = self._compute_position_invested(self.current_quantity, self.average_price, side='long')
                 elif self.short_position_open and self.short_average_price <= 0 and avg > 0:
                     self.short_average_price = avg
                     self._own_average_price = avg
-                    self.short_invested = self.short_quantity * self.short_average_price
+                    self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
             return
 
         with self._position_lock:
@@ -2730,7 +2739,7 @@ class BCSBaseBot:
                     if self.average_price <= 0 and avg > 0:
                         self.average_price = avg
                         self._own_average_price = avg
-                    self.current_invested = self.current_quantity * self.average_price
+                    self.current_invested = self._compute_position_invested(self.current_quantity, self.average_price, side='long')
                 return
 
             # 4. Если робот удерживает собственную позицию SHORT:
@@ -2796,7 +2805,7 @@ class BCSBaseBot:
                     if self.short_average_price <= 0 and avg > 0:
                         self.short_average_price = avg
                         self._own_average_price = avg
-                    self.short_invested = self.short_quantity * self.short_average_price
+                    self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
                 return
 
     def get_available_cash(self, force_refresh: bool = False) -> float:
@@ -2937,12 +2946,12 @@ class BCSBaseBot:
                             self.short_position_open = True
                             self.short_quantity = self._own_position_qty
                             self.short_average_price = self._own_average_price
-                            self.short_invested = self.short_quantity * self.short_average_price
+                            self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
                         else:
                             self.position_open = True
                             self.current_quantity = self._own_position_qty
                             self.average_price = self._own_average_price
-                            self.current_invested = self.current_quantity * self.average_price
+                            self.current_invested = self._compute_position_invested(self.current_quantity, self.average_price, side='long')
 
                 self._sanitize_corrupted_pl_history()
 
@@ -2982,12 +2991,12 @@ class BCSBaseBot:
                             self.short_position_open = True
                             self.short_quantity = q_val
                             self.short_average_price = avg_val
-                            self.short_invested = q_val * avg_val
+                            self.short_invested = self._compute_position_invested(q_val, avg_val, side='short')
                         else:
                             self.position_open = True
                             self.current_quantity = q_val
                             self.average_price = avg_val
-                            self.current_invested = q_val * avg_val
+                            self.current_invested = self._compute_position_invested(q_val, avg_val, side='long')
         except Exception:
             self.realized_pl = getattr(self, 'realized_pl', 0.0) or 0.0
             self.trades_count = getattr(self, 'trades_count', 0) or 0
@@ -3044,7 +3053,7 @@ class BCSBaseBot:
                     is_phantom = True
                 # 3. Несоответствие записанного pl математической разнице цен (при наслоении дублей)
                 elif ep > 0 and xp > 0 and qty > 0:
-                    expected_raw = qty * ((ep - xp) if side == '1' else (xp - ep))
+                    expected_raw = self._calculate_raw_trade_pl(side, qty, ep, xp)
                     comm = float(entry.get('commission') or 0.0)
                     if abs(pl_val - (expected_raw - comm)) > max(50.0, abs(expected_raw) * 0.25):
                         is_phantom = True
@@ -3157,6 +3166,15 @@ class BCSBaseBot:
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    def _compute_position_invested(self, qty: float, avg_price: float, side: str = 'long') -> float:
+        """Возвращает объем задействованного капитала для позиции (акции: qty*avg, фьючерсы: заблокированное ГО)."""
+        return float(qty or 0.0) * float(avg_price or 0.0)
+
+    def _calculate_raw_trade_pl(self, side: str, qty: float, entry_price: float, exit_price: float) -> float:
+        """Рассчитывает валовый P&L в рублях до вычета комиссии (переопределяется во FuturesBot через step_price)."""
+        pts = (float(entry_price) - float(exit_price)) if str(side) == '1' else (float(exit_price) - float(entry_price))
+        return float(qty) * pts
 
     def get_effective_capital(self) -> float:
         """
@@ -3360,24 +3378,24 @@ class BCSBaseBot:
                     rem_to_close = max(0.0, prev_qty - already_pl_qty) if prev_qty > 0 else quantity
                     closing_qty = min(quantity, rem_to_close) if prev_qty > 0 else quantity
                     entry_avg = prev_avg_price
-                    pl = closing_qty * (entry_avg - price) - commission
+                    pl = self._calculate_raw_trade_pl(side, closing_qty, entry_avg, price) - commission
                     is_closing = closing_qty > 1e-6
                 elif self.short_position_open and self.short_average_price > 0:
                     closing_qty = min(quantity, self.short_quantity) if self.short_quantity > 0 else quantity
                     entry_avg = self.short_average_price
-                    pl = closing_qty * (entry_avg - price) - commission
+                    pl = self._calculate_raw_trade_pl(side, closing_qty, entry_avg, price) - commission
                     is_closing = closing_qty > 1e-6
             elif side == '2' and bot_trade_mode != 'short':
                 if prev_pos_side == 'long' and prev_avg_price > 0:
                     rem_to_close = max(0.0, prev_qty - already_pl_qty) if prev_qty > 0 else quantity
                     closing_qty = min(quantity, rem_to_close) if prev_qty > 0 else quantity
                     entry_avg = prev_avg_price
-                    pl = closing_qty * (price - entry_avg) - commission
+                    pl = self._calculate_raw_trade_pl(side, closing_qty, entry_avg, price) - commission
                     is_closing = closing_qty > 1e-6
                 elif self.position_open and self.average_price > 0:
                     closing_qty = min(quantity, self.current_quantity) if self.current_quantity > 0 else quantity
                     entry_avg = self.average_price
-                    pl = closing_qty * (price - entry_avg) - commission
+                    pl = self._calculate_raw_trade_pl(side, closing_qty, entry_avg, price) - commission
                     is_closing = closing_qty > 1e-6
 
             if is_closing:
@@ -3422,7 +3440,20 @@ class BCSBaseBot:
                     matched_hist['price'] = round(avg_exit_p, 6)
                     matched_hist['pl'] = round(total_order_pl, 4)
                     matched_hist['commission'] = round(old_comm + commission, 4)
+                    matched_entry_p = float(matched_hist.get('entry_price') or entry_avg or avg_exit_p)
+                    matched_cap = self._compute_position_invested(
+                        total_q,
+                        matched_entry_p,
+                        side=('short' if side == '1' else 'long'),
+                    )
+                    if matched_cap > 0:
+                        matched_hist['capital'] = round(matched_cap, 2)
                 else:
+                    trade_cap = self._compute_position_invested(
+                        closing_qty,
+                        entry_avg,
+                        side=('short' if side == '1' else 'long'),
+                    )
                     self.execution_history.append({
                         'timestamp': datetime.now(timezone.utc).isoformat(),
                         'order_id': order_id or client_order_id,
@@ -3430,6 +3461,7 @@ class BCSBaseBot:
                         'quantity': closing_qty,
                         'entry_price': entry_avg,
                         'price': price,
+                        'capital': round(trade_cap, 2),
                         'pl': round(pl, 4),
                         'commission': commission
                     })
@@ -3736,21 +3768,33 @@ class BCSBaseBot:
 
         return items[0]
 
-    def get_instrument_info(self, ticker: str) -> Optional[Dict]:
+    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict]:
         ticker = str(ticker or "").strip().upper()
         if not ticker:
             return None
+        target_cc = str(class_code or getattr(self, 'class_code', 'TQBR') or 'TQBR').strip().upper() or 'TQBR'
         if hasattr(self, 'adapter') and self.adapter:
-            info = self.adapter.get_ticker_info(ticker)
+            try:
+                info = self.adapter.get_ticker_info(ticker, class_code=target_cc)
+            except TypeError:
+                info = self.adapter.get_ticker_info(ticker)
             if info:
                 lot = int(info.lot_size or 0)
-                if lot <= 0 and ticker in KNOWN_LOT_SIZES:
+                if lot <= 0 and ticker in KNOWN_LOT_SIZES and not is_futures_class_code(target_cc):
                     lot = KNOWN_LOT_SIZES[ticker]
                 self.lot_size = max(1, lot)
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
                 self.settle_code = self._normalize_settle_code(getattr(info, 'settle_code', None)) or "T1"
+                resolved_cc = str(getattr(info, 'class_code', None) or target_cc).strip().upper()
+                if is_futures_class_code(resolved_cc):
+                    self.class_code = resolved_cc
+                self.step_price = getattr(info, 'step_price', None)
+                self.initial_margin_buy = getattr(info, 'initial_margin_buy', None)
+                self.initial_margin_sell = getattr(info, 'initial_margin_sell', None)
+                self.expiration_date = getattr(info, 'expiration_date', None)
+                self.basic_asset = getattr(info, 'basic_asset', None)
                 scale = int(info.price_scale if info.price_scale is not None else -1)
                 if scale < 0:
                     if self.price_step < 0.0001:
@@ -3766,12 +3810,48 @@ class BCSBaseBot:
                 self.price_scale = scale
                 return {
                     "ticker": ticker,
+                    "classCode": resolved_cc,
                     "lotSize": self.lot_size,
                     "priceStep": self.price_step,
                     "minimumStep": self.minimum_step,
+                    "stepPrice": self.step_price,
+                    "initialMarginBuy": self.initial_margin_buy,
+                    "initialMarginSell": self.initial_margin_sell,
+                    "expirationDate": self.expiration_date,
+                    "basicAsset": self.basic_asset,
                     "scale": self.price_scale,
                     "settleCode": self.settle_code,
                     "canShort": self.is_can_short,
+                }
+        if is_futures_class_code(target_cc):
+            moex_spec = get_futures_spec_moex(ticker)
+            if moex_spec:
+                self.class_code = str(moex_spec.get("class_code") or target_cc).strip().upper()
+                self.lot_size = max(1, int(moex_spec.get("lot_size") or 1))
+                self.price_step = float(moex_spec.get("price_step") or 1.0)
+                self.minimum_step = self.price_step
+                self.price_scale = int(moex_spec.get("price_scale") if moex_spec.get("price_scale") is not None else 0)
+                self.step_price = moex_spec.get("step_price")
+                self.initial_margin_buy = moex_spec.get("initial_margin_buy")
+                self.initial_margin_sell = moex_spec.get("initial_margin_sell")
+                self.expiration_date = moex_spec.get("expiration_date")
+                self.basic_asset = moex_spec.get("basic_asset")
+                self.is_can_short = True
+                self.settle_code = "T0"
+                return {
+                    "ticker": ticker,
+                    "classCode": self.class_code,
+                    "lotSize": self.lot_size,
+                    "priceStep": self.price_step,
+                    "minimumStep": self.minimum_step,
+                    "stepPrice": self.step_price,
+                    "initialMarginBuy": self.initial_margin_buy,
+                    "initialMarginSell": self.initial_margin_sell,
+                    "expirationDate": self.expiration_date,
+                    "basicAsset": self.basic_asset,
+                    "scale": self.price_scale,
+                    "settleCode": self.settle_code,
+                    "canShort": True,
                 }
         if not self.ensure_valid_token():
             return None
@@ -3822,7 +3902,11 @@ class BCSBaseBot:
     def get_current_price(self, force_update: bool = False) -> Optional[float]:
         now = time_module.time()
         if getattr(self, 'backtest_mode', False) and hasattr(self, 'adapter') and self.adapter:
-            p = self.adapter.get_ticker_price(self.ticker)
+            cls_code = getattr(self, 'class_code', None)
+            try:
+                p = self.adapter.get_ticker_price(self.ticker, class_code=cls_code)
+            except TypeError:
+                p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
                 self.cached_price = p
                 self.last_price_fetch = now
@@ -3836,7 +3920,11 @@ class BCSBaseBot:
 
         # 2. Опрашиваем актуальную цену у адаптера брокера (Т-Банк, БКС и т.д.)
         if hasattr(self, 'adapter') and self.adapter:
-            p = self.adapter.get_ticker_price(self.ticker)
+            cls_code = getattr(self, 'class_code', None)
+            try:
+                p = self.adapter.get_ticker_price(self.ticker, class_code=cls_code)
+            except TypeError:
+                p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
                 self.cached_price = p
                 self.last_price_fetch = now
@@ -3900,7 +3988,11 @@ class BCSBaseBot:
     def get_candles(self, ticker: Optional[str], interval_minutes: int, count: int) -> Optional[List[Dict]]:
         t = ticker or self.ticker
         if hasattr(self, 'adapter') and self.adapter:
-            bars = self.adapter.get_candles(t, interval_minutes=interval_minutes, count=count)
+            cls_code = getattr(self, 'class_code', None)
+            try:
+                bars = self.adapter.get_candles(t, interval_minutes=interval_minutes, count=count, class_code=cls_code)
+            except TypeError:
+                bars = self.adapter.get_candles(t, interval_minutes=interval_minutes, count=count)
             if bars:
                 bars.sort(key=lambda x: str(x.get("time") or ""))
                 return bars[-count:] if len(bars) > count else bars
@@ -4366,12 +4458,12 @@ class BCSBaseBot:
                                         self.current_quantity = exec_qty
                                         self.position_open = True
                                         self.average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
-                                        self.current_invested = self.current_quantity * self.average_price
+                                        self.current_invested = self._compute_position_invested(self.current_quantity, self.average_price, side='long')
                                     elif side_code == '2' and meta.get('is_short'):
                                         self.short_quantity = exec_qty
                                         self.short_position_open = True
                                         self.short_average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
-                                        self.short_invested = self.short_quantity * self.short_average_price
+                                        self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
                         self._remove_active_order(oid)
                         self.sync_positions(force_rest=True)
                         self.update_balance()
@@ -4523,9 +4615,17 @@ class BCSBaseBot:
                                         rem_reason = "PARTIAL_FILL_REMAINDER"
                                         if need_finish_entry:
                                             accum_rub = (
-                                                float(self.current_quantity or 0.0) * float(self.average_price or self.cached_price or 0.0)
+                                                self._compute_position_invested(
+                                                    float(self.current_quantity or 0.0),
+                                                    float(self.average_price or self.cached_price or 0.0),
+                                                    side='long',
+                                                )
                                                 if is_buy_side
-                                                else float(self.short_quantity or 0.0) * float(self.short_average_price or self.cached_price or 0.0)
+                                                else self._compute_position_invested(
+                                                    float(self.short_quantity or 0.0),
+                                                    float(self.short_average_price or self.cached_price or 0.0),
+                                                    side='short',
+                                                )
                                             )
                                             if meta.get('passive_entry') or accum_rub >= float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0)):
                                                 rem_meta['passive_entry'] = True

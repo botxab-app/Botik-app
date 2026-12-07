@@ -63,6 +63,9 @@ except ImportError:
         def delete(self, url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 10) -> MockResponse:
             return self._request('DELETE', url, headers=headers, timeout=timeout)
 
+        def request(self, method: str, url: str, data: Optional[Any] = None, json: Optional[Any] = None, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None, timeout: float = 10) -> MockResponse:
+            return self._request(method, url, data=data, json_body=json, headers=headers, params=params, timeout=timeout)
+
         def _request(self, method: str, url: str, data: Optional[Any] = None, json_body: Optional[Any] = None, headers: Optional[Dict[str, str]] = None, params: Optional[Dict[str, Any]] = None, timeout: float = 10) -> MockResponse:
             req_headers = dict(self.headers)
             if headers:

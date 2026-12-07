@@ -26,12 +26,14 @@ interface EquityDrawdownChartProps {
   points: BacktestEquityPoint[];
   initialCash: number;
   priceScale?: number;
+  isFutures?: boolean;
 }
 
 export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
   points,
   initialCash,
   priceScale = 2,
+  isFutures = false,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -151,7 +153,10 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
         </div>
         <div className="flex items-center gap-3 font-mono tabular-nums text-gray-500 dark:text-slate-400">
           <span>
-            Цена: <strong className="text-gray-800 dark:text-slate-200">{formatMoexPrice(activePoint.price, priceScale)} ₽</strong>
+            Цена:{' '}
+            <strong className="text-gray-800 dark:text-slate-200">
+              {formatMoexPrice(activePoint.price, priceScale)} {isFutures ? 'пт.' : '₽'}
+            </strong>
           </span>
           <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">·</span>
           <span>

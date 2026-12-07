@@ -247,9 +247,265 @@ apiRouter.get('/system', (req: Request, res: Response) => {
   }
 });
 
-// Helper function to fetch MOEX ISS security data
-async function fetchMoexTickerDirect(ticker: string) {
-  const cleanTicker = ticker.trim().toUpperCase();
+function isFortsClassCode(classCode?: string): boolean {
+  const cc = (classCode || '').trim().toUpperCase();
+  return cc === 'SPBFUT' || cc === 'RFUD' || cc === 'FORTS' || cc === 'FUT';
+}
+
+function getTodayMskIsoDate(): string {
+  const now = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+function sanitizeMoexTicker(ticker: string): string {
+  return String(ticker || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_.-]/g, '');
+}
+
+const FORTS_ASSET_LABELS: Record<string, string> = {
+  SI: 'USD/RUB',
+  CR: 'CNY/RUB',
+  CNYRUBF: 'CNY/RUB (вечн.)',
+  USDRUBF: 'USD/RUB (вечн.)',
+  EURRUBF: 'EUR/RUB (вечн.)',
+  IMOEXF: 'Индекс МосБиржи (вечн.)',
+  GLDRUBF: 'Золото RUB (вечн.)',
+  BR: 'Нефть Brent',
+  NG: 'Природный газ',
+  GD: 'Золото',
+  SV: 'Серебро',
+  PT: 'Платина',
+  PD: 'Палладий',
+  RI: 'Индекс РТС',
+  MIX: 'Индекс МосБиржи',
+  MXI: 'Мини МосБиржа',
+  SR: 'Сбербанк (фьюч.)',
+  GZ: 'Газпром (фьюч.)',
+  LK: 'Лукойл (фьюч.)',
+  EU: 'EUR/RUB',
+  ED: 'EUR/USD',
+  VB: 'ВТБ (фьюч.)',
+  GK: 'Норникель (фьюч.)',
+  YN: 'Яндекс (фьюч.)',
+};
+
+function parseFortsRowToSecurity(
+  secCols: string[],
+  secRow: any[],
+  mktCols?: string[],
+  mktRow?: any[]
+) {
+  const getSec = (name: string) => {
+    const idx = secCols.indexOf(name);
+    return idx !== -1 ? secRow[idx] : undefined;
+  };
+  const getMkt = (name: string) => {
+    if (!mktCols || !mktRow) return undefined;
+    const idx = mktCols.indexOf(name);
+    return idx !== -1 ? mktRow[idx] : undefined;
+  };
+
+  const ticker = sanitizeMoexTicker(String(getSec('SECID') || ''));
+  if (!ticker) return null;
+
+  const shortName = getSec('SHORTNAME') ? String(getSec('SHORTNAME')) : ticker;
+  const fullName = getSec('SECNAME') ? String(getSec('SECNAME')) : shortName;
+  const minStepRaw = Number(getSec('MINSTEP'));
+  const priceStep = Number.isFinite(minStepRaw) && minStepRaw > 0 ? minStepRaw : 1;
+  const stepPriceRaw = Number(getSec('STEPPRICE'));
+  const stepPrice = Number.isFinite(stepPriceRaw) && stepPriceRaw > 0 ? stepPriceRaw : undefined;
+  const initMarginRaw = Number(getSec('INITIALMARGIN'));
+  const initialMargin = Number.isFinite(initMarginRaw) && initMarginRaw > 0 ? initMarginRaw : undefined;
+  const decimalsRaw = getSec('DECIMALS');
+  const decimals = decimalsRaw !== undefined && decimalsRaw !== null ? Number(decimalsRaw) : undefined;
+  const lastTradeDateRaw = getSec('LASTTRADEDATE') || getSec('MATDATE');
+  const expirationDate = lastTradeDateRaw ? String(lastTradeDateRaw).slice(0, 10) : undefined;
+  const basicAsset = getSec('ASSETCODE') ? String(getSec('ASSETCODE')).trim() : undefined;
+  const prevSettleRaw = Number(getSec('PREVSETTLEPRICE') ?? getSec('PREVPRICE'));
+  const prevPrice = Number.isFinite(prevSettleRaw) && prevSettleRaw > 0 ? prevSettleRaw : 0;
+
+  let lastPrice = prevPrice > 0 ? prevPrice : 0;
+  let changePct = 0;
+  let highPrice = lastPrice > 0 ? lastPrice * 1.02 : 0;
+  let lowPrice = lastPrice > 0 ? lastPrice * 0.98 : 0;
+  let volume = 0;
+
+  if (mktRow && mktCols) {
+    for (const field of ['LAST', 'LCURRENTPRICE', 'SETTLEPRICE', 'MARKETPRICE', 'OPEN']) {
+      const val = Number(getMkt(field));
+      if (Number.isFinite(val) && val > 0) {
+        lastPrice = val;
+        break;
+      }
+    }
+
+    const changeRaw = getMkt('LASTTOPREVPRICE');
+    if (changeRaw !== undefined && changeRaw !== null && Number.isFinite(Number(changeRaw))) {
+      changePct = Number(changeRaw);
+    } else if (prevPrice > 0 && lastPrice > 0) {
+      changePct = Number((((lastPrice - prevPrice) / prevPrice) * 100).toFixed(2));
+    }
+
+    const highRaw = Number(getMkt('HIGH'));
+    const lowRaw = Number(getMkt('LOW'));
+    const valTodayRaw = Number(getMkt('VALTODAY'));
+    const volTodayRaw = Number(getMkt('VOLTODAY'));
+    const openPosRaw = Number(getMkt('OPENPOSITION'));
+
+    if (Number.isFinite(highRaw) && highRaw > 0) highPrice = highRaw;
+    if (Number.isFinite(lowRaw) && lowRaw > 0) lowPrice = lowRaw;
+    if (Number.isFinite(valTodayRaw) && valTodayRaw > 0) {
+      volume = valTodayRaw;
+    } else if (Number.isFinite(volTodayRaw) && volTodayRaw > 0) {
+      volume = volTodayRaw;
+    } else if (Number.isFinite(openPosRaw) && openPosRaw > 0) {
+      volume = openPosRaw;
+    }
+  }
+
+  const sector = (basicAsset && FORTS_ASSET_LABELS[basicAsset.toUpperCase()]) || basicAsset || 'FORTS';
+
+  return {
+    ticker,
+    shortName,
+    fullName,
+    lotSize: 1,
+    priceStep,
+    scale: decimals,
+    decimals,
+    lastPrice,
+    changePct,
+    highPrice,
+    lowPrice,
+    volume,
+    boardId: 'RFUD',
+    classCode: 'SPBFUT',
+    stepPrice,
+    initialMargin,
+    expirationDate,
+    basicAsset,
+    sector,
+    isFutures: true,
+    _openPosition: Number(getMkt('OPENPOSITION') || 0) || 0,
+    _volToday: Number(getMkt('VOLTODAY') || 0) || 0,
+  };
+}
+
+let fortsCatalogCache: { expiresAt: number; items: any[] } | null = null;
+
+async function fetchMoexFortsCatalog(): Promise<any[]> {
+  const now = Date.now();
+  if (fortsCatalogCache && fortsCatalogCache.expiresAt > now && fortsCatalogCache.items.length > 0) {
+    return fortsCatalogCache.items;
+  }
+
+  const url = 'https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities.json?iss.meta=off&iss.only=securities,marketdata';
+  const response = await fetch(url, {
+    headers: { 'User-Agent': 'Botik-Martingale/3.0' },
+    signal: AbortSignal.timeout(8000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`MOEX ISS FORTS returned status ${response.status}`);
+  }
+
+  const data: any = await response.json();
+  const secData = data.securities;
+  const mktData = data.marketdata;
+  if (!secData?.columns || !Array.isArray(secData.data)) {
+    return [];
+  }
+
+  const secCols = secData.columns as string[];
+  const mktCols = (mktData?.columns || []) as string[];
+  const mktByTicker = new Map<string, any[]>();
+
+  if (mktData && Array.isArray(mktData.data)) {
+    const mktSecIdIdx = mktCols.indexOf('SECID');
+    for (const row of mktData.data) {
+      const t = mktSecIdIdx !== -1 && row[mktSecIdIdx] ? String(row[mktSecIdIdx]).trim().toUpperCase() : '';
+      if (t) mktByTicker.set(t, row);
+    }
+  }
+
+  const todayIso = getTodayMskIsoDate();
+  const secIdIdx = secCols.indexOf('SECID');
+  const parsed: any[] = [];
+
+  for (const row of secData.data) {
+    const t = secIdIdx !== -1 && row[secIdIdx] ? String(row[secIdIdx]).trim().toUpperCase() : '';
+    if (!t) continue;
+    const sec = parseFortsRowToSecurity(secCols, row, mktCols, mktByTicker.get(t));
+    if (!sec) continue;
+    // Исключаем уже истекшие контракты (для вечных контрактов expirationDate обычно 2099/2100 или пусто)
+    if (sec.expirationDate && sec.expirationDate < todayIso) continue;
+    if (!sec.lastPrice || sec.lastPrice <= 0) continue;
+    parsed.push(sec);
+  }
+
+  // Сортируем по реальной ликвидности FORTS (оборот VALTODAY, затем открытый интерес / объем контрактов)
+  parsed.sort((a, b) => {
+    const volDiff = (b.volume || 0) - (a.volume || 0);
+    if (volDiff !== 0) return volDiff;
+    const oiDiff = (b._openPosition || 0) - (a._openPosition || 0);
+    if (oiDiff !== 0) return oiDiff;
+    return (b._volToday || 0) - (a._volToday || 0);
+  });
+
+  const cleaned = parsed.map(({ _openPosition, _volToday, ...rest }) => rest);
+  if (cleaned.length > 0) {
+    fortsCatalogCache = {
+      expiresAt: now + 60 * 1000,
+      items: cleaned
+    };
+  }
+  return cleaned;
+}
+
+async function fetchMoexFortsDirect(ticker: string) {
+  const cleanTicker = sanitizeMoexTicker(ticker);
+  if (!cleanTicker) return null;
+
+  const url = `https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/${cleanTicker}.json?iss.meta=off`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': 'Botik-Martingale/3.0' },
+    signal: AbortSignal.timeout(6000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`MOEX ISS FORTS returned status ${response.status}`);
+  }
+
+  const data: any = await response.json();
+  const secData = data.securities;
+  const mktData = data.marketdata;
+
+  if (!secData || !secData.data || secData.data.length === 0) {
+    return null;
+  }
+
+  const secCols = secData.columns as string[];
+  const secRow = secData.data[0];
+  const mktCols = (mktData?.columns || []) as string[];
+  const mktRow = mktData?.data?.[0];
+
+  const parsed = parseFortsRowToSecurity(secCols, secRow, mktCols, mktRow);
+  if (!parsed) return null;
+  const { _openPosition, _volToday, ...rest } = parsed;
+  return rest;
+}
+
+// Helper function to fetch MOEX ISS security data (TQBR stocks or SPBFUT futures)
+async function fetchMoexTickerDirect(ticker: string, classCode?: string) {
+  const cleanTicker = sanitizeMoexTicker(ticker);
+  if (!cleanTicker) return null;
+
+  if (isFortsClassCode(classCode)) {
+    return await fetchMoexFortsDirect(cleanTicker);
+  }
+
   const url = `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`;
   const response = await fetch(url, {
     headers: { 'User-Agent': 'Botik-Martingale/3.0' },
@@ -265,6 +521,14 @@ async function fetchMoexTickerDirect(ticker: string) {
   const mktData = data.marketdata;
 
   if (!secData || !secData.data || secData.data.length === 0) {
+    // Если класс не задан явно как TQBR, пробуем поискать контракт на срочном рынке FORTS
+    if (!classCode || classCode.trim().toUpperCase() !== 'TQBR') {
+      try {
+        return await fetchMoexFortsDirect(cleanTicker);
+      } catch (_) {
+        return null;
+      }
+    }
     return null;
   }
 
@@ -334,15 +598,95 @@ async function fetchMoexTickerDirect(ticker: string) {
     lowPrice,
     volume,
     boardId: 'TQBR',
+    classCode: 'TQBR',
+    isFutures: false,
   };
 }
 
-// MOEX: Search securities by query (ticker or company name)
+// MOEX: Live active FORTS futures catalog (RFUD / SPBFUT), sorted by liquidity
+apiRouter.get('/moex/futures', async (req: Request, res: Response) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const limitRaw = Number(req.query.limit || 24);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, limitRaw) : 24;
+
+    const catalog = await fetchMoexFortsCatalog();
+    let filtered = catalog;
+
+    if (q) {
+      const upperQ = q.toUpperCase();
+      const lowerQ = q.toLowerCase();
+      filtered = catalog.filter((item) =>
+        item.ticker.toUpperCase().includes(upperQ) ||
+        String(item.shortName || '').toLowerCase().includes(lowerQ) ||
+        String(item.fullName || '').toLowerCase().includes(lowerQ) ||
+        String(item.basicAsset || '').toUpperCase().includes(upperQ) ||
+        String(item.sector || '').toLowerCase().includes(lowerQ)
+      );
+      filtered.sort((a, b) => {
+        if (a.ticker === upperQ) return -1;
+        if (b.ticker === upperQ) return 1;
+        if (a.ticker.startsWith(upperQ) && !b.ticker.startsWith(upperQ)) return -1;
+        if (!a.ticker.startsWith(upperQ) && b.ticker.startsWith(upperQ)) return 1;
+        return (b.volume || 0) - (a.volume || 0);
+      });
+    }
+
+    res.json({ success: true, data: filtered.slice(0, limit) });
+  } catch (err: any) {
+    console.warn('[MOEX Futures Catalog] Error:', err.message);
+    res.json({ success: true, data: [] });
+  }
+});
+
+// MOEX: Search securities by query (ticker or company name, optional market=forts / classCode=SPBFUT)
 apiRouter.get('/moex/search', async (req: Request, res: Response) => {
   try {
     const q = (req.query.q as string || '').trim();
+    const market = String(req.query.market || '').trim().toLowerCase();
+    const classCode = String(req.query.classCode || '').trim().toUpperCase();
+    const fortsOnly = market === 'forts' || isFortsClassCode(classCode);
+
     if (!q || q.length < 1) {
       return res.json({ success: true, data: [] });
+    }
+
+    if (fortsOnly) {
+      const catalog = await fetchMoexFortsCatalog();
+      const upperQ = q.toUpperCase();
+      const lowerQ = q.toLowerCase();
+      const matches = catalog
+        .filter((item) =>
+          item.ticker.toUpperCase().includes(upperQ) ||
+          String(item.shortName || '').toLowerCase().includes(lowerQ) ||
+          String(item.fullName || '').toLowerCase().includes(lowerQ) ||
+          String(item.basicAsset || '').toUpperCase().includes(upperQ) ||
+          String(item.sector || '').toLowerCase().includes(lowerQ)
+        )
+        .sort((a, b) => {
+          if (a.ticker === upperQ) return -1;
+          if (b.ticker === upperQ) return 1;
+          if (a.ticker.startsWith(upperQ) && !b.ticker.startsWith(upperQ)) return -1;
+          if (!a.ticker.startsWith(upperQ) && b.ticker.startsWith(upperQ)) return 1;
+          return (b.volume || 0) - (a.volume || 0);
+        })
+        .slice(0, 15)
+        .map((item) => ({
+          ticker: item.ticker,
+          shortName: item.shortName,
+          fullName: item.fullName,
+          boardId: 'RFUD',
+          classCode: 'SPBFUT',
+          group: 'futures_forts',
+          stepPrice: item.stepPrice,
+          initialMargin: item.initialMargin,
+          expirationDate: item.expirationDate,
+          basicAsset: item.basicAsset,
+          lastPrice: item.lastPrice,
+          isFutures: true,
+        }));
+
+      return res.json({ success: true, data: matches });
     }
 
     const url = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
@@ -375,6 +719,7 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
       fullName: string;
       boardId: string;
       group: string;
+      classCode?: string;
     }> = [];
 
     const seenTickers = new Set<string>();
@@ -392,13 +737,13 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
       const fullName = nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : shortName;
       const group = groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares';
 
-      // Prioritize shares and funds (TQBR, TQTF, etc.)
       seenTickers.add(ticker);
       results.push({
         ticker,
         shortName,
         fullName,
         boardId,
+        classCode: boardId === 'RFUD' ? 'SPBFUT' : boardId,
         group
       });
 
@@ -424,13 +769,17 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
   }
 });
 
-// MOEX: Single ticker quote
+// MOEX: Single ticker quote (?classCode=TQBR|SPBFUT)
 apiRouter.get('/moex/ticker/:ticker', async (req: Request, res: Response) => {
   try {
     const ticker = req.params.ticker;
-    const info = await fetchMoexTickerDirect(ticker);
+    const classCode = typeof req.query.classCode === 'string' ? req.query.classCode.trim().toUpperCase() : undefined;
+    const info = await fetchMoexTickerDirect(ticker, classCode);
     if (!info) {
-      return res.status(404).json({ success: false, message: `Тикер ${ticker} не найден на MOEX TQBR` });
+      return res.status(404).json({
+        success: false,
+        message: `Тикер ${ticker} не найден на MOEX${classCode ? ` (${classCode})` : ''}`
+      });
     }
     res.json({ success: true, data: info });
   } catch (err: any) {
@@ -438,7 +787,7 @@ apiRouter.get('/moex/ticker/:ticker', async (req: Request, res: Response) => {
   }
 });
 
-// MOEX: Batch quotes for multiple tickers
+// MOEX: Batch quotes for multiple tickers (?tickers=SBER,SiM6&classCodes=SBER:TQBR,SiM6:SPBFUT)
 apiRouter.get('/moex/quotes', async (req: Request, res: Response) => {
   try {
     const tickersParam = req.query.tickers as string;
@@ -446,13 +795,26 @@ apiRouter.get('/moex/quotes', async (req: Request, res: Response) => {
       return res.json({ success: true, data: {} });
     }
 
-    const tickers = tickersParam.split(',').map((t) => t.trim().toUpperCase()).filter(Boolean);
+    const classCodeByTicker: Record<string, string> = {};
+    const classCodesParam = typeof req.query.classCodes === 'string' ? req.query.classCodes : '';
+    if (classCodesParam) {
+      for (const pair of classCodesParam.split(',')) {
+        const [rawT, rawCc] = pair.split(':');
+        const t = sanitizeMoexTicker(rawT || '');
+        const cc = String(rawCc || '').trim().toUpperCase();
+        if (t && cc) {
+          classCodeByTicker[t] = cc;
+        }
+      }
+    }
+
+    const tickers = tickersParam.split(',').map((t) => sanitizeMoexTicker(t)).filter(Boolean);
     const results: Record<string, any> = {};
 
     await Promise.all(
       tickers.map(async (t) => {
         try {
-          const info = await fetchMoexTickerDirect(t);
+          const info = await fetchMoexTickerDirect(t, classCodeByTicker[t]);
           if (info) {
             results[t] = info;
           }
@@ -577,6 +939,7 @@ apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) =
     }
 
     if (
+      state.bot_type !== 'futures' &&
       state.position_open &&
       typeof state.current_quantity === 'number' &&
       state.current_quantity > 1 &&
@@ -667,14 +1030,15 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       }
     }
 
-    // Role verification: Multik robot can ONLY be started by 'pro' or 'admin' users
-    if (botType === 'multik') {
+    // Role verification: Multik and Futures robots can ONLY be started by 'pro' or 'admin' users
+    if (botType === 'multik' || botType === 'futures') {
       const userRole = user?.role || 'trader';
       const isAllowed = userRole === 'pro' || userRole === 'admin';
       if (!isAllowed) {
+        const label = botType === 'futures' ? '«Futures» (фьючерсы FORTS)' : '«Multik» (мультистратегия)';
         return res.status(403).json({
           success: false,
-          message: `Запуск робота «Multik» (мультистратегия) доступен только для пользователей тарифа PRO и Администратор. Ваш текущий тариф — «${userRole === 'plus' ? 'Plus' : 'Базовый'}». Перейдите на тариф PRO для запуска Multik.`
+          message: `Запуск робота ${label} доступен только для пользователей тарифа PRO и Администратор. Ваш текущий тариф — «${userRole === 'plus' ? 'Plus' : 'Базовый'}». Перейдите на тариф PRO для запуска.`
         });
       }
     }
@@ -705,6 +1069,10 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       }
     }
 
+    const savedBot = Array.isArray(user?.bots) ? user.bots.find((b: any) => b.id === botId) : undefined;
+    const resolvedTicker = body.ticker || savedBot?.ticker || 'SBER';
+    const resolvedName = body.name || savedBot?.name || `Робот ${resolvedTicker}`;
+
     if (user?.id) {
       try {
         const saveRes = userStore.addOrUpdateBot(user.id, {
@@ -712,8 +1080,8 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
           ...body,
           userId: user.id,
           userEmail: user.email,
-          ticker: body.ticker || 'SBER',
-          name: body.name || `Робот ${body.ticker || 'SBER'}`
+          ticker: resolvedTicker,
+          name: resolvedName
         });
         if (saveRes.settingsChanged) {
           botProcessManager.clearLogs(botId);
@@ -723,18 +1091,19 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
 
     const result = await botProcessManager.startBot({
       id: botId,
+      ...savedBot,
       ...body,
       userId: user?.id,
       userEmail: user?.email,
-      ticker: body.ticker || 'SBER',
-      name: body.name || `Робот ${body.ticker || 'SBER'}`,
-      E: body.E,
-      P: body.P,
-      Z: body.Z,
-      C: body.C,
-      orderType: body.orderType,
-      broker: body.broker,
-      brokerAccountId: body.brokerAccountId,
+      ticker: resolvedTicker,
+      name: resolvedName,
+      E: body.E !== undefined ? body.E : savedBot?.E,
+      P: body.P !== undefined ? body.P : savedBot?.P,
+      Z: body.Z !== undefined ? body.Z : savedBot?.Z,
+      C: body.C !== undefined ? body.C : savedBot?.C,
+      orderType: body.orderType || savedBot?.orderType,
+      broker: body.broker || savedBot?.broker,
+      brokerAccountId: body.brokerAccountId || savedBot?.brokerAccountId,
       token: body.refreshToken || body.token
     });
     if (result.success && user?.id) {
@@ -819,13 +1188,14 @@ apiRouter.post('/bots/start-all', async (req: Request, res: Response) => {
     const isProOrAdmin = user && (user.role === 'pro' || user.role === 'admin');
 
     for (const b of bots) {
-      // Check Multik restriction: only PRO and Admin users can run Multik
-      if (b.botType === 'multik' && !isProOrAdmin) {
+      // Check Multik / Futures restriction: only PRO and Admin users can run Multik / Futures
+      if ((b.botType === 'multik' || b.botType === 'futures') && !isProOrAdmin) {
         skippedDueToMultikPro++;
+        const label = b.botType === 'futures' ? '«Futures»' : '«Multik»';
         results.push({
           id: b.id,
           success: false,
-          message: `Пропущен: робот «Multik» (${b.name || b.ticker}) доступен для запуска только на тарифах PRO и Администратор`
+          message: `Пропущен: робот ${label} (${b.name || b.ticker}) доступен для запуска только на тарифах PRO и Администратор`
         });
         continue;
       }
@@ -867,7 +1237,7 @@ apiRouter.post('/bots/start-all', async (req: Request, res: Response) => {
       message += `. Пропущено из-за лимита тарифа (${maxRunning} шт.): ${skippedDueToLimit}`;
     }
     if (skippedDueToMultikPro > 0) {
-      message += `. Пропущено Multik (требуется PRO): ${skippedDueToMultikPro}`;
+      message += `. Пропущено Multik / Futures (требуется PRO): ${skippedDueToMultikPro}`;
     }
 
     res.json({ success: true, results, message, skippedDueToLimit, skippedDueToMultikPro });
@@ -2275,7 +2645,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           ? (live.cpuPercent !== undefined ? { cpuPercent: live.cpuPercent, memoryRssMb: live.memoryRssMb } : botProcessManager.getProcessResourceUsage(live.pid))
           : { cpuPercent: null, memoryRssMb: null };
 
-        const botType = bot.botType || live.config?.botType || (bot.strategies || live.config?.strategies ? 'multik' : 'antigeil');
+        const botType = bot.botType || live.config?.botType || (live.state?.futures_state ? 'futures' : (bot.strategies || live.config?.strategies ? 'multik' : 'antigeil'));
 
         allFleetItems.push({
           botId: bot.id,
@@ -2352,7 +2722,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
             userEmail: matchedUser.email,
             ticker: realTicker,
             name: realName,
-            botType: live.config?.botType || botConfig?.botType || (botConfig?.strategies ? 'multik' : 'antigeil'),
+            botType: live.config?.botType || botConfig?.botType || (live.state?.futures_state ? 'futures' : (botConfig?.strategies ? 'multik' : 'antigeil')),
             isRunning: true,
             pid: live.pid,
             updatedAt: new Date().toISOString()
@@ -2391,7 +2761,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           });
         } else {
           // Unassigned orphan
-          const orphanBotType = live.config?.botType || botConfig?.botType || (live.config?.strategies ? 'multik' : 'antigeil');
+          const orphanBotType = live.config?.botType || botConfig?.botType || (live.state?.futures_state ? 'futures' : (live.config?.strategies ? 'multik' : 'antigeil'));
           allFleetItems.unshift({
             botId: activeBotId,
             userId: 'system-orphan',

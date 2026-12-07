@@ -14,14 +14,18 @@ import signal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from trading_bot.ma_bot import MABot
+from trading_bot.futures_bot import FuturesBot
 from trading_bot.common import setup_logging, logger
 from trading_bot.adapters import ExchangeAdapterFactory
+from trading_bot.adapters.base import is_futures_class_code
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Multik Bot Runner")
+    parser = argparse.ArgumentParser(description="Multik / Futures Bot Runner")
     parser.add_argument("--bot-id", required=True, help="Bot unique ID")
+    parser.add_argument("--bot-type", default="multik", choices=["multik", "futures"], help="Bot type: multik or futures")
     parser.add_argument("--ticker", default="SBER", help="MOEX Ticker")
+    parser.add_argument("--class-code", default="", help="MOEX Class Code (TQBR for equities, SPBFUT for futures)")
     parser.add_argument("--name", default="Multik Bot", help="Bot display name")
     parser.add_argument("--workdir", default=".", help="Working directory for state and logs")
     parser.add_argument("--trade-mode", default="both", choices=["long", "short", "both"], help="Trade mode")
@@ -58,6 +62,14 @@ def main():
     parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
     parser.add_argument("--account-id", default="", help="Идентификатор счета или портфеля")
     parser.add_argument("--token", default="")
+
+    # FORTS / Futures-specific parameters
+    parser.add_argument("--max-contracts", type=int, default=0, help="Жесткий лимит контрактов (0 = без жесткого лимита)")
+    parser.add_argument("--close-before-expiration-days", type=int, default=1, help="За сколько дней до экспирации блокировать новые входы")
+    parser.add_argument("--auto-close-on-expiration", action="store_true", help="Принудительно закрывать позицию перед экспирацией")
+    parser.add_argument("--avoid-clearing-minutes", type=int, default=2, help="Защитный буфер в минутах до клиринга FORTS")
+    parser.add_argument("--fallback-step-price", type=float, default=0.0, help="Резервная стоимость шага цены в рублях")
+    parser.add_argument("--fallback-initial-margin", type=float, default=0.0, help="Резервное ГО на 1 контракт в рублях")
 
     args = parser.parse_args()
 
@@ -101,6 +113,14 @@ def main():
                 token = val
                 break
 
+    bot_type_norm = (args.bot_type or "multik").strip().lower()
+    resolved_class_code = (
+        args.class_code.strip().upper()
+        if args.class_code and args.class_code.strip()
+        else ("SPBFUT" if bot_type_norm == "futures" else "TQBR")
+    )
+    is_futures = bot_type_norm == "futures" or is_futures_class_code(resolved_class_code)
+
     # Configure logging directly into workdir/bot.log before adapter initialization
     log_file = os.path.join(args.workdir, "bot.log")
     is_tty = False
@@ -109,7 +129,8 @@ def main():
     except Exception:
         is_tty = False
     setup_logging(log_file=log_file, console_enabled=is_tty)
-    logger.info(f"Инициализация Multik Runner для {args.ticker} (ID: {args.bot_id})")
+    runner_label = "Futures Runner" if is_futures else "Multik Runner"
+    logger.info(f"Инициализация {runner_label} для {args.ticker} [{resolved_class_code}] (ID: {args.bot_id})")
 
     # Инициализация единого коннектора (Adapter / Facade)
     adapter = ExchangeAdapterFactory.create(
@@ -140,7 +161,7 @@ def main():
                     except ValueError:
                         pass
 
-    bot = MABot(
+    common_kwargs = dict(
         refresh_token=token,
         ticker=args.ticker,
         fast_period=args.fast_period,
@@ -176,12 +197,26 @@ def main():
         use_candle_subscription=bool(token and len(token) > 20),
         candle_timeframe=args.timeframe.upper(),
         bot_id=args.bot_id,
-        name=args.name,
+        name=args.name if args.name and args.name != "Multik Bot" else (f"Робот {args.ticker} (Futures)" if is_futures else args.name),
         workdir=args.workdir,
         adapter=adapter,
         broker=broker,
-        account_id=args.account_id
+        account_id=args.account_id,
     )
+
+    if is_futures:
+        bot = FuturesBot(
+            **common_kwargs,
+            class_code=resolved_class_code,
+            max_contracts=args.max_contracts if args.max_contracts and args.max_contracts > 0 else None,
+            close_before_expiration_days=args.close_before_expiration_days,
+            auto_close_on_expiration=args.auto_close_on_expiration,
+            avoid_clearing_minutes=args.avoid_clearing_minutes,
+            fallback_step_price=args.fallback_step_price if args.fallback_step_price and args.fallback_step_price > 0 else None,
+            fallback_initial_margin=args.fallback_initial_margin if args.fallback_initial_margin and args.fallback_initial_margin > 0 else None,
+        )
+    else:
+        bot = MABot(**common_kwargs)
 
     if args.daily_loss > 0:
         bot.set_daily_loss_limit(args.daily_loss)
@@ -194,7 +229,7 @@ def main():
 
     # Handle termination signals
     def handle_signal(signum, frame):
-        logger.info(f"Получен сигнал {signum}, завершение работы Multik...")
+        logger.info(f"Получен сигнал {signum}, завершение работы {'Futures' if is_futures else 'Multik'}...")
         bot.is_active = False
         bot.save_state()
         sys.exit(0)

@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { userStore, StoredUser } from './userStore';
 
-export type BacktestStrategy = 'antigeil' | 'multik';
+export type BacktestStrategy = 'antigeil' | 'multik' | 'futures';
 export type BacktestMode = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
 export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
 export type BacktestBroker = 'bcs' | 'tinkoff' | 'tbank' | 'finam' | 'alor' | 'paper';
@@ -74,6 +74,15 @@ export const BROKER_COMMISSION_DEFAULTS: Record<BacktestBroker, number> = {
   paper: 0.0004,
 };
 
+export const BROKER_FUTURES_COMMISSION_DEFAULTS: Record<BacktestBroker, number> = {
+  bcs: 0.00005,
+  tinkoff: 0.00005,
+  tbank: 0.00005,
+  finam: 0.00005,
+  alor: 0.00005,
+  paper: 0.00005,
+};
+
 const TIMEFRAME_ALIASES: Record<string, BacktestTimeframe> = {
   M1: 'M1',
   '1M': 'M1',
@@ -116,6 +125,7 @@ const ALLOWED_COMBINE_MODES = new Set(['any', 'all', 'majority', 'weighted']);
 const ALLOWED_MA_STRATEGIES = new Set(['cross', 'divergence', 'divergence_v2_price']);
 const ALLOWED_TRADE_MODES = new Set(['long', 'short', 'both']);
 const ALLOWED_ORDER_TYPES = new Set(['market', 'limit']);
+const FUTURES_CLASS_CODES = new Set(['SPBFUT', 'RFUD', 'FORTS', 'FUT']);
 
 const MAX_GLOBAL_CONCURRENT = 3;
 const MAX_STDOUT_BYTES = 24 * 1024 * 1024;
@@ -190,6 +200,14 @@ export interface NormalizedBacktestPayload {
   rsi_period: number;
   rsi_overbought: number;
   rsi_oversold: number;
+  // Futures (FORTS) parameters
+  max_contracts?: number;
+  close_before_expiration_days?: number;
+  auto_close_on_expiration?: boolean;
+  avoid_clearing_minutes?: number;
+  fallback_step_price?: number;
+  fallback_initial_margin?: number;
+  expiration_date?: string;
 }
 
 export interface RunBacktestOptions {
@@ -356,29 +374,56 @@ export function validateAndNormalizeBacktestRequest(
   const baseBotCfg = resolveOwnedBotConfig(callerUser, rawBotId);
 
   // Saved bot defaults + explicit request overrides
+  const sanitizedBase = baseBotCfg ? { ...baseBotCfg } : {};
+  const clearKeysIfExplicitEmpty = (aliases: string[]) => {
+    const hasExplicitClear = aliases.some(
+      (k) => Object.prototype.hasOwnProperty.call(body, k) && (body[k] === null || body[k] === '')
+    );
+    if (hasExplicitClear) {
+      for (const k of aliases) {
+        delete sanitizedBase[k];
+      }
+    }
+  };
+  clearKeysIfExplicitEmpty(['maxContracts', 'max_contracts']);
+  clearKeysIfExplicitEmpty(['fallbackStepPrice', 'fallback_step_price', 'stepPrice', 'step_price']);
+  clearKeysIfExplicitEmpty([
+    'fallbackInitialMargin',
+    'fallback_initial_margin',
+    'initialMargin',
+    'initial_margin',
+  ]);
+
   const merged: Record<string, any> = {
-    ...(baseBotCfg || {}),
+    ...sanitizedBase,
     ...body,
   };
 
-  // 1. Strategy ('antigeil' | 'multik')
+  // 1. Strategy ('antigeil' | 'multik' | 'futures')
+  const rawClassCodePre = pick(merged, 'classCode', 'class_code');
+  const preClassCode = rawClassCodePre !== undefined ? String(rawClassCodePre).trim().toUpperCase() : '';
   const rawStrategy = pick(merged, 'strategy', 'botType', 'bot_type');
   let strategy: BacktestStrategy;
   if (rawStrategy === undefined || String(rawStrategy).trim() === '') {
-    strategy =
-      merged.strategies !== undefined || merged.fastPeriod !== undefined || merged.fast_period !== undefined
-        ? 'multik'
-        : 'antigeil';
+    if (FUTURES_CLASS_CODES.has(preClassCode)) {
+      strategy = 'futures';
+    } else if (merged.strategies !== undefined || merged.fastPeriod !== undefined || merged.fast_period !== undefined) {
+      strategy = 'multik';
+    } else {
+      strategy = 'antigeil';
+    }
   } else {
     const s = String(rawStrategy).trim().toLowerCase();
-    if (['multik', 'ma', 'ma_bot', 'indicators'].includes(s)) {
+    if (['futures', 'forts', 'spbfut', 'futures_bot', 'rfud'].includes(s)) {
+      strategy = 'futures';
+    } else if (['multik', 'ma', 'ma_bot', 'indicators'].includes(s)) {
       strategy = 'multik';
     } else if (['antigeil', 'martingale', 'long', 'longbot'].includes(s)) {
       strategy = 'antigeil';
     } else {
       throw new BacktestHttpError(
         400,
-        'Неподдерживаемая стратегия. Допустимы: antigeil, multik.',
+        'Неподдерживаемая стратегия. Допустимы: antigeil, multik, futures.',
         'INVALID_STRATEGY'
       );
     }
@@ -416,7 +461,16 @@ export function validateAndNormalizeBacktestRequest(
   }
 
   const rawClassCode = pick(merged, 'classCode', 'class_code');
-  const classCode = (rawClassCode !== undefined ? String(rawClassCode) : 'TQBR').trim().toUpperCase();
+  let classCode = (
+    rawClassCode !== undefined && String(rawClassCode).trim() !== ''
+      ? String(rawClassCode)
+      : strategy === 'futures'
+        ? 'SPBFUT'
+        : 'TQBR'
+  ).trim().toUpperCase();
+  if (strategy === 'futures' && !FUTURES_CLASS_CODES.has(classCode)) {
+    classCode = 'SPBFUT';
+  }
   if (!/^[A-Z0-9]{2,12}$/.test(classCode)) {
     throw new BacktestHttpError(400, 'Некорректный код режима торгов (classCode).', 'INVALID_CLASS_CODE');
   }
@@ -520,7 +574,9 @@ export function validateAndNormalizeBacktestRequest(
     throw new BacktestHttpError(400, 'Некорректный тип заявки (допустимы market, limit).', 'INVALID_ORDER_TYPE');
   }
 
-  const rawTradeMode = String(pick(merged, 'tradeMode', 'trade_mode') ?? 'long').trim().toLowerCase();
+  const rawTradeMode = String(
+    pick(merged, 'tradeMode', 'trade_mode') ?? (strategy === 'futures' ? 'both' : 'long')
+  ).trim().toLowerCase();
   if (!ALLOWED_TRADE_MODES.has(rawTradeMode)) {
     throw new BacktestHttpError(400, 'Некорректное направление торговли (допустимы long, short, both).', 'INVALID_TRADE_MODE');
   }
@@ -686,6 +742,53 @@ export function validateAndNormalizeBacktestRequest(
       50,
       true
     ),
+    ...(strategy === 'futures'
+      ? (() => {
+          const out: Record<string, any> = {
+            close_before_expiration_days: toBoundedInt(
+              pick(merged, 'closeBeforeExpirationDays', 'close_before_expiration_days'),
+              'closeBeforeExpirationDays',
+              1,
+              0,
+              90
+            ),
+            auto_close_on_expiration: toBoolean(
+              pick(merged, 'autoCloseOnExpiration', 'auto_close_on_expiration'),
+              false
+            ),
+            avoid_clearing_minutes: toBoundedInt(
+              pick(merged, 'avoidClearingMinutes', 'avoid_clearing_minutes'),
+              'avoidClearingMinutes',
+              2,
+              0,
+              15
+            ),
+          };
+          const rawMaxC = pick(merged, 'maxContracts', 'max_contracts');
+          if (rawMaxC !== undefined && rawMaxC !== null && rawMaxC !== '') {
+            out.max_contracts = toBoundedInt(rawMaxC, 'maxContracts', 1, 1, 100_000);
+          }
+          const rawFbStep = pick(merged, 'fallbackStepPrice', 'fallback_step_price', 'stepPrice', 'step_price');
+          if (rawFbStep !== undefined && rawFbStep !== null && rawFbStep !== '') {
+            out.fallback_step_price = toBoundedNumber(rawFbStep, 'fallbackStepPrice', 1, 0, 1_000_000, false);
+          }
+          const rawFbIm = pick(
+            merged,
+            'fallbackInitialMargin',
+            'fallback_initial_margin',
+            'initialMargin',
+            'initial_margin'
+          );
+          if (rawFbIm !== undefined && rawFbIm !== null && rawFbIm !== '') {
+            out.fallback_initial_margin = toBoundedNumber(rawFbIm, 'fallbackInitialMargin', 1000, 0, 100_000_000, false);
+          }
+          const rawExpDate = pick(merged, 'expirationDate', 'expiration_date');
+          if (rawExpDate !== undefined && String(rawExpDate).trim() !== '') {
+            out.expiration_date = parseDateInputToUtcMs(String(rawExpDate).trim(), 'expirationDate').normalizedDateStr;
+          }
+          return out;
+        })()
+      : {}),
   };
 }
 
@@ -817,6 +920,7 @@ class BacktestService {
       modes: Object.values(BACKTEST_MODES),
       timeframes: SUPPORTED_BACKTEST_TIMEFRAMES,
       brokerCommissions: BROKER_COMMISSION_DEFAULTS,
+      brokerFuturesCommissions: BROKER_FUTURES_COMMISSION_DEFAULTS,
       limits: {
         maxConcurrentGlobal: MAX_GLOBAL_CONCURRENT,
         maxConcurrentPerUser: 1,

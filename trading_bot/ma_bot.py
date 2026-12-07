@@ -86,13 +86,16 @@ class MABot(BCSBaseBot):
                  account_id: Optional[str] = None,
                  user_id: Optional[str] = None,
                  backtest_mode: bool = False,
-                 closed_candles_only: bool = False):
+                 closed_candles_only: bool = False,
+                 class_code: str = "TQBR",
+                 bot_type: str = "multik"):
         self.backtest_mode: bool = bool(
             backtest_mode
             or str(broker or "").strip().lower() == "backtest"
             or (adapter is not None and getattr(adapter, "broker_id", "") == "backtest")
         )
         self.closed_candles_only: bool = bool(closed_candles_only)
+        self.bot_type: str = str(bot_type or "multik").strip().lower() or "multik"
         super().__init__(
             refresh_token,
             order_type=order_type,
@@ -103,10 +106,11 @@ class MABot(BCSBaseBot):
             account_id=account_id,
             user_id=user_id,
             backtest_mode=self.backtest_mode,
+            class_code=class_code,
         )
 
         self.bot_id = bot_id or ticker
-        self.name = name or f"Робот {ticker} (Multik)"
+        self.name = name or f"Робот {ticker} ({self._get_bot_label()})"
         self._last_close_reason: Optional[str] = None
         self._last_close_sources: List[str] = []
         self._last_entry_reason: Optional[str] = None
@@ -226,17 +230,17 @@ class MABot(BCSBaseBot):
 
         if self.ticker:
             try:
-                info = self.get_instrument_info(self.ticker)
+                info = self.get_instrument_info(self.ticker, class_code=self.class_code)
                 if info:
                     if hasattr(self.divergence_tracker_price, 'set_price_step') and self.price_step:
                         self.divergence_tracker_price.set_price_step(self.price_step)
                     logger.info(
-                        f"📋 [Multik] Параметры инструмента {self.ticker} (TQBR): "
+                        f"📋 [{self._get_bot_label()}] Параметры инструмента {self.ticker} ({self.class_code}): "
                         f"размер лота = {self.lot_size}, шаг цены = {self.price_step}, шкала = {self.price_scale}, "
                         f"код расчетов = {getattr(self, 'settle_code', 'T1')}"
                     )
             except Exception as e:
-                logger.debug(f"[Multik] Ошибка загрузки параметров {self.ticker}: {e}")
+                logger.debug(f"[{self._get_bot_label()}] Ошибка загрузки параметров {self.ticker}: {e}")
 
         # Первичная синхронизация баланса и открытых позиций счета брокера при старте
         try:
@@ -311,8 +315,24 @@ class MABot(BCSBaseBot):
             "use_bias": bool(getattr(self, "use_bias", False)),
             "strategy_weights": {str(k): float(v) for k, v in sorted((getattr(self, "strategy_weights", None) or {}).items())},
         }
+        extra_sig = self._extra_signature_fields()
+        if extra_sig:
+            payload.update(extra_sig)
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _get_bot_label() -> str:
+        return "Multik"
+
+    def _extra_signature_fields(self) -> Dict[str, Any]:
+        return {}
+
+    def _extra_state_data(self) -> Dict[str, Any]:
+        return {}
+
+    def _pre_tick_guard(self, now_loop: float, curr_p: Optional[float], market_open: bool) -> Optional[float]:
+        return None
 
     def _load_saved_deferred_order(self) -> None:
         """Восстанавливает отложенную заявку вдогонку и статус первой сделки Bias из state.json после перезапуска процесса."""
@@ -324,9 +344,12 @@ class MABot(BCSBaseBot):
                 data = json.load(f)
             saved_ticker = str(data.get("ticker") or "").strip().upper()
             cur_ticker = str(getattr(self, "ticker", "") or "").strip().upper()
-            if saved_ticker and cur_ticker and saved_ticker != cur_ticker:
+            saved_bot_type = str(data.get("bot_type") or "multik").strip().lower()
+            cur_bot_type = str(getattr(self, "bot_type", "multik") or "multik").strip().lower()
+            if (saved_ticker and cur_ticker and saved_ticker != cur_ticker) or (saved_bot_type != cur_bot_type):
                 logger.info(
-                    f"🧹 [Multik] Обнаружена смена тикера в state.json ({saved_ticker} -> {cur_ticker}). "
+                    f"🧹 [{self._get_bot_label()}] Обнаружена смена тикера/типа в state.json "
+                    f"({saved_bot_type}:{saved_ticker} -> {cur_bot_type}:{cur_ticker}). "
                     f"Устаревшие флаги, отложенные заявки и счетчики сброшены."
                 )
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
@@ -446,7 +469,8 @@ class MABot(BCSBaseBot):
             eff_capital = self.get_effective_capital() if hasattr(self, "get_effective_capital") else round(invested, 2)
             state_data = {
                 "bot_id": self.bot_id,
-                "bot_type": "multik",
+                "bot_type": getattr(self, "bot_type", "multik"),
+                "class_code": getattr(self, "class_code", "TQBR"),
                 "ticker": self.ticker,
                 "name": self.name,
                 "position_open": bool(self.position_open or self.short_position_open),
@@ -533,6 +557,9 @@ class MABot(BCSBaseBot):
                     "deferred_order": getattr(self, "deferred_order", None)
                 }
             }
+            extra_state = self._extra_state_data()
+            if extra_state:
+                state_data.update(extra_state)
             state_lock = getattr(self, '_state_lock', None)
             if state_lock:
                 state_lock.acquire()
@@ -782,7 +809,8 @@ class MABot(BCSBaseBot):
             avail, _ = self.is_trading_available(self.ticker)
             return bool(avail)
         eff_type = self.effective_order_type() if hasattr(self, "effective_order_type") else getattr(self, "order_type", "market")
-        return is_market_open(target_dt, ticker=self.ticker, adapter=getattr(self, "adapter", None), order_type=eff_type)
+        cls_code = str(getattr(self, "class_code", "TQBR") or "TQBR")
+        return is_market_open(target_dt, ticker=self.ticker, class_code=cls_code, adapter=getattr(self, "adapter", None), order_type=eff_type)
 
     def _update_live_candle(self, curr_p: float) -> bool:
         """
@@ -1793,7 +1821,30 @@ class MABot(BCSBaseBot):
         """Размер 3 спредов для фильтрации микрошума и критического выхода."""
         return self.get_effective_spread() * 3.0
 
-    def calculate_quantity(self, price: float, size_percent: float) -> int:
+    def _get_min_order_cash_cost(self, side: str, price: float) -> float:
+        """Минимальная стоимость 1 лота/контракта в рублях для контроля баланса/ГО перед входом."""
+        return float(max(1, int(self.lot_size or 1))) * float(price or 0.0)
+
+    def _get_unit_notional_rub(self, price: float) -> float:
+        """Рублевая оценка стоимости 1 шт./контракта в стакане для разбивки ордеров >100k."""
+        return float(price or 0.0)
+
+    def _get_position_invested_rub(self, side: str, ref_price: float) -> float:
+        """Текущий задействованный объем позиции в рублях (для акций — стоимость, для фьючерсов — ГО)."""
+        is_short = str(side or "").lower() in ("sell", "short", "2")
+        if is_short:
+            return (
+                float(self.short_quantity or 0.0) * float(ref_price or 0.0)
+                if (self.short_position_open and self.short_quantity > 0 and ref_price > 0)
+                else 0.0
+            )
+        return (
+            float(self.current_quantity or 0.0) * float(ref_price or 0.0)
+            if (self.position_open and self.current_quantity > 0 and ref_price > 0)
+            else 0.0
+        )
+
+    def calculate_quantity(self, price: float, size_percent: float, side: str = "buy") -> int:
         if price <= 0:
             return 0
         cash = self.get_available_cash()
@@ -1812,11 +1863,7 @@ class MABot(BCSBaseBot):
             return False
         threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
         ref_pos_p = float(self.average_price or self.cached_price or 0.0)
-        current_invested_rub = (
-            float(self.current_quantity or 0.0) * ref_pos_p
-            if (self.position_open and self.current_quantity > 0 and ref_pos_p > 0)
-            else 0.0
-        )
+        current_invested_rub = self._get_position_invested_rub('buy', ref_pos_p)
         use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
 
         if self.order_type != "limit" and not use_passive:
@@ -1841,16 +1888,16 @@ class MABot(BCSBaseBot):
         if not p or p <= 0:
             return False
 
-        # Контроль баланса перед выставлением ордера
-        min_required_cash = self.lot_size * p
+        # Контроль баланса/ГО перед выставлением ордера
+        min_required_cash = self._get_min_order_cash_cost('buy', p)
         cash = self.get_available_cash()
         now = time_module.time()
         if cash is not None and cash < min_required_cash:
             self._order_retry_cooldown_until = max(getattr(self, '_order_retry_cooldown_until', 0.0), now + 30.0)
             scale = getattr(self, 'price_scale', 2) or 2
             logger.warning(
-                f"⚠️ [Multik] Недостаточно средств для открытия LONG ({self.ticker}): "
-                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f} ₽)."
+                f"⚠️ [{self._get_bot_label()}] Недостаточно средств для открытия LONG ({self.ticker}): "
+                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f})."
             )
             if now - getattr(self, '_last_insufficient_cash_notif', 0.0) > 1800.0:
                 self._last_insufficient_cash_notif = now
@@ -1860,7 +1907,7 @@ class MABot(BCSBaseBot):
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
-                    message=f"Для открытия позиции LONG требуется минимум {min_required_cash:,.2f} ₽ (1 лот), на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
+                    message=f"Для открытия позиции LONG требуется минимум {min_required_cash:,.2f} ₽, на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
                     ticker=self.ticker,
                     bot_name=getattr(self, 'name', self.ticker),
                     broker=getattr(self, 'broker_name', 'БКС'),
@@ -1870,9 +1917,9 @@ class MABot(BCSBaseBot):
         else:
             self._last_insufficient_cash_notif = 0.0
 
-        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent)
-        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0:
-            max_affordable_lots = int(cash // (self.lot_size * p))
+        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent, side='buy')
+        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0 and min_required_cash > 0:
+            max_affordable_lots = int(cash // min_required_cash)
             if max_affordable_lots <= 0:
                 return False
             qty = min(qty, max_affordable_lots * self.lot_size)
@@ -1880,12 +1927,12 @@ class MABot(BCSBaseBot):
             return False
 
         # Двухфазный набор для больших сумм (> 100 000 ₽):
-        # 1) Первые до 100 000 ₽ набираем агрессивно по цене наилучшего предложения (Ask / market).
-        # 2) Весь остаток свыше 100 000 ₽ ставим в очередь PASSIVE_ACCUMULATION для добора лимиткой по цене спроса (Bid).
+        unit_notional = max(1e-6, self._get_unit_notional_rub(p))
+        lot_notional = self.lot_size * unit_notional
         passive_remainder_qty = 0
-        if not use_passive and (current_invested_rub + qty * p) > threshold_rub:
+        if not use_passive and (current_invested_rub + qty * unit_notional) > threshold_rub:
             rem_aggr_rub = max(0.0, threshold_rub - current_invested_rub)
-            aggr_lots = int(rem_aggr_rub // (self.lot_size * p))
+            aggr_lots = int(rem_aggr_rub // lot_notional)
             aggr_qty = max(self.lot_size, aggr_lots * self.lot_size)
             if aggr_qty < qty:
                 passive_remainder_qty = ((qty - aggr_qty) // self.lot_size) * self.lot_size
@@ -1895,19 +1942,19 @@ class MABot(BCSBaseBot):
         scale = getattr(self, 'price_scale', 2) or 2
         if use_passive:
             logger.info(
-                f"🔺 [Multik] Пассивный добор LONG по цене спроса (Bid): {qty} шт. по цене {p:.{scale}f} ₽ "
+                f"🔺 [{self._get_bot_label()}] Пассивный добор LONG по цене спроса (Bid): {qty} шт. по цене {p:.{scale}f} "
                 f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
             )
             success = self.execute_trade('buy', qty, is_short=False, limit_price=p, passive_entry=True, force_limit=True)
         else:
-            logger.info(f"🔺 [Multik] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+            logger.info(f"🔺 [{self._get_bot_label()}] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ({percent}%)")
             success = self.execute_trade('buy', qty, is_short=False, limit_price=p, passive_entry=False)
 
         if success:
             if passive_remainder_qty >= self.lot_size:
                 logger.info(
-                    f"💰 [Large Order >100k ₽] LONG разбит: агрессивный транш {qty} шт. (~{qty * p:,.0f} ₽) по предложению, "
-                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * p:,.0f} ₽) переведён в пассивный добор по спросу (Bid)."
+                    f"💰 [Large Order >100k ₽] LONG разбит: агрессивный транш {qty} шт. (~{qty * unit_notional:,.0f} ₽) по предложению, "
+                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * unit_notional:,.0f} ₽) переведён в пассивный добор по спросу (Bid)."
                 )
                 ctx_passive = getattr(self, '_next_order_context', None) or {}
                 self._register_deferred_order(
@@ -1942,11 +1989,7 @@ class MABot(BCSBaseBot):
             return False
         threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
         ref_pos_p = float(self.short_average_price or self.cached_price or 0.0)
-        current_invested_rub = (
-            float(self.short_quantity or 0.0) * ref_pos_p
-            if (self.short_position_open and self.short_quantity > 0 and ref_pos_p > 0)
-            else 0.0
-        )
+        current_invested_rub = self._get_position_invested_rub('sell', ref_pos_p)
         use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
 
         if self.order_type != "limit" and not use_passive:
@@ -1972,15 +2015,15 @@ class MABot(BCSBaseBot):
             return False
 
         # Контроль баланса/обеспечения перед выставлением ордера
-        min_required_cash = self.lot_size * p
+        min_required_cash = self._get_min_order_cash_cost('sell', p)
         cash = self.get_available_cash()
         now = time_module.time()
         if cash is not None and cash < min_required_cash:
             self._order_retry_cooldown_until = max(getattr(self, '_order_retry_cooldown_until', 0.0), now + 30.0)
             scale = getattr(self, 'price_scale', 2) or 2
             logger.warning(
-                f"⚠️ [Multik] Недостаточно средств для открытия SHORT ({self.ticker}): "
-                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f} ₽)."
+                f"⚠️ [{self._get_bot_label()}] Недостаточно средств для открытия SHORT ({self.ticker}): "
+                f"доступно {cash:,.2f} ₽, требуется минимум {min_required_cash:,.2f} ₽ (1 лот = {self.lot_size} шт. по {p:.{scale}f})."
             )
             if now - getattr(self, '_last_insufficient_cash_notif', 0.0) > 1800.0:
                 self._last_insufficient_cash_notif = now
@@ -1990,7 +2033,7 @@ class MABot(BCSBaseBot):
                     category="risk_alerts",
                     severity="warn",
                     title=f"⚠️ {getattr(self, 'name', self.ticker)}: Недостаточно средств",
-                    message=f"Для открытия позиции SHORT требуется минимум {min_required_cash:,.2f} ₽ (1 лот), на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
+                    message=f"Для открытия позиции SHORT требуется минимум {min_required_cash:,.2f} ₽, на счёте доступно {cash:,.2f} ₽. Вход отложен до пополнения баланса.",
                     ticker=self.ticker,
                     bot_name=getattr(self, 'name', self.ticker),
                     broker=getattr(self, 'broker_name', 'БКС'),
@@ -2000,9 +2043,9 @@ class MABot(BCSBaseBot):
         else:
             self._last_insufficient_cash_notif = 0.0
 
-        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent)
-        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0:
-            max_affordable_lots = int(cash // (self.lot_size * p))
+        qty = int(explicit_quantity) if (explicit_quantity and int(explicit_quantity) > 0) else self.calculate_quantity(p, percent, side='sell')
+        if explicit_quantity and int(explicit_quantity) > 0 and cash is not None and cash > 0 and min_required_cash > 0:
+            max_affordable_lots = int(cash // min_required_cash)
             if max_affordable_lots <= 0:
                 return False
             qty = min(qty, max_affordable_lots * self.lot_size)
@@ -2010,12 +2053,12 @@ class MABot(BCSBaseBot):
             return False
 
         # Двухфазный набор для больших сумм (> 100 000 ₽):
-        # 1) Первые до 100 000 ₽ набираем агрессивно по встречной ликвидности (Bid / market).
-        # 2) Весь остаток свыше 100 000 ₽ ставим в очередь PASSIVE_ACCUMULATION для пассивного добора лимиткой по Ask.
+        unit_notional = max(1e-6, self._get_unit_notional_rub(p))
+        lot_notional = self.lot_size * unit_notional
         passive_remainder_qty = 0
-        if not use_passive and (current_invested_rub + qty * p) > threshold_rub:
+        if not use_passive and (current_invested_rub + qty * unit_notional) > threshold_rub:
             rem_aggr_rub = max(0.0, threshold_rub - current_invested_rub)
-            aggr_lots = int(rem_aggr_rub // (self.lot_size * p))
+            aggr_lots = int(rem_aggr_rub // lot_notional)
             aggr_qty = max(self.lot_size, aggr_lots * self.lot_size)
             if aggr_qty < qty:
                 passive_remainder_qty = ((qty - aggr_qty) // self.lot_size) * self.lot_size
@@ -2025,19 +2068,19 @@ class MABot(BCSBaseBot):
         scale = getattr(self, 'price_scale', 2) or 2
         if use_passive:
             logger.info(
-                f"🔻 [Multik] Пассивный добор SHORT по цене предложения (Ask): {qty} шт. по цене {p:.{scale}f} ₽ "
+                f"🔻 [{self._get_bot_label()}] Пассивный добор SHORT по цене предложения (Ask): {qty} шт. по цене {p:.{scale}f} "
                 f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
             )
             success = self.execute_trade('sell', qty, is_short=True, limit_price=p, passive_entry=True, force_limit=True)
         else:
-            logger.info(f"🔻 [Multik] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ₽ ({percent}%)")
+            logger.info(f"🔻 [{self._get_bot_label()}] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ({percent}%)")
             success = self.execute_trade('sell', qty, is_short=True, limit_price=p, passive_entry=False)
 
         if success:
             if passive_remainder_qty >= self.lot_size:
                 logger.info(
-                    f"💰 [Large Order >100k ₽] SHORT разбит: агрессивный транш {qty} шт. (~{qty * p:,.0f} ₽) по встречной цене, "
-                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * p:,.0f} ₽) переведён в пассивный добор по Ask."
+                    f"💰 [Large Order >100k ₽] SHORT разбит: агрессивный транш {qty} шт. (~{qty * unit_notional:,.0f} ₽) по встречной цене, "
+                    f"остаток {passive_remainder_qty} шт. (~{passive_remainder_qty * unit_notional:,.0f} ₽) переведён в пассивный добор по Ask."
                 )
                 ctx_passive = getattr(self, '_next_order_context', None) or {}
                 self._register_deferred_order(
@@ -2087,7 +2130,7 @@ class MABot(BCSBaseBot):
         return True
 
     def run(self):
-        logger.info(f"🚀 Запуск стратегии Multik для {self.ticker} через {getattr(self, 'broker_name', 'БКС')}")
+        logger.info(f"🚀 Запуск стратегии {self._get_bot_label()} для {self.ticker} ({self.class_code}) через {getattr(self, 'broker_name', 'БКС')}")
         logger.info(
             f"   Таймфрейм: {self.candle_timeframe}, стратегии: {self.strategies}, режим: {self.trade_mode}"
             + (f", Bias (1-я сделка): ВКЛ" if getattr(self, 'use_bias', False) else "")
@@ -2113,7 +2156,7 @@ class MABot(BCSBaseBot):
 
         self.stop()
         self.save_state()
-        logger.info("🏁 Бот Multik остановлен")
+        logger.info(f"🏁 Бот {self._get_bot_label()} остановлен")
 
     def run_tick(self) -> float:
         """Выполняет одну итерацию стратегии Multik и возвращает рекомендуемый интервал сна в секундах."""
@@ -2149,6 +2192,11 @@ class MABot(BCSBaseBot):
                 market_open = self.is_market_open()
                 was_market_open = getattr(self, '_prev_loop_market_open', None)
                 self._prev_loop_market_open = market_open
+
+                guard_sleep = self._pre_tick_guard(now_loop, curr_p, market_open)
+                if guard_sleep is not None:
+                    self.save_state()
+                    return guard_sleep
 
                 curr_bar_key = self._get_current_bar_key()
                 prev_bar_key = getattr(self, '_prev_loop_bar_key', None)

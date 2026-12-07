@@ -386,13 +386,21 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
               ? rawStateLast
               : avgPrice;
 
-          const invested =
-            posOpen && qty > 0 && avgPrice > 0
-              ? Number((qty * avgPrice).toFixed(2))
-              : liveProc?.state?.current_invested ?? b.currentInvestedRub;
-          const isMultik = b.botType === 'multik';
-          // Multik (% депо) has 0 fixed budget when out of position
-          const normalizedBudget = isMultik
+          const isFutures = b.botType === 'futures';
+          const isTrendBot = b.botType === 'multik' || isFutures;
+          const isShortPos =
+            String(
+              liveProc?.state?.position_side ||
+                liveProc?.state?.multik_state?.position_side ||
+                ''
+            ).toUpperCase() === 'SHORT';
+          const invested = isFutures
+            ? Number(liveProc?.state?.current_invested ?? b.currentInvestedRub ?? 0)
+            : posOpen && qty > 0 && avgPrice > 0
+            ? Number((qty * avgPrice).toFixed(2))
+            : liveProc?.state?.current_invested ?? b.currentInvestedRub;
+          // Multik / Futures (% депо / % ГО) have 0 fixed budget when out of position
+          const normalizedBudget = isTrendBot
             ? posOpen
               ? Number(invested || b.allocatedBudgetRub || 0)
               : 0
@@ -401,9 +409,25 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             normalizedBudget > 0
               ? Math.min(100, Number(((invested / normalizedBudget) * 100).toFixed(1)))
               : 0;
+          const cfgMatch = configs.find((c) => c.id === b.botId);
+          const stepPrice = Number(
+            liveProc?.state?.futures_state?.step_price ??
+              (liveProc?.state as any)?.step_price ??
+              cfgMatch?.stepPrice ??
+              cfgMatch?.fallbackStepPrice ??
+              0
+          );
+          const priceStep = Number(
+            liveProc?.state?.futures_state?.price_step ?? (liveProc?.state as any)?.min_step ?? 0
+          );
+          const pointMultiplier =
+            isFutures && stepPrice > 0 && priceStep > 0 ? stepPrice / priceStep : 1;
+          const priceDelta = isShortPos ? avgPrice - lastPrice : lastPrice - avgPrice;
           const unrealizedRub =
             posOpen && qty > 0 && lastPrice > 0 && avgPrice > 0
-              ? Number(((lastPrice - avgPrice) * qty).toFixed(2))
+              ? isFutures && pointMultiplier === 1 && stepPrice <= 0
+                ? b.unrealizedPnlRub
+                : Number((priceDelta * qty * pointMultiplier).toFixed(2))
               : b.unrealizedPnlRub;
           const unrealizedPct =
             posOpen && invested > 0
@@ -468,12 +492,20 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           const rawProcLast = Number(proc?.state?.last_price || 0);
           const rawStLast = Number(st?.currentPrice || 0);
           const lastP = rawProcLast > 0 ? rawProcLast : rawStLast > 0 ? rawStLast : avg;
-          const invested =
-            posOpen && qty > 0 && avg > 0
-              ? Number((qty * avg).toFixed(2))
-              : proc?.state?.current_invested ?? st?.currentInvested ?? 0;
-          const isMultik = (cfg.botType || 'antigeil') === 'multik';
-          const budget = isMultik
+          const isFutures = (cfg.botType || 'antigeil') === 'futures';
+          const isTrendBot = (cfg.botType || 'antigeil') === 'multik' || isFutures;
+          const isShortPos =
+            String(
+              proc?.state?.position_side ||
+                proc?.state?.multik_state?.position_side ||
+                ''
+            ).toUpperCase() === 'SHORT';
+          const invested = isFutures
+            ? Number(proc?.state?.current_invested ?? st?.currentInvested ?? 0)
+            : posOpen && qty > 0 && avg > 0
+            ? Number((qty * avg).toFixed(2))
+            : proc?.state?.current_invested ?? st?.currentInvested ?? 0;
+          const budget = isTrendBot
             ? posOpen
               ? Number(invested || proc?.state?.effective_capital || 0)
               : 0
@@ -482,9 +514,24 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           const realizedPct =
             proc?.state?.total_pnl_pct ??
             (budget > 0 ? Number(((realizedRub / budget) * 100).toFixed(2)) : 0);
+          const stepPrice = Number(
+            proc?.state?.futures_state?.step_price ??
+              (proc?.state as any)?.step_price ??
+              cfg.stepPrice ??
+              cfg.fallbackStepPrice ??
+              0
+          );
+          const priceStep = Number(
+            proc?.state?.futures_state?.price_step ?? (proc?.state as any)?.min_step ?? 0
+          );
+          const pointMultiplier =
+            isFutures && stepPrice > 0 && priceStep > 0 ? stepPrice / priceStep : 1;
+          const priceDelta = isShortPos ? avg - lastP : lastP - avg;
           const unrlRub =
             posOpen && qty > 0 && lastP > 0 && avg > 0
-              ? Number(((lastP - avg) * qty).toFixed(2))
+              ? isFutures && pointMultiplier === 1 && stepPrice <= 0
+                ? 0
+                : Number((priceDelta * qty * pointMultiplier).toFixed(2))
               : 0;
           const unrlPct = posOpen && invested > 0 ? Number(((unrlRub / invested) * 100).toFixed(2)) : 0;
           const cycles = proc?.state?.cycles_completed ?? st?.cyclesCompleted ?? 0;
@@ -526,7 +573,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             lastTradeAt: null,
             sparkline: realizedRub !== 0 ? [0, realizedRub * 0.5, realizedRub] : [0, 0],
             strategySummary:
-              cfg.botType === 'multik'
+              cfg.botType === 'futures'
+                ? `FORTS (${cfg.classCode || 'SPBFUT'}) · ${cfg.timeframe || 'M5'} · ${(cfg.tradeMode || 'both').toUpperCase()}${cfg.maxContracts ? ` · Макс ${cfg.maxContracts}к` : ''}`
+                : cfg.botType === 'multik'
                 ? `${cfg.timeframe || 'M5'} · ${(cfg.tradeMode || 'both').toUpperCase()}`
                 : `Шаг P: -${cfg.P}% · Профит Z: +${cfg.Z}% · Коэф C: ${cfg.C}`,
             scale: proc?.state?.scale ?? st?.scale ?? 2,
@@ -574,12 +623,20 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         const rawProcLast = Number(proc?.state?.last_price || 0);
         const rawStLast = Number(st?.currentPrice || 0);
         const lastP = rawProcLast > 0 ? rawProcLast : rawStLast > 0 ? rawStLast : avg;
-        const invested =
-          posOpen && qty > 0 && avg > 0
-            ? Number((qty * avg).toFixed(2))
-            : proc?.state?.current_invested ?? st?.currentInvested ?? 0;
-        const isMultik = (cfg.botType || 'antigeil') === 'multik';
-        const budget = isMultik
+        const isFutures = (cfg.botType || 'antigeil') === 'futures';
+        const isTrendBot = (cfg.botType || 'antigeil') === 'multik' || isFutures;
+        const isShortPos =
+          String(
+            proc?.state?.position_side ||
+              proc?.state?.multik_state?.position_side ||
+              ''
+          ).toUpperCase() === 'SHORT';
+        const invested = isFutures
+          ? Number(proc?.state?.current_invested ?? st?.currentInvested ?? 0)
+          : posOpen && qty > 0 && avg > 0
+          ? Number((qty * avg).toFixed(2))
+          : proc?.state?.current_invested ?? st?.currentInvested ?? 0;
+        const budget = isTrendBot
           ? posOpen
             ? Number(invested || proc?.state?.effective_capital || 0)
             : 0
@@ -588,9 +645,24 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         const realizedPct =
           proc?.state?.total_pnl_pct ??
           (budget > 0 ? Number(((realizedRub / budget) * 100).toFixed(2)) : 0);
+        const stepPrice = Number(
+          proc?.state?.futures_state?.step_price ??
+            (proc?.state as any)?.step_price ??
+            cfg.stepPrice ??
+            cfg.fallbackStepPrice ??
+            0
+        );
+        const priceStep = Number(
+          proc?.state?.futures_state?.price_step ?? (proc?.state as any)?.min_step ?? 0
+        );
+        const pointMultiplier =
+          isFutures && stepPrice > 0 && priceStep > 0 ? stepPrice / priceStep : 1;
+        const priceDelta = isShortPos ? avg - lastP : lastP - avg;
         const unrlRub =
           posOpen && qty > 0 && lastP > 0 && avg > 0
-            ? Number(((lastP - avg) * qty).toFixed(2))
+            ? isFutures && pointMultiplier === 1 && stepPrice <= 0
+              ? 0
+              : Number((priceDelta * qty * pointMultiplier).toFixed(2))
             : 0;
         const unrlPct = posOpen && invested > 0 ? Number(((unrlRub / invested) * 100).toFixed(2)) : 0;
         const cycles = proc?.state?.cycles_completed ?? st?.cyclesCompleted ?? 0;
@@ -632,7 +704,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           lastTradeAt: null,
           sparkline: realizedRub !== 0 ? [0, realizedRub * 0.5, realizedRub] : [0, 0],
           strategySummary:
-            cfg.botType === 'multik'
+            cfg.botType === 'futures'
+              ? `FORTS (${cfg.classCode || 'SPBFUT'}) · ${cfg.timeframe || 'M5'} · ${(cfg.tradeMode || 'both').toUpperCase()}${cfg.maxContracts ? ` · Макс ${cfg.maxContracts}к` : ''}`
+              : cfg.botType === 'multik'
               ? `${cfg.timeframe || 'M5'} · ${(cfg.tradeMode || 'both').toUpperCase()}`
               : `Шаг P: -${cfg.P}% · Профит Z: +${cfg.Z}% · Коэф C: ${cfg.C}`,
           scale: proc?.state?.scale ?? st?.scale ?? 2,
@@ -1101,7 +1175,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       : displayedTrades.reduce((acc, t) => acc + (Number(t.realizedPnlRub) || 0), 0);
     const totalAllocatedRub = displayedBots.reduce((acc, b) => acc + b.allocatedBudgetRub, 0);
     const multikWithoutFixedBudgetCount = displayedBots.filter(
-      (b) => b.botType === 'multik' && b.allocatedBudgetRub === 0
+      (b) => (b.botType === 'multik' || b.botType === 'futures') && b.allocatedBudgetRub === 0
     ).length;
     const totalRealizedPct =
       totalAllocatedRub > 0 ? Number(((totalRealizedRub / totalAllocatedRub) * 100).toFixed(2)) : 0;
@@ -1205,7 +1279,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       t.id,
       t.orderId || '',
       `"${(t.botName || '').replace(/"/g, '""')}"`,
-      t.botType === 'multik' ? 'Multik' : 'Antigeil',
+      t.botType === 'futures' ? 'Futures' : t.botType === 'multik' ? 'Multik' : 'Antigeil',
       t.broker.toUpperCase(),
       t.ticker,
       t.side,
@@ -1348,6 +1422,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             <option value="all">Все алгоритмы</option>
             <option value="antigeil">Antigeil (Сетка усреднения)</option>
             <option value="multik">Multik (Индикаторы MA/MACD/RSI)</option>
+            <option value="futures">Futures (Срочный рынок FORTS)</option>
           </select>
 
           {/* Ticker filter */}
@@ -1694,7 +1769,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
               ₽
               {overview.multikWithoutFixedBudgetCount > 0 && (
                 <span className="ml-1 text-[11px] text-indigo-500 dark:text-indigo-400">
-                  +{overview.multikWithoutFixedBudgetCount} Multik (% депо)
+                  +{overview.multikWithoutFixedBudgetCount} Multik/Futures (% депо)
                 </span>
               )}
             </span>
@@ -1898,7 +1973,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               {bot.ticker}
                             </span>
                             <span aria-hidden="true">/</span>
-                            <span>{bot.botType === 'multik' ? 'Multik' : 'Antigeil'}</span>
+                            <span className={bot.botType === 'futures' ? 'font-semibold text-cyan-600 dark:text-cyan-400' : ''}>
+                              {bot.botType === 'futures' ? 'Futures' : bot.botType === 'multik' ? 'Multik' : 'Antigeil'}
+                            </span>
                             <span aria-hidden="true">/</span>
                             <span>{SHORT_BROKER_NAMES[bot.broker] || bot.brokerName}</span>
                             <span aria-hidden="true">/</span>
@@ -1971,9 +2048,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                             })}{' '}
                             ₽
                           </div>
-                          {bot.botType === 'multik' && bot.allocatedBudgetRub <= 0 ? (
+                          {(bot.botType === 'multik' || bot.botType === 'futures') && bot.allocatedBudgetRub <= 0 ? (
                             <div className="text-[11px] text-amber-600 dark:text-amber-400 font-sans">
-                              % от депозита
+                              {bot.botType === 'futures' ? '% ГО депо' : '% от депозита'}
                             </div>
                           ) : (
                             <>
@@ -1999,10 +2076,10 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                           {bot.positionOpen && bot.currentQuantity > 0 ? (
                             <>
                               <div className="text-gray-900 dark:text-slate-100 font-medium">
-                                {bot.currentQuantity} шт. × {formatPrice(bot.averagePrice, bot.scale)} ₽
+                                {bot.currentQuantity} {bot.botType === 'futures' ? 'контр.' : 'шт.'} × {formatPrice(bot.averagePrice, bot.scale)} {bot.botType === 'futures' ? 'пт.' : '₽'}
                               </div>
                               <div className="text-[11px] text-gray-500 dark:text-slate-400">
-                                Сейчас: {formatPrice(bot.lastPrice, bot.scale)} ₽
+                                Сейчас: {formatPrice(bot.lastPrice, bot.scale)} {bot.botType === 'futures' ? 'пт.' : '₽'}
                                 {bot.botType === 'antigeil' && ` · Шаг #${bot.currentStep}`}
                               </div>
                             </>
@@ -2307,7 +2384,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               {trade.botName}
                             </button>
                             <div className="text-[11px] text-gray-500 dark:text-slate-400">
-                              {trade.botType === 'multik' ? 'Multik' : 'Antigeil'} ·{' '}
+                              {trade.botType === 'futures' ? 'Futures' : trade.botType === 'multik' ? 'Multik' : 'Antigeil'} ·{' '}
                               {trade.broker.toUpperCase()}
                               {trade.orderId ? ` · #${trade.orderId}` : ''}
                             </div>
@@ -2340,7 +2417,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
                           {/* 5. Quantity */}
                           <td className="py-3 px-3 text-right font-mono tabular-nums text-gray-900 dark:text-slate-100 whitespace-nowrap">
-                            {trade.quantity.toLocaleString('ru-RU')} шт.
+                            {trade.quantity.toLocaleString('ru-RU')} {trade.botType === 'futures' ? 'контр.' : 'шт.'}
                           </td>
 
                           {/* 6. Execution Price */}
@@ -2349,7 +2426,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               minimumFractionDigits: 2,
                               maximumFractionDigits: 4,
                             })}{' '}
-                            ₽
+                            {trade.botType === 'futures' ? 'пт.' : '₽'}
                           </td>
 
                           {/* 7. Volume (RUB) */}
@@ -2370,7 +2447,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                                 ).toLocaleString('ru-RU', {
                                   minimumFractionDigits: 2,
                                   maximumFractionDigits: 4,
-                                })} ₽`
+                                })} ${trade.botType === 'futures' ? 'пт.' : '₽'}`
                               : '—'}
                           </td>
 

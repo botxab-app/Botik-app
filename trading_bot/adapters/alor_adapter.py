@@ -31,7 +31,8 @@ from .base import (
     Position,
     TickerInfo,
     TradingSessionAvailability,
-    classify_moex_msk_window,
+    is_futures_class_code,
+    classify_market_msk_window,
     adjust_price_to_step_decimal,
     adjust_quantity_to_lot,
 )
@@ -57,6 +58,7 @@ class AlorAdapter(BaseExchangeAdapter):
         retries = HTTPAdapter(max_retries=3)
         self.session.mount("https://", retries)
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
+        self._ticker_class_cache: Dict[str, str] = {}
         self.stream_subscriber: Optional[Any] = None
         self._price_cache_lock = threading.Lock()
         self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
@@ -71,6 +73,44 @@ class AlorAdapter(BaseExchangeAdapter):
         self._positions_cache_time: float = 0.0
 
     PORTFOLIO_CACHE_TTL = 2.5
+
+    @staticmethod
+    def _to_alor_board(class_code: Optional[str]) -> str:
+        cc = str(class_code or "TQBR").strip().upper() or "TQBR"
+        return "RFUD" if is_futures_class_code(cc) else cc
+
+    def _resolve_class_code(self, ticker: str, class_code: Optional[str] = None) -> str:
+        clean = (ticker or "").strip().upper()
+        if class_code and str(class_code).strip():
+            cc = str(class_code).strip().upper()
+            if clean:
+                self._ticker_class_cache[clean] = cc
+            return cc
+        if clean:
+            cached_info = self._ticker_info_cache.get(clean)
+            if cached_info and getattr(cached_info, "class_code", None):
+                return str(cached_info.class_code).strip().upper() or "TQBR"
+            cached_cc = self._ticker_class_cache.get(clean)
+            if cached_cc:
+                return cached_cc
+        return "TQBR"
+
+    @staticmethod
+    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+        try:
+            from ..utils import get_futures_spec_moex
+        except ImportError:
+            try:
+                from utils import get_futures_spec_moex
+            except ImportError:
+                try:
+                    from trading_bot.utils import get_futures_spec_moex
+                except ImportError:
+                    return None
+        try:
+            return get_futures_spec_moex(ticker)
+        except Exception:
+            return None
 
     @property
     def broker_id(self) -> str:
@@ -232,6 +272,11 @@ class AlorAdapter(BaseExchangeAdapter):
                     sym = str(item.get("symbol") or "").strip().upper()
                     if not sym:
                         continue
+                    board = str(item.get("board") or item.get("instrumentGroup") or "").strip().upper()
+                    if is_futures_class_code(board):
+                        self._ticker_class_cache[sym] = "SPBFUT"
+                    elif board:
+                        self._ticker_class_cache.setdefault(sym, board)
                     qty = float(item.get("qty", 0.0))
                     avg_p = float(item.get("avgPrice", 0.0))
                     cur_p = float(item.get("marketPrice", 0.0))
@@ -253,35 +298,110 @@ class AlorAdapter(BaseExchangeAdapter):
             logger.error(f"[Алор Adapter] Ошибка получения позиций: {e}")
         return []
 
-    def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
-        if clean in self._ticker_info_cache:
-            return self._ticker_info_cache[clean]
+        hint_cc = self._resolve_class_code(clean, class_code)
+        want_futures = is_futures_class_code(hint_cc)
+
+        cached = self._ticker_info_cache.get(clean)
+        if cached is not None and not (want_futures and not cached.is_futures):
+            return cached
 
         lot_size = 1
         price_step = 0.01
         price_scale = 2
-        class_code = "TQBR"
+        resolved_class = "SPBFUT" if want_futures else (hint_cc or "TQBR")
+        step_price: Optional[float] = None
+        initial_margin_buy: Optional[float] = None
+        initial_margin_sell: Optional[float] = None
+        expiration_date: Optional[str] = None
+        basic_asset: Optional[str] = None
+        name = clean
 
         if self.authenticate():
             try:
                 url = f"{self.BASE_URL}/md/v2/Securities/MOEX/{clean}"
-                resp = self.session.get(url, headers=self._headers(), timeout=5)
-                if resp.status_code == 200:
+                resp = None
+                if want_futures:
+                    resp = self.session.get(url, params={"instrumentGroup": "RFUD"}, headers=self._headers(), timeout=5)
+                    if resp.status_code != 200:
+                        resp = self.session.get(url, headers=self._headers(), timeout=5)
+                else:
+                    resp = self.session.get(url, headers=self._headers(), timeout=5)
+                if resp is not None and resp.status_code == 200:
                     d = resp.json()
+                    raw_board = str(d.get("board") or d.get("instrumentGroup") or "").strip().upper()
+                    is_fut = is_futures_class_code(raw_board) or want_futures
+                    resolved_class = "SPBFUT" if is_fut else (raw_board or "TQBR")
                     lot_size = int(d.get("lotsize") or d.get("lotSize") or 1)
                     price_step = float(d.get("minstep") or d.get("minStep") or 0.01)
-                    price_scale = int(d.get("decimals") or 2)
-                    class_code = str(d.get("board") or d.get("instrumentGroup") or "TQBR").strip().upper() or "TQBR"
+                    if d.get("decimals") is not None:
+                        price_scale = int(d.get("decimals"))
+                    elif is_fut:
+                        price_scale = 0
+                    name = str(d.get("shortname") or d.get("shortName") or d.get("description") or clean)
+                    if is_fut:
+                        raw_sp = d.get("pricestep") or d.get("priceStep") or d.get("stepPrice")
+                        if raw_sp is not None and float(raw_sp) > 0:
+                            step_price = float(raw_sp)
+                        raw_mb = d.get("marginbuy") or d.get("marginBuy") or d.get("initialMarginBuy")
+                        if raw_mb is not None and float(raw_mb) > 0:
+                            initial_margin_buy = float(raw_mb)
+                        raw_ms = d.get("marginsell") or d.get("marginSell") or d.get("initialMarginSell")
+                        if raw_ms is not None and float(raw_ms) > 0:
+                            initial_margin_sell = float(raw_ms)
+                        raw_exp = str(d.get("endExpiration") or d.get("cancellation") or "").strip()
+                        if raw_exp:
+                            expiration_date = raw_exp[:10]
+                        raw_asset = str(d.get("underlyingSymbol") or d.get("basicAsset") or "").strip().upper()
+                        if raw_asset:
+                            basic_asset = raw_asset
             except Exception:
                 pass
 
-        info = TickerInfo(ticker=clean, lot_size=lot_size, price_step=price_step, price_scale=price_scale, class_code=class_code)
+        if is_futures_class_code(resolved_class):
+            spec = self._load_moex_futures_spec(clean)
+            if spec:
+                if price_step <= 0 or price_step == 0.01:
+                    price_step = float(spec.get("price_step") or price_step)
+                if step_price is None or step_price <= 0:
+                    step_price = spec.get("step_price")
+                if initial_margin_buy is None:
+                    initial_margin_buy = spec.get("initial_margin_buy")
+                if initial_margin_sell is None:
+                    initial_margin_sell = spec.get("initial_margin_sell")
+                if not expiration_date:
+                    expiration_date = spec.get("expiration_date")
+                if not basic_asset:
+                    basic_asset = spec.get("basic_asset")
+                if name == clean and spec.get("shortname"):
+                    name = str(spec["shortname"])
+                if spec.get("price_scale") is not None and price_step >= 1.0:
+                    price_scale = int(spec["price_scale"])
+
+        self._ticker_class_cache[clean] = resolved_class
+        info = TickerInfo(
+            ticker=clean,
+            lot_size=lot_size,
+            price_step=price_step,
+            price_scale=price_scale,
+            can_short=True,
+            class_code=resolved_class,
+            name=name,
+            step_price=step_price,
+            initial_margin_buy=initial_margin_buy,
+            initial_margin_sell=initial_margin_sell,
+            expiration_date=expiration_date,
+            basic_asset=basic_asset,
+        )
         self._ticker_info_cache[clean] = info
         return info
 
-    def get_ticker_price(self, ticker: str) -> Optional[float]:
+    def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_fut = is_futures_class_code(eff_cc)
+
         # 1. Если подключен WebSocket стрим, используем свежую тиковую цену строго по тикеру
         cached = self.get_cached_stream_price(clean, max_age=15.0)
         if cached and cached > 0:
@@ -291,18 +411,31 @@ class AlorAdapter(BaseExchangeAdapter):
         if self.authenticate():
             try:
                 url = f"{self.BASE_URL}/md/v2/Securities/MOEX/{clean}"
-                resp = self.session.get(url, headers=self._headers(), timeout=5)
+                if is_fut:
+                    resp = self.session.get(url, params={"instrumentGroup": "RFUD"}, headers=self._headers(), timeout=5)
+                    if resp.status_code != 200:
+                        resp = self.session.get(url, headers=self._headers(), timeout=5)
+                else:
+                    resp = self.session.get(url, headers=self._headers(), timeout=5)
                 if resp.status_code == 200:
                     sec_data = resp.json()
-                    p = sec_data.get("lastPrice") or sec_data.get("prevClosePrice")
+                    p = (
+                        sec_data.get("lastPrice")
+                        or sec_data.get("last_price")
+                        or sec_data.get("prevClosePrice")
+                        or sec_data.get("settlePrice")
+                    )
                     if p and float(p) > 0:
                         return float(p)
             except Exception:
                 pass
 
-        # 3. Резервный опрос MOEX ISS
+        # 3. Резервный опрос MOEX ISS (TQBR или FORTS RFUD)
         try:
-            url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
+            if is_fut:
+                url = f"https://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{clean}.json"
+            else:
+                url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{clean}.json"
             resp = requests.get(url, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
@@ -310,15 +443,31 @@ class AlorAdapter(BaseExchangeAdapter):
                 cols = data.get("marketdata", {}).get("columns", [])
                 if md and cols:
                     row = dict(zip(cols, md[0]))
-                    p = row.get("LAST") or row.get("LCURRENTPRICE")
+                    p = row.get("LAST") or row.get("LCURRENTPRICE") or row.get("CURRENTPRICE") or row.get("SETTLEPRICE")
                     if p and float(p) > 0:
                         return float(p)
+                if is_fut:
+                    sec = data.get("securities", {}).get("data", [])
+                    sec_cols = data.get("securities", {}).get("columns", [])
+                    if sec and sec_cols:
+                        srow = dict(zip(sec_cols, sec[0]))
+                        p = srow.get("PREVSETTLEPRICE") or srow.get("SETTLEPRICE")
+                        if p and float(p) > 0:
+                            return float(p)
         except Exception:
             pass
         return None
 
-    def get_candles(self, ticker: str, interval_minutes: int = 5, count: int = 100) -> Optional[List[Dict[str, Any]]]:
+    def get_candles(
+        self,
+        ticker: str,
+        interval_minutes: int = 5,
+        count: int = 100,
+        class_code: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_fut = is_futures_class_code(eff_cc)
 
         # 1. Загрузка через официальный Alor History API (/md/v2/history) с точным таймфреймом
         if self.authenticate():
@@ -330,7 +479,7 @@ class AlorAdapter(BaseExchangeAdapter):
                 seconds_span = count * interval_minutes * 60 * 3 + 86400 * 4
                 from_ts = now_ts - seconds_span
                 url = f"{self.BASE_URL}/md/v2/history"
-                params = {
+                params: Dict[str, Any] = {
                     "symbol": clean,
                     "exchange": "MOEX",
                     "tf": tf,
@@ -338,6 +487,8 @@ class AlorAdapter(BaseExchangeAdapter):
                     "to": now_ts,
                     "format": "Simple"
                 }
+                if is_fut:
+                    params["instrumentGroup"] = "RFUD"
                 resp = self.session.get(url, params=params, headers=self._headers(), timeout=10)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -417,12 +568,12 @@ class AlorAdapter(BaseExchangeAdapter):
         endpoint = "limit" if order_type == OrderType.LIMIT else "market"
         url = f"{self.BASE_URL}/commandapi/warptrans/TRADE/v2/client/orders/actions/{endpoint}"
 
-        board = "TQBR"
+        board = self._to_alor_board(self._resolve_class_code(clean))
         info = None
         try:
             info = self.get_ticker_info(clean)
             if info and getattr(info, "class_code", None):
-                board = info.class_code.strip().upper() or "TQBR"
+                board = self._to_alor_board(info.class_code.strip().upper() or board)
         except Exception:
             pass
 
@@ -530,17 +681,25 @@ class AlorAdapter(BaseExchangeAdapter):
             logger.debug(f"[Alor Adapter] Ошибка запроса активных заявок: {e}")
         return []
 
-    def get_trading_availability(self, ticker: Optional[str] = None, order_type: str = "market") -> TradingSessionAvailability:
-        """Проверяет доступность торговой сессии Алор по общим правилам MOEX (UTC<->МСК + MOEX ISS)."""
+    def get_trading_availability(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> TradingSessionAvailability:
+        """Проверяет доступность торговой сессии Алор по общим правилам MOEX (TQBR/FORTS + MOEX ISS)."""
         clean = (ticker or "SBER").strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_fut = is_futures_class_code(eff_cc)
+        moex_board = "RFUD" if is_fut else "TQBR"
         is_market = (order_type or "market").strip().lower() == "market"
         now_utc = datetime.now(timezone.utc)
-        win_key, mkt_win, lim_win, win_label = classify_moex_msk_window(now_utc)
+        win_key, mkt_win, lim_win, win_label = classify_market_msk_window(now_utc, class_code=eff_cc)
 
         if not lim_win:
             return TradingSessionAvailability(
                 available=False,
-                reason=f"Алор: ночной перерыв — {win_label}",
+                reason=f"Алор: торги закрыты — {win_label}",
                 market_available=False,
                 limit_available=False,
                 session_key=win_key,
@@ -555,7 +714,7 @@ class AlorAdapter(BaseExchangeAdapter):
                 get_moex_trading_status = None
 
         if get_moex_trading_status:
-            moex_st, moex_sess = get_moex_trading_status(clean, "TQBR")
+            moex_st, moex_sess = get_moex_trading_status(clean, moex_board)
             if moex_st == "N":
                 return TradingSessionAvailability(
                     available=False,
@@ -603,8 +762,13 @@ class AlorAdapter(BaseExchangeAdapter):
             session_key=win_key,
         )
 
-    def is_trading_available(self, ticker: Optional[str] = None, order_type: str = "market") -> Tuple[bool, str]:
-        res = self.get_trading_availability(ticker, order_type=order_type)
+    def is_trading_available(
+        self,
+        ticker: Optional[str] = None,
+        order_type: str = "market",
+        class_code: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        res = self.get_trading_availability(ticker, order_type=order_type, class_code=class_code)
         return res.available, res.reason
 
 

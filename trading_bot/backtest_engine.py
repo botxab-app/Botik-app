@@ -4,6 +4,7 @@ trading_bot/backtest_engine.py
 Исторический движок бэктестирования для стратегий Botik:
   - 'antigeil' (LongBot — мартингейл / сетка усреднений из martingale_v3.py)
   - 'multik'   (MABot — MA Cross / MA Divergence / MACD / MACD Histogram / RSI из trading_bot/ma_bot.py)
+  - 'futures'  (FuturesBot — срочный рынок MOEX FORTS SPBFUT/RFUD из trading_bot/futures_bot.py)
 
 Поддерживает 4 режима исполнения:
   1. 'tf_closed'    — быстрый двухслойный прогон по закрытым свечам старшего ТФ с условным спуском на младший ТФ (Breakeven, Adverse Exit, Trailing Stop, TP/усреднения).
@@ -29,14 +30,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 try:
     from .adapters.backtest_adapter import (
         BROKER_DEFAULT_COMMISSION,
+        BROKER_DEFAULT_FUTURES_COMMISSION,
         BacktestExchangeAdapter,
     )
-    from .adapters.base import TickerInfo
+    from .adapters.base import MSK_TZ, TickerInfo, is_futures_class_code
     from .backtest_data import (
         BacktestDataProvider,
         BacktestTick,
         DEFAULT_CACHE_DIR,
         HistoricalDataset,
+        bucket_dt_utc,
         parse_utc_datetime,
     )
     from .candle_store import (
@@ -48,14 +51,16 @@ try:
 except ImportError:
     from trading_bot.adapters.backtest_adapter import (
         BROKER_DEFAULT_COMMISSION,
+        BROKER_DEFAULT_FUTURES_COMMISSION,
         BacktestExchangeAdapter,
     )
-    from trading_bot.adapters.base import TickerInfo
+    from trading_bot.adapters.base import MSK_TZ, TickerInfo, is_futures_class_code
     from trading_bot.backtest_data import (
         BacktestDataProvider,
         BacktestTick,
         DEFAULT_CACHE_DIR,
         HistoricalDataset,
+        bucket_dt_utc,
         parse_utc_datetime,
     )
     from trading_bot.candle_store import (
@@ -135,6 +140,7 @@ class SimulatedClockContext:
         import martingale_v3
         import trading_bot.base_bot as base_bot_mod
         import trading_bot.ma_bot as ma_bot_mod
+        import trading_bot.futures_bot as futures_bot_mod
         import trading_bot.common as common_mod
         import trading_bot.utils as utils_mod
         import trading_bot.adapters.base as adapter_base_mod
@@ -152,6 +158,7 @@ class SimulatedClockContext:
             martingale_v3,
             base_bot_mod,
             ma_bot_mod,
+            futures_bot_mod,
             utils_mod,
             adapter_base_mod,
         ]
@@ -164,7 +171,7 @@ class SimulatedClockContext:
         def _noop_emit(*_args, **_kwargs):
             return None
 
-        emit_targets = [martingale_v3, base_bot_mod, ma_bot_mod, common_mod]
+        emit_targets = [martingale_v3, base_bot_mod, ma_bot_mod, futures_bot_mod, common_mod]
         self._saved_emit = []
         for mod in emit_targets:
             if hasattr(mod, "emit_trading_event"):
@@ -230,11 +237,15 @@ def _to_bool(val: Any, default: bool = False) -> bool:
 
 
 def _normalize_strategy(config: Dict[str, Any]) -> str:
-    raw = str(_pick(config, "strategy", "bot_type", "botType", default="antigeil")).strip().lower()
+    raw = str(_pick(config, "strategy", "bot_type", "botType", default="")).strip().lower()
+    if raw in ("futures", "forts", "spbfut", "futures_bot", "rfud"):
+        return "futures"
     if raw in ("multik", "ma", "ma_bot", "indicators"):
         return "multik"
     if raw in ("antigeil", "martingale", "long", "longbot"):
         return "antigeil"
+    if is_futures_class_code(_pick(config, "class_code", "classCode")):
+        return "futures"
     if "strategies" in config or "fast_period" in config or "fastPeriod" in config:
         return "multik"
     return "antigeil"
@@ -281,15 +292,25 @@ def _downsample_equity_curve(points: List[Dict[str, Any]], max_points: int = 400
 
 class _MultikTradeRecorder:
     """
-    Реконструирует аккуратную таблицу завершённых сделок Multik из фактических биржевых исполнений
-    адаптера (fills_log) и причины закрытия, зафиксированной ботом (_last_close_reason).
+    Реконструирует аккуратную таблицу завершённых сделок Multik / Futures из фактических биржевых
+    исполнений адаптера (fills_log) и причины закрытия, зафиксированной ботом (_last_close_reason).
     """
 
-    def __init__(self, initial_cash: float):
+    def __init__(
+        self,
+        initial_cash: float,
+        point_multiplier: float = 1.0,
+        is_futures: bool = False,
+        fallback_margin_unit: float = 0.0,
+    ):
         self.initial_cash = max(1.0, float(initial_cash))
+        self.is_futures = bool(is_futures)
+        self.point_multiplier = max(1e-9, float(point_multiplier or 1.0)) if self.is_futures else 1.0
+        self.fallback_margin_unit = max(0.0, float(fallback_margin_unit or 0.0))
         self.open_side: Optional[str] = None  # "LONG" | "SHORT"
         self.open_qty: float = 0.0
         self.open_cost: float = 0.0
+        self.open_margin: float = 0.0
         self.open_comm: float = 0.0
         self.open_time: Optional[str] = None
         self.open_ts_ms: int = 0
@@ -314,11 +335,16 @@ class _MultikTradeRecorder:
         if qty <= 0 or price <= 0 or side not in ("BUY", "SELL"):
             return
 
+        fill_margin = float(fill.get("margin_used") or 0.0)
+        if self.is_futures and fill_margin <= 0 and self.fallback_margin_unit > 0:
+            fill_margin = qty * self.fallback_margin_unit
+
         # 1. Плоская позиция или добор в текущую сторону
         if self.open_side is None or self.open_qty <= 1e-9:
             self.open_side = "LONG" if side == "BUY" else "SHORT"
             self.open_qty = qty
             self.open_cost = qty * price
+            self.open_margin = fill_margin if self.is_futures else 0.0
             self.open_comm = comm
             self.open_time = fill_time
             self.open_ts_ms = fill_ts_ms
@@ -329,6 +355,8 @@ class _MultikTradeRecorder:
         if (self.open_side == "LONG" and side == "BUY") or (self.open_side == "SHORT" and side == "SELL"):
             self.open_qty += qty
             self.open_cost += qty * price
+            if self.is_futures:
+                self.open_margin += fill_margin
             self.open_comm += comm
             if entry_sources_hint:
                 for src in entry_sources_hint:
@@ -345,13 +373,22 @@ class _MultikTradeRecorder:
         exit_comm_share = comm * (closed_qty / qty) if qty > 0 else 0.0
         total_comm = entry_comm_share + exit_comm_share
 
+        mult = self.point_multiplier if self.is_futures else 1.0
         if self.open_side == "LONG":
-            gross_pnl = (price - avg_entry) * closed_qty
+            gross_pnl = (price - avg_entry) * closed_qty * mult
         else:
-            gross_pnl = (avg_entry - price) * closed_qty
+            gross_pnl = (avg_entry - price) * closed_qty * mult
         net_pnl = gross_pnl - total_comm
-        entry_notional = avg_entry * closed_qty
-        pnl_pct = (net_pnl / entry_notional * 100.0) if entry_notional > 0 else 0.0
+        if self.is_futures:
+            closed_margin = (self.open_margin * (closed_qty / self.open_qty)) if self.open_qty > 0 else 0.0
+            if closed_margin <= 0 and self.fallback_margin_unit > 0:
+                closed_margin = self.fallback_margin_unit * closed_qty
+            denom = closed_margin if closed_margin > 0 else (avg_entry * closed_qty * mult)
+            pnl_pct = (net_pnl / denom * 100.0) if denom > 0 else 0.0
+        else:
+            closed_margin = 0.0
+            entry_notional = avg_entry * closed_qty
+            pnl_pct = (net_pnl / entry_notional * 100.0) if entry_notional > 0 else 0.0
 
         is_partial = closed_qty < (self.open_qty - 1e-6)
         dur_min = round(max(0.0, (fill_ts_ms - self.open_ts_ms) / 60_000.0), 2) if (fill_ts_ms and self.open_ts_ms) else 0.0
@@ -382,13 +419,19 @@ class _MultikTradeRecorder:
             ratio = rem_open / self.open_qty
             self.open_qty = rem_open
             self.open_cost *= ratio
+            if self.is_futures:
+                self.open_margin = max(0.0, self.open_margin - closed_margin)
             self.open_comm = max(0.0, self.open_comm - entry_comm_share)
         else:
             overflow = qty - closed_qty
             if overflow > 1e-6:
+                overflow_margin = float(fill.get("margin_used") or 0.0)
+                if self.is_futures and overflow_margin <= 0 and self.fallback_margin_unit > 0:
+                    overflow_margin = overflow * self.fallback_margin_unit
                 self.open_side = "LONG" if side == "BUY" else "SHORT"
                 self.open_qty = overflow
                 self.open_cost = overflow * price
+                self.open_margin = overflow_margin if self.is_futures else 0.0
                 self.open_comm = max(0.0, comm - exit_comm_share)
                 self.open_time = fill_time
                 self.open_ts_ms = fill_ts_ms
@@ -398,6 +441,7 @@ class _MultikTradeRecorder:
                 self.open_side = None
                 self.open_qty = 0.0
                 self.open_cost = 0.0
+                self.open_margin = 0.0
                 self.open_comm = 0.0
                 self.open_time = None
                 self.open_ts_ms = 0
@@ -626,6 +670,59 @@ def _build_mabot_kwargs(
     }
 
 
+def _build_futures_kwargs(
+    config: Dict[str, Any],
+    adapter: BacktestExchangeAdapter,
+    interval_minutes: int,
+    canon_tf: str,
+    closed_candles_only: bool = False,
+    class_code: str = "SPBFUT",
+) -> Dict[str, Any]:
+    kwargs = _build_mabot_kwargs(
+        config=config,
+        adapter=adapter,
+        interval_minutes=interval_minutes,
+        canon_tf=canon_tf,
+        closed_candles_only=closed_candles_only,
+    )
+    kwargs["bot_id"] = str(_pick(config, "bot_id", "botId", "id", default="backtest_futures"))
+    kwargs["trade_mode"] = str(_pick(config, "trade_mode", "tradeMode", default="both")).strip().lower()
+    kwargs["class_code"] = class_code if is_futures_class_code(class_code) else "SPBFUT"
+    kwargs["bot_type"] = "futures"
+
+    max_c_raw = _pick(config, "max_contracts", "maxContracts", default=None)
+    kwargs["max_contracts"] = int(max_c_raw) if (max_c_raw is not None and int(max_c_raw) > 0) else None
+
+    close_exp_raw = _pick(config, "close_before_expiration_days", "closeBeforeExpirationDays", default=1)
+    kwargs["close_before_expiration_days"] = max(0, int(close_exp_raw if close_exp_raw is not None else 1))
+
+    kwargs["auto_close_on_expiration"] = _to_bool(
+        _pick(config, "auto_close_on_expiration", "autoCloseOnExpiration", default=False),
+        False,
+    )
+
+    avoid_clr_raw = _pick(config, "avoid_clearing_minutes", "avoidClearingMinutes", default=2)
+    kwargs["avoid_clearing_minutes"] = max(0, min(15, int(avoid_clr_raw if avoid_clr_raw is not None else 2)))
+
+    fb_step_raw = _pick(config, "fallback_step_price", "fallbackStepPrice", "step_price", "stepPrice", default=None)
+    kwargs["fallback_step_price"] = (
+        float(fb_step_raw) if (fb_step_raw is not None and float(fb_step_raw) > 0) else None
+    )
+
+    fb_im_raw = _pick(
+        config,
+        "fallback_initial_margin",
+        "fallbackInitialMargin",
+        "initial_margin",
+        "initialMargin",
+        default=None,
+    )
+    kwargs["fallback_initial_margin"] = (
+        float(fb_im_raw) if (fb_im_raw is not None and float(fb_im_raw) > 0) else None
+    )
+    return kwargs
+
+
 def _downsample_chart_candles(
     candles: List[Dict[str, Any]],
     max_total: int = 440,
@@ -754,7 +851,7 @@ def run_backtest(
     cache_dir: str = DEFAULT_CACHE_DIR,
 ) -> Dict[str, Any]:
     """
-    Выполняет полный исторический прогон стратегии (LongBot или MABot) в одном из 4 режимов:
+    Выполняет полный исторический прогон стратегии (LongBot, MABot или FuturesBot) в одном из 4 режимов:
       - 'tf_closed'
       - 'm1_fast'
       - 'm1_liquidity'
@@ -764,9 +861,24 @@ def run_backtest(
     cfg = dict(config or {})
 
     strategy = _normalize_strategy(cfg)
+    if (
+        strategy != "multik"
+        and _pick(cfg, "strategy", "bot_type", "botType", default=None) is None
+        and dataset is not None
+        and getattr(dataset.ticker_info, "is_futures", False)
+    ):
+        strategy = "futures"
+
     mode = _normalize_mode(_pick(cfg, "mode", "backtestMode", "backtest_mode", default="m1_fast"))
     ticker = str(_pick(cfg, "ticker", default="SBER")).strip().upper()
-    class_code = str(_pick(cfg, "class_code", "classCode", default="TQBR")).strip().upper()
+    raw_class_code = _pick(cfg, "class_code", "classCode", default=None)
+    if raw_class_code is None or not str(raw_class_code).strip():
+        class_code = "SPBFUT" if strategy == "futures" else "TQBR"
+    else:
+        class_code = str(raw_class_code).strip().upper()
+        if strategy == "futures" and not is_futures_class_code(class_code):
+            class_code = "SPBFUT"
+
     timeframe = _pick(cfg, "candle_timeframe", "candleTimeframe", "timeframe", default="M5")
     broker_profile = str(_pick(cfg, "broker", "brokerProfile", default="bcs")).strip().lower()
     if broker_profile == "backtest":
@@ -791,6 +903,38 @@ def run_backtest(
             use_cache=_to_bool(_pick(cfg, "use_cache", "useCache", default=True), True),
             progress_cb=progress_cb,
         )
+
+    fb_step_raw = _pick(cfg, "fallback_step_price", "fallbackStepPrice", "step_price", "stepPrice", default=None)
+    fb_step_price = float(fb_step_raw) if (fb_step_raw is not None and float(fb_step_raw) > 0) else None
+    fb_im_raw = _pick(
+        cfg,
+        "fallback_initial_margin",
+        "fallbackInitialMargin",
+        "initial_margin",
+        "initialMargin",
+        default=None,
+    )
+    fb_initial_margin = float(fb_im_raw) if (fb_im_raw is not None and float(fb_im_raw) > 0) else None
+    exp_override_raw = _pick(cfg, "expiration_date", "expirationDate", default=None)
+    exp_override = str(exp_override_raw).strip() if exp_override_raw else None
+
+    if strategy == "futures":
+        if not is_futures_class_code(getattr(dataset.ticker_info, "class_code", None)):
+            dataset.ticker_info.class_code = class_code
+        dataset.ticker_info.lot_size = 1
+        dataset.ticker_info.can_short = True
+        if (not dataset.ticker_info.step_price or float(dataset.ticker_info.step_price) <= 0) and fb_step_price:
+            dataset.ticker_info.step_price = fb_step_price
+        if (
+            not dataset.ticker_info.initial_margin_buy or float(dataset.ticker_info.initial_margin_buy) <= 0
+        ) and fb_initial_margin:
+            dataset.ticker_info.initial_margin_buy = fb_initial_margin
+        if (
+            not dataset.ticker_info.initial_margin_sell or float(dataset.ticker_info.initial_margin_sell) <= 0
+        ) and fb_initial_margin:
+            dataset.ticker_info.initial_margin_sell = fb_initial_margin
+        if exp_override:
+            dataset.ticker_info.expiration_date = exp_override
 
     if mode == "tf_closed":
         if not dataset.tf_candles:
@@ -834,7 +978,12 @@ def run_backtest(
     elif _pick(cfg, "commission_percent", "commissionPercent", default=None) is not None:
         commission_rate = max(0.0, float(_pick(cfg, "commission_percent", "commissionPercent")) / 100.0)
     else:
-        commission_rate = BROKER_DEFAULT_COMMISSION.get(broker_profile, 0.0004)
+        is_fut_comm = (strategy == "futures" or getattr(dataset.ticker_info, "is_futures", False))
+        commission_rate = (
+            BROKER_DEFAULT_FUTURES_COMMISSION.get(broker_profile, 0.00005)
+            if is_fut_comm
+            else BROKER_DEFAULT_COMMISSION.get(broker_profile, 0.0004)
+        )
 
     spread_steps_raw = _pick(cfg, "spread_steps", "spreadSteps", default=None)
     spread_steps = int(spread_steps_raw) if spread_steps_raw is not None else None
@@ -842,8 +991,10 @@ def run_backtest(
     liquidity_factor = float(liq_raw) if liq_raw is not None else None
     respect_schedule = _to_bool(_pick(cfg, "respect_moex_schedule", "respectMoexSchedule", default=True), True)
 
-    trade_mode_str = str(_pick(cfg, "trade_mode", "tradeMode", default="long")).strip().lower()
-    allow_short = (strategy == "multik" and trade_mode_str in ("short", "both"))
+    default_trade_mode = "both" if strategy == "futures" else "long"
+    trade_mode_str = str(_pick(cfg, "trade_mode", "tradeMode", default=default_trade_mode)).strip().lower()
+    is_trend_strategy = strategy in ("multik", "futures")
+    allow_short = (is_trend_strategy and trade_mode_str in ("short", "both"))
 
     # Определяем стартовые время и цену
     first_bar = dataset.tf_candles[0] if (mode == "tf_closed" and dataset.tf_candles) else dataset.m1_candles[0]
@@ -877,6 +1028,8 @@ def run_backtest(
         allow_short=allow_short,
         warmup_candles=dataset.warmup_tf_candles,
         candle_timeframe_minutes=dataset.interval_minutes,
+        fallback_step_price=fb_step_price,
+        fallback_initial_margin=fb_initial_margin,
     )
     adapter.update_market_price(init_ref_price, dt_utc=start_sim_dt)
     adapter.record_equity_point(mark_price=init_ref_price)
@@ -888,7 +1041,12 @@ def run_backtest(
     max_step_reached = 0
     budget_exhausted_events = 0
     was_budget_exhausted = False
-    multik_recorder = _MultikTradeRecorder(initial_cash=initial_cash)
+    multik_recorder = _MultikTradeRecorder(
+        initial_cash=initial_cash,
+        point_multiplier=adapter._point_multiplier(),
+        is_futures=(strategy == "futures" or adapter.is_futures),
+        fallback_margin_unit=adapter._unit_margin_rub("buy", init_ref_price) if (strategy == "futures" or adapter.is_futures) else 0.0,
+    )
     processed_fills_idx = 0
     bot_obj: Any = None
 
@@ -909,6 +1067,22 @@ def run_backtest(
             bot_obj.scale = dataset.ticker_info.price_scale
             bot_obj.cached_price = init_ref_price
             bot_obj.preflight_passed = True
+        elif strategy == "futures":
+            try:
+                from .futures_bot import FuturesBot
+            except ImportError:
+                from trading_bot.futures_bot import FuturesBot
+            fut_kwargs = _build_futures_kwargs(
+                cfg,
+                adapter,
+                dataset.interval_minutes,
+                dataset.timeframe,
+                closed_candles_only=(mode == "tf_closed"),
+                class_code=class_code,
+            )
+            bot_obj = FuturesBot(**fut_kwargs)
+            if exp_override:
+                bot_obj.expiration_date = exp_override
         else:
             try:
                 from .ma_bot import MABot
@@ -925,10 +1099,10 @@ def run_backtest(
 
         def _sync_after_fills(matched_list: List[Dict[str, Any]]) -> None:
             nonlocal processed_fills_idx
-            if strategy == "multik" and matched_list:
+            if is_trend_strategy and matched_list:
                 bot_obj.reconcile_active_orders(force=True)
-            # Подхватываем любые новые fills в трекер сделок Multik
-            if strategy == "multik":
+            # Подхватываем любые новые fills в трекер сделок Multik / Futures
+            if is_trend_strategy:
                 meta_hist = getattr(bot_obj, "_order_meta_history", None) or {}
                 while processed_fills_idx < len(adapter.fills_log):
                     fl = adapter.fills_log[processed_fills_idx]
@@ -993,20 +1167,42 @@ def run_backtest(
         # ----------------- ПРОГОН ПО РЕЖИМУ -----------------
         if mode == "tf_closed":
             sub_map = dataset.sub_candles_by_main_time or {}
+            main_mins = max(1, int(dataset.interval_minutes or 5))
+            sub_mins = max(1, int(dataset.sub_interval_minutes or 1))
             for main_bar in dataset.tf_candles:
                 main_time_key = str(main_bar.get("time") or "")
                 sub_bars = sub_map.get(main_time_key) or []
                 main_high = float(main_bar["high"])
                 main_low = float(main_bar["low"])
                 main_close = float(main_bar["close"])
-                main_close_dt = (
-                    parse_utc_datetime(main_bar.get("close_time") or main_time_key)
-                    or clock.now_utc()
-                )
+
+                main_open_dt = parse_utc_datetime(main_time_key)
+                if main_open_dt is None:
+                    main_close_dt = clock.now_utc()
+                elif main_mins >= 1440:
+                    msk_open = main_open_dt.astimezone(MSK_TZ)
+                    day_end_utc = msk_open.replace(hour=23, minute=49, second=59, microsecond=0).astimezone(timezone.utc)
+                    if sub_bars:
+                        last_sb_open = parse_utc_datetime(sub_bars[-1].get("time"))
+                        if last_sb_open is not None:
+                            sb_close = bucket_dt_utc(last_sb_open, sub_mins) + timedelta(minutes=sub_mins)
+                            main_close_dt = min(day_end_utc, max(main_open_dt, sb_close))
+                        else:
+                            main_close_dt = max(main_open_dt, day_end_utc)
+                    else:
+                        main_close_dt = max(main_open_dt, day_end_utc)
+                else:
+                    main_close_dt = bucket_dt_utc(main_open_dt, main_mins) + timedelta(minutes=main_mins)
+                    if sub_bars:
+                        last_sb_open = parse_utc_datetime(sub_bars[-1].get("time"))
+                        if last_sb_open is not None:
+                            last_sb_close = bucket_dt_utc(last_sb_open, sub_mins) + timedelta(minutes=sub_mins)
+                            if last_sb_close > main_close_dt:
+                                main_close_dt = last_sb_close
 
                 # 1. Условный спуск на закрытые свечи младшего ТФ (только если есть открытая позиция/лимитка и свеча выходит за пороги)
                 if sub_bars:
-                    if strategy == "multik":
+                    if is_trend_strategy:
                         has_pending = bool(bot_obj.has_pending_orders())
                         use_be = bool(getattr(bot_obj, "use_breakeven", False))
                         be_pct = max(0.1, min(100.0, float(getattr(bot_obj, "breakeven_percent", 1.5) or 1.5)))
@@ -1051,7 +1247,14 @@ def run_backtest(
                             sub_tf_descents += 1
                             for sb in sub_bars:
                                 sub_bars_evaluated += 1
-                                sb_dt = parse_utc_datetime(sb.get("time")) or main_close_dt
+                                sb_open_dt = parse_utc_datetime(sb.get("time"))
+                                if sb_open_dt is not None:
+                                    sb_dt = min(
+                                        main_close_dt,
+                                        bucket_dt_utc(sb_open_dt, sub_mins) + timedelta(minutes=sub_mins),
+                                    )
+                                else:
+                                    sb_dt = main_close_dt
                                 sb_close = float(sb["close"])
                                 clock.set_dt(sb_dt)
                                 matched = adapter.match_price_point(
@@ -1088,7 +1291,14 @@ def run_backtest(
                             sub_tf_descents += 1
                             for sb in sub_bars:
                                 sub_bars_evaluated += 1
-                                sb_dt = parse_utc_datetime(sb.get("time")) or main_close_dt
+                                sb_open_dt = parse_utc_datetime(sb.get("time"))
+                                if sb_open_dt is not None:
+                                    sb_dt = min(
+                                        main_close_dt,
+                                        bucket_dt_utc(sb_open_dt, sub_mins) + timedelta(minutes=sub_mins),
+                                    )
+                                else:
+                                    sb_dt = main_close_dt
                                 sb_close = float(sb["close"])
                                 clock.set_dt(sb_dt)
                                 matched = adapter.match_price_point(
@@ -1104,10 +1314,7 @@ def run_backtest(
                                     break
 
                 # 2. Закрытие свечи старшего ТФ: один пересчёт индикаторов и оценка сигналов
-                if sub_bars and main_close_dt <= (parse_utc_datetime(sub_bars[-1].get("time")) or main_close_dt):
-                    main_eval_dt = main_close_dt + timedelta(seconds=1)
-                else:
-                    main_eval_dt = main_close_dt
+                main_eval_dt = max(main_close_dt, clock.now_utc())
 
                 clock.set_dt(main_eval_dt)
                 matched = adapter.match_price_point(
@@ -1116,7 +1323,7 @@ def run_backtest(
                     dt_utc=main_eval_dt,
                     allow_gap_improvement=False,
                 )
-                if strategy == "multik":
+                if is_trend_strategy:
                     bot_obj.apply_closed_candle(main_bar)
                     _on_bot_step(main_eval_dt, main_close, matched)
                     if getattr(bot_obj, "deferred_order", None) is not None and not bot_obj.has_pending_orders():
@@ -1172,7 +1379,7 @@ def run_backtest(
 
                 clock.set_ts_ms(tick.ts_ms)
                 matched = adapter.process_tick(tick)
-                if strategy == "multik" and matched:
+                if is_trend_strategy and matched:
                     bot_obj.reconcile_active_orders(force=True)
 
                 has_pos = abs(adapter.position_qty) > 1e-9
@@ -1186,7 +1393,7 @@ def run_backtest(
                 if should_eval:
                     last_eval_ts_ms = tick.ts_ms
                     last_eval_price = tick.price
-                    _on_bot_step(tick_dt, tick.price, matched if strategy != "multik" else [])
+                    _on_bot_step(tick_dt, tick.price, matched if not is_trend_strategy else [])
                 elif matched:
                     _sync_after_fills(matched)
 
@@ -1205,13 +1412,22 @@ def run_backtest(
     final_equity = adapter.get_equity(mark_price=last_price)
 
     open_pos_summary: Optional[Dict[str, Any]] = None
+    point_mult = adapter._point_multiplier()
     if abs(adapter.position_qty) > 1e-9:
         pos_side = "long" if adapter.position_qty > 0 else "short"
         abs_q = abs(adapter.position_qty)
         avg_p = float(adapter.position_avg_price or last_price)
-        unreal_rub = (last_price - avg_p) * adapter.position_qty
-        entry_val = avg_p * abs_q
-        unreal_pct = (unreal_rub / entry_val * 100.0) if entry_val > 0 else 0.0
+        unreal_rub = (last_price - avg_p) * adapter.position_qty * point_mult
+        if strategy == "futures" or adapter.is_futures:
+            denom = float(adapter.blocked_margin or 0.0)
+            if denom <= 0:
+                denom = adapter._unit_margin_rub("buy" if adapter.position_qty > 0 else "sell", avg_p) * abs_q
+            if denom <= 0:
+                denom = avg_p * abs_q * point_mult
+            unreal_pct = (unreal_rub / denom * 100.0) if denom > 0 else 0.0
+        else:
+            entry_val = avg_p * abs_q
+            unreal_pct = (unreal_rub / entry_val * 100.0) if entry_val > 0 else 0.0
         open_pos_summary = {
             "side": pos_side,
             "quantity": int(round(abs_q)),
@@ -1268,10 +1484,30 @@ def run_backtest(
         summary["sub_timeframe"] = dataset.sub_timeframe
         summary["sub_tf_descents"] = sub_tf_descents
         summary["sub_bars_evaluated"] = sub_bars_evaluated
+    if strategy == "futures":
+        im_val = float(
+            getattr(bot_obj, "initial_margin_buy", None)
+            or dataset.ticker_info.initial_margin_buy
+            or adapter.fallback_initial_margin
+            or 0.0
+        )
+        sp_val = float(
+            getattr(bot_obj, "step_price", None)
+            or dataset.ticker_info.step_price
+            or adapter.fallback_step_price
+            or 0.0
+        )
+        summary["step_price"] = round(sp_val, 6) if sp_val > 0 else None
+        summary["price_step"] = float(dataset.ticker_info.price_step or 1.0)
+        summary["initial_margin"] = round(im_val, 2) if im_val > 0 else None
+        summary["expiration_date"] = getattr(bot_obj, "expiration_date", None) or dataset.ticker_info.expiration_date
+        max_c = getattr(bot_obj, "max_contracts", None)
+        if max_c is not None:
+            summary["max_contracts"] = int(max_c)
 
     fast_p = int(_pick(cfg, "fast_period", "fastPeriod", default=9))
     slow_p = int(_pick(cfg, "slow_period", "slowPeriod", default=21))
-    if strategy == "multik" and bot_obj is not None:
+    if is_trend_strategy and bot_obj is not None:
         use_ma_flag = bool(getattr(bot_obj, "use_ma", False))
         use_macd_flag = bool(getattr(bot_obj, "use_macd", False) or getattr(bot_obj, "use_macd_hist", False))
         use_rsi_flag = bool(getattr(bot_obj, "use_rsi", False))

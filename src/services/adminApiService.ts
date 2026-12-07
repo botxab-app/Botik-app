@@ -53,7 +53,9 @@ export interface AdminFleetItem {
   Z: number;
   C: number;
   orderType: string;
-  botType?: 'antigeil' | 'multik';
+  botType?: 'antigeil' | 'multik' | 'futures';
+  classCode?: string;
+  maxContracts?: number;
   tradeMode?: 'long' | 'short' | 'both';
   timeframe?: string;
   strategies?: string[];

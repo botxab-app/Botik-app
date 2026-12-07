@@ -13,10 +13,13 @@ import {
   Clock,
   ArrowUpDown,
   Zap,
-  Scale
+  Scale,
+  CalendarClock
 } from 'lucide-react';
+import { MoexSecurity } from '../../types/bot';
 
 interface MultikStepProps {
+  botType?: 'multik' | 'futures';
   tradeMode: 'long' | 'short' | 'both';
   setTradeMode: (mode: 'long' | 'short' | 'both') => void;
   timeframe: string;
@@ -80,14 +83,31 @@ interface MultikStepProps {
   setUseBias?: (v: boolean) => void;
   openTestPosition: boolean;
   setOpenTestPosition: (v: boolean) => void;
+  // Специфичные настройки для FORTS (Futures)
+  maxContracts?: number;
+  setMaxContracts?: (v: number | undefined) => void;
+  avoidClearingMinutes?: number;
+  setAvoidClearingMinutes?: (v: number) => void;
+  closeBeforeExpirationDays?: number;
+  setCloseBeforeExpirationDays?: (v: number) => void;
+  autoCloseOnExpiration?: boolean;
+  setAutoCloseOnExpiration?: (v: boolean) => void;
+  fallbackStepPrice?: number;
+  setFallbackStepPrice?: (v: number | undefined) => void;
+  fallbackInitialMargin?: number;
+  setFallbackInitialMargin?: (v: number | undefined) => void;
+  selectedSecurity?: MoexSecurity | null;
 }
 
-export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode' | 'setTradeMode' | 'timeframe' | 'setTimeframe'>> = ({
+export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' | 'tradeMode' | 'setTradeMode' | 'timeframe' | 'setTimeframe'>> = ({
+  botType = 'multik',
   tradeMode,
   setTradeMode,
   timeframe,
   setTimeframe,
 }) => {
+  const isFutures = botType === 'futures';
+  const assetNoun = isFutures ? 'фьючерсных контрактов' : 'акций';
   const timeframes = [
     { id: 'M1', label: '1 мин (M1)', desc: 'Скальпинг, очень частые сигналы' },
     { id: 'M5', label: '5 мин (M5)', desc: 'Оптимально для внутридневной торговли' },
@@ -100,8 +120,12 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
   return (
     <div className="space-y-6">
       <div>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
-          Шаг 2 из 5 (Multik)
+        <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium mb-2 ${
+          isFutures
+            ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border-cyan-100 dark:border-cyan-800/80'
+            : 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border-purple-100 dark:border-purple-800/80'
+        }`}>
+          Шаг 2 из 5 ({isFutures ? 'Futures' : 'Multik'})
         </div>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">Режим торговли и таймфрейм свечей</h2>
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
@@ -129,7 +153,7 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
               <span className="font-bold text-sm text-gray-900 dark:text-white">Только LONG</span>
             </div>
             <p className="text-xs text-gray-500 dark:text-slate-400">
-              Покупка акций на откатах и закрытие в прибыль. Без открытия коротких позиций.
+              Покупка {assetNoun} на откатах и закрытие в прибыль. Без открытия коротких позиций.
             </p>
           </button>
 
@@ -147,7 +171,7 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
               <span className="font-bold text-sm text-gray-900 dark:text-white">Только SHORT</span>
             </div>
             <p className="text-xs text-gray-500 dark:text-slate-400">
-              Продажа акций без покрытия (шорт) на локальных вершинах с откупом дешевле.
+              Продажа {assetNoun} (шорт) на локальных вершинах с откупом дешевле.
             </p>
           </button>
 
@@ -156,12 +180,14 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
             onClick={() => setTradeMode('both')}
             className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
               tradeMode === 'both'
-                ? 'bg-purple-50 dark:bg-purple-950/50 border-purple-500 text-purple-900 dark:text-purple-200 shadow-xs'
+                ? isFutures
+                  ? 'bg-cyan-50 dark:bg-cyan-950/50 border-cyan-500 text-cyan-900 dark:text-cyan-200 shadow-xs'
+                  : 'bg-purple-50 dark:bg-purple-950/50 border-purple-500 text-purple-900 dark:text-purple-200 shadow-xs'
                 : 'bg-white dark:bg-slate-800/60 border-gray-200 dark:border-slate-700 hover:border-gray-300 dark:hover:border-slate-600'
             }`}
           >
             <div className="flex items-center gap-2 mb-1.5">
-              <ArrowUpDown className="w-5 h-5 text-purple-600" />
+              <ArrowUpDown className={`w-5 h-5 ${isFutures ? 'text-cyan-600' : 'text-purple-600'}`} />
               <span className="font-bold text-sm text-gray-900 dark:text-white">Оба направления (BOTH)</span>
             </div>
             <p className="text-xs text-gray-500 dark:text-slate-400">
@@ -202,12 +228,14 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'tradeMode
   );
 };
 
-export const MultikStep3Indicators: React.FC<Pick<MultikStepProps, 
+export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
+  'botType' |
   'strategies' | 'setStrategies' | 'useMa' | 'setUseMa' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
   'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' |
   'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' |
   'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
   'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
+  botType = 'multik',
   strategies,
   setStrategies,
   useMa,
@@ -241,6 +269,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   rsiOversold,
   setRsiOversold,
 }) => {
+  const isFutures = botType === 'futures';
   const toggleStrategy = (name: string) => {
     setStrategies((prev) => 
       prev.includes(name) ? prev.filter((s) => s !== name) : [...prev, name]
@@ -250,8 +279,12 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   return (
     <div className="space-y-6">
       <div>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
-          Шаг 3 из 5 (Multik)
+        <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium mb-2 ${
+          isFutures
+            ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border-cyan-100 dark:border-cyan-800/80'
+            : 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border-purple-100 dark:border-purple-800/80'
+        }`}>
+          Шаг 3 из 5 ({isFutures ? 'Futures' : 'Multik'})
         </div>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">Индикаторы и стратегии входа</h2>
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
@@ -348,7 +381,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   )}
                 </div>
                 <span className="text-[11px] text-gray-500 dark:text-slate-400 block leading-tight">
-                  Вход при сужении спреда средних после пика расхождения (дистанция в ₽)
+                  Вход при сужении спреда средних после пика расхождения ({isFutures ? 'дистанция в пунктах' : 'дистанция в ₽'})
                 </span>
               </button>
             </div>
@@ -381,7 +414,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
-                      Дистанция входа (₽):
+                      Дистанция входа ({isFutures ? 'пт.' : '₽'}):
                     </label>
                     <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono font-medium">
                       до 6 знаков
@@ -407,7 +440,9 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                     className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
                   />
                   <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block">
-                    Микрошаг до 0.000001 ₽ (актуально для недорогих акций MOEX: VTBR, FEES)
+                    {isFutures
+                      ? 'В пунктах котировки контракта (например, 10–150 пт. для Si / MIX или 0.05 пт. для BR / NG)'
+                      : 'Микрошаг до 0.000001 ₽ (актуально для недорогих акций MOEX: VTBR, FEES)'}
                   </span>
                 </div>
               )}
@@ -655,10 +690,16 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
 };
 
 export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
+  'botType' |
   'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
   'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' |
   'useTrailingStop' | 'setUseTrailingStop' | 'useBreakeven' | 'setUseBreakeven' | 'breakevenPercent' | 'setBreakevenPercent' |
-  'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition'>> = ({
+  'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition' |
+  'maxContracts' | 'setMaxContracts' | 'avoidClearingMinutes' | 'setAvoidClearingMinutes' |
+  'closeBeforeExpirationDays' | 'setCloseBeforeExpirationDays' | 'autoCloseOnExpiration' | 'setAutoCloseOnExpiration' |
+  'fallbackStepPrice' | 'setFallbackStepPrice' | 'fallbackInitialMargin' | 'setFallbackInitialMargin' |
+  'selectedSecurity'>> = ({
+  botType = 'multik',
   strategies = [],
   strategyWeights = {},
   setStrategyWeights,
@@ -680,7 +721,21 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setUseBias,
   openTestPosition,
   setOpenTestPosition,
+  maxContracts,
+  setMaxContracts,
+  avoidClearingMinutes = 2,
+  setAvoidClearingMinutes,
+  closeBeforeExpirationDays = 1,
+  setCloseBeforeExpirationDays,
+  autoCloseOnExpiration = false,
+  setAutoCloseOnExpiration,
+  fallbackStepPrice,
+  setFallbackStepPrice,
+  fallbackInitialMargin,
+  setFallbackInitialMargin,
+  selectedSecurity,
 }) => {
+  const isFutures = botType === 'futures';
   const modes = [
     { id: 'any', label: 'ANY (Любой сигнал)', desc: 'Достаточно сигнала от любого одного индикатора (самый чувствительный)' },
     { id: 'all', label: 'ALL (Все индикаторы)', desc: 'Все включенные индикаторы должны совпасть одновременно (строгий фильтр)' },
@@ -691,7 +746,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   const getStrategyMeta = (strat: string) => {
     if (strat.startsWith('ma_')) {
       return {
-        name: strat === 'ma_cross' ? 'MA Cross (Пересечение)' : 'MA Divergence (Дистанция в ₽)',
+        name: strat === 'ma_cross' ? 'MA Cross (Пересечение)' : `MA Divergence (Дистанция в ${isFutures ? 'пт.' : '₽'})`,
         category: 'Скользящие средние',
         icon: Sliders,
         color: 'text-indigo-600 dark:text-indigo-400',
@@ -736,12 +791,18 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   return (
     <div className="space-y-6">
       <div>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-800/80 text-xs font-medium mb-2">
-          Шаг 4 из 5 (Multik)
+        <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium mb-2 ${
+          isFutures
+            ? 'bg-cyan-50 dark:bg-cyan-950/70 text-cyan-700 dark:text-cyan-300 border-cyan-100 dark:border-cyan-800/80'
+            : 'bg-purple-50 dark:bg-purple-950/70 text-purple-700 dark:text-purple-300 border-purple-100 dark:border-purple-800/80'
+        }`}>
+          Шаг 4 из 5 ({isFutures ? 'Futures' : 'Multik'})
         </div>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">Комбинация сигналов и риск-менеджмент</h2>
         <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-          Задайте логику голосования между стратегиями и ограничения по размеру позиции.
+          {isFutures
+            ? 'Задайте логику голосования, долю ГО от депозита и защитные правила срочного рынка FORTS.'
+            : 'Задайте логику голосования между стратегиями и ограничения по размеру позиции.'}
         </p>
       </div>
 
@@ -883,7 +944,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
           <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
-            Макс. позиция (% баланса)
+            {isFutures ? 'Макс. позиция (% ГО от депо)' : 'Макс. позиция (% баланса)'}
           </label>
           <div className="flex items-center gap-3">
             <input
@@ -893,14 +954,18 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
               step={5}
               value={maxPositionPercent}
               onChange={(e) => setMaxPositionPercent(Number(e.target.value))}
-              className="flex-1 accent-purple-600"
+              className={`flex-1 ${isFutures ? 'accent-cyan-600' : 'accent-purple-600'}`}
             />
-            <span className="font-mono font-bold text-base text-purple-600 dark:text-purple-400 w-12 text-right">
+            <span className={`font-mono font-bold text-base w-12 text-right ${
+              isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'
+            }`}>
               {maxPositionPercent}%
             </span>
           </div>
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
-            Доля депозита на одну открытую сделку.
+            {isFutures
+              ? 'Доля свободного депозита под гарантийное обеспечение (ГО) контрактов.'
+              : 'Доля депозита на одну открытую сделку.'}
           </p>
         </div>
 
@@ -1061,19 +1126,173 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
         </div>
       </div>
 
+      {/* FORTS Futures Risk & Clearing Controls */}
+      {isFutures && (
+        <div className="p-4 rounded-2xl bg-cyan-50/70 dark:bg-cyan-950/25 border border-cyan-200 dark:border-cyan-800/60 space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-5 h-5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+              <div>
+                <h3 className="font-bold text-sm text-gray-900 dark:text-white">
+                  Параметры срочного рынка FORTS (SPBFUT)
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400">
+                  Ограничения по контрактам, клирингу и экспирации фьючерса
+                </p>
+              </div>
+            </div>
+            {selectedSecurity && (
+              <div className="flex items-center gap-2 text-[11px] font-mono bg-white/80 dark:bg-slate-900/70 px-2.5 py-1 rounded-xl border border-cyan-200/80 dark:border-cyan-800/60 text-cyan-800 dark:text-cyan-200">
+                <span>ГО: {selectedSecurity.initialMargin ? `${Math.round(selectedSecurity.initialMargin).toLocaleString('ru-RU')} ₽` : 'авто'}</span>
+                <span>•</span>
+                <span>Ст. шага: {selectedSecurity.stepPrice ? `${selectedSecurity.stepPrice} ₽` : 'авто'}</span>
+                {selectedSecurity.expirationDate && (
+                  <>
+                    <span>•</span>
+                    <span>Эксп.: {selectedSecurity.expirationDate}</span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1.5">
+              <label className="text-xs font-bold text-gray-700 dark:text-slate-200 block">
+                Макс. контрактов (лимит):
+              </label>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={maxContracts ?? ''}
+                onChange={(e) => {
+                  const raw = parseInt(e.target.value, 10);
+                  setMaxContracts?.(Number.isFinite(raw) && raw > 0 ? raw : undefined);
+                }}
+                placeholder="Без лимита"
+                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+              <span className="text-[10px] text-gray-400 dark:text-slate-500 block">
+                Пусто или 0 — расчёт автоматически от ГО и % баланса.
+              </span>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1.5">
+              <label className="text-xs font-bold text-gray-700 dark:text-slate-200 block">
+                Буфер до клиринга (мин.):
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={15}
+                step={1}
+                value={avoidClearingMinutes}
+                onChange={(e) => {
+                  const raw = parseInt(e.target.value, 10);
+                  setAvoidClearingMinutes?.(Number.isFinite(raw) ? Math.min(15, Math.max(0, raw)) : 2);
+                }}
+                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+              <span className="text-[10px] text-gray-400 dark:text-slate-500 block">
+                Пауза новых входов перед 14:00 и 18:50 МСК (0–15 мин).
+              </span>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1.5">
+              <label className="text-xs font-bold text-gray-700 dark:text-slate-200 block">
+                Запрет входа до экспирации (дн.):
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                step={1}
+                value={closeBeforeExpirationDays}
+                onChange={(e) => {
+                  const raw = parseInt(e.target.value, 10);
+                  setCloseBeforeExpirationDays?.(Number.isFinite(raw) ? Math.min(30, Math.max(0, raw)) : 1);
+                }}
+                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+              <span className="text-[10px] text-gray-400 dark:text-slate-500 block">
+                Блокирует новые входы за N дней до даты экспирации.
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+            <label className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 flex items-start justify-between gap-3 cursor-pointer">
+              <div>
+                <div className="font-bold text-xs text-gray-900 dark:text-white">
+                  Автозакрытие в день экспирации
+                </div>
+                <p className="text-[10px] text-gray-400 dark:text-slate-500 mt-0.5 leading-snug">
+                  Принудительно закроет открытую позицию в последний день торгов контракта.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(autoCloseOnExpiration)}
+                onChange={(e) => setAutoCloseOnExpiration?.(e.target.checked)}
+                className="w-4 h-4 mt-0.5 accent-cyan-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
+
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1">
+              <label className="text-[11px] font-bold text-gray-700 dark:text-slate-200 block">
+                Резерв: стоимость шага (₽)
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={fallbackStepPrice ?? ''}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  setFallbackStepPrice?.(Number.isFinite(val) && val > 0 ? val : undefined);
+                }}
+                placeholder={selectedSecurity?.stepPrice ? `Авто (${selectedSecurity.stepPrice})` : 'Авто MOEX'}
+                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-bold font-mono"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1">
+              <label className="text-[11px] font-bold text-gray-700 dark:text-slate-200 block">
+                Резерв: ГО 1 контракта (₽)
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="10"
+                value={fallbackInitialMargin ?? ''}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  setFallbackInitialMargin?.(Number.isFinite(val) && val > 0 ? val : undefined);
+                }}
+                placeholder={selectedSecurity?.initialMargin ? `Авто (${Math.round(selectedSecurity.initialMargin)})` : 'Авто MOEX'}
+                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-bold font-mono"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Test position */}
       <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 flex items-center justify-between">
         <div>
           <div className="font-bold text-sm text-gray-900 dark:text-white">Тестовая позиция при старте</div>
           <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-            Открыть минимальный лот сразу при запуске бота для моментальной проверки связи
+            {isFutures
+              ? 'Открыть 1 минимальный контракт сразу при запуске бота для моментальной проверки связи'
+              : 'Открыть минимальный лот сразу при запуске бота для моментальной проверки связи'}
           </p>
         </div>
         <input
           type="checkbox"
           checked={openTestPosition}
           onChange={(e) => setOpenTestPosition(e.target.checked)}
-          className="w-5 h-5 accent-purple-600 rounded cursor-pointer"
+          className={`w-5 h-5 rounded cursor-pointer ${isFutures ? 'accent-cyan-600' : 'accent-purple-600'}`}
         />
       </div>
     </div>

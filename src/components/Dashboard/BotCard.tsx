@@ -75,6 +75,10 @@ export const BotCard: React.FC<BotCardProps> = ({
   const isPaused = state?.status === 'paused';
   const currentQuantity = processInfo?.state?.current_quantity ?? state?.currentQuantity ?? 0;
   const isMultik = config.botType === 'multik';
+  const isFutures = config.botType === 'futures';
+  const isTrendBot = isMultik || isFutures;
+  const qtyUnit = isFutures ? 'контр.' : 'шт.';
+  const quoteUnit = isFutures ? 'пт.' : '₽';
   const isProOrAdmin = userRole === 'pro' || userRole === 'admin' || Boolean(isAdmin);
 
   const totalPnlRub = processInfo?.state?.total_realized_profit ?? state?.totalPnlRub ?? 0;
@@ -86,7 +90,7 @@ export const BotCard: React.FC<BotCardProps> = ({
     ? config.E
     : (effectiveCap > 0 ? effectiveCap : (currentInvested > 0 ? currentInvested : 0));
 
-  const totalPnlPct = isMultik && typeof directPnlPct === 'number' && directPnlPct !== 0
+  const totalPnlPct = isTrendBot && typeof directPnlPct === 'number' && directPnlPct !== 0
     ? directPnlPct
     : baseDeposit > 0
       ? (totalPnlRub / baseDeposit) * 100
@@ -96,6 +100,7 @@ export const BotCard: React.FC<BotCardProps> = ({
   const scale = processInfo?.state?.scale ?? state?.scale;
   const avg = processInfo?.state?.average_price || state?.averagePrice || 0;
   const multikState = processInfo?.state?.multik_state || state?.multikState;
+  const futuresState = processInfo?.state?.futures_state || state?.futuresState;
   const positionSide: 'long' | 'short' | 'flat' = multikState?.position_side || (currentQuantity > 0 ? 'long' : 'flat');
 
   // Broker connector info
@@ -132,7 +137,7 @@ export const BotCard: React.FC<BotCardProps> = ({
             <div className="flex items-center gap-2.5 min-w-0 flex-1">
               <span
                 className="w-2.5 h-2.5 rounded-full shrink-0 ring-4 ring-gray-100 dark:ring-slate-800/60"
-                style={{ backgroundColor: config.color || (isMultik ? '#9333ea' : '#4f46e5') }}
+                style={{ backgroundColor: config.color || (isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#4f46e5') }}
                 title="Цветовой маркер бота"
               />
               <div className="flex items-center gap-2 min-w-0">
@@ -167,7 +172,22 @@ export const BotCard: React.FC<BotCardProps> = ({
 
           <div className="mt-3 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 shrink-0">
-              {isMultik ? (
+              {isFutures ? (
+                <div className="flex items-center gap-1">
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide uppercase bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20">
+                    FUTURES
+                  </span>
+                  {!isProOrAdmin && (
+                    <span 
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                      title="Запуск Futures (FORTS) доступен только для пользователей тарифа PRO и Администратор"
+                    >
+                      <Lock className="w-2.5 h-2.5" />
+                      <span>PRO</span>
+                    </span>
+                  )}
+                </div>
+              ) : isMultik ? (
                 <div className="flex items-center gap-1">
                   <span className="px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wide uppercase bg-purple-500/10 text-purple-600 dark:text-purple-300 border border-purple-500/20">
                     MULTIK
@@ -206,9 +226,9 @@ export const BotCard: React.FC<BotCardProps> = ({
             </div>
 
             <div className="min-w-0 text-right truncate">
-              {isMultik ? (
+              {isTrendBot ? (
                 <span className="text-[11px] text-gray-500 dark:text-slate-400 truncate block">
-                  <span className="text-purple-600 dark:text-purple-400 font-semibold">{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
+                  <span className={`${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'} font-semibold`}>{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
                   <span className="text-gray-400 dark:text-slate-500 mx-1">({config.timeframe || 'M5'})</span>
                   <span className="text-gray-700 dark:text-slate-300 font-medium truncate">• {config.strategies?.join(' + ') || 'MA Cross'}</span>
                 </span>
@@ -224,7 +244,7 @@ export const BotCard: React.FC<BotCardProps> = ({
         </div>
 
         {/* CARD BODY (CLASSIC) */}
-        {isMultik ? (
+        {isTrendBot ? (
           <MultikCardBody
             config={config}
             state={state}
@@ -269,22 +289,26 @@ export const BotCard: React.FC<BotCardProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (isMultik && !isProOrAdmin) {
+                  if (isTrendBot && !isProOrAdmin) {
                     onRequireProModal?.(config.name || config.ticker);
                     return;
                   }
                   onStart(config.id);
                 }}
                 className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-medium text-xs shadow-sm transition-all cursor-pointer ${
-                  isMultik
+                  isFutures
                     ? !isProOrAdmin
-                      ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700'
-                      : 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
-                    : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500'
+                      ? 'bg-gradient-to-r from-cyan-600 via-indigo-600 to-amber-600 hover:from-cyan-700 hover:via-indigo-700 hover:to-amber-700'
+                      : 'bg-cyan-600 hover:bg-cyan-700 dark:bg-cyan-600 dark:hover:bg-cyan-500'
+                    : isMultik
+                      ? !isProOrAdmin
+                        ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700 hover:via-indigo-700 hover:to-amber-700'
+                        : 'bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500'
+                      : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-500'
                 }`}
-                title={isMultik && !isProOrAdmin ? 'Запуск доступен только для пользователей тарифа PRO и Администратор' : 'Запустить робота'}
+                title={isTrendBot && !isProOrAdmin ? 'Запуск доступен только для пользователей тарифа PRO и Администратор' : 'Запустить робота'}
               >
-                {isMultik && !isProOrAdmin ? (
+                {isTrendBot && !isProOrAdmin ? (
                   <>
                     <Lock className="w-3.5 h-3.5 text-amber-300" />
                     <span>Запуск (Тариф PRO)</span>
@@ -384,24 +408,26 @@ export const BotCard: React.FC<BotCardProps> = ({
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span
               className="w-2.5 h-2.5 rounded-full shrink-0 ring-4 ring-gray-100 dark:ring-slate-800"
-              style={{ backgroundColor: config.color || (isMultik ? '#a855f7' : '#6366f1') }}
+              style={{ backgroundColor: config.color || (isFutures ? '#06b6d4' : isMultik ? '#a855f7' : '#6366f1') }}
             />
             <span className="font-bold text-sm sm:text-base text-gray-900 dark:text-white tracking-tight truncate" title={config.name}>
               {config.name || config.ticker}
             </span>
           </div>
 
-          {/* Right: Robot Type (MULTIK / ANTIGEIL) + Operational Status */}
+          {/* Right: Robot Type (FUTURES / MULTIK / ANTIGEIL) + Operational Status */}
           <div className="flex items-center gap-1.5 shrink-0">
             <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold tracking-wider uppercase border ${
-              isMultik 
-                ? 'bg-purple-500/10 text-purple-600 dark:text-purple-300 border-purple-500/20' 
-                : 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/20'
+              isFutures
+                ? 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20'
+                : isMultik 
+                  ? 'bg-purple-500/10 text-purple-600 dark:text-purple-300 border-purple-500/20' 
+                  : 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/20'
             }`}>
-              {isMultik ? 'MULTIK' : 'ANTIGEIL'}
+              {isFutures ? 'FUTURES' : isMultik ? 'MULTIK' : 'ANTIGEIL'}
             </span>
 
-            {isMultik && !isProOrAdmin && (
+            {isTrendBot && !isProOrAdmin && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30" title="Доступен на тарифе PRO">
                 <Lock className="w-2.5 h-2.5" />
                 <span>PRO</span>
@@ -441,7 +467,7 @@ export const BotCard: React.FC<BotCardProps> = ({
 
             {/* Live Ticker Price */}
             <span className="inline-flex items-center gap-1 font-mono font-bold text-xs text-gray-800 dark:text-slate-200 shrink-0">
-              <span>{formatMoexPrice(price, scale)} ₽</span>
+              <span>{formatMoexPrice(price, scale)} {quoteUnit}</span>
               <span 
                 className={`w-1.5 h-1.5 rounded-full ${isServerProcessRunning ? 'bg-emerald-500 animate-pulse' : 'bg-blue-500'}`} 
                 title={isServerProcessRunning ? 'WebSocket онлайн' : 'MOEX ISS'} 
@@ -474,15 +500,15 @@ export const BotCard: React.FC<BotCardProps> = ({
               <div className="text-[11px] font-bold text-gray-900 dark:text-white border-b border-gray-100 dark:border-slate-800 pb-1.5 mb-2 flex items-center justify-between">
                 <span>Рабочая конфигурация</span>
                 <span className="text-[9px] px-1.5 py-0.5 rounded font-mono uppercase bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 border border-gray-200/60 dark:border-slate-700/60">
-                  {isMultik ? 'MULTIK' : 'ANTIGEIL'}
+                  {isFutures ? 'FUTURES' : isMultik ? 'MULTIK' : 'ANTIGEIL'}
                 </span>
               </div>
 
-              {isMultik ? (
+              {isTrendBot ? (
                 <div className="space-y-1.5 text-[11px]">
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">Режим торговли:</span>
-                    <span className="font-semibold text-purple-600 dark:text-purple-300">{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
+                    <span className={`font-semibold ${isFutures ? 'text-cyan-600 dark:text-cyan-300' : 'text-purple-600 dark:text-purple-300'}`}>{config.tradeMode?.toUpperCase() || 'BOTH'}</span>
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">Таймфрейм:</span>
@@ -495,9 +521,25 @@ export const BotCard: React.FC<BotCardProps> = ({
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-gray-500 dark:text-slate-400">Лимит объема:</span>
-                    <span className="font-mono text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}% депо</span>
+                    <span className="text-gray-500 dark:text-slate-400">{isFutures ? 'Лимит ГО:' : 'Лимит объема:'}</span>
+                    <span className="font-mono text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}% {isFutures ? 'депо (ГО)' : 'депо'}</span>
                   </div>
+                  {isFutures && (
+                    <>
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-500 dark:text-slate-400">Площадка / Макс. контр.:</span>
+                        <span className="font-mono text-cyan-700 dark:text-cyan-300">
+                          {futuresState?.class_code || config.classCode || 'SPBFUT'} • {(futuresState?.max_contracts ?? config.maxContracts ?? 0) > 0 ? `${futuresState?.max_contracts ?? config.maxContracts} контр.` : 'Авто'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-500 dark:text-slate-400">Клиринг / Экспирация:</span>
+                        <span className="font-mono text-gray-800 dark:text-slate-200">
+                          ±{config.avoidClearingMinutes ?? 2}м • за {config.closeBeforeExpirationDays ?? 1}д
+                        </span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">Защита позиции:</span>
                     <span className="font-mono text-rose-600 dark:text-rose-300">
@@ -581,8 +623,8 @@ export const BotCard: React.FC<BotCardProps> = ({
           {/* Right: Proof-of-work (Trades / Cycles) & Position State */}
           <div className="text-right shrink-0">
             <div className="text-xs font-bold font-mono">
-              {isMultik ? (
-                <span className="text-purple-600 dark:text-purple-400">
+              {isTrendBot ? (
+                <span className={isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'}>
                   {processInfo?.state?.cycles_completed ?? state?.tradesCount ?? state?.cyclesCompleted ?? 0} сделок
                 </span>
               ) : (
@@ -594,11 +636,11 @@ export const BotCard: React.FC<BotCardProps> = ({
 
             {/* Position summary in the banner */}
             <div className="text-[10px] text-gray-500 dark:text-slate-400 font-medium mt-0.5">
-              {isMultik ? (
+              {isTrendBot ? (
                 positionSide === 'long' ? (
-                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">LONG ({currentQuantity} шт.)</span>
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">LONG ({currentQuantity} {qtyUnit})</span>
                 ) : positionSide === 'short' ? (
-                  <span className="text-rose-600 dark:text-rose-400 font-semibold">SHORT ({currentQuantity} шт.)</span>
+                  <span className="text-rose-600 dark:text-rose-400 font-semibold">SHORT ({currentQuantity} {qtyUnit})</span>
                 ) : (
                   <span>Вне рынка (FLAT)</span>
                 )
@@ -617,7 +659,7 @@ export const BotCard: React.FC<BotCardProps> = ({
 
       {/* 2. CARD BODY: TIGHTLY ATTACHED IN FLEX-1 (ZERO ARTIFICIAL GAP) */}
       <div className="flex-1 flex flex-col justify-start">
-        {isMultik ? (
+        {isTrendBot ? (
           <MultikCardBody
             config={config}
             state={state}
@@ -665,21 +707,25 @@ export const BotCard: React.FC<BotCardProps> = ({
             <button
               type="button"
               onClick={() => {
-                if (isMultik && !isProOrAdmin) {
+                if (isTrendBot && !isProOrAdmin) {
                   onRequireProModal?.(config.name || config.ticker);
                   return;
                 }
                 onStart(config.id);
               }}
               className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-semibold text-xs shadow-sm transition-all cursor-pointer ${
-                isMultik
+                isFutures
                   ? !isProOrAdmin
-                    ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700'
-                    : 'bg-purple-600 hover:bg-purple-700 shadow-purple-500/20'
-                  : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-500/20'
+                    ? 'bg-gradient-to-r from-cyan-600 via-indigo-600 to-amber-600 hover:from-cyan-700'
+                    : 'bg-cyan-600 hover:bg-cyan-700 shadow-cyan-500/20'
+                  : isMultik
+                    ? !isProOrAdmin
+                      ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-amber-600 hover:from-purple-700'
+                      : 'bg-purple-600 hover:bg-purple-700 shadow-purple-500/20'
+                    : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-500/20'
               }`}
             >
-              {isMultik && !isProOrAdmin ? (
+              {isTrendBot && !isProOrAdmin ? (
                 <>
                   <Lock className="w-3.5 h-3.5 text-amber-300" />
                   <span>Запуск (PRO)</span>

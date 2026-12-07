@@ -33,6 +33,8 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   isBuying = false
 }) => {
   const isMultik = item.botType === 'multik';
+  const isFutures = item.botType === 'futures';
+  const isTrendBot = isMultik || isFutures;
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
   const numericPnl = Number(item.pnlPct || 0);
   const isNegative = numericPnl < 0;
@@ -195,10 +197,14 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
           )}
         </div>
 
-        {/* ROW 2: BADGES (MULTIK / ANTIGEIL + TICKER) AND PURCHASES COUNTER */}
+        {/* ROW 2: BADGES (FUTURES / MULTIK / ANTIGEIL + TICKER) AND PURCHASES COUNTER */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex items-center gap-2">
-            {isMultik ? (
+            {isFutures ? (
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-cyan-50 dark:bg-[#0B2330] text-cyan-700 dark:text-[#22D3EE] border border-cyan-200 dark:border-[#155E75]">
+                FUTURES
+              </span>
+            ) : isMultik ? (
               <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-purple-50 dark:bg-[#201335] text-purple-700 dark:text-[#C084FC] border border-purple-200 dark:border-[#4C2882]">
                 MULTIK
               </span>
@@ -267,8 +273,8 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* DIVIDER */}
         <div className="border-t border-gray-100 dark:border-[#152036]" />
 
-        {/* ROW 4: POLYMORPHIC METRICS (MULTIK VS ANTIGEIL) */}
-        {isMultik ? (
+        {/* ROW 4: POLYMORPHIC METRICS (MULTIK / FUTURES VS ANTIGEIL) */}
+        {isTrendBot ? (
           <div className="space-y-1.5 text-[13px]">
             <div className="flex items-center justify-between">
               <span className="text-gray-500 dark:text-slate-400">Исполнено сделок:</span>
@@ -279,7 +285,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-gray-500 dark:text-slate-400">Лимит:</span>
               <span className="text-gray-900 dark:text-slate-100 font-semibold">
-                {item.maxPositionPercent || 50}% депозита
+                {item.maxPositionPercent || 50}% {isFutures ? 'ГО депо' : 'депозита'}
               </span>
             </div>
           </div>
