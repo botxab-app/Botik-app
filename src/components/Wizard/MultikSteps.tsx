@@ -697,7 +697,6 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition' |
   'maxContracts' | 'setMaxContracts' | 'avoidClearingMinutes' | 'setAvoidClearingMinutes' |
   'closeBeforeExpirationDays' | 'setCloseBeforeExpirationDays' | 'autoCloseOnExpiration' | 'setAutoCloseOnExpiration' |
-  'fallbackStepPrice' | 'setFallbackStepPrice' | 'fallbackInitialMargin' | 'setFallbackInitialMargin' |
   'selectedSecurity'>> = ({
   botType = 'multik',
   strategies = [],
@@ -729,10 +728,6 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setCloseBeforeExpirationDays,
   autoCloseOnExpiration = false,
   setAutoCloseOnExpiration,
-  fallbackStepPrice,
-  setFallbackStepPrice,
-  fallbackInitialMargin,
-  setFallbackInitialMargin,
   selectedSecurity,
 }) => {
   const isFutures = botType === 'futures';
@@ -1221,7 +1216,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
             <label className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 flex items-start justify-between gap-3 cursor-pointer">
               <div>
                 <div className="font-bold text-xs text-gray-900 dark:text-white">
@@ -1239,40 +1234,13 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
               />
             </label>
 
-            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1">
-              <label className="text-[11px] font-bold text-gray-700 dark:text-slate-200 block">
-                Резерв: стоимость шага (₽)
-              </label>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                value={fallbackStepPrice ?? ''}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  setFallbackStepPrice?.(Number.isFinite(val) && val > 0 ? val : undefined);
-                }}
-                placeholder={selectedSecurity?.stepPrice ? `Авто (${selectedSecurity.stepPrice})` : 'Авто MOEX'}
-                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-bold font-mono"
-              />
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 space-y-1">
-              <label className="text-[11px] font-bold text-gray-700 dark:text-slate-200 block">
-                Резерв: ГО 1 контракта (₽)
-              </label>
-              <input
-                type="number"
-                min={0}
-                step="10"
-                value={fallbackInitialMargin ?? ''}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  setFallbackInitialMargin?.(Number.isFinite(val) && val > 0 ? val : undefined);
-                }}
-                placeholder={selectedSecurity?.initialMargin ? `Авто (${Math.round(selectedSecurity.initialMargin)})` : 'Авто MOEX'}
-                className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-bold font-mono"
-              />
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 flex flex-col justify-between gap-1.5">
+              <div className="font-bold text-xs text-gray-900 dark:text-white">
+                Биржевая спецификация контракта (автоматически)
+              </div>
+              <p className="text-[10px] text-gray-400 dark:text-slate-500 leading-snug">
+                Шаг цены, стоимость шага и ГО получаются строго от брокера и MOEX ISS. Без актуальной биржевой спецификации выставление заявок блокируется во избежание реджектов.
+              </p>
             </div>
           </div>
         </div>

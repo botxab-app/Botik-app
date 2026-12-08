@@ -3787,7 +3787,11 @@ class BCSBaseBot:
                     if lot <= 0 and ticker in KNOWN_LOT_SIZES:
                         lot = KNOWN_LOT_SIZES[ticker]
                 self.lot_size = max(1, lot)
-                self.price_step = float(info.price_step or 0.01)
+                raw_ps = getattr(info, 'price_step', None)
+                if is_futures_class_code(resolved_cc) or is_futures_class_code(target_cc):
+                    self.price_step = float(raw_ps) if (raw_ps is not None and float(raw_ps) > 0) else None
+                else:
+                    self.price_step = float(raw_ps or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
                 self.settle_code = self._normalize_settle_code(getattr(info, 'settle_code', None)) or "T1"
@@ -3800,7 +3804,9 @@ class BCSBaseBot:
                 self.basic_asset = getattr(info, 'basic_asset', None)
                 scale = int(info.price_scale if info.price_scale is not None else -1)
                 if scale < 0:
-                    if self.price_step < 0.0001:
+                    if not self.price_step:
+                        scale = 0 if (is_futures_class_code(resolved_cc) or is_futures_class_code(target_cc)) else 2
+                    elif self.price_step < 0.0001:
                         scale = 6
                     elif self.price_step < 0.001:
                         scale = 5
@@ -3831,7 +3837,8 @@ class BCSBaseBot:
             if moex_spec:
                 self.class_code = str(moex_spec.get("class_code") or target_cc).strip().upper()
                 self.lot_size = 1
-                self.price_step = float(moex_spec.get("price_step") or 1.0)
+                raw_moex_ps = moex_spec.get("price_step")
+                self.price_step = float(raw_moex_ps) if (raw_moex_ps is not None and float(raw_moex_ps) > 0) else None
                 self.minimum_step = self.price_step
                 self.price_scale = int(moex_spec.get("price_scale") if moex_spec.get("price_scale") is not None else 0)
                 self.step_price = moex_spec.get("step_price")

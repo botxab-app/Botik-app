@@ -225,14 +225,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [autoCloseOnExpiration, setAutoCloseOnExpiration] = useState<boolean>(
     initialConfig?.autoCloseOnExpiration ?? liveFuturesState?.auto_close_on_expiration ?? false
   );
-  const [fallbackStepPrice, setFallbackStepPrice] = useState<number | undefined>(() => {
-    const raw = initialConfig?.fallbackStepPrice;
-    return raw && Number(raw) > 0 ? Number(raw) : undefined;
-  });
-  const [fallbackInitialMargin, setFallbackInitialMargin] = useState<number | undefined>(() => {
-    const raw = initialConfig?.fallbackInitialMargin;
-    return raw && Number(raw) > 0 ? Number(raw) : undefined;
-  });
   const [popularFutures, setPopularFutures] = useState<MoexSecurity[]>(POPULAR_MOEX_FUTURES);
   const [isLoadingFuturesCatalog, setIsLoadingFuturesCatalog] = useState<boolean>(false);
   const [showBacktestModal, setShowBacktestModal] = useState<boolean>(false);
@@ -779,8 +771,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         avoidClearingMinutes,
         closeBeforeExpirationDays,
         autoCloseOnExpiration,
-        fallbackStepPrice: fallbackStepPrice && fallbackStepPrice > 0 ? fallbackStepPrice : undefined,
-        fallbackInitialMargin: fallbackInitialMargin && fallbackInitialMargin > 0 ? fallbackInitialMargin : undefined,
         stepPrice: selectedSecurity?.stepPrice ?? initialConfig?.stepPrice,
         initialMargin: selectedSecurity?.initialMargin ?? initialConfig?.initialMargin,
         expirationDate: selectedSecurity?.expirationDate ?? initialConfig?.expirationDate,
@@ -846,8 +836,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           avoidClearingMinutes,
           closeBeforeExpirationDays,
           autoCloseOnExpiration,
-          fallbackStepPrice,
-          fallbackInitialMargin,
           stepPrice: selectedSecurity?.stepPrice,
           initialMargin: selectedSecurity?.initialMargin,
           expirationDate: selectedSecurity?.expirationDate,
@@ -1836,10 +1824,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setCloseBeforeExpirationDays={setCloseBeforeExpirationDays}
             autoCloseOnExpiration={autoCloseOnExpiration}
             setAutoCloseOnExpiration={setAutoCloseOnExpiration}
-            fallbackStepPrice={fallbackStepPrice}
-            setFallbackStepPrice={setFallbackStepPrice}
-            fallbackInitialMargin={fallbackInitialMargin}
-            setFallbackInitialMargin={setFallbackInitialMargin}
             selectedSecurity={selectedSecurity}
           />
         )}

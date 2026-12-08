@@ -91,13 +91,13 @@ def get_futures_spec_moex(ticker: str, force_refresh: bool = False) -> Optional[
         md = dict(zip(md_cols, md_rows[0])) if (md_rows and md_cols) else {}
 
         min_step = safe_float(sec.get("MINSTEP"), 0.0)
-        if min_step <= 0:
-            min_step = 1.0
         step_price = safe_float(sec.get("STEPPRICE"), 0.0)
-        if step_price <= 0:
-            step_price = min_step
         raw_decimals = sec.get("DECIMALS")
-        decimals = int(raw_decimals) if raw_decimals is not None else _calc_decimals_from_step(min_step, 0)
+        decimals = (
+            int(raw_decimals)
+            if raw_decimals is not None
+            else (_calc_decimals_from_step(min_step, 0) if min_step > 0 else 0)
+        )
         initial_margin = safe_float(sec.get("INITIALMARGIN"), 0.0)
         exp_date = str(sec.get("LASTTRADEDATE") or sec.get("MATDATE") or "").strip() or None
         basic_asset = str(sec.get("ASSETCODE") or "").strip().upper() or None
@@ -113,8 +113,8 @@ def get_futures_spec_moex(ticker: str, force_refresh: bool = False) -> Optional[
             "board": str(sec.get("BOARDID") or "RFUD").strip().upper() or "RFUD",
             "lot_size": 1,  # Заявки на FORTS выставляются в контрактах (1 контракт = 1 лот)
             "lot_volume": max(1, safe_int(sec.get("LOTVOLUME"), 1)),
-            "price_step": min_step,
-            "step_price": step_price,
+            "price_step": min_step if min_step > 0 else None,
+            "step_price": step_price if step_price > 0 else None,
             "price_scale": max(0, decimals),
             "initial_margin_buy": initial_margin if initial_margin > 0 else None,
             "initial_margin_sell": initial_margin if initial_margin > 0 else None,

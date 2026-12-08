@@ -720,6 +720,44 @@ class TestFuturesStage3Bot(unittest.TestCase):
             self.assertEqual(bot.average_price, 110050.0)
             self.assertEqual(bot.current_invested, 30000.0)
 
+    def test_missing_exchange_spec_blocks_entry_without_synthetic_defaults_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="XXZ9",
+                price=110000.0,
+                price_step=0.0,
+                step_price=None,
+                initial_margin_buy=None,
+                initial_margin_sell=None,
+                cash=100000.0,
+            )
+            with patch("trading_bot.futures_bot.get_futures_spec_moex", return_value=None), \
+                 patch("trading_bot.base_bot.get_futures_spec_moex", return_value=None):
+                bot = _make_futures_bot(tmpdir, adapter)
+                # Никаких искусственных 1.0 или 25% от номинала не подставляется
+                self.assertIsNone(bot.price_step)
+                self.assertEqual(bot.get_effective_step_price(), 0.0)
+                self.assertEqual(bot.get_effective_initial_margin("buy", ref_price=110000.0), 0.0)
+                self.assertFalse(bot.has_valid_futures_spec("buy"))
+                self.assertEqual(bot.calculate_quantity(110000.0, 100, side="buy"), 0)
+                with patch.object(bot, "is_in_clearing_or_buffer", return_value=(False, "")):
+                    self.assertFalse(bot.can_open_new_position(is_short=False))
+                    self.assertFalse(bot.open_long(100, limit_price=110000.0))
+                self.assertEqual(len(adapter.sent_orders), 0)
+
+                # Как только биржа/брокер отдает реальную спецификацию контракта, робот автоматически подхватывает её
+                adapter.price_step = 10.0
+                adapter.step_price = 18.45
+                adapter.initial_margin_buy = 25000.0
+                adapter.initial_margin_sell = 25000.0
+                bot._last_spec_retry_ts = 0.0
+                with patch.object(bot, "is_in_clearing_or_buffer", return_value=(False, "")):
+                    self.assertTrue(bot.can_open_new_position(is_short=False))
+                    self.assertEqual(bot.calculate_quantity(110000.0, 100, side="buy"), 4)
+                    self.assertEqual(bot.price_step, 10.0)
+                    self.assertEqual(bot.get_effective_step_price(), 18.45)
+                    self.assertEqual(bot.get_effective_initial_margin("buy"), 25000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

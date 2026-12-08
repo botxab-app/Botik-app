@@ -213,11 +213,15 @@ class FuturesBot(MABot):
         if not is_futures_class_code(getattr(self, "class_code", None)):
             self.class_code = "SPBFUT"
         self.is_can_short = True
-        if not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0:
-            self.price_step = 1.0
-            self.minimum_step = 1.0
-        if getattr(self, "price_scale", None) is None:
-            self.price_scale = 0 if self.price_step >= 1.0 else 2
+        ps = getattr(self, "price_step", None)
+        if ps is not None and float(ps) > 0:
+            self.price_step = float(ps)
+            self.minimum_step = self.price_step
+            if getattr(self, "price_scale", None) is None:
+                self.price_scale = 0 if self.price_step >= 1.0 else 2
+        else:
+            self.price_step = None
+            self.minimum_step = None
 
     def get_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict]:
         target_cc = str(class_code or getattr(self, "class_code", "SPBFUT") or "SPBFUT").strip().upper() or "SPBFUT"
@@ -226,7 +230,8 @@ class FuturesBot(MABot):
         res = super().get_instrument_info(ticker, class_code=target_cc)
 
         needs_moex_enrich = (
-            (not getattr(self, "step_price", None) or float(self.step_price or 0.0) <= 0)
+            (not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0)
+            or (not getattr(self, "step_price", None) or float(self.step_price or 0.0) <= 0)
             or (not getattr(self, "initial_margin_buy", None) or float(self.initial_margin_buy or 0.0) <= 0)
             or (not getattr(self, "initial_margin_sell", None) or float(self.initial_margin_sell or 0.0) <= 0)
             or not getattr(self, "expiration_date", None)
@@ -250,6 +255,8 @@ class FuturesBot(MABot):
                 if (not self.price_step or float(self.price_step) <= 0) and moex_spec.get("price_step"):
                     self.price_step = float(moex_spec["price_step"])
                     self.minimum_step = self.price_step
+                if getattr(self, "price_scale", None) is None and moex_spec.get("price_scale") is not None:
+                    self.price_scale = int(moex_spec["price_scale"])
 
         self._apply_futures_spec_fallbacks()
         self.lot_size = 1
@@ -257,13 +264,15 @@ class FuturesBot(MABot):
         if isinstance(res, dict):
             res["classCode"] = self.class_code
             res["lotSize"] = 1
+            res["priceStep"] = self.price_step
+            res["minimumStep"] = self.minimum_step
             res["stepPrice"] = self.step_price
             res["initialMarginBuy"] = self.initial_margin_buy
             res["initialMarginSell"] = self.initial_margin_sell
             res["expirationDate"] = self.expiration_date
             res["basicAsset"] = self.basic_asset
             res["canShort"] = True
-        elif getattr(self, "step_price", None) or getattr(self, "initial_margin_buy", None):
+        elif getattr(self, "step_price", None) or getattr(self, "initial_margin_buy", None) or getattr(self, "price_step", None):
             res = {
                 "ticker": str(ticker or "").strip().upper(),
                 "classCode": self.class_code,
@@ -284,21 +293,25 @@ class FuturesBot(MABot):
     # ---------- Контрактная математика FORTS (шаг цены, стоимость шага, ГО, вариационная маржа) ----------
 
     def get_effective_step_price(self) -> float:
+        """
+        Возвращает биржевую стоимость шага цены (в ₽).
+        Если параметр не получен от брокера/MOEX ISS (и не задан явно для бэктеста), возвращает 0.0
+        без подстановки фиктивного 1.0 или price_step.
+        """
         sp = getattr(self, "step_price", None)
         if sp is not None and float(sp) > 0:
             return float(sp)
         fb = getattr(self, "fallback_step_price", None)
         if fb is not None and float(fb) > 0:
             return float(fb)
-        ps = getattr(self, "price_step", None)
-        return float(ps) if (ps is not None and float(ps) > 0) else 1.0
+        return 0.0
 
     def points_to_rubles(self, points: float, contracts: float = 1.0) -> float:
         """Переводит изменение цены контракта в пунктах/котировке в рубли вариационной маржи."""
         step = float(getattr(self, "price_step", 0.0) or 0.0)
-        if step <= 0:
-            step = 1.0
         sp = self.get_effective_step_price()
+        if step <= 0 or sp <= 0:
+            return 0.0
         return (float(points) / step) * sp * float(contracts or 0.0)
 
     def get_contract_notional_rub(self, price: Optional[float] = None) -> float:
@@ -313,14 +326,16 @@ class FuturesBot(MABot):
         if p <= 0:
             return 0.0
         step = float(getattr(self, "price_step", 0.0) or 0.0)
-        if step <= 0:
-            step = 1.0
-        return (p / step) * self.get_effective_step_price()
+        sp = self.get_effective_step_price()
+        if step <= 0 or sp <= 0:
+            return 0.0
+        return (p / step) * sp
 
     def get_effective_initial_margin(self, side: str = "buy", ref_price: Optional[float] = None) -> float:
         """
-        Возвращает ГО (начальную маржу в ₽) за 1 контракт с учетом направления сделки.
-        Приоритет: initial_margin_{buy|sell} -> противоположная сторона -> fallback_initial_margin -> 25% номинала.
+        Возвращает биржевое ГО (начальную маржу в ₽) за 1 контракт с учетом направления сделки.
+        Приоритет: initial_margin_{buy|sell} -> противоположная сторона -> явный параметр бэктеста.
+        Искусственная оценка («25% от номинала») не используется, чтобы исключить реджекты биржи.
         """
         is_short = str(side or "").strip().lower() in ("sell", "short", "2")
         primary = self.initial_margin_sell if is_short else self.initial_margin_buy
@@ -332,10 +347,41 @@ class FuturesBot(MABot):
         fb = getattr(self, "fallback_initial_margin", None)
         if fb is not None and float(fb) > 0:
             return float(fb)
-        notional = self.get_contract_notional_rub(ref_price)
-        if notional > 0:
-            return round(notional * 0.25, 2)
         return 0.0
+
+    def has_valid_futures_spec(self, side: str = "buy") -> bool:
+        """Проверяет, что от биржи/брокера получены все обязательные параметры контракта FORTS."""
+        ps = float(getattr(self, "price_step", 0.0) or 0.0)
+        sp = self.get_effective_step_price()
+        im = self.get_effective_initial_margin(side=side)
+        return ps > 0 and sp > 0 and im > 0
+
+    def ensure_futures_spec_loaded(self, side: str = "buy") -> bool:
+        """
+        Гарантирует наличие биржевой спецификации (price_step, step_price, ГО) перед расчетом объема и отправкой заявок.
+        При отсутствии параметров пытается повторно загрузить их из API брокера / MOEX ISS; при неудаче блокирует вход.
+        """
+        if self.has_valid_futures_spec(side=side):
+            return True
+        now_ts = time_module.time()
+        last_retry = float(getattr(self, "_last_spec_retry_ts", 0.0) or 0.0)
+        if self.ticker and (getattr(self, "backtest_mode", False) or (now_ts - last_retry >= 5.0)):
+            self._last_spec_retry_ts = now_ts
+            try:
+                self.get_instrument_info(self.ticker, class_code=self.class_code)
+            except Exception as e:
+                logger.debug(f"[Futures Spec Guard] Повторный запрос спецификации {self.ticker} не удался: {e}")
+        if self.has_valid_futures_spec(side=side):
+            return True
+        if now_ts - float(getattr(self, "_last_missing_spec_log_ts", 0.0) or 0.0) >= 60.0:
+            self._last_missing_spec_log_ts = now_ts
+            logger.warning(
+                f"🛑 [Futures Spec Guard] Не получены обязательные биржевые параметры {self.ticker} "
+                f"(price_step={getattr(self, 'price_step', None)}, step_price={self.get_effective_step_price() or None}, "
+                f"ГО={self.get_effective_initial_margin(side=side) or None}). "
+                f"Выставление новых заявок заблокировано во избежание реджекта биржи."
+            )
+        return False
 
     def _calculate_raw_trade_pl(self, side: str, qty: float, entry_price: float, exit_price: float) -> float:
         pts = (float(entry_price) - float(exit_price)) if str(side) == "1" else (float(exit_price) - float(entry_price))
@@ -349,14 +395,14 @@ class FuturesBot(MABot):
         margin = self.get_effective_initial_margin(side=side_norm, ref_price=avg_price)
         if margin > 0:
             return q * margin
-        return q * self.get_contract_notional_rub(avg_price)
+        return 0.0
 
     def _get_min_order_cash_cost(self, side: str, price: float) -> float:
         lot = float(max(1, int(getattr(self, "lot_size", 1) or 1)))
         margin = self.get_effective_initial_margin(side=side, ref_price=price)
         if margin > 0:
             return lot * margin
-        return lot * self.get_contract_notional_rub(price)
+        return 0.0
 
     def _get_unit_notional_rub(self, price: float) -> float:
         notional = self.get_contract_notional_rub(price)
@@ -375,14 +421,14 @@ class FuturesBot(MABot):
     def calculate_quantity(self, price: float, size_percent: float, side: str = "buy") -> int:
         if price <= 0 or float(size_percent or 0.0) <= 0:
             return 0
+        if not self.ensure_futures_spec_loaded(side=side):
+            return 0
         cash = self.get_available_cash()
         if cash is None or cash <= 0:
             return 0
 
         lot = max(1, int(getattr(self, "lot_size", 1) or 1))
         margin = self.get_effective_initial_margin(side=side, ref_price=price)
-        if margin <= 0:
-            margin = self.get_contract_notional_rub(price)
         if margin <= 0:
             return 0
 
@@ -590,6 +636,8 @@ class FuturesBot(MABot):
 
     def can_open_new_position(self, is_short: bool = False) -> bool:
         if not super().can_open_new_position(is_short=is_short):
+            return False
+        if not self.ensure_futures_spec_loaded(side="sell" if is_short else "buy"):
             return False
         now_ts = time_module.time()
 
