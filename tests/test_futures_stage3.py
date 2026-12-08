@@ -286,6 +286,25 @@ class TestFuturesStage3Bot(unittest.TestCase):
             self.assertEqual(bot.calculate_quantity(110000.0, 100, side="buy"), 0)
             self.assertFalse(bot.open_long(100, limit_price=110000.0))
 
+            # Кейс IMOEXF (LOTVOLUME=10): даже если адаптер отдал lot_size=10 для SPBFUT,
+            # FuturesBot.get_instrument_info фиксирует lot_size=1 и при max_contracts=5 рассчитывает 5 контрактов
+            imoexf_adapter = FakeFuturesAdapter(
+                ticker="IMOEXF",
+                class_code="SPBFUT",
+                lot_size=10,
+                price=2275.0,
+                price_step=0.5,
+                step_price=5.0,
+                initial_margin_buy=5600.0,
+                initial_margin_sell=5600.0,
+                cash=190990.66,
+            )
+            imoexf_bot = _make_futures_bot(tmpdir, imoexf_adapter, max_position_percent=50, max_contracts=5)
+            info_res = imoexf_bot.get_instrument_info("IMOEXF", class_code="SPBFUT")
+            self.assertEqual(imoexf_bot.lot_size, 1)
+            self.assertEqual(info_res["lotSize"], 1)
+            self.assertEqual(imoexf_bot.calculate_quantity(2275.0, 50, side="sell"), 5)
+
     def test_variation_margin_ruble_pnl_roe_and_equity(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             # 1. Индексный контракт RIM6: price_step=10, step_price=18.45, +200 пт * 2 контр. = +738 ₽

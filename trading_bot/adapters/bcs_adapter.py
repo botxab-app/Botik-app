@@ -883,14 +883,15 @@ class BcsAdapter(BaseExchangeAdapter):
                         basic_asset = str(item.get("basicAsset") or item.get("baseAsset") or item.get("underlying") or "") or None
 
                         if is_futures_class_code(item_cc):
+                            # На срочном рынке FORTS (SPBFUT) заявки выставляются в контрактах (1 контракт = 1 лот),
+                            # даже если БКС в поле lotSize возвращает LOTVOLUME (например, 10 для IMOEXF).
+                            lot = 1
                             moex_fut = self._load_moex_futures_spec(clean)
                             if moex_fut:
                                 if step <= 0 and float(moex_fut.get("price_step") or 0) > 0:
                                     step = float(moex_fut["price_step"])
                                 if scale < 0 and moex_fut.get("price_scale") is not None:
                                     scale = int(moex_fut["price_scale"])
-                                if lot <= 0 and int(moex_fut.get("lot_size") or 0) > 0:
-                                    lot = int(moex_fut["lot_size"])
                                 step_price = float(moex_fut.get("step_price") or 0.0)
                                 if im_buy <= 0:
                                     im_buy = float(moex_fut.get("initial_margin_buy") or 0.0)
@@ -902,7 +903,6 @@ class BcsAdapter(BaseExchangeAdapter):
                                     basic_asset = moex_fut.get("basic_asset")
                                 if display_name == clean and moex_fut.get("name"):
                                     display_name = str(moex_fut["name"])
-                            lot = max(1, lot)
                         elif lot <= 0:
                             moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc)
                             if moex_meta and int(moex_meta.get("lot_size") or 0) > 0:

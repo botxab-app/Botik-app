@@ -1924,6 +1924,15 @@ class MABot(BCSBaseBot):
                 return False
             qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
+            now = time_module.time()
+            if now - getattr(self, '_last_zero_qty_log', 0.0) >= 60.0:
+                self._last_zero_qty_log = now
+                max_c = getattr(self, 'max_contracts', None)
+                logger.warning(
+                    f"⚠️ [{self._get_bot_label()}] Вход LONG пропущен: рассчитанный объём заявки = 0 "
+                    f"(баланс={cash or 0.0:,.2f} ₽, мин. требуется={min_required_cash:,.2f} ₽, лот={self.lot_size}"
+                    f"{f', лимит контрактов={max_c}' if max_c else ''})."
+                )
             return False
 
         # Двухфазный набор для больших сумм (> 100 000 ₽):
@@ -2050,6 +2059,15 @@ class MABot(BCSBaseBot):
                 return False
             qty = min(qty, max_affordable_lots * self.lot_size)
         if qty <= 0:
+            now = time_module.time()
+            if now - getattr(self, '_last_zero_qty_log', 0.0) >= 60.0:
+                self._last_zero_qty_log = now
+                max_c = getattr(self, 'max_contracts', None)
+                logger.warning(
+                    f"⚠️ [{self._get_bot_label()}] Вход SHORT пропущен: рассчитанный объём заявки = 0 "
+                    f"(баланс={cash or 0.0:,.2f} ₽, мин. требуется={min_required_cash:,.2f} ₽, лот={self.lot_size}"
+                    f"{f', лимит контрактов={max_c}' if max_c else ''})."
+                )
             return False
 
         # Двухфазный набор для больших сумм (> 100 000 ₽):

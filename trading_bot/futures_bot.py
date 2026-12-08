@@ -252,9 +252,11 @@ class FuturesBot(MABot):
                     self.minimum_step = self.price_step
 
         self._apply_futures_spec_fallbacks()
+        self.lot_size = 1
 
         if isinstance(res, dict):
             res["classCode"] = self.class_code
+            res["lotSize"] = 1
             res["stepPrice"] = self.step_price
             res["initialMarginBuy"] = self.initial_margin_buy
             res["initialMarginSell"] = self.initial_margin_sell
@@ -265,7 +267,7 @@ class FuturesBot(MABot):
             res = {
                 "ticker": str(ticker or "").strip().upper(),
                 "classCode": self.class_code,
-                "lotSize": self.lot_size,
+                "lotSize": 1,
                 "priceStep": self.price_step,
                 "minimumStep": self.minimum_step,
                 "stepPrice": self.step_price,
@@ -402,6 +404,17 @@ class FuturesBot(MABot):
                 else (int(self.current_quantity or 0) if (not is_short and self.position_open) else 0)
             )
             allowed_more = max(0, int(self.max_contracts) - existing_qty)
+            if allowed_more <= 0:
+                return 0
+            if lot > 1 and allowed_more < lot:
+                now_ts = time_module.time()
+                if now_ts - getattr(self, "_last_max_contracts_log", 0.0) >= 60.0:
+                    self._last_max_contracts_log = now_ts
+                    logger.warning(
+                        f"⚠️ [Futures Max Contracts] Доступный лимит ({allowed_more} шт. из {self.max_contracts}) "
+                        f"меньше размера лота ({lot} шт.) по {self.ticker} — вход пропущен."
+                    )
+                return 0
             max_lots = allowed_more // lot
             contracts = min(contracts, max_lots * lot)
         return max(0, int(contracts))

@@ -524,7 +524,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         inst_type = str(inst.get("instrumentType") or "").strip().lower()
         is_fut = is_futures_class_code(raw_cc) or inst_type in ("futures", "future")
         class_code = ("SPBFUT" if (not raw_cc or is_futures_class_code(raw_cc)) else raw_cc) if is_fut else (raw_cc or "TQBR")
-        lot = int(inst.get("lot") or (1 if is_fut else KNOWN_LOT_SIZES.get(clean_ticker, 1)) or 1)
+        lot = 1 if is_fut else int(inst.get("lot") or KNOWN_LOT_SIZES.get(clean_ticker, 1) or 1)
         min_inc = quotation_to_float(inst.get("minPriceIncrement")) or 0.01
         can_short = bool(inst.get("shortEnabledFlag", True))
         name = str(inst.get("name") or clean_ticker)

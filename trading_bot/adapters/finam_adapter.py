@@ -1402,10 +1402,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     pass
 
             if moex_fut or grpc_asset:
-                lot_val = max(
-                    1,
-                    int(getattr(grpc_asset, "lot_size", 0) or (moex_fut.get("lot_size") if moex_fut else 1) or 1),
-                )
+                lot_val = 1
                 step_val = (
                     _proto_decimal_to_float(getattr(grpc_asset, "min_step", None), 0.0)
                     if grpc_asset is not None

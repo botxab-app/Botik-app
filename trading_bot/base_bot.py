@@ -3779,15 +3779,18 @@ class BCSBaseBot:
             except TypeError:
                 info = self.adapter.get_ticker_info(ticker)
             if info:
-                lot = int(info.lot_size or 0)
-                if lot <= 0 and ticker in KNOWN_LOT_SIZES and not is_futures_class_code(target_cc):
-                    lot = KNOWN_LOT_SIZES[ticker]
+                resolved_cc = str(getattr(info, 'class_code', None) or target_cc).strip().upper()
+                if is_futures_class_code(resolved_cc) or is_futures_class_code(target_cc):
+                    lot = 1
+                else:
+                    lot = int(info.lot_size or 0)
+                    if lot <= 0 and ticker in KNOWN_LOT_SIZES:
+                        lot = KNOWN_LOT_SIZES[ticker]
                 self.lot_size = max(1, lot)
                 self.price_step = float(info.price_step or 0.01)
                 self.minimum_step = self.price_step
                 self.is_can_short = bool(getattr(info, 'can_short', True))
                 self.settle_code = self._normalize_settle_code(getattr(info, 'settle_code', None)) or "T1"
-                resolved_cc = str(getattr(info, 'class_code', None) or target_cc).strip().upper()
                 if is_futures_class_code(resolved_cc):
                     self.class_code = resolved_cc
                 self.step_price = getattr(info, 'step_price', None)
@@ -3827,7 +3830,7 @@ class BCSBaseBot:
             moex_spec = get_futures_spec_moex(ticker)
             if moex_spec:
                 self.class_code = str(moex_spec.get("class_code") or target_cc).strip().upper()
-                self.lot_size = max(1, int(moex_spec.get("lot_size") or 1))
+                self.lot_size = 1
                 self.price_step = float(moex_spec.get("price_step") or 1.0)
                 self.minimum_step = self.price_step
                 self.price_scale = int(moex_spec.get("price_scale") if moex_spec.get("price_scale") is not None else 0)
@@ -3863,9 +3866,12 @@ class BCSBaseBot:
                 items = data if isinstance(data, list) else data.get("instruments", [])
                 if items:
                     item = self._select_moex_instrument(items) or items[0]
-                    lot = int(item.get("lotSize") or 0)
-                    if lot <= 0 and ticker in KNOWN_LOT_SIZES:
-                        lot = KNOWN_LOT_SIZES[ticker]
+                    if is_futures_class_code(target_cc):
+                        lot = 1
+                    else:
+                        lot = int(item.get("lotSize") or 0)
+                        if lot <= 0 and ticker in KNOWN_LOT_SIZES:
+                            lot = KNOWN_LOT_SIZES[ticker]
                     self.lot_size = max(1, lot)
                     step = item.get("minimumStep") or item.get("priceStep")
                     raw_scale = item.get("scale")

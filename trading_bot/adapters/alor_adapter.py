@@ -333,7 +333,7 @@ class AlorAdapter(BaseExchangeAdapter):
                     raw_board = str(d.get("board") or d.get("instrumentGroup") or "").strip().upper()
                     is_fut = is_futures_class_code(raw_board) or want_futures
                     resolved_class = "SPBFUT" if is_fut else (raw_board or "TQBR")
-                    lot_size = int(d.get("lotsize") or d.get("lotSize") or 1)
+                    lot_size = 1 if is_fut else int(d.get("lotsize") or d.get("lotSize") or 1)
                     price_step = float(d.get("minstep") or d.get("minStep") or 0.01)
                     if d.get("decimals") is not None:
                         price_scale = int(d.get("decimals"))

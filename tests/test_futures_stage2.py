@@ -215,6 +215,16 @@ class TestFuturesStage2Adapters(unittest.TestCase):
                         "scale": 0,
                         "displayName": "Si-6.26",
                     }])
+                if t == "IMOEXF":
+                    return _FakeResp(200, [{
+                        "ticker": "IMOEXF",
+                        "classCode": "SPBFUT",
+                        "boards": [{"classCode": "SPBFUT", "exchange": "FORTS"}],
+                        "lotSize": 10,  # БКС возвращает LOTVOLUME=10 в поле lotSize
+                        "minimumStep": 0.5,
+                        "scale": 1,
+                        "displayName": "IMOEX Вечный фьючерс",
+                    }])
                 return _FakeResp(200, [{
                     "ticker": "SBER",
                     "classCode": "TQBR",
@@ -231,15 +241,22 @@ class TestFuturesStage2Adapters(unittest.TestCase):
         with patch.object(adapter.session, "post", side_effect=fake_post) as mock_post, \
              patch("trading_bot.utils.requests.get", return_value=_FakeResp(200, SAMPLE_MOEX_FORTS_PAYLOAD)):
             fut_info = adapter.get_ticker_info("SiM6", class_code="SPBFUT")
+            imoexf_info = adapter.get_ticker_info("IMOEXF", class_code="SPBFUT")
             eq_info = adapter.get_ticker_info("SBER", class_code="TQBR")
             self.assertEqual(fut_info.class_code, "SPBFUT")
+            self.assertEqual(fut_info.lot_size, 1)
             self.assertEqual(fut_info.step_price, 1.0)
             self.assertEqual(fut_info.initial_margin_buy, 12500.0)
+            self.assertEqual(imoexf_info.class_code, "SPBFUT")
+            self.assertEqual(imoexf_info.lot_size, 1)
             self.assertEqual(eq_info.class_code, "TQBR")
+            self.assertEqual(eq_info.lot_size, 10)
 
             res_fut = adapter.place_limit_order("SiM6", OrderSide.BUY, 2, 90500.0)
+            res_imoexf = adapter.place_limit_order("IMOEXF", OrderSide.SELL, 5, 2275.0)
             res_eq = adapter.place_limit_order("SBER", OrderSide.BUY, 10, 300.0)
             self.assertTrue(res_fut.success)
+            self.assertTrue(res_imoexf.success)
             self.assertTrue(res_eq.success)
 
             order_payloads = [
@@ -248,7 +265,11 @@ class TestFuturesStage2Adapters(unittest.TestCase):
                 if c.args[0] in (adapter.OPERATIONS_SYNC_URL, adapter.OPERATIONS_URL)
             ]
             self.assertEqual(order_payloads[0]["classCode"], "SPBFUT")
-            self.assertEqual(order_payloads[1]["classCode"], "TQBR")
+            self.assertEqual(order_payloads[0]["orderQuantity"], 2)
+            self.assertEqual(order_payloads[1]["classCode"], "SPBFUT")
+            self.assertEqual(order_payloads[1]["orderQuantity"], 5)
+            self.assertEqual(order_payloads[2]["classCode"], "TQBR")
+            self.assertEqual(order_payloads[2]["orderQuantity"], 10)
 
         # Verify BCS Hub parses futures candles and orderbooks with SPBFUT class_code
         dispatcher = Dispatcher(workers=1, max_queue=100)
