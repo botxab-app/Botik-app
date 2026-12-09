@@ -145,6 +145,42 @@ def classify_forts_msk_window(now_utc: Optional[datetime] = None) -> Tuple[str, 
     return f"{msk_day}:FORTS_EVENING", True, True, "вечерняя торговая сессия FORTS (19:05–23:50 МСК)"
 
 
+def get_forts_clearing_window_end_utc(
+    now_utc: Optional[datetime] = None,
+    pre_buffer_minutes: int = 2,
+) -> Tuple[bool, str, Optional[datetime]]:
+    """
+    Определяет статус клиринга FORTS (14:00–14:05 и 18:50–19:05 МСК) и возвращает:
+      (in_actual_clearing, reason, clearing_end_utc).
+    В предклиринговом буфере (за pre_buffer_minutes до старта) возвращает in_actual_clearing=False,
+    непустой reason ("pre_*_clearing_buffer_*m") и время окончания предстоящего клиринга в UTC.
+    """
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    msk_now = ref_utc.astimezone(MSK_TZ)
+    day_base = datetime(msk_now.year, msk_now.month, msk_now.day, tzinfo=MSK_TZ)
+    day_clr_start = day_base + timedelta(hours=14, minutes=0)
+    day_clr_end = day_base + timedelta(hours=14, minutes=5)
+    evn_clr_start = day_base + timedelta(hours=18, minutes=50)
+    evn_clr_end = day_base + timedelta(hours=19, minutes=5)
+
+    if day_clr_start <= msk_now < day_clr_end:
+        return True, "day_clearing", day_clr_end.astimezone(timezone.utc)
+    if evn_clr_start <= msk_now < evn_clr_end:
+        return True, "evening_clearing", evn_clr_end.astimezone(timezone.utc)
+
+    buf_min = max(0, int(pre_buffer_minutes or 0))
+    if buf_min > 0:
+        buf_delta = timedelta(minutes=buf_min)
+        if (day_clr_start - buf_delta) <= msk_now < day_clr_start:
+            return False, f"pre_day_clearing_buffer_{buf_min}m", day_clr_end.astimezone(timezone.utc)
+        if (evn_clr_start - buf_delta) <= msk_now < evn_clr_start:
+            return False, f"pre_evening_clearing_buffer_{buf_min}m", evn_clr_end.astimezone(timezone.utc)
+
+    return False, "", None
+
+
 def classify_market_msk_window(
     now_utc: Optional[datetime] = None,
     class_code: Optional[str] = "TQBR",
@@ -297,6 +333,7 @@ class Position:
     currency: str = "RUB"
     broker: str = ""
     term: str = "T1"
+    class_code: str = "TQBR"
 
 
 @dataclass

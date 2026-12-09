@@ -109,6 +109,7 @@ export interface ActiveBotConfig {
   closeBeforeExpirationDays?: number;
   autoCloseOnExpiration?: boolean;
   avoidClearingMinutes?: number;
+  allowMinOneContract?: boolean;
   fallbackStepPrice?: number;
   fallbackInitialMargin?: number;
   [key: string]: any;
@@ -1396,8 +1397,13 @@ class BotProcessManager {
           if (config.closeBeforeExpirationDays !== undefined && Number(config.closeBeforeExpirationDays) >= 0) {
             args.push('--close-before-expiration-days', String(Math.floor(Number(config.closeBeforeExpirationDays))));
           }
-          if (config.autoCloseOnExpiration) {
+          if (config.autoCloseOnExpiration === false) {
+            args.push('--no-auto-close-on-expiration');
+          } else {
             args.push('--auto-close-on-expiration');
+          }
+          if (config.allowMinOneContract) {
+            args.push('--allow-min-one-contract');
           }
           if (config.avoidClearingMinutes !== undefined && Number(config.avoidClearingMinutes) >= 0) {
             args.push('--avoid-clearing-minutes', String(Math.floor(Number(config.avoidClearingMinutes))));

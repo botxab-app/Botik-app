@@ -42,7 +42,7 @@ from dataclasses import dataclass, asdict
 try:
     from .common import logger, clean_emoji, emit_trading_event
     from .candle_subscriber import LastCandleSubscriber
-    from .utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex
+    from .utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex, get_exchange_now_utc
     from .adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
@@ -56,11 +56,12 @@ try:
         TickerInfo,
         TradingSessionAvailability,
         is_futures_class_code,
+        get_forts_clearing_window_end_utc,
     )
 except ImportError:
     from common import logger, clean_emoji, emit_trading_event
     from candle_subscriber import LastCandleSubscriber
-    from utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex
+    from utils import is_empty_candle, check_ticker_exists, is_market_open, get_market_availability, get_futures_spec_moex, get_exchange_now_utc
     from adapters import (
         BaseExchangeAdapter,
         ExchangeAdapterFactory,
@@ -74,6 +75,7 @@ except ImportError:
         TickerInfo,
         TradingSessionAvailability,
         is_futures_class_code,
+        get_forts_clearing_window_end_utc,
     )
 
 
@@ -1151,7 +1153,7 @@ class BCSBaseBot:
                         meta=meta,
                     )
                 if delta_qty > 0:
-                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                    self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
                 for rm_key in (tracked_key, req_id, order_id):
                     if rm_key:
                         self._remove_active_order(rm_key)
@@ -1178,7 +1180,21 @@ class BCSBaseBot:
                         if order_id:
                             self._order_pos_applied_qty[order_id] = exec_qty
                 if delta_qty > 0:
-                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                    if exec_qty > 0 and avg_price > 0:
+                        self._update_realized_pl_from_execution(
+                            {
+                                "orderId": order_id or req_id,
+                                "clientOrderId": req_id or order_id,
+                                "ticker": self.ticker,
+                                "side": side_code,
+                                "executedQuantity": exec_qty,
+                                "price": avg_price,
+                                "commission": float((meta or {}).get("commission", 0.0) or 0.0),
+                            },
+                            _already_deduped=True,
+                            meta=meta,
+                        )
+                    self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
 
             elif raw_st in ("EXECUTION_REPORT_STATUS_CANCELLED", "EXECUTION_REPORT_STATUS_REJECTED"):
                 is_rejected = raw_st == "EXECUTION_REPORT_STATUS_REJECTED"
@@ -1489,7 +1505,7 @@ class BCSBaseBot:
                         meta=meta,
                     )
                 if delta_qty > 0:
-                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                    self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
                 for rm_key in (tracked_key, cid, order_id):
                     if rm_key:
                         self._remove_active_order(rm_key)
@@ -1521,7 +1537,21 @@ class BCSBaseBot:
                         if tracked_key:
                             self._order_pos_applied_qty[tracked_key] = exec_qty
                 if delta_qty > 0:
-                    self._apply_local_execution(side_code, delta_qty, avg_price)
+                    if exec_qty > 0 and avg_price > 0:
+                        self._update_realized_pl_from_execution(
+                            {
+                                "orderId": order_id or cid,
+                                "clientOrderId": cid or order_id,
+                                "ticker": self.ticker,
+                                "side": side_code,
+                                "executedQuantity": exec_qty,
+                                "price": avg_price,
+                                "commission": comm,
+                            },
+                            _already_deduped=True,
+                            meta=meta,
+                        )
+                    self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
 
             elif is_pending:
                 with self._active_order_lock:
@@ -2394,7 +2424,7 @@ class BCSBaseBot:
                         if order_cap_qty > 0 and new_applied >= order_cap_qty - 1e-6:
                             order_fully_filled_via_exec = True
                 if delta_pos_qty > 0:
-                    self._apply_local_execution(raw_s, delta_pos_qty, exec_p)
+                    self._apply_local_execution(raw_s, delta_pos_qty, exec_p, is_closing=bool((meta_for_exec or {}).get('is_closing', False)))
                 if order_fully_filled_via_exec:
                     with self._active_order_lock:
                         if meta_for_exec is not None:
@@ -2489,10 +2519,12 @@ class BCSBaseBot:
             return -self.short_quantity, self.short_average_price
         return 0.0, 0.0
 
-    def _apply_local_execution(self, side: str, exec_qty: float, exec_price: float) -> None:
+    def _apply_local_execution(self, side: str, exec_qty: float, exec_price: float, is_closing: bool = False) -> None:
         """
-        Мгновенно отражает подтвержденное исполнение ордера (FILLED) в локальном состоянии позиции.
+        Мгновенно отражает подтвержденное исполнение ордера (FILLED / PARTIALLY_FILLED) в локальном состоянии позиции.
         Служит защитой от задержки обновления /portfolio (T365) на стороне брокера после сделки.
+        При is_closing=True жестко ограничивает списание до 0.0, чтобы закрывающий ордер никогда не перевернул
+        позицию в фантомную противоположную сторону при повторном уведомлении или преждевременном обнулении.
         """
         if exec_qty <= 0:
             return
@@ -2511,6 +2543,19 @@ class BCSBaseBot:
             signed_curr = float(self.current_quantity) if self.position_open else (-float(self.short_quantity) if self.short_position_open else 0.0)
             signed_delta = float(exec_qty) if is_buy else -float(exec_qty)
             new_signed = signed_curr + signed_delta
+            if is_closing:
+                if not is_buy:
+                    # Закрытие LONG продажей: не позволяем уйти ниже 0 в фантомный SHORT
+                    if signed_curr >= 0:
+                        new_signed = max(0.0, signed_curr - float(exec_qty))
+                    else:
+                        return
+                else:
+                    # Закрытие SHORT покупкой: не позволяем уйти выше 0 в фантомный LONG
+                    if signed_curr <= 0:
+                        new_signed = min(0.0, signed_curr + float(exec_qty))
+                    else:
+                        return
 
             if abs(new_signed) < 1e-6:
                 self.current_quantity = 0.0
@@ -3773,16 +3818,19 @@ class BCSBaseBot:
 
         return items[0]
 
-    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict]:
+    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None, force_refresh: bool = False) -> Optional[Dict]:
         ticker = str(ticker or "").strip().upper()
         if not ticker:
             return None
         target_cc = str(class_code or getattr(self, 'class_code', 'TQBR') or 'TQBR').strip().upper() or 'TQBR'
         if hasattr(self, 'adapter') and self.adapter:
             try:
-                info = self.adapter.get_ticker_info(ticker, class_code=target_cc)
+                info = self.adapter.get_ticker_info(ticker, class_code=target_cc, force_refresh=force_refresh)
             except TypeError:
-                info = self.adapter.get_ticker_info(ticker)
+                try:
+                    info = self.adapter.get_ticker_info(ticker, class_code=target_cc)
+                except TypeError:
+                    info = self.adapter.get_ticker_info(ticker)
             if info:
                 resolved_cc = str(getattr(info, 'class_code', None) or target_cc).strip().upper()
                 if is_futures_class_code(resolved_cc) or is_futures_class_code(target_cc):
@@ -3838,7 +3886,7 @@ class BCSBaseBot:
                     "canShort": self.is_can_short,
                 }
         if is_futures_class_code(target_cc):
-            moex_spec = get_futures_spec_moex(ticker)
+            moex_spec = get_futures_spec_moex(ticker, force_refresh=force_refresh)
             if moex_spec:
                 self.class_code = str(moex_spec.get("class_code") or target_cc).strip().upper()
                 self.lot_size = 1
@@ -4284,6 +4332,17 @@ class BCSBaseBot:
             self.deferred_order["signal_sources"] = [str(s) for s in sig_sources if s]
         if rem_qty > 0:
             self.deferred_order["quantity"] = rem_qty
+        # Если закрывающая заявка (например, PARTIAL_FILL_REMAINDER или LIMIT_CHASE_TIMEOUT)
+        # временно вытеснила REVERSE_TO_LONG / REVERSE_TO_SHORT, сохраняем разворот внутри
+        # pending_reverse_order, чтобы восстановить его сразу после полного закрытия остатка позиции
+        pending_rev = meta.get("pending_reverse_order")
+        if not isinstance(pending_rev, dict) and isinstance(prev_def, dict):
+            if prev_def.get("reason") in ("REVERSE_TO_LONG", "REVERSE_TO_SHORT") and bool(meta.get("is_closing", False)):
+                pending_rev = dict(prev_def)
+            elif isinstance(prev_def.get("pending_reverse_order"), dict) and bool(meta.get("is_closing", False)):
+                pending_rev = dict(prev_def["pending_reverse_order"])
+        if isinstance(pending_rev, dict):
+            self.deferred_order["pending_reverse_order"] = pending_rev
         scale = getattr(self, 'price_scale', 4) or 4
         qty_note = f", остаток={rem_qty} шт." if (rem_qty > 0 and reason in ("PARTIAL_FILL_REMAINDER", "PASSIVE_ACCUMULATION")) else ""
         mode_note = " [пассивно по спросу]" if is_passive_entry else ""
@@ -4419,7 +4478,13 @@ class BCSBaseBot:
                             self._short_reject_count = 0
                         self._last_chase_count = 0
                         if not self._should_preserve_deferred_on_fill(meta):
+                            pending_rev = (
+                                meta.get('pending_reverse_order')
+                                or ((getattr(self, 'deferred_order', None) or {}).get('pending_reverse_order'))
+                            )
                             self.clear_deferred_order()
+                        else:
+                            pending_rev = None
                         exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
                         pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
@@ -4445,7 +4510,7 @@ class BCSBaseBot:
                             meta=meta,
                         )
                         if delta_qty > 0:
-                            self._apply_local_execution(side_code, delta_qty, exec_price)
+                            self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                             meta['applied_qty'] = exec_qty
                             if hasattr(self, '_order_pos_applied_qty'):
                                 self._order_pos_applied_qty[oid] = exec_qty
@@ -4482,6 +4547,8 @@ class BCSBaseBot:
                                         self.short_position_open = True
                                         self.short_average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
                                         self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
+                        if isinstance(pending_rev, dict) and meta.get('is_closing') and not self.position_open and not self.short_position_open:
+                            self.deferred_order = dict(pending_rev)
                         self._remove_active_order(oid)
                         self.sync_positions(force_rest=True)
                         self.update_balance()
@@ -4491,15 +4558,28 @@ class BCSBaseBot:
                         meta['status'] = res.status
                         is_session_err = self._is_session_or_clearing_error(res.error_message)
 
-                        # Если до отмены часть ордера успела исполниться — списываем/зачисляем дельту в локальную позицию
+                        # Если до отмены часть ордера успела исполниться — учитываем P&L и списываем/зачисляем дельту в локальную позицию
                         exec_qty_before_cancel = float(res.executed_qty or 0.0)
                         if exec_qty_before_cancel > 0:
                             already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
                             delta_qty = max(0.0, exec_qty_before_cancel - already_applied)
                             exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                             side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
+                            self._update_realized_pl_from_execution(
+                                {
+                                    'orderId': res.order_id or meta.get('order_id') or oid,
+                                    'clientOrderId': res.client_order_id or meta.get('client_order_id') or oid,
+                                    'ticker': self.ticker,
+                                    'side': side_code,
+                                    'executedQuantity': exec_qty_before_cancel,
+                                    'price': exec_price,
+                                    'commission': float(getattr(res, 'commission', 0.0) or 0.0),
+                                },
+                                _already_deduped=True,
+                                meta=meta,
+                            )
                             if delta_qty > 0:
-                                self._apply_local_execution(side_code, delta_qty, exec_price)
+                                self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                                 meta['applied_qty'] = exec_qty_before_cancel
                             orig_qty = float(meta.get('quantity', 0.0) or 0.0)
                             if orig_qty > exec_qty_before_cancel:
@@ -4538,7 +4618,20 @@ class BCSBaseBot:
                         if delta_qty > 0:
                             exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
                             side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
-                            self._apply_local_execution(side_code, delta_qty, exec_price)
+                            self._update_realized_pl_from_execution(
+                                {
+                                    'orderId': res.order_id or meta.get('order_id') or oid,
+                                    'clientOrderId': res.client_order_id or meta.get('client_order_id') or oid,
+                                    'ticker': self.ticker,
+                                    'side': side_code,
+                                    'executedQuantity': total_exec,
+                                    'price': exec_price,
+                                    'commission': float(getattr(res, 'commission', 0.0) or 0.0),
+                                },
+                                _already_deduped=True,
+                                meta=meta,
+                            )
+                            self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                             meta['applied_qty'] = total_exec
                             if hasattr(self, '_order_pos_applied_qty'):
                                 self._order_pos_applied_qty[oid] = total_exec
@@ -4713,7 +4806,7 @@ class BCSBaseBot:
                                                     meta=meta,
                                                 )
                                                 if delta_qty > 0:
-                                                    self._apply_local_execution(side_code, delta_qty, exec_price)
+                                                    self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                                                     meta['applied_qty'] = exec_qty
                                                 self._last_chase_count = 0
                                                 if not self._should_preserve_deferred_on_fill(meta):
@@ -4923,7 +5016,7 @@ class BCSBaseBot:
     def _is_market_order_mode_reject(err_text: Optional[str]) -> bool:
         """
         Определяет отказ, вызванный именно запретом рыночных заявок / режимом торгов.
-        Исключает нехватку средств, квалификацию/тестирование, ошибки лотности/шага цены и сетевые сбои.
+        Исключает нехватку средств, квалификацию/тестирование, ошибки лотности/шага цены, клиринг и сетевые сбои.
         """
         if not err_text:
             return False
@@ -4934,6 +5027,7 @@ class BCSBaseBot:
             'лот', 'lot', 'шаг цены', 'price step', 'минимальн', 'кратн',
             'timeout', 'deadline', 'unavailable', 'connection', 'сетевая ошибка', 'network',
             'биржа закрыта', 'рынок закрыт', 'сессия закрыта', 'выходной', 'market closed', 'trading session closed',
+            'клиринг', 'clearing', 'break_in_trading',
         )
         if any(ex in lower for ex in excluded):
             return False
@@ -4945,6 +5039,26 @@ class BCSBaseBot:
             'order_type_market', 'transaction not available',
         )
         return any(m in lower for m in mode_markers)
+
+    def get_clearing_cooldown_seconds(self) -> float:
+        """
+        Вычисляет длительность паузы (в секундах) до завершения клиринга FORTS (14:05:05 или 19:05:05 МСК)
+        с учетом синхронизированного времени биржи. Если инструмент не фьючерс или время вне окна клиринга,
+        возвращает стандартный защитный интервал (60 с для клирингового реджекта фьючерса, 30 с для фондовой секции).
+        """
+        cls_code = str(getattr(self, 'class_code', '') or '').strip().upper()
+        is_fut = is_futures_class_code(cls_code) or str(getattr(self, 'bot_type', '') or '').lower() == 'futures'
+        if not is_fut:
+            return 30.0
+        try:
+            ref_utc = get_exchange_now_utc(adapter=getattr(self, 'adapter', None))
+            in_clr, _, clr_end_utc = get_forts_clearing_window_end_utc(ref_utc, pre_buffer_minutes=5)
+            if in_clr and clr_end_utc is not None:
+                rem = (clr_end_utc - ref_utc).total_seconds() + 5.0
+                return max(30.0, min(1200.0, rem))
+        except Exception:
+            pass
+        return 60.0
 
     def _handle_sync_order_reject(self, side: str, qty: int, price: Optional[float], is_short: bool, is_closing: bool, err_text: str, is_limit: bool) -> None:
         now_ts = time_module.time()
@@ -5002,8 +5116,15 @@ class BCSBaseBot:
                     details={"rejectCount": self._market_reject_count, "errorCode": clean_err[:200]},
                 )
 
-        # Для ошибки квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с), чтобы не спамить API брокера
-        cooldown_sec = 1800.0 if is_qual_err else (1.0 if switched_to_limit_now else (30.0 if is_session_err else 15.0))
+        # Для ошибки квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с),
+        # для клиринга/закрытой сессии FORTS — до окончания клирингового окна (14:05:05 / 19:05:05 МСК)
+        session_cd = self.get_clearing_cooldown_seconds() if is_session_err else 30.0
+        cooldown_sec = 1800.0 if is_qual_err else (1.0 if switched_to_limit_now else (session_cd if is_session_err else 15.0))
+        if is_session_err:
+            self._clearing_cooldown_until_ts = max(
+                float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0),
+                now_ts + session_cd,
+            )
         if switched_to_limit_now:
             self._order_retry_cooldown_until = now_ts + cooldown_sec
         else:
@@ -5018,13 +5139,22 @@ class BCSBaseBot:
         order_kind = "лимитную" if is_limit else "рыночную"
 
         if is_session_err or switched_to_limit_now:
+            next_ctx = getattr(self, '_next_order_context', None) or {}
             logger.info(
                 f"⏸️ [Order Gate] Брокер отклонил заявку ({clean_err}). "
-                f"Сохранена отложенная заявка вдогонку{' (в режиме limit)' if switched_to_limit_now else ' до открытия торгов'}."
+                f"Сохранена отложенная заявка вдогонку{' (в режиме limit)' if switched_to_limit_now else f' до открытия торгов (пауза {cooldown_sec:.0f} с)'}."
             )
             self._register_deferred_order(
-                {'side': side, 'quantity': qty, 'price': price or self.cached_price, 'is_short': is_short, 'is_closing': is_closing},
-                reason="MODE_LIMIT_SWITCH" if switched_to_limit_now else "SESSION_CLOSED"
+                {
+                    'side': side,
+                    'quantity': qty,
+                    'price': price or self.cached_price,
+                    'is_short': is_short,
+                    'is_closing': is_closing,
+                    'signal_reason': next_ctx.get('reason'),
+                    'signal_sources': next_ctx.get('sources'),
+                },
+                reason="MODE_LIMIT_SWITCH" if switched_to_limit_now else ("CLEARING_DEFERRED_EXIT" if is_closing else "SESSION_CLOSED")
             )
         elif is_qual_err:
             logger.warning(
@@ -5221,7 +5351,7 @@ class BCSBaseBot:
                     res.client_order_id,
                     commission=float(getattr(res, 'commission', 0.0) or 0.0),
                 )
-                if getattr(res, 'status', None) == OrderStatus.FILLED:
+                if getattr(res, 'status', None) in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
                     with self._active_order_lock:
                         if final_cid in self._order_creation_time:
                             self._order_creation_time[final_cid] = time_module.time() - 2.5
@@ -5278,7 +5408,7 @@ class BCSBaseBot:
                     res.client_order_id,
                     commission=float(getattr(res, 'commission', 0.0) or 0.0),
                 )
-                if getattr(res, 'status', None) == OrderStatus.FILLED:
+                if getattr(res, 'status', None) in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
                     with self._active_order_lock:
                         if final_cid in self._order_creation_time:
                             self._order_creation_time[final_cid] = time_module.time() - 2.5
@@ -5367,7 +5497,7 @@ class BCSBaseBot:
                     delta_qty = max(0.0, total_exec - already_applied)
                     exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
                     side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
-                    if st.status == OrderStatus.FILLED:
+                    if total_exec > 0:
                         self._update_realized_pl_from_execution(
                             {
                                 'orderId': st.order_id or alt_oid or client_order_id,
@@ -5382,7 +5512,7 @@ class BCSBaseBot:
                             meta=meta,
                         )
                     if delta_qty > 0:
-                        self._apply_local_execution(side_code, delta_qty, exec_price)
+                        self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                         with self._active_order_lock:
                             meta['applied_qty'] = total_exec
                             if hasattr(self, '_order_pos_applied_qty'):
@@ -5582,6 +5712,8 @@ class BCSBaseBot:
         # чтобы преждевременный sync_positions() не затирал цену входа до расчёта P&L
         if getattr(self, 'backtest_mode', False):
             self.reconcile_active_orders(force=True)
+        elif hasattr(self, 'adapter') and self.adapter:
+            self.reconcile_active_orders(force=False)
         if not self.has_pending_orders():
             self.sync_positions()
         self.update_balance()
@@ -5669,8 +5801,14 @@ class BCSBaseBot:
             qty = int(self.current_quantity)
             success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
             if success:
-                # Для лимитных заявок позиция актуализируется через sync_positions / reconciliation
-                if self.order_type != "limit" and not getattr(self, 'backtest_mode', False):
+                # При работе через адаптер позиция обновляется строго по факту подтвержденного исполнения
+                # (FILLED / PARTIALLY_FILLED в reconcile_active_orders или WS), чтобы не затирать остаток при частичном исполнении
+                if (
+                    self.order_type != "limit"
+                    and not getattr(self, 'backtest_mode', False)
+                    and not (hasattr(self, 'adapter') and self.adapter)
+                    and not self.has_pending_orders()
+                ):
                     self.current_quantity = 0.0
                     self.position_open = False
                     self.current_invested = 0.0
@@ -5697,7 +5835,12 @@ class BCSBaseBot:
             qty = int(self.short_quantity)
             success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
             if success:
-                if self.order_type != "limit" and not getattr(self, 'backtest_mode', False):
+                if (
+                    self.order_type != "limit"
+                    and not getattr(self, 'backtest_mode', False)
+                    and not (hasattr(self, 'adapter') and self.adapter)
+                    and not self.has_pending_orders()
+                ):
                     self.short_quantity = 0.0
                     self.short_position_open = False
                     self.short_invested = 0.0

@@ -11,11 +11,37 @@ export interface BacktestModeMeta {
   speedHint: string;
 }
 
+export interface FuturesTariffPreset {
+  id: string;
+  label: string;
+  mode: 'percent' | 'per_contract';
+  commissionPercent?: number;
+  commissionPerContract?: number;
+  exchangeFeePerContract?: number;
+}
+
+export interface BacktestWarningItem {
+  code: string;
+  severity: 'info' | 'warn';
+  title: string;
+  message: string;
+}
+
+export interface BacktestCommissionInfo {
+  mode: 'percent' | 'per_contract';
+  rate: number;
+  percent: number;
+  per_contract_rub: number;
+  exchange_fee_rub: number;
+  tariff?: string;
+}
+
 export interface BacktestCapabilities {
   modes: BacktestModeMeta[];
   timeframes: BacktestTimeframe[];
   brokerCommissions: Record<string, number>;
   brokerFuturesCommissions?: Record<string, number>;
+  brokerFuturesTariffs?: Record<string, FuturesTariffPreset[]>;
   limits: {
     maxConcurrentGlobal: number;
     maxConcurrentPerUser: number;
@@ -189,6 +215,10 @@ export interface BacktestSummary {
   initial_margin?: number | null;
   expiration_date?: string | null;
   max_contracts?: number;
+  clearing_settlements_count?: number;
+  clearing_settled_vm_rub?: number;
+  expiration_settled?: boolean;
+  expiration_settlement_price?: number;
 }
 
 export interface BacktestReport {
@@ -198,6 +228,8 @@ export interface BacktestReport {
   mode: BacktestModeId;
   broker_profile: string;
   commission_rate: number;
+  commission_info?: BacktestCommissionInfo;
+  warnings?: BacktestWarningItem[];
   elapsed_ms: number;
   dataset: BacktestDatasetMeta;
   summary: BacktestSummary;
@@ -205,6 +237,17 @@ export interface BacktestReport {
   fills: BacktestFillRecord[];
   equity_curve: BacktestEquityPoint[];
   candles: BacktestCandlePoint[];
+  clearing_events?: Array<{
+    ts_ms: number;
+    time: string;
+    clearing_type: string;
+    clearing_key: string;
+    settlement_price: number;
+    prev_settlement_price: number;
+    position_qty: number;
+    variation_margin_rub: number;
+    cash_after: number;
+  }>;
 }
 
 export interface BacktestRunRequest {
@@ -220,6 +263,10 @@ export interface BacktestRunRequest {
   endDate: string;
   initialCash?: number;
   commissionPercent?: number;
+  commissionMode?: 'percent' | 'per_contract';
+  commissionPerContract?: number;
+  exchangeFeePerContract?: number;
+  commissionTariff?: string;
   spreadSteps?: number;
   respectMoexSchedule?: boolean;
   // Antigeil
@@ -265,6 +312,7 @@ export interface BacktestRunRequest {
   closeBeforeExpirationDays?: number;
   autoCloseOnExpiration?: boolean;
   avoidClearingMinutes?: number;
+  allowMinOneContract?: boolean;
   fallbackStepPrice?: number | null;
   fallbackInitialMargin?: number | null;
   expirationDate?: string;

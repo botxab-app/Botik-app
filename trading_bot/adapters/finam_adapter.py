@@ -469,12 +469,13 @@ class FinamAdapter(BaseExchangeAdapter):
         with self._account_cache_lock:
             self._transaq_disconnected_until = 0.0
             if available_rub > 0 or equity_rub > 0:
+                avail_val = float(available_rub)
                 self._cached_account_balance = AccountBalance(
                     currency="RUB",
-                    available=float(available_rub),
-                    blocked=max(0.0, float(equity_rub) - float(available_rub)),
+                    available=avail_val,
+                    blocked=max(0.0, float(equity_rub) - avail_val),
                     total=float(equity_rub),
-                    settle_terms={"T1": float(available_rub)},
+                    settle_terms={"T0": avail_val, "T1": avail_val, "T365": avail_val},
                     broker=self._broker_id,
                 )
             if positions_data is not None:
@@ -486,6 +487,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     ticker = str(p.get("ticker") or "").split("@")[0].strip().upper()
                     if not ticker:
                         continue
+                    pos_cc = "SPBFUT" if "@RTSX" in raw_sym else self._resolve_class_code(ticker)
                     pos_list.append(
                         Position(
                             ticker=ticker,
@@ -495,6 +497,7 @@ class FinamAdapter(BaseExchangeAdapter):
                             unrealized_pnl=float(p.get("unrealized_pnl") or 0.0),
                             currency="RUB",
                             broker=self._broker_id,
+                            class_code=pos_cc,
                         )
                     )
                 self._cached_account_positions = pos_list
@@ -1089,6 +1092,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
                     equity = _proto_decimal_to_float(acc_resp.equity)
                     rub_val = 0.0
+                    has_margin_blocked = False
 
                     if acc_resp.cash:
                         for c in acc_resp.cash:
@@ -1097,10 +1101,25 @@ class FinamAdapter(BaseExchangeAdapter):
                                 rub_val = _proto_decimal_to_float(c)
                                 break
 
-                    if rub_val == 0.0 and acc_resp.portfolio_mc:
-                        rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
+                    pforts = getattr(acc_resp, "portfolio_forts", None)
+                    if pforts is not None:
+                        forts_avail = _proto_decimal_to_float(getattr(pforts, "available_cash", 0))
+                        forts_res = _proto_decimal_to_float(getattr(pforts, "money_reserved", 0))
+                        if forts_res > 0:
+                            has_margin_blocked = True
+                        if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
+                            rub_val = forts_avail
 
-                    if rub_val == 0.0 and equity > 0:
+                    pmc = getattr(acc_resp, "portfolio_mc", None)
+                    if pmc is not None:
+                        mc_avail = _proto_decimal_to_float(getattr(pmc, "available_cash", 0))
+                        mc_im = _proto_decimal_to_float(getattr(pmc, "initial_margin", 0))
+                        if mc_im > 0:
+                            has_margin_blocked = True
+                        if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
+                            rub_val = mc_avail
+
+                    if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
                         rub_val = equity
                     if equity == 0.0 and rub_val > 0:
                         equity = rub_val
@@ -1110,7 +1129,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         available=rub_val,
                         blocked=max(0.0, equity - rub_val),
                         total=equity,
-                        settle_terms={"T1": rub_val},
+                        settle_terms={"T0": rub_val, "T1": rub_val, "T365": rub_val},
                         broker=self._broker_id
                     )
                     # Одновременно обновляем кэш позиций и баланса из успешного ответа GetAccount
@@ -1161,6 +1180,7 @@ class FinamAdapter(BaseExchangeAdapter):
                 if resp and resp.status_code == 200 and resp.text.strip():
                     data = resp.json()
                     rub_val = 0.0
+                    has_margin_blocked = False
                     cash_items = data.get("cash", [])
                     if isinstance(cash_items, list):
                         for c in cash_items:
@@ -1170,13 +1190,26 @@ class FinamAdapter(BaseExchangeAdapter):
                                     rub_val = _to_decimal(c)
                                     break
 
-                    if rub_val == 0.0:
-                        mc = data.get("portfolio_mc", {})
-                        if isinstance(mc, dict) and "available_cash" in mc:
-                            rub_val = _to_decimal(mc.get("available_cash"))
+                    pforts = data.get("portfolio_forts") or data.get("portfolioForts")
+                    if isinstance(pforts, dict):
+                        forts_avail = _to_decimal(pforts.get("available_cash") if "available_cash" in pforts else pforts.get("availableCash"))
+                        forts_res = _to_decimal(pforts.get("money_reserved") if "money_reserved" in pforts else pforts.get("moneyReserved"))
+                        if forts_res > 0:
+                            has_margin_blocked = True
+                        if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
+                            rub_val = forts_avail
+
+                    mc = data.get("portfolio_mc") or data.get("portfolioMc")
+                    if isinstance(mc, dict):
+                        mc_avail = _to_decimal(mc.get("available_cash") if "available_cash" in mc else mc.get("availableCash"))
+                        mc_im = _to_decimal(mc.get("initial_margin") if "initial_margin" in mc else mc.get("initialMargin"))
+                        if mc_im > 0:
+                            has_margin_blocked = True
+                        if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
+                            rub_val = mc_avail
 
                     equity = _to_decimal(data.get("equity"))
-                    if rub_val == 0.0 and equity > 0:
+                    if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
                         rub_val = equity
                     if equity == 0.0 and rub_val > 0:
                         equity = rub_val
@@ -1186,7 +1219,7 @@ class FinamAdapter(BaseExchangeAdapter):
                         available=rub_val,
                         blocked=max(0.0, equity - rub_val),
                         total=equity,
-                        settle_terms={"T1": rub_val},
+                        settle_terms={"T0": rub_val, "T1": rub_val, "T365": rub_val},
                         broker=self._broker_id
                     )
                 elif resp and resp.status_code == 404 and retry == 0:
@@ -1350,7 +1383,7 @@ class FinamAdapter(BaseExchangeAdapter):
         return None
 
     @staticmethod
-    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_moex_futures_spec(ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         try:
             from ..utils import get_futures_spec_moex
         except ImportError:
@@ -1359,12 +1392,17 @@ class FinamAdapter(BaseExchangeAdapter):
             except ImportError:
                 return None
         try:
-            return get_futures_spec_moex(ticker)
+            return get_futures_spec_moex(ticker, force_refresh=force_refresh)
         except Exception as e:
             logger.debug(f"[Финам Adapter] Ошибка запроса MOEX ISS FORTS {ticker}: {e}")
             return None
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[TickerInfo]:
         self._record_symbol_hint(ticker)
         clean = ticker.split("@")[0].strip().upper()
         hint_cc: Optional[str] = None
@@ -1375,7 +1413,7 @@ class FinamAdapter(BaseExchangeAdapter):
         elif clean in self._ticker_class_cache:
             hint_cc = self._ticker_class_cache[clean]
 
-        if clean in self._ticker_info_cache:
+        if not force_refresh and clean in self._ticker_info_cache:
             cached = self._ticker_info_cache[clean]
             if not hint_cc or cached.class_code == hint_cc or (is_futures_class_code(hint_cc) and cached.is_futures):
                 return cached
@@ -1390,7 +1428,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
         # 0. Если явно указан фьючерс FORTS — сначала MOEX ISS FORTS + gRPC GetAsset(symbol@RTSX)
         if hint_cc and is_futures_class_code(hint_cc):
-            moex_fut = self._load_moex_futures_spec(clean)
+            moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             grpc_asset = None
             if self._use_grpc and self._grpc_client:
                 try:
@@ -1478,7 +1516,7 @@ class FinamAdapter(BaseExchangeAdapter):
 
         # 1b. Если TQBR не дал результата и class_code не задан — проверяем MOEX ISS FORTS (RFUD)
         if not hint_cc:
-            moex_fut = self._load_moex_futures_spec(clean)
+            moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if moex_fut and float(moex_fut.get("price_step") or 0) > 0:
                 return _cache_and_return(TickerInfo(
                     ticker=clean,
@@ -2552,6 +2590,15 @@ class FinamAdapter(BaseExchangeAdapter):
                         sessions=norm_sessions,
                     )
                 is_clearing = bool(s.get("is_clearing"))
+                if is_clearing and is_futures:
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Финам Trade API: клиринг FORTS ({s_type}) — подача заявок приостановлена",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLEARING",
+                        sessions=norm_sessions,
+                    )
                 if is_clearing and ("CLEARING" not in win_key and "CLEARING" not in s_type):
                     return TradingSessionAvailability(
                         available=False,

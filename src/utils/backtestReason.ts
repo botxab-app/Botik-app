@@ -19,6 +19,7 @@ const BASE_EXIT_REASON_LABELS: Record<string, string> = {
   indicator: 'Сигнал индикатора',
   reverse: 'Переворот позиции',
   expiration: 'Автозакрытие к экспирации',
+  expiration_settlement: 'Принудительная экспирация',
 };
 
 export function formatIndicatorList(sources?: string[]): string {

@@ -13,7 +13,7 @@ from __future__ import annotations
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -72,12 +72,12 @@ BROKER_DEFAULT_COMMISSION: Dict[str, float] = {
 }
 
 BROKER_DEFAULT_FUTURES_COMMISSION: Dict[str, float] = {
-    "bcs": 0.00005,      # 0.005% от номинала контракта FORTS (~1-4 ₽/контракт)
-    "tinkoff": 0.00005,  # 0.005%
-    "tbank": 0.00005,    # 0.005%
-    "finam": 0.00005,    # 0.005%
-    "alor": 0.00005,     # 0.005%
-    "paper": 0.00005,    # 0.005%
+    "bcs": 0.00025,      # 0.025% от номинала контракта FORTS (~реалистичный дефолт с учетом биржевого сбора)
+    "tinkoff": 0.0004,   # 0.04% (Т-Инвестиции «Инвестор»)
+    "tbank": 0.0004,     # 0.04% (Т-Банк «Инвестор»)
+    "finam": 0.00025,    # 0.025%
+    "alor": 0.0002,      # 0.02%
+    "paper": 0.0004,     # 0.04%
 }
 
 
@@ -150,6 +150,10 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         candle_timeframe_minutes: int = 5,
         fallback_step_price: Optional[float] = None,
         fallback_initial_margin: Optional[float] = None,
+        commission_mode: str = "percent",
+        commission_per_contract: float = 0.0,
+        exchange_fee_per_contract: float = 0.0,
+        settle_clearing_vm: bool = True,
     ):
         self._broker_id = "backtest"
         self._broker_name = f"Бэктест ({mode})"
@@ -182,7 +186,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self.cash = self.initial_cash
         self.blocked_margin: float = 0.0
         default_comm = (
-            BROKER_DEFAULT_FUTURES_COMMISSION.get(self.broker_profile, 0.00005)
+            BROKER_DEFAULT_FUTURES_COMMISSION.get(self.broker_profile, 0.00025)
             if self.is_futures
             else BROKER_DEFAULT_COMMISSION.get(self.broker_profile, 0.0004)
         )
@@ -191,6 +195,10 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             if commission_rate is not None
             else default_comm
         )
+        norm_comm_mode = str(commission_mode or "percent").strip().lower()
+        self.commission_mode = "per_contract" if (self.is_futures and norm_comm_mode == "per_contract") else "percent"
+        self.commission_per_contract = max(0.0, float(commission_per_contract or 0.0)) if self.is_futures else 0.0
+        self.exchange_fee_per_contract = max(0.0, float(exchange_fee_per_contract or 0.0)) if self.is_futures else 0.0
         self.spread_steps = int(
             spread_steps
             if spread_steps is not None
@@ -214,8 +222,15 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         # Позиция по тикеру (знаковая: >0 long, <0 short, 0 flat)
         self.position_qty: float = 0.0
         self.position_avg_price: float = 0.0
+        self.position_settlement_price: float = 0.0
         self.realized_pnl: float = 0.0
         self.total_commission_paid: float = 0.0
+        self.settle_clearing_vm: bool = bool(settle_clearing_vm)
+        self._last_clearing_check_utc: Optional[datetime] = None
+        self._settled_clearing_keys: set = set()
+        self.clearing_events: List[Dict[str, Any]] = []
+        self.clearing_settled_vm_rub: float = 0.0
+        self.clearing_settlements_count: int = 0
 
         # Учёт ордеров
         self._orders_by_id: Dict[str, SimulatedOrder] = {}
@@ -236,6 +251,11 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self.max_drawdown_rub: float = 0.0
         self.max_drawdown_pct: float = 0.0
 
+    def get_server_time_utc(self) -> datetime:
+        """Возвращает текущее симулируемое биржевое время UTC адаптера бэктеста."""
+        dt = self.current_time_utc
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
     def _point_multiplier(self) -> float:
         """Коэффициент перевода 1 пункта цены контракта в рубли (step_price / price_step)."""
         if not self.is_futures:
@@ -255,6 +275,14 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         if p <= 0:
             return 0.0
         return p * self._point_multiplier()
+
+    def _unit_commission_rub(self, price: float) -> float:
+        """Комиссия за 1 контракт FORTS (или 1 акцию) в рублях: % от номинала или фикс ₽/контракт + биржевой сбор."""
+        if self.is_futures:
+            if self.commission_mode == "per_contract":
+                return self.commission_per_contract + self.exchange_fee_per_contract
+            return (self._unit_notional_rub(price) * self.commission_rate) + self.exchange_fee_per_contract
+        return float(price or 0.0) * self.commission_rate
 
     def _unit_margin_rub(self, side: str = "buy", price: float = 0.0) -> float:
         """Требуемое обеспечение (в рублях) за 1 контракт FORTS или полная стоимость акции на споте."""
@@ -284,13 +312,159 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
 
     # ==================== ВИРТУАЛЬНЫЕ ЧАСЫ И РЫНОЧНОЕ СОСТОЯНИЕ ====================
 
+    def _futures_settlement_price(self) -> float:
+        """Текущая базовая расчётная цена для незафиксированной вариационной маржи (после последнего клиринга)."""
+        if self.is_futures and self.position_settlement_price > 0:
+            return float(self.position_settlement_price)
+        return float(self.position_avg_price or 0.0)
+
+    def _mark_current_clearing_if_flat(self, dt_utc: datetime) -> None:
+        if not self.is_futures or not self.settle_clearing_vm:
+            return
+        msk_dt = dt_utc.astimezone(MSK_TZ)
+        day_base = datetime(msk_dt.year, msk_dt.month, msk_dt.day, tzinfo=MSK_TZ)
+        day_start = (day_base + timedelta(hours=14, minutes=0)).astimezone(timezone.utc)
+        day_end = (day_base + timedelta(hours=14, minutes=5)).astimezone(timezone.utc)
+        evn_start = (day_base + timedelta(hours=18, minutes=50)).astimezone(timezone.utc)
+        evn_end = (day_base + timedelta(hours=19, minutes=5)).astimezone(timezone.utc)
+        if day_start <= dt_utc <= day_end:
+            self._settled_clearing_keys.add(f"{day_base.date().isoformat()}:FORTS_DAY_CLEARING")
+        elif evn_start <= dt_utc <= evn_end:
+            self._settled_clearing_keys.add(f"{day_base.date().isoformat()}:FORTS_EVENING_CLEARING")
+
+    def settle_forts_clearing(
+        self,
+        mark_price: Optional[float] = None,
+        clearing_type: str = "day_clearing",
+        clearing_dt_utc: Optional[datetime] = None,
+        clearing_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Фиксирует клиринговую вариационную маржу (14:00 или 18:50 МСК):
+        переносит накопленную ВМ в свободные средства (cash) и realized_pnl,
+        переставляя расчётную базу позиции (position_settlement_price) на цену клиринга.
+        Исходная средняя цена входа position_avg_price при этом сохраняется для отчёта по сделкам.
+        """
+        with self._lock:
+            if not self.is_futures or not self.settle_clearing_vm:
+                return None
+            dt = clearing_dt_utc or self.current_time_utc
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            key = clearing_key or f"{dt.astimezone(MSK_TZ).date().isoformat()}:{clearing_type}"
+            if key in self._settled_clearing_keys:
+                return None
+            if abs(self.position_qty) <= 1e-9:
+                self._settled_clearing_keys.add(key)
+                return None
+
+            settle_p = float(mark_price if (mark_price and mark_price > 0) else (self.current_price or self._futures_settlement_price()))
+            if settle_p <= 0:
+                self._settled_clearing_keys.add(key)
+                return None
+
+            settle_p = adjust_price_to_step_decimal(settle_p, self.price_step, self.price_scale)
+            prev_ref = self._futures_settlement_price()
+            if prev_ref <= 0:
+                prev_ref = settle_p
+            vm_rub = (settle_p - prev_ref) * self.position_qty * self._point_multiplier()
+
+            self.cash += vm_rub
+            self.realized_pnl += vm_rub
+            self.clearing_settled_vm_rub += vm_rub
+            self.clearing_settlements_count += 1
+            self.position_settlement_price = settle_p
+            self._settled_clearing_keys.add(key)
+
+            ev = {
+                "ts_ms": int(dt.timestamp() * 1000),
+                "time": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "clearing_type": clearing_type,
+                "clearing_key": key,
+                "settlement_price": round(settle_p, self.price_scale),
+                "prev_settlement_price": round(prev_ref, self.price_scale),
+                "position_qty": self.position_qty,
+                "variation_margin_rub": round(vm_rub, 2),
+                "cash_after": round(self.cash, 2),
+            }
+            self.clearing_events.append(ev)
+            return ev
+
+    def _process_clearing_windows(
+        self,
+        prev_dt_utc: Optional[datetime],
+        new_dt_utc: datetime,
+        settle_active_price: Optional[float] = None,
+    ) -> None:
+        if not self.is_futures or not self.settle_clearing_vm:
+            return
+        if abs(self.position_qty) <= 1e-9:
+            self._mark_current_clearing_if_flat(new_dt_utc)
+            return
+
+        start_dt = prev_dt_utc or new_dt_utc
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        else:
+            start_dt = start_dt.astimezone(timezone.utc)
+        if new_dt_utc < start_dt:
+            start_dt = new_dt_utc
+
+        d_cur = start_dt.astimezone(MSK_TZ).date()
+        d_end = new_dt_utc.astimezone(MSK_TZ).date()
+        if (d_end - d_cur).days > 3660:
+            d_cur = d_end - timedelta(days=30)
+
+        while d_cur <= d_end:
+            if d_cur.weekday() < 5:
+                day_base = datetime(d_cur.year, d_cur.month, d_cur.day, tzinfo=MSK_TZ)
+                windows = (
+                    (
+                        f"{d_cur.isoformat()}:FORTS_DAY_CLEARING",
+                        "day_clearing",
+                        (day_base + timedelta(hours=14, minutes=0)).astimezone(timezone.utc),
+                        (day_base + timedelta(hours=14, minutes=5)).astimezone(timezone.utc),
+                    ),
+                    (
+                        f"{d_cur.isoformat()}:FORTS_EVENING_CLEARING",
+                        "evening_clearing",
+                        (day_base + timedelta(hours=18, minutes=50)).astimezone(timezone.utc),
+                        (day_base + timedelta(hours=19, minutes=5)).astimezone(timezone.utc),
+                    ),
+                )
+                for w_key, w_type, w_start, w_end in windows:
+                    if w_key in self._settled_clearing_keys:
+                        continue
+                    if settle_active_price is not None:
+                        if w_start <= new_dt_utc <= w_end:
+                            self.settle_forts_clearing(
+                                mark_price=settle_active_price,
+                                clearing_type=w_type,
+                                clearing_dt_utc=new_dt_utc,
+                                clearing_key=w_key,
+                            )
+                    else:
+                        if start_dt <= w_end < new_dt_utc and self.current_price > 0:
+                            self.settle_forts_clearing(
+                                mark_price=self.current_price,
+                                clearing_type=w_type,
+                                clearing_dt_utc=w_start,
+                                clearing_key=w_key,
+                            )
+            d_cur += timedelta(days=1)
+
     def advance_time(self, dt_utc: datetime) -> None:
         if dt_utc.tzinfo is None:
             dt_utc = dt_utc.replace(tzinfo=timezone.utc)
         else:
             dt_utc = dt_utc.astimezone(timezone.utc)
         with self._lock:
+            prev_dt = self._last_clearing_check_utc or self.current_time_utc
+            self._process_clearing_windows(prev_dt, dt_utc, settle_active_price=None)
             self.current_time_utc = dt_utc
+            self._last_clearing_check_utc = dt_utc
 
     def update_market_price(
         self,
@@ -298,6 +472,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         dt_utc: Optional[datetime] = None,
         side: str = "UNKNOWN",
     ) -> None:
+        prev_dt = self._last_clearing_check_utc or self.current_time_utc
         if dt_utc is not None:
             self.advance_time(dt_utc)
         if price and price > 0:
@@ -318,6 +493,8 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                 else:
                     self.current_bid = max(self.price_step, adjust_price_to_step_decimal(p - half_spread, self.price_step, self.price_scale))
                     self.current_ask = adjust_price_to_step_decimal(p + half_spread, self.price_step, self.price_scale)
+                self._process_clearing_windows(prev_dt, self.current_time_utc, settle_active_price=p)
+                self._last_clearing_check_utc = self.current_time_utc
 
     def get_trading_availability(
         self,
@@ -378,7 +555,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             if abs(self.position_qty) <= 1e-9 or p <= 0:
                 return float(self.cash + self.blocked_margin)
             if self.is_futures:
-                vm = (p - self.position_avg_price) * self.position_qty * self._point_multiplier()
+                vm = (p - self._futures_settlement_price()) * self.position_qty * self._point_multiplier()
                 return float(self.cash + self.blocked_margin + vm)
             return float(self.cash + self.position_qty * p)
 
@@ -664,7 +841,8 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         opening_qty = qty - closing_qty
 
         notional = float(qty) * unit_notional
-        comm = round(notional * self.commission_rate, 6)
+        unit_comm = self._unit_commission_rub(fill_price)
+        comm = round(float(qty) * unit_comm, 6)
 
         if opening_qty > 0:
             # Резервирование доступного кеша под ГО новой (или добираемой) позиции
@@ -675,14 +853,15 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             )
             gross_vm_est = 0.0
             if closing_qty > 0:
+                ref_settle_est = self._futures_settlement_price()
                 if order.side.is_buy():
-                    gross_vm_est = (self.position_avg_price - fill_price) * float(closing_qty) * mult
+                    gross_vm_est = (ref_settle_est - fill_price) * float(closing_qty) * mult
                 else:
-                    gross_vm_est = (fill_price - self.position_avg_price) * float(closing_qty) * mult
+                    gross_vm_est = (fill_price - ref_settle_est) * float(closing_qty) * mult
             other_reserved = max(0.0, self._reserved_buy_cash() - order.reserved_cash)
             avail_after_close = max(0.0, self.cash - other_reserved) + released_margin_est + gross_vm_est
-            per_contract_cost = unit_im + unit_notional * self.commission_rate
-            closing_comm_est = float(closing_qty) * unit_notional * self.commission_rate
+            per_contract_cost = unit_im + unit_comm
+            closing_comm_est = float(closing_qty) * unit_comm
             if avail_after_close + 1e-6 < (opening_qty * per_contract_cost + closing_comm_est):
                 max_open = int(max(0.0, avail_after_close - closing_comm_est) // max(1e-6, per_contract_cost))
                 qty = closing_qty + max_open
@@ -690,17 +869,18 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                     return 0, 0.0
                 opening_qty = qty - closing_qty
                 notional = float(qty) * unit_notional
-                comm = round(notional * self.commission_rate, 6)
+                comm = round(float(qty) * unit_comm, 6)
 
         if order.reserved_cash > 0:
             est_unit_res = self._unit_margin_rub("buy" if order.side.is_buy() else "sell", order.limit_price) + (
-                self._unit_notional_rub(order.limit_price) * self.commission_rate
+                self._unit_commission_rub(order.limit_price)
             )
             release = min(order.reserved_cash, float(qty) * est_unit_res)
             order.reserved_cash = max(0.0, order.reserved_cash - release)
 
         prev_qty = self.position_qty
         prev_avg = self.position_avg_price
+        prev_settle = self._futures_settlement_price()
         margin_used_in_fill = float(opening_qty) * unit_im
 
         if closing_qty > 0 and abs(prev_qty) > 1e-9:
@@ -708,9 +888,9 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             released_margin = self.blocked_margin * close_ratio
             self.blocked_margin = max(0.0, self.blocked_margin - released_margin)
             if prev_qty > 0:
-                gross_vm = (fill_price - prev_avg) * float(closing_qty) * mult
+                gross_vm = (fill_price - prev_settle) * float(closing_qty) * mult
             else:
-                gross_vm = (prev_avg - fill_price) * float(closing_qty) * mult
+                gross_vm = (prev_settle - fill_price) * float(closing_qty) * mult
             trade_pnl = gross_vm - comm
             self.realized_pnl += trade_pnl
             self.cash += released_margin + gross_vm - comm
@@ -721,15 +901,18 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                 self.blocked_margin += new_margin
                 self.position_qty = float(opening_qty) if order.side.is_buy() else -float(opening_qty)
                 self.position_avg_price = float(fill_price)
+                self.position_settlement_price = float(fill_price)
             else:
                 rem_qty = abs(prev_qty) - float(closing_qty)
                 if rem_qty <= 1e-9:
                     self.position_qty = 0.0
                     self.position_avg_price = 0.0
+                    self.position_settlement_price = 0.0
                     self.blocked_margin = 0.0
                 else:
                     self.position_qty = rem_qty if prev_qty > 0 else -rem_qty
                     self.position_avg_price = prev_avg
+                    self.position_settlement_price = prev_settle
         else:
             # Чистое открытие или усреднение в ту же сторону
             new_margin = float(qty) * unit_im
@@ -738,6 +921,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             abs_prev = abs(prev_qty)
             abs_new = abs_prev + float(qty)
             self.position_avg_price = ((abs_prev * prev_avg) + (float(qty) * float(fill_price))) / abs_new if abs_new > 0 else 0.0
+            self.position_settlement_price = ((abs_prev * prev_settle) + (float(qty) * float(fill_price))) / abs_new if abs_new > 0 else 0.0
             self.position_qty = abs_new if order.side.is_buy() else -abs_new
             trade_pnl = -comm
 
@@ -804,10 +988,11 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
             return avail_rub, 0.0, 0.0
         released_margin = self.blocked_margin * min(1.0, float(closing_qty) / abs(self.position_qty))
         mult = self._point_multiplier()
+        ref_settle = self._futures_settlement_price()
         if side.is_buy():
-            gross_vm = (self.position_avg_price - float(ref_price)) * float(closing_qty) * mult
+            gross_vm = (ref_settle - float(ref_price)) * float(closing_qty) * mult
         else:
-            gross_vm = (float(ref_price) - self.position_avg_price) * float(closing_qty) * mult
+            gross_vm = (float(ref_price) - ref_settle) * float(closing_qty) * mult
         return max(0.0, avail_rub + released_margin + gross_vm), released_margin, gross_vm
 
     def place_market_order(
@@ -867,7 +1052,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                     closing_qty = adj_qty - opening_qty
                     avail_rub, _, _ = self._estimate_futures_available_for_order(side, closing_qty, exec_price)
                     unit_im = self._unit_margin_rub("buy" if side.is_buy() else "sell", exec_price)
-                    unit_comm = self._unit_notional_rub(exec_price) * self.commission_rate
+                    unit_comm = self._unit_commission_rub(exec_price)
                     per_contract = unit_im + unit_comm
                     closing_comm = closing_qty * unit_comm
                     needed = opening_qty * per_contract + closing_comm
@@ -999,7 +1184,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                         side, closing_qty, adj_price
                     )
                     unit_im = self._unit_margin_rub("buy" if side.is_buy() else "sell", adj_price)
-                    unit_comm = self._unit_notional_rub(adj_price) * self.commission_rate
+                    unit_comm = self._unit_commission_rub(adj_price)
                     per_contract = unit_im + unit_comm
                     closing_comm = closing_qty * unit_comm
                     needed = opening_qty * per_contract + closing_comm
@@ -1111,6 +1296,56 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
                 if ord_obj is not None:
                     return ord_obj.to_order_result(self._broker_id)
         return None
+
+    def force_settle_expiration(
+        self,
+        ticker: Optional[str] = None,
+        settlement_price: Optional[float] = None,
+        dt_utc: Optional[datetime] = None,
+    ) -> Optional[OrderResult]:
+        """
+        Принудительно закрывает открытую фьючерсную позицию на экспирации по расчётной цене
+        (игнорируя торговое расписание и клиринг), отменяет активные лимитные заявки и освобождает ГО.
+        """
+        clean = str(ticker or self.ticker).strip().upper()
+        with self._lock:
+            for act_ord in list(self.get_active_orders(clean)):
+                self.cancel_order(act_ord.order_id, act_ord.client_order_id)
+
+            if not self.is_futures or abs(self.position_qty) <= 1e-9:
+                return None
+
+            if dt_utc is not None:
+                self.advance_time(dt_utc)
+
+            raw_p = float(settlement_price if (settlement_price and settlement_price > 0) else (self.current_price or self.position_avg_price))
+            adj_p = adjust_price_to_step_decimal(raw_p, self.price_step, self.price_scale)
+            if adj_p <= 0:
+                return None
+            self.current_price = adj_p
+
+            close_side = OrderSide.SELL if self.position_qty > 0 else OrderSide.BUY
+            close_qty = max(1, int(round(abs(self.position_qty))))
+            oid, cid = self._new_order_ids("exp_settle_" + uuid.uuid4().hex[:6])
+            ord_obj = SimulatedOrder(
+                order_id=oid,
+                client_order_id=cid,
+                ticker=clean,
+                side=close_side,
+                order_type=OrderType.MARKET,
+                requested_qty=close_qty,
+                remaining_qty=close_qty,
+                limit_price=adj_p,
+                created_at_utc=self.current_time_utc,
+            )
+            self._orders_by_id[oid] = ord_obj
+            self._orders_by_cid[cid] = ord_obj
+            filled_qty, _ = self._apply_futures_fill(ord_obj, close_qty, adj_p)
+            if filled_qty <= 0:
+                ord_obj.status = OrderStatus.REJECTED
+                ord_obj.remaining_qty = 0
+                ord_obj.error_message = "Не удалось принудительно закрыть позицию на экспирации"
+            return ord_obj.to_order_result(self._broker_id)
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         clean = (ticker or "").strip().upper()

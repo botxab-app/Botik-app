@@ -492,12 +492,17 @@ def api_config_to_robot_spec(
                 "auto_close_on_expiration": bool(
                     cfg.get("autoCloseOnExpiration")
                     if cfg.get("autoCloseOnExpiration") is not None
-                    else cfg.get("auto_close_on_expiration", False)
+                    else cfg.get("auto_close_on_expiration", True)
                 ),
                 "avoid_clearing_minutes": int(
                     cfg.get("avoidClearingMinutes")
                     if cfg.get("avoidClearingMinutes") is not None
                     else cfg.get("avoid_clearing_minutes", 2)
+                ),
+                "allow_min_one_contract": bool(
+                    cfg.get("allowMinOneContract")
+                    if cfg.get("allowMinOneContract") is not None
+                    else cfg.get("allow_min_one_contract", False)
                 ),
                 "fallback_step_price": fallback_sp,
                 "fallback_initial_margin": fallback_im,

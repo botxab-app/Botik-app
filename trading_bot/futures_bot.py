@@ -8,13 +8,13 @@ from typing import Dict, Optional, List, Any, Tuple
 try:
     from .common import logger, emit_trading_event
     from .ma_bot import MABot
-    from .adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window
-    from .utils import get_futures_spec_moex
+    from .adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window, get_forts_clearing_window_end_utc
+    from .utils import get_futures_spec_moex, get_exchange_now_utc, get_exchange_clock_offset_sec
 except ImportError:
     from common import logger, emit_trading_event
     from ma_bot import MABot
-    from adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window
-    from utils import get_futures_spec_moex
+    from adapters.base import MSK_TZ, is_futures_class_code, classify_forts_msk_window, get_forts_clearing_window_end_utc
+    from utils import get_futures_spec_moex, get_exchange_now_utc, get_exchange_clock_offset_sec
 
 
 class FuturesBot(MABot):
@@ -80,8 +80,9 @@ class FuturesBot(MABot):
         bot_type: str = "futures",
         max_contracts: Optional[int] = None,
         close_before_expiration_days: int = 1,
-        auto_close_on_expiration: bool = False,
+        auto_close_on_expiration: bool = True,
         avoid_clearing_minutes: int = 2,
+        allow_min_one_contract: bool = False,
         fallback_step_price: Optional[float] = None,
         fallback_initial_margin: Optional[float] = None,
     ):
@@ -95,10 +96,13 @@ class FuturesBot(MABot):
         self.close_before_expiration_days: int = max(
             0, int(close_before_expiration_days if close_before_expiration_days is not None else 1)
         )
-        self.auto_close_on_expiration: bool = bool(auto_close_on_expiration)
+        self.auto_close_on_expiration: bool = (
+            True if auto_close_on_expiration is None else bool(auto_close_on_expiration)
+        )
         self.avoid_clearing_minutes: int = max(
             0, min(15, int(avoid_clearing_minutes if avoid_clearing_minutes is not None else 2))
         )
+        self.allow_min_one_contract: bool = bool(allow_min_one_contract)
         self.fallback_step_price: Optional[float] = (
             float(fallback_step_price)
             if (fallback_step_price is not None and float(fallback_step_price) > 0)
@@ -117,6 +121,10 @@ class FuturesBot(MABot):
         self._last_clearing_guard_log: float = 0.0
         self._last_expiration_guard_log: float = 0.0
         self._last_max_contracts_log: float = 0.0
+        self._last_margin_limit_log: float = 0.0
+        self._last_spec_refresh_slot: Optional[str] = None
+        self._last_spec_refresh_ts: float = 0.0
+        self._last_spec_refresh_attempt_ts: float = 0.0
 
         super().__init__(
             refresh_token=refresh_token,
@@ -170,6 +178,9 @@ class FuturesBot(MABot):
         # Страховка параметров на случай неполных данных от адаптера при инициализации
         self._apply_futures_spec_fallbacks()
         self._futures_spec_ready = True
+        if self.has_valid_futures_spec():
+            self._last_spec_refresh_slot = self._compute_spec_refresh_slot()
+            self._last_spec_refresh_ts = time_module.time()
 
         # Пересчитываем задействованный капитал (ГО) для восстановленных с диска позиций
         if self.position_open and self.current_quantity > 0:
@@ -225,14 +236,19 @@ class FuturesBot(MABot):
             self.price_step = None
             self.minimum_step = None
 
-    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict]:
+    def get_instrument_info(self, ticker: str, class_code: Optional[str] = None, force_refresh: bool = False) -> Optional[Dict]:
         target_cc = str(class_code or getattr(self, "class_code", "SPBFUT") or "SPBFUT").strip().upper() or "SPBFUT"
         if not is_futures_class_code(target_cc):
             target_cc = "SPBFUT"
-        res = super().get_instrument_info(ticker, class_code=target_cc)
+        prev_sp = getattr(self, "step_price", None)
+        prev_im_buy = getattr(self, "initial_margin_buy", None)
+        prev_im_sell = getattr(self, "initial_margin_sell", None)
+
+        res = super().get_instrument_info(ticker, class_code=target_cc, force_refresh=force_refresh)
 
         needs_moex_enrich = (
-            (not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0)
+            force_refresh
+            or (not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0)
             or (not getattr(self, "step_price", None) or float(self.step_price or 0.0) <= 0)
             or (not getattr(self, "initial_margin_buy", None) or float(self.initial_margin_buy or 0.0) <= 0)
             or (not getattr(self, "initial_margin_sell", None) or float(self.initial_margin_sell or 0.0) <= 0)
@@ -240,17 +256,29 @@ class FuturesBot(MABot):
         )
         if needs_moex_enrich and not getattr(self, "backtest_mode", False):
             try:
-                moex_spec = get_futures_spec_moex(ticker)
+                moex_spec = get_futures_spec_moex(ticker, force_refresh=force_refresh)
             except Exception:
                 moex_spec = None
             if moex_spec:
-                if (not self.step_price or float(self.step_price) <= 0) and moex_spec.get("step_price"):
+                adapter_changed_sp = (
+                    self.step_price is not None
+                    and float(self.step_price) > 0
+                    and prev_sp is not None
+                    and abs(float(self.step_price) - float(prev_sp)) > 1e-9
+                )
+                adapter_changed_im = (
+                    self.initial_margin_buy is not None
+                    and float(self.initial_margin_buy) > 0
+                    and prev_im_buy is not None
+                    and abs(float(self.initial_margin_buy) - float(prev_im_buy)) > 1e-6
+                )
+                if ((not self.step_price or float(self.step_price) <= 0) or (force_refresh and not adapter_changed_sp)) and moex_spec.get("step_price"):
                     self.step_price = float(moex_spec["step_price"])
-                if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and moex_spec.get("initial_margin_buy"):
+                if ((not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_buy"):
                     self.initial_margin_buy = float(moex_spec["initial_margin_buy"])
-                if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and moex_spec.get("initial_margin_sell"):
+                if ((not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_sell"):
                     self.initial_margin_sell = float(moex_spec["initial_margin_sell"])
-                if not self.expiration_date and moex_spec.get("expiration_date"):
+                if (not self.expiration_date or force_refresh) and moex_spec.get("expiration_date"):
                     self.expiration_date = str(moex_spec["expiration_date"])
                 if not self.basic_asset and moex_spec.get("basic_asset"):
                     self.basic_asset = str(moex_spec["basic_asset"])
@@ -259,6 +287,14 @@ class FuturesBot(MABot):
                     self.minimum_step = self.price_step
                 if getattr(self, "price_scale", None) is None and moex_spec.get("price_scale") is not None:
                     self.price_scale = int(moex_spec["price_scale"])
+
+        # Если при принудительном обновлении адаптер/ISS временно вернул пустые значения, сохраняем предыдущие валидные
+        if (not self.step_price or float(self.step_price) <= 0) and prev_sp and float(prev_sp) > 0:
+            self.step_price = float(prev_sp)
+        if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and prev_im_buy and float(prev_im_buy) > 0:
+            self.initial_margin_buy = float(prev_im_buy)
+        if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and prev_im_sell and float(prev_im_sell) > 0:
+            self.initial_margin_sell = float(prev_im_sell)
 
         self._apply_futures_spec_fallbacks()
         self.lot_size = 1
@@ -291,6 +327,95 @@ class FuturesBot(MABot):
                 "canShort": True,
             }
         return res
+
+    def _compute_spec_refresh_slot(self, now_utc: Optional[datetime] = None) -> str:
+        """
+        Определяет текущий расчётный слот спецификации FORTS по московскому времени биржи:
+        - до 14:05 МСК: YYYY-MM-DD:morning
+        - с 14:05 до 19:05 МСК (после дневного клиринга): YYYY-MM-DD:post_day_clearing
+        - с 19:05 МСК (после вечернего клиринга, когда фиксируется новый курс STEPPRICE и ГО): YYYY-MM-DD:post_evening_clearing
+        """
+        ref_utc = self.get_exchange_now_utc(now_utc)
+        msk_dt = ref_utc.astimezone(MSK_TZ)
+        day_str = msk_dt.date().isoformat()
+        hm = (msk_dt.hour, msk_dt.minute)
+        if hm >= (19, 5):
+            phase = "post_evening_clearing"
+        elif hm >= (14, 5):
+            phase = "post_day_clearing"
+        else:
+            phase = "morning"
+        return f"{day_str}:{phase}"
+
+    def refresh_futures_spec(self, force: bool = False, now_utc: Optional[datetime] = None) -> bool:
+        """
+        Периодически (при смене торгового дня, после дневного клиринга 14:05 МСК, после вечернего
+        клиринга 19:05 МСК или раз в 4 часа) перезапрашивает актуальные step_price и ГО контракта.
+        """
+        if not self.ticker:
+            return False
+        now_ts = time_module.time()
+        target_slot = self._compute_spec_refresh_slot(now_utc)
+        last_slot = getattr(self, "_last_spec_refresh_slot", None)
+        last_ts = float(getattr(self, "_last_spec_refresh_ts", 0.0) or 0.0)
+        last_attempt = float(getattr(self, "_last_spec_refresh_attempt_ts", 0.0) or 0.0)
+
+        slot_changed = last_slot != target_slot
+        need_refresh = (
+            force
+            or not self.has_valid_futures_spec()
+            or slot_changed
+            or (not getattr(self, "backtest_mode", False) and (now_ts - last_ts >= 14400.0))
+        )
+        if not need_refresh:
+            return False
+        if not force and not slot_changed and not getattr(self, "backtest_mode", False) and (now_ts - last_attempt < 30.0):
+            return False
+
+        self._last_spec_refresh_attempt_ts = now_ts
+        old_sp = self.get_effective_step_price()
+        old_im_buy = self.get_effective_initial_margin("buy")
+        old_im_sell = self.get_effective_initial_margin("sell")
+
+        try:
+            self.get_instrument_info(self.ticker, class_code=self.class_code, force_refresh=True)
+        except Exception as e:
+            logger.debug(f"[Futures Spec Refresh] Ошибка обновления спецификации {self.ticker}: {e}")
+            return False
+
+        if not self.has_valid_futures_spec():
+            return False
+
+        self._last_spec_refresh_slot = target_slot
+        self._last_spec_refresh_ts = now_ts
+
+        new_sp = self.get_effective_step_price()
+        new_im_buy = self.get_effective_initial_margin("buy")
+        new_im_sell = self.get_effective_initial_margin("sell")
+
+        changed = (
+            (old_sp > 0 and abs(new_sp - old_sp) > 1e-6)
+            or (old_im_buy > 0 and abs(new_im_buy - old_im_buy) > 1e-2)
+            or (old_im_sell > 0 and abs(new_im_sell - old_im_sell) > 1e-2)
+        )
+        if changed:
+            if self.position_open and self.current_quantity > 0:
+                self.current_invested = self._compute_position_invested(
+                    self.current_quantity, self.average_price, side="long"
+                )
+            if self.short_position_open and self.short_quantity > 0:
+                self.short_invested = self._compute_position_invested(
+                    self.short_quantity, self.short_average_price, side="short"
+                )
+            logger.info(
+                f"🔄 [Futures Spec Refresh] Обновлена биржевая спецификация {self.ticker} ({target_slot}): "
+                f"step_price {old_sp:.4f} -> {new_sp:.4f} ₽, "
+                f"ГО buy {old_im_buy:,.2f} -> {new_im_buy:,.2f} ₽, "
+                f"ГО sell {old_im_sell:,.2f} -> {new_im_sell:,.2f} ₽."
+            )
+            if not getattr(self, "backtest_mode", False):
+                self.save_state()
+        return True
 
     # ---------- Контрактная математика FORTS (шаг цены, стоимость шага, ГО, вариационная маржа) ----------
 
@@ -362,18 +487,22 @@ class FuturesBot(MABot):
         """
         Гарантирует наличие биржевой спецификации (price_step, step_price, ГО) перед расчетом объема и отправкой заявок.
         При отсутствии параметров пытается повторно загрузить их из API брокера / MOEX ISS; при неудаче блокирует вход.
+        Также проверяет необходимость планового обновления STEPPRICE и ГО при смене торгового дня / после клиринга.
         """
         if self.has_valid_futures_spec(side=side):
+            self.refresh_futures_spec(force=False)
             return True
         now_ts = time_module.time()
         last_retry = float(getattr(self, "_last_spec_retry_ts", 0.0) or 0.0)
         if self.ticker and (getattr(self, "backtest_mode", False) or (now_ts - last_retry >= 5.0)):
             self._last_spec_retry_ts = now_ts
             try:
-                self.get_instrument_info(self.ticker, class_code=self.class_code)
+                self.get_instrument_info(self.ticker, class_code=self.class_code, force_refresh=True)
             except Exception as e:
                 logger.debug(f"[Futures Spec Guard] Повторный запрос спецификации {self.ticker} не удался: {e}")
         if self.has_valid_futures_spec(side=side):
+            self._last_spec_refresh_slot = self._compute_spec_refresh_slot()
+            self._last_spec_refresh_ts = now_ts
             return True
         if now_ts - float(getattr(self, "_last_missing_spec_log_ts", 0.0) or 0.0) >= 60.0:
             self._last_missing_spec_log_ts = now_ts
@@ -441,7 +570,17 @@ class FuturesBot(MABot):
         target_margin = cash * (min(100.0, float(size_percent)) / 100.0)
         lots = int(target_margin // min_req)
         if lots <= 0:
-            lots = 1
+            if getattr(self, "allow_min_one_contract", False):
+                lots = 1
+            else:
+                now_ts = time_module.time()
+                if now_ts - float(getattr(self, "_last_margin_limit_log", 0.0) or 0.0) >= 300.0:
+                    self._last_margin_limit_log = now_ts
+                    logger.warning(
+                        f"⚠️ [Futures Position Limit] Лимит {float(size_percent):.1f}% ({target_margin:,.2f} ₽) "
+                        f"меньше ГО одного контракта ({min_req:,.2f} ₽) по {self.ticker} — вход пропущен."
+                    )
+                return 0
         contracts = lots * lot
 
         if self.max_contracts is not None and self.max_contracts > 0:
@@ -668,17 +807,67 @@ class FuturesBot(MABot):
             return max(0.3, (delta_pts / sig_price) * 100.0)
         return super()._get_deferred_adverse_threshold_pct(sig_price, side)
 
-    # ---------- Защита от клиринга FORTS и экспирации контракта ----------
+    # ---------- Защита от клиринга FORTS и экспирации контракта (с синхронизацией биржевых часов) ----------
 
-    def get_days_to_expiration(self, ref_date: Optional[date] = None) -> Optional[int]:
+    def get_exchange_now_utc(self, now_utc: Optional[datetime] = None) -> datetime:
+        """
+        Возвращает текущее время биржи MOEX FORTS в UTC с учетом смещения серверных часов
+        (MOEX ISS SYSTIME / HTTP Date / время адаптера брокера).
+        """
+        if now_utc is not None:
+            return now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        return get_exchange_now_utc(adapter=getattr(self, "adapter", None))
+
+    def get_calendar_days_to_expiration(self, ref_date: Optional[date] = None) -> Optional[int]:
+        """Возвращает количество календарных дней до LASTTRADEDATE (expiration_date)."""
         raw_exp = str(getattr(self, "expiration_date", None) or "").strip()
         if not raw_exp:
             return None
         try:
             date_part = raw_exp.split("T")[0].split(" ")[0]
             exp_dt = date.fromisoformat(date_part)
-            today_msk = ref_date or datetime.now(timezone.utc).astimezone(MSK_TZ).date()
+            today_msk = ref_date or self.get_exchange_now_utc().astimezone(MSK_TZ).date()
             return (exp_dt - today_msk).days
+        except Exception:
+            return None
+
+    def get_days_to_expiration(self, ref_date: Optional[date] = None, calendar_days: bool = False) -> Optional[int]:
+        """
+        Возвращает количество торговых дней (пн–пт, с пропуском субботы и воскресенья) до LASTTRADEDATE.
+        Если экспирация приходится на понедельник, в пятницу возвращается 1 торговый день (а не 3 календарных),
+        благодаря чему порог close_before_expiration_days=1 закроет позицию в пятницу до выходных.
+        При calendar_days=True возвращает календарные дни.
+        """
+        if calendar_days:
+            return self.get_calendar_days_to_expiration(ref_date=ref_date)
+        raw_exp = str(getattr(self, "expiration_date", None) or "").strip()
+        if not raw_exp:
+            return None
+        try:
+            date_part = raw_exp.split("T")[0].split(" ")[0]
+            exp_dt = date.fromisoformat(date_part)
+            today_msk = ref_date or self.get_exchange_now_utc().astimezone(MSK_TZ).date()
+            cal_diff = (exp_dt - today_msk).days
+            if cal_diff == 0:
+                return 0
+            if cal_diff > 0:
+                trading_days = 0
+                cur = today_msk
+                while cur < exp_dt:
+                    cur += timedelta(days=1)
+                    if cur.weekday() < 5:
+                        trading_days += 1
+                if trading_days == 0 and today_msk.weekday() < 5:
+                    return 1
+                return trading_days
+            else:
+                trading_days = 0
+                cur = exp_dt
+                while cur < today_msk:
+                    cur += timedelta(days=1)
+                    if cur.weekday() < 5:
+                        trading_days += 1
+                return -max(1, trading_days)
         except Exception:
             return None
 
@@ -686,14 +875,41 @@ class FuturesBot(MABot):
         days = self.get_days_to_expiration(ref_date=ref_date)
         return days is not None and days <= self.close_before_expiration_days
 
+    def is_in_actual_clearing(self, now_utc: Optional[datetime] = None) -> Tuple[bool, str, Optional[datetime]]:
+        """
+        Возвращает (True, reason, clearing_end_utc), если синхронизированное биржевое время МСК
+        находится непосредственно внутри окна дневного (14:00–14:05) или вечернего (18:50–19:05) клиринга FORTS.
+        """
+        ref_utc = self.get_exchange_now_utc(now_utc)
+        return get_forts_clearing_window_end_utc(ref_utc, pre_buffer_minutes=0)
+
+    def _should_defer_exit_for_clearing(self) -> Tuple[bool, str, float]:
+        """
+        Во время фактического клиринга FORTS (14:00–14:05 и 18:50–19:05 МСК) или активного
+        клирингового кулдауна откладывает защитный выход в deferred_order до окончания клиринга,
+        чтобы не отправлять заявки в клиринговую паузу и не вызывать серию реджектов.
+        При этом в предклиринговый буфер (avoid_clearing_minutes до 14:00 / 18:50) возвращает False,
+        позволяя защитному выходу закрыть позицию на открытом рынке до начала клиринга.
+        """
+        now_ts = time_module.time()
+        clr_until = float(getattr(self, "_clearing_cooldown_until_ts", 0.0) or 0.0)
+        if now_ts < clr_until:
+            return True, "clearing_reject_cooldown", max(1.0, clr_until - now_ts)
+        if getattr(self, "backtest_mode", False) and self.is_market_open():
+            return False, "", 0.0
+        ref_utc = self.get_exchange_now_utc()
+        in_actual, reason, end_utc = self.is_in_actual_clearing(ref_utc)
+        if in_actual:
+            rem_sec = max(5.0, (end_utc - ref_utc).total_seconds() + 5.0) if end_utc else 60.0
+            return True, reason, rem_sec
+        return False, "", 0.0
+
     def is_in_clearing_or_buffer(self, now_utc: Optional[datetime] = None) -> Tuple[bool, str]:
         """
-        Возвращает (True, reason), если текущее время (МСК) попадает в клиринг FORTS
+        Возвращает (True, reason), если синхронизированное биржевое время (МСК) попадает в клиринг FORTS
         (14:00–14:05 или 18:50–19:05) либо в защитный буфер avoid_clearing_minutes до его начала.
         """
-        ref_utc = now_utc or datetime.now(timezone.utc)
-        if ref_utc.tzinfo is None:
-            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        ref_utc = self.get_exchange_now_utc(now_utc)
         win_key, _, _, _ = classify_forts_msk_window(ref_utc)
         if ":FORTS_DAY_CLEARING" in win_key:
             return True, "day_clearing"
@@ -761,9 +977,13 @@ class FuturesBot(MABot):
         if not self.position_open and not self.short_position_open:
             self._expiration_auto_closed = False
 
+        in_actual_clr, _, _ = self.is_in_actual_clearing()
+        if not in_actual_clr:
+            self.refresh_futures_spec(force=False)
+
         days = self.get_days_to_expiration()
         if days is not None:
-            today_str = datetime.now(timezone.utc).astimezone(MSK_TZ).date().isoformat()
+            today_str = self.get_exchange_now_utc().astimezone(MSK_TZ).date().isoformat()
             warn_key = f"{today_str}:{days}:{self.expiration_date}"
             if 0 <= days <= 3 and self._expiration_warned_key != warn_key:
                 self._expiration_warned_key = warn_key
@@ -773,12 +993,23 @@ class FuturesBot(MABot):
                 )
 
             if (
-                days <= 0
+                days <= self.close_before_expiration_days
                 and self.auto_close_on_expiration
-                and market_open
                 and (self.position_open or self.short_position_open)
                 and not self._expiration_auto_closed
             ):
+                defer_clr, clr_reason, clr_rem = self._should_defer_exit_for_clearing()
+                if defer_clr or not market_open:
+                    side_close = "sell" if self.position_open else "buy"
+                    self._defer_protective_exit_until_session_open(
+                        side_close,
+                        float(curr_p or self.cached_price or 0.0),
+                        "expiration",
+                        clr_reason or "session_closed",
+                        clr_rem or 60.0,
+                        sources=["expiration_guard"],
+                    )
+                    return 2.0
                 if self.has_pending_orders():
                     logger.debug(f"⏳ [Futures Expiration] Ожидание исполнения активной заявки перед автозакрытием {self.ticker}...")
                     return 2.0
@@ -787,37 +1018,54 @@ class FuturesBot(MABot):
                 self._last_close_reason = "expiration"
                 self._last_close_sources = ["expiration_guard"]
                 self._next_order_context = {"reason": "expiration", "sources": ["expiration_guard"]}
+                exp_phase_msg = (
+                    f"Наступил день экспирации {self.ticker} ({self.expiration_date})"
+                    if days <= 0
+                    else f"До экспирации {self.ticker} ({self.expiration_date}) осталось {days} дн. (порог <= {self.close_before_expiration_days} дн.)"
+                )
                 closed_ok = False
                 try:
                     if self.position_open and self.current_quantity > 0:
                         logger.warning(
-                            f"🚨 [Futures Expiration] Наступил день экспирации {self.ticker} ({self.expiration_date}). "
+                            f"🚨 [Futures Expiration] {exp_phase_msg}. "
                             f"Автоматическое закрытие LONG ({self.current_quantity:.0f} контр.)."
                         )
                         closed_ok = self.close_long()
                     elif self.short_position_open and self.short_quantity > 0:
                         logger.warning(
-                            f"🚨 [Futures Expiration] Наступил день экспирации {self.ticker} ({self.expiration_date}). "
+                            f"🚨 [Futures Expiration] {exp_phase_msg}. "
                             f"Автоматическое закрытие SHORT ({self.short_quantity:.0f} контр.)."
                         )
                         closed_ok = self.close_short()
                 finally:
                     self._next_order_context = None
+                    self._last_close_reason = "expiration"
+                    self._last_close_sources = ["expiration_guard"]
 
                 if closed_ok:
-                    self._expiration_auto_closed = True
-                    self._peak_position_price = None
+                    is_flat_now = not self.position_open and not self.short_position_open
+                    self._expiration_auto_closed = is_flat_now
+                    if is_flat_now:
+                        self._peak_position_price = None
                     emit_trading_event(
                         bot_id=getattr(self, "bot_id", self.ticker),
                         user_id=getattr(self, "user_id", None),
                         category="risk_alerts",
                         severity="warn",
                         title=f"📅 {getattr(self, 'name', self.ticker)}: Автозакрытие к экспирации",
-                        message=f"Позиция по фьючерсу {self.ticker} автоматически закрыта в день экспирации ({self.expiration_date}).",
+                        message=(
+                            f"Позиция по фьючерсу {self.ticker} автоматически закрыта перед экспирацией "
+                            f"({self.expiration_date}, осталось {days} дн.)."
+                        ),
                         ticker=self.ticker,
                         bot_name=getattr(self, "name", self.ticker),
                         broker=getattr(self, "broker_name", "БКС"),
-                        details={"expirationDate": self.expiration_date, "daysToExpiration": days, "price": curr_p},
+                        details={
+                            "expirationDate": self.expiration_date,
+                            "daysToExpiration": days,
+                            "closeBeforeExpirationDays": self.close_before_expiration_days,
+                            "price": curr_p,
+                        },
                     )
                 return 2.0
         return None
@@ -832,11 +1080,13 @@ class FuturesBot(MABot):
             "close_before_expiration_days": self.close_before_expiration_days,
             "auto_close_on_expiration": self.auto_close_on_expiration,
             "avoid_clearing_minutes": self.avoid_clearing_minutes,
+            "allow_min_one_contract": self.allow_min_one_contract,
         }
 
     def _extra_state_data(self) -> Dict[str, Any]:
         in_clr, clr_reason = self.is_in_clearing_or_buffer()
         days_exp = self.get_days_to_expiration()
+        cal_days_exp = self.get_calendar_days_to_expiration()
         pos_side = "sell" if self.short_position_open else "buy"
         eff_margin = self.get_effective_initial_margin(side=pos_side, ref_price=self.cached_price)
         notional_rub = self.get_contract_notional_rub(self.cached_price)
@@ -853,13 +1103,17 @@ class FuturesBot(MABot):
                 "contract_notional_rub": round(notional_rub, 2) if notional_rub > 0 else None,
                 "expiration_date": getattr(self, "expiration_date", None),
                 "days_to_expiration": days_exp,
+                "calendar_days_to_expiration": cal_days_exp,
                 "basic_asset": getattr(self, "basic_asset", None),
                 "max_contracts": self.max_contracts,
                 "close_before_expiration_days": self.close_before_expiration_days,
                 "auto_close_on_expiration": self.auto_close_on_expiration,
                 "avoid_clearing_minutes": self.avoid_clearing_minutes,
+                "allow_min_one_contract": self.allow_min_one_contract,
                 "in_clearing_or_buffer": bool(in_clr),
                 "clearing_guard_reason": clr_reason or None,
+                "exchange_clock_offset_sec": round(float(get_exchange_clock_offset_sec() or 0.0), 3),
+                "spec_refresh_slot": getattr(self, "_last_spec_refresh_slot", None),
                 "expiration_entry_blocked": bool(self.is_expiration_entry_blocked()),
                 "unrealized_pnl_rub": round(unr_rub, 2),
                 "unrealized_pnl_pct": round(unr_pct, 2),

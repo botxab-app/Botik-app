@@ -42,7 +42,9 @@ test('GET /api/backtest/capabilities returns modes, timeframes, limits, and comm
     assert.ok(body.data.timeframes.includes('M5'));
     assert.equal(typeof body.data.brokerCommissions.bcs, 'number');
     assert.equal(typeof body.data.brokerFuturesCommissions?.bcs, 'number');
-    assert.equal(body.data.brokerFuturesCommissions.bcs, 0.00005);
+    assert.equal(body.data.brokerFuturesCommissions.bcs, 0.00025);
+    assert.equal(body.data.brokerFuturesCommissions.tbank, 0.0004);
+    assert.ok(Array.isArray(body.data.brokerFuturesTariffs?.tbank));
     assert.equal(body.data.limits.maxConcurrentPerUser, 1);
   } finally {
     server.close();
@@ -1008,6 +1010,10 @@ test('POST /api/backtest/run executes FORTS futures backtest end-to-end and save
     assert.equal(body.data.dataset.class_code, 'SPBFUT');
     assert.equal(body.data.summary.step_price, 7.8);
     assert.equal(body.data.summary.max_contracts, 3);
+    assert.ok(Array.isArray(body.data.warnings));
+    assert.ok(body.data.warnings.some((w: any) => w.code === 'constant_futures_spec'));
+    assert.ok(body.data.warnings.some((w: any) => w.code === 'early_low_liquidity'));
+    assert.ok(body.data.commission_info && body.data.commission_info.mode === 'percent');
 
     // Save solely by runId (no body.params) -> backtestStore must normalize snake_case storedParams to camelCase
     const saveRes = await fetch(`${baseUrl}/api/backtests/saved`, {
@@ -1106,6 +1112,57 @@ test('validateAndNormalizeBacktestRequest clears bot FORTS overrides on explicit
         (err.code === 'OUT_OF_RANGE' || err.code === 'INVALID_NUMBER')
     );
   }
+});
+
+test('validateAndNormalizeBacktestRequest normalizes futures per_contract commission tariff and exchange fee', () => {
+  const fakeUser: any = {
+    id: 'fut-tariff-user',
+    email: 'futtariff@example.com',
+    name: 'Tariff Trader',
+    role: 'trader',
+    bots: [],
+  };
+
+  const normalized = validateAndNormalizeBacktestRequest(
+    {
+      ticker: 'SIM7',
+      classCode: 'SPBFUT',
+      strategy: 'futures',
+      mode: 'm1_fast',
+      broker: 'bcs',
+      startDate: '2026-04-01',
+      endDate: '2026-04-05',
+      commissionMode: 'per_contract',
+      commissionPerContract: 3.0,
+      exchangeFeePerContract: 1.5,
+      commissionTariff: 'bcs_per_contract',
+    },
+    fakeUser
+  );
+
+  assert.equal(normalized.commission_mode, 'per_contract');
+  assert.equal(normalized.commission_per_contract, 3.0);
+  assert.equal(normalized.exchange_fee_per_contract, 1.5);
+  assert.equal(normalized.commission_tariff, 'bcs_per_contract');
+  assert.equal(normalized.auto_close_on_expiration, true);
+  assert.equal(normalized.allow_min_one_contract, false);
+
+  const normalizedOptIn = validateAndNormalizeBacktestRequest(
+    {
+      ticker: 'SIM7',
+      classCode: 'SPBFUT',
+      strategy: 'futures',
+      mode: 'm1_fast',
+      broker: 'tbank',
+      startDate: '2026-04-01',
+      endDate: '2026-04-05',
+      allowMinOneContract: true,
+      autoCloseOnExpiration: false,
+    },
+    fakeUser
+  );
+  assert.equal(normalizedOptIn.allow_min_one_contract, true);
+  assert.equal(normalizedOptIn.auto_close_on_expiration, false);
 });
 
 

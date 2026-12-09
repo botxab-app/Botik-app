@@ -94,6 +94,8 @@ interface MultikStepProps {
   setCloseBeforeExpirationDays?: (v: number) => void;
   autoCloseOnExpiration?: boolean;
   setAutoCloseOnExpiration?: (v: boolean) => void;
+  allowMinOneContract?: boolean;
+  setAllowMinOneContract?: (v: boolean) => void;
   fallbackStepPrice?: number;
   setFallbackStepPrice?: (v: number | undefined) => void;
   fallbackInitialMargin?: number;
@@ -798,8 +800,10 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setAvoidClearingMinutes,
   closeBeforeExpirationDays = 1,
   setCloseBeforeExpirationDays,
-  autoCloseOnExpiration = false,
+  autoCloseOnExpiration = true,
   setAutoCloseOnExpiration,
+  allowMinOneContract = false,
+  setAllowMinOneContract,
   selectedSecurity,
 }) => {
   const isFutures = botType === 'futures';
@@ -1031,9 +1035,22 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           </div>
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
             {isFutures
-              ? 'Доля свободного депозита под гарантийное обеспечение (ГО) контрактов.'
+              ? `Доля свободного депозита под ГО${selectedSecurity?.initialMargin ? ` (ГО 1 контр. ≈ ${Math.round(selectedSecurity.initialMargin).toLocaleString('ru-RU')} ₽)` : ''}. Если лимит меньше ГО 1 контракта, вход пропускается.`
               : 'Доля депозита на одну открытую сделку.'}
           </p>
+          {isFutures && (
+            <label className="pt-1 flex items-start gap-2 text-[11px] text-gray-600 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(allowMinOneContract)}
+                onChange={(e) => setAllowMinOneContract?.(e.target.checked)}
+                className="w-3.5 h-3.5 mt-0.5 accent-cyan-600 rounded cursor-pointer shrink-0"
+              />
+              <span className="leading-snug">
+                Разрешить минимум 1 контракт (игнорировать % лимит при нехватке доли, если хватает депозита на ГО)
+              </span>
+            </label>
+          )}
         </div>
 
         <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
@@ -1301,7 +1318,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
                 className="w-full px-3 py-1.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
               />
               <span className="text-[10px] text-gray-400 dark:text-slate-500 block">
-                Блокирует новые входы за N дней до даты экспирации.
+                Блокирует новые входы (и запускает автозакрытие, если оно включено) за N дней до экспирации.
               </span>
             </div>
           </div>
@@ -1310,10 +1327,10 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
             <label className="p-3.5 rounded-xl bg-white dark:bg-slate-900/80 border border-cyan-200/70 dark:border-slate-700 flex items-start justify-between gap-3 cursor-pointer">
               <div>
                 <div className="font-bold text-xs text-gray-900 dark:text-white">
-                  Автозакрытие в день экспирации
+                  Автозакрытие за N дн. до экспирации
                 </div>
                 <p className="text-[10px] text-gray-400 dark:text-slate-500 mt-0.5 leading-snug">
-                  Принудительно закроет открытую позицию в последний день торгов контракта.
+                  Принудительно закроет открытую позицию за {closeBeforeExpirationDays} дн. до экспирации (совпадает с порогом запрета входов). Рекомендуется держать включённым.
                 </p>
               </div>
               <input

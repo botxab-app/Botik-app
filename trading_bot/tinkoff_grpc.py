@@ -679,11 +679,24 @@ def decode_positions_resp(buf: bytes) -> Dict[str, Any]:
             "ticker": _get_str(sf, 6),
             "classCode": _get_str(sf, 7),
         })
+    futures = []
+    for fut_buf in _get_bytes_list(f, 5):
+        ff = _parse_proto_fields(fut_buf)
+        futures.append({
+            "figi": _get_str(ff, 1),
+            "blocked": _get_int64(ff, 2, 0),
+            "balance": _get_int64(ff, 3, 0),
+            "positionUid": _get_str(ff, 4),
+            "instrumentUid": _get_str(ff, 5),
+            "ticker": _get_str(ff, 6),
+            "classCode": _get_str(ff, 7) or "SPBFUT",
+        })
     return {
         "money": money,
         "blocked": blocked,
         "securities": securities,
         "limitsLoadingInProgress": _get_bool(f, 4, False),
+        "futures": futures,
         "accountId": _get_str(f, 15),
     }
 
@@ -710,6 +723,7 @@ def decode_portfolio_resp(buf: bytes) -> Dict[str, Any]:
             "blockedLots": decode_quotation(_get_bytes(pf, 22)),
             "positionUid": _get_str(pf, 24),
             "instrumentUid": _get_str(pf, 25),
+            "varMargin": decode_money_value(_get_bytes(pf, 26)),
             "ticker": _get_str(pf, 32),
             "classCode": _get_str(pf, 33),
         })
@@ -719,6 +733,7 @@ def decode_portfolio_resp(buf: bytes) -> Dict[str, Any]:
         "expectedYield": decode_quotation(_get_bytes(f, 6)),
         "positions": positions,
         "accountId": _get_str(f, 8),
+        "totalAmountFutures": decode_money_value(_get_bytes(f, 10)),
         "totalAmountPortfolio": decode_money_value(_get_bytes(f, 11)),
     }
 

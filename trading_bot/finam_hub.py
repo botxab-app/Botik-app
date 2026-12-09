@@ -545,6 +545,7 @@ class FinamAccountHub:
             acc_obj = getattr(acc_resp, "account", None) or acc_resp
             equity = _parse_finam_decimal(getattr(acc_obj, "equity", None), 0.0)
             rub_val = 0.0
+            has_margin_blocked = False
             cash_list = getattr(acc_obj, "cash", None)
             if cash_list:
                 for c in cash_list:
@@ -552,11 +553,26 @@ class FinamAccountHub:
                     if cur == "RUB" or not cur:
                         rub_val = _parse_finam_decimal(c, 0.0)
                         break
-            if rub_val == 0.0:
-                pmc = getattr(acc_obj, "portfolio_mc", None)
-                if pmc is not None:
-                    rub_val = _parse_finam_decimal(getattr(pmc, "available_cash", None), 0.0)
-            if rub_val == 0.0 and equity > 0:
+
+            pforts = getattr(acc_obj, "portfolio_forts", None)
+            if pforts is not None:
+                forts_avail = _parse_finam_decimal(getattr(pforts, "available_cash", None), 0.0)
+                forts_res = _parse_finam_decimal(getattr(pforts, "money_reserved", None), 0.0)
+                if forts_res > 0:
+                    has_margin_blocked = True
+                if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
+                    rub_val = forts_avail
+
+            pmc = getattr(acc_obj, "portfolio_mc", None)
+            if pmc is not None:
+                mc_avail = _parse_finam_decimal(getattr(pmc, "available_cash", None), 0.0)
+                mc_im = _parse_finam_decimal(getattr(pmc, "initial_margin", None), 0.0)
+                if mc_im > 0:
+                    has_margin_blocked = True
+                if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
+                    rub_val = mc_avail
+
+            if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
                 rub_val = equity
             if equity == 0.0 and rub_val > 0:
                 equity = rub_val
@@ -575,6 +591,7 @@ class FinamAccountHub:
                     pnl = _parse_finam_decimal(getattr(pos, "unrealized_pnl", None), 0.0)
                     parsed_positions.append({
                         "ticker": ticker,
+                        "symbol": sym,
                         "quantity": qty,
                         "average_price": avg_p,
                         "current_price": cur_p,

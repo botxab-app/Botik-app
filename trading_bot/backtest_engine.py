@@ -698,7 +698,12 @@ def _build_futures_kwargs(
     kwargs["close_before_expiration_days"] = max(0, int(close_exp_raw if close_exp_raw is not None else 1))
 
     kwargs["auto_close_on_expiration"] = _to_bool(
-        _pick(config, "auto_close_on_expiration", "autoCloseOnExpiration", default=False),
+        _pick(config, "auto_close_on_expiration", "autoCloseOnExpiration", default=True),
+        True,
+    )
+
+    kwargs["allow_min_one_contract"] = _to_bool(
+        _pick(config, "allow_min_one_contract", "allowMinOneContract", default=False),
         False,
     )
 
@@ -981,10 +986,18 @@ def run_backtest(
     else:
         is_fut_comm = (strategy == "futures" or getattr(dataset.ticker_info, "is_futures", False))
         commission_rate = (
-            BROKER_DEFAULT_FUTURES_COMMISSION.get(broker_profile, 0.00005)
+            BROKER_DEFAULT_FUTURES_COMMISSION.get(broker_profile, 0.00025)
             if is_fut_comm
             else BROKER_DEFAULT_COMMISSION.get(broker_profile, 0.0004)
         )
+
+    raw_comm_mode = str(_pick(cfg, "commission_mode", "commissionMode", default="percent") or "percent").strip().lower()
+    commission_mode = "per_contract" if (raw_comm_mode == "per_contract" and (strategy == "futures" or getattr(dataset.ticker_info, "is_futures", False))) else "percent"
+    raw_per_contract = _pick(cfg, "commission_per_contract", "commissionPerContract", default=0.0)
+    commission_per_contract = max(0.0, float(raw_per_contract or 0.0))
+    raw_ex_fee = _pick(cfg, "exchange_fee_per_contract", "exchangeFeePerContract", default=0.0)
+    exchange_fee_per_contract = max(0.0, float(raw_ex_fee or 0.0))
+    commission_tariff = str(_pick(cfg, "commission_tariff", "commissionTariff", default="") or "").strip()
 
     spread_steps_raw = _pick(cfg, "spread_steps", "spreadSteps", default=None)
     spread_steps = int(spread_steps_raw) if spread_steps_raw is not None else None
@@ -1017,6 +1030,7 @@ def run_backtest(
         else start_price
     )
 
+    settle_clearing_vm = _to_bool(_pick(cfg, "settle_clearing_vm", "settleClearingVm", default=True), True)
     adapter = BacktestExchangeAdapter(
         ticker_info=dataset.ticker_info,
         initial_cash=initial_cash,
@@ -1031,6 +1045,10 @@ def run_backtest(
         candle_timeframe_minutes=dataset.interval_minutes,
         fallback_step_price=fb_step_price,
         fallback_initial_margin=fb_initial_margin,
+        commission_mode=commission_mode,
+        commission_per_contract=commission_per_contract,
+        exchange_fee_per_contract=exchange_fee_per_contract,
+        settle_clearing_vm=settle_clearing_vm,
     )
     adapter.update_market_price(init_ref_price, dt_utc=start_sim_dt)
     adapter.record_equity_point(mark_price=init_ref_price)
@@ -1164,6 +1182,84 @@ def run_backtest(
 
         sub_tf_descents = 0
         sub_bars_evaluated = 0
+
+        exp_date_str = str(
+            getattr(bot_obj, "expiration_date", None)
+            or getattr(dataset.ticker_info, "expiration_date", None)
+            or ""
+        ).strip()
+        exp_date_obj = None
+        if exp_date_str:
+            try:
+                exp_date_obj = datetime.fromisoformat(exp_date_str.split("T")[0].split(" ")[0]).date()
+            except Exception:
+                exp_date_obj = None
+        exp_settlement_override = _pick(
+            cfg,
+            "expiration_settlement_price",
+            "expirationSettlementPrice",
+            default=None,
+        )
+        exp_settle_price_override = (
+            float(exp_settlement_override)
+            if (exp_settlement_override is not None and float(exp_settlement_override) > 0)
+            else None
+        )
+        expiration_settled_info: Optional[Dict[str, Any]] = None
+        last_on_or_before_exp_dt: Optional[datetime] = None
+        last_on_or_before_exp_price: float = float(init_ref_price or 0.0)
+
+        def _try_force_expiration_settlement(settle_dt: datetime, settle_price: float) -> None:
+            nonlocal expiration_settled_info
+            if not (strategy == "futures" or adapter.is_futures):
+                return
+            if exp_date_obj is None or expiration_settled_info is not None:
+                return
+            if abs(adapter.position_qty) <= 1e-9:
+                return
+            eff_p = float(exp_settle_price_override or settle_price or adapter.current_price or 0.0)
+            if eff_p <= 0:
+                return
+            closed_qty_abs = int(round(abs(adapter.position_qty)))
+            closed_side = "LONG" if adapter.position_qty > 0 else "SHORT"
+            clock.set_dt(settle_dt)
+            bot_obj._last_close_reason = "expiration_settlement"
+            bot_obj._last_close_sources = ["expiration_guard"]
+            res = adapter.force_settle_expiration(dataset.ticker, settlement_price=eff_p, dt_utc=settle_dt)
+            if res is not None and res.executed_qty > 0:
+                bot_obj.position_open = False
+                bot_obj.short_position_open = False
+                bot_obj.current_quantity = 0.0
+                bot_obj.short_quantity = 0.0
+                bot_obj.average_price = 0.0
+                bot_obj.short_average_price = 0.0
+                bot_obj.current_invested = 0.0
+                bot_obj.short_invested = 0.0
+                bot_obj._peak_position_price = None
+                bot_obj._expiration_auto_closed = True
+                if hasattr(bot_obj, "clear_deferred_order"):
+                    bot_obj.clear_deferred_order("Принудительная экспирация контракта")
+                _sync_after_fills([])
+                adapter.record_equity_point(mark_price=float(res.avg_price or eff_p))
+                expiration_settled_info = {
+                    "time": settle_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "price": round(float(res.avg_price or eff_p), dataset.ticker_info.price_scale),
+                    "quantity": closed_qty_abs,
+                    "side": closed_side,
+                    "expiration_date": exp_date_obj.isoformat(),
+                }
+
+        def _track_exp_transition(bar_dt_utc: datetime, bar_price: float) -> None:
+            nonlocal last_on_or_before_exp_dt, last_on_or_before_exp_price
+            if exp_date_obj is None or expiration_settled_info is not None:
+                return
+            d_msk = bar_dt_utc.astimezone(MSK_TZ).date()
+            if d_msk <= exp_date_obj:
+                last_on_or_before_exp_dt = bar_dt_utc
+                if bar_price > 0:
+                    last_on_or_before_exp_price = float(bar_price)
+            elif last_on_or_before_exp_dt is not None and abs(adapter.position_qty) > 1e-9:
+                _try_force_expiration_settlement(last_on_or_before_exp_dt, last_on_or_before_exp_price)
 
         # ----------------- ПРОГОН ПО РЕЖИМУ -----------------
         if mode == "tf_closed":
@@ -1365,10 +1461,12 @@ def run_backtest(
                     _on_bot_step(main_eval_dt, main_close, matched)
 
                 adapter.record_equity_point(mark_price=main_close)
+                _track_exp_transition(main_eval_dt, main_close)
 
         elif mode == "m1_fast":
             for bar in dataset.m1_candles:
                 bar_dt = parse_utc_datetime(bar.get("time")) or clock.now_utc()
+                _track_exp_transition(bar_dt, float(bar["close"]))
                 waypoints = adapter.intrabar_waypoints_m1(bar)
                 for idx, (wp_price, is_open) in enumerate(waypoints):
                     wp_dt = bar_dt.replace(second=min(59, idx * 15))
@@ -1382,6 +1480,7 @@ def run_backtest(
                     _on_bot_step(wp_dt, wp_price, matched)
                 adapter.append_closed_m1_candle(bar)
                 adapter.record_equity_point(mark_price=float(bar["close"]))
+                _track_exp_transition(bar_dt.replace(second=59), float(bar["close"]))
 
         else:
             # Режимы 'm1_liquidity' и 'ticks_real'
@@ -1402,6 +1501,7 @@ def run_backtest(
 
             for tick in dataset.ticks:
                 tick_dt = datetime.fromtimestamp(tick.ts_ms / 1000.0, tz=timezone.utc)
+                _track_exp_transition(tick_dt, float(tick.price))
 
                 # Закрываем минутные бары, которые завершились к моменту тика
                 while m1_idx < len(m1_bounds) and m1_bounds[m1_idx][0] <= tick_dt:
@@ -1436,6 +1536,15 @@ def run_backtest(
                 adapter.append_closed_m1_candle(closed_bar)
                 adapter.record_equity_point(mark_price=float(closed_bar["close"]))
                 m1_idx += 1
+
+        # Принудительная экспирация на последнем баре по расчётной цене, если контракт достиг/прошёл дату экспирации
+        if exp_date_obj is not None and abs(adapter.position_qty) > 1e-9 and expiration_settled_info is None:
+            end_sim_dt = clock.now_utc()
+            if end_sim_dt.astimezone(MSK_TZ).date() >= exp_date_obj:
+                _try_force_expiration_settlement(
+                    end_sim_dt,
+                    float(adapter.current_price or (dataset.tf_candles[-1]["close"] if mode == "tf_closed" and dataset.tf_candles else dataset.m1_candles[-1]["close"])),
+                )
 
     # 4. Финализация метрик и отчёта
     primary_bars = dataset.tf_candles if (mode == "tf_closed" and dataset.tf_candles) else dataset.m1_candles
@@ -1537,6 +1646,11 @@ def run_backtest(
         max_c = getattr(bot_obj, "max_contracts", None)
         if max_c is not None:
             summary["max_contracts"] = int(max_c)
+        summary["clearing_settlements_count"] = int(adapter.clearing_settlements_count)
+        summary["clearing_settled_vm_rub"] = round(float(adapter.clearing_settled_vm_rub or 0.0), 2)
+        summary["expiration_settled"] = bool(expiration_settled_info is not None)
+        if expiration_settled_info is not None:
+            summary["expiration_settlement_price"] = expiration_settled_info["price"]
 
     fast_p = int(_pick(cfg, "fast_period", "fastPeriod", default=9))
     slow_p = int(_pick(cfg, "slow_period", "slowPeriod", default=21))
@@ -1574,16 +1688,139 @@ def run_backtest(
         rsi_period=rsi_p,
     )
 
+    warnings: List[Dict[str, str]] = []
+    if strategy == "futures" or adapter.is_futures:
+        # п. 4.2: предупреждение о постоянных ГО и STEPPRICE на истории
+        basic_asset_str = str(
+            getattr(bot_obj, "basic_asset", None) or getattr(dataset.ticker_info, "basic_asset", None) or ""
+        ).strip().upper()
+        fx_linked_assets = ("RI", "RTS", "BR", "GD", "GOLD", "ED", "NG", "SILV", "SI", "CNY", "USD", "EUR", "CR")
+        is_fx_linked = any(basic_asset_str.startswith(pfx) for pfx in fx_linked_assets) or ticker[:2] in ("RI", "BR", "GD", "NG", "ED", "SI", "CR")
+        im_disp = summary.get("initial_margin") or adapter._unit_margin_rub("buy", last_price)
+        sp_disp = summary.get("step_price") or getattr(dataset.ticker_info, "step_price", None) or adapter.fallback_step_price
+        warnings.append({
+            "code": "constant_futures_spec",
+            "severity": "warn",
+            "title": "Постоянные ГО и стоимость шага цены",
+            "message": (
+                f"На всём периоде бэктеста использованы постоянные ГО ({round(float(im_disp or 0), 2):,.0f} ₽) "
+                f"и стоимость шага цены ({sp_disp or '—'} ₽) на дату расчёта. В реальных торгах биржа пересчитывает ГО ежедневно"
+                + (
+                    ", а для валютных и сырьевых контрактов (RI/BR/GD/Si и др.) стоимость шага меняется каждый день вслед за курсом доллара."
+                    if is_fx_linked
+                    else "."
+                )
+            ),
+        })
+
+        # п. 4.3: проверка жизненного цикла контракта (выход за экспирацию, ранняя низкая ликвидность, 1 контракт без роллирования)
+        exp_str = str(
+            summary.get("expiration_date")
+            or getattr(bot_obj, "expiration_date", None)
+            or getattr(dataset.ticker_info, "expiration_date", None)
+            or ""
+        ).strip()
+        warnings.append({
+            "code": "single_contract_no_roll",
+            "severity": "info",
+            "title": "Один контракт без роллирования",
+            "message": (
+                f"Симуляция проведена строго по одному контракту {dataset.ticker} без автоматического переключения (роллирования) на следующую серию."
+            ),
+        })
+        if exp_str:
+            try:
+                exp_dt = datetime.fromisoformat(exp_str.split("T")[0].split(" ")[0]).date()
+                start_msk_dt = dataset.start_dt_utc.astimezone(MSK_TZ).date()
+                end_msk_dt = dataset.end_dt_utc.astimezone(MSK_TZ).date()
+                if end_msk_dt > exp_dt:
+                    warnings.append({
+                        "code": "outside_expiration_range",
+                        "severity": "warn",
+                        "title": "Период выходит за дату экспирации",
+                        "message": (
+                            f"Дата окончания теста ({end_msk_dt.isoformat()}) позже даты экспирации контракта {dataset.ticker} ({exp_dt.isoformat()})."
+                        ),
+                    })
+                days_before_exp = (exp_dt - start_msk_dt).days
+                if days_before_exp > 90:
+                    warnings.append({
+                        "code": "early_low_liquidity",
+                        "severity": "warn",
+                        "title": "Ранний период с низкой ликвидностью",
+                        "message": (
+                            f"Начало теста ({start_msk_dt.isoformat()}) отстоит от экспирации ({exp_dt.isoformat()}) на {days_before_exp} дн. "
+                            f"Более чем за 90 дней до экспирации объёмы торгов в дальних сериях FORTS минимальны, а спреды шире."
+                        ),
+                    })
+            except Exception:
+                pass
+        else:
+            warnings.append({
+                "code": "missing_expiration_date",
+                "severity": "info",
+                "title": "Дата экспирации не определена",
+                "message": "Не удалось получить LASTTRADEDATE контракта для автоматической проверки диапазона экспирации.",
+            })
+        if expiration_settled_info is not None:
+            warnings.append({
+                "code": "forced_expiration_settlement",
+                "severity": "info",
+                "title": "Принудительная экспирация позиции",
+                "message": (
+                    f"Позиция {expiration_settled_info['side']} ({expiration_settled_info['quantity']} контр.) "
+                    f"принудительно закрыта на экспирации ({expiration_settled_info['expiration_date']}) "
+                    f"по расчётной цене {expiration_settled_info['price']} пт."
+                ),
+            })
+
+    # п. 4.4: допущения внутриминутного / по-свечного моделирования
+    if mode == "m1_fast":
+        warnings.append({
+            "code": "intrabar_m1_assumptions",
+            "severity": "info",
+            "title": "Допущения режима M1 (быстрый)",
+            "message": "Внутри каждой минутной свечи используется синтетический путь цены O → L/H → H/L → C без реального стакана и ленты сделок AllTrades.",
+        })
+    elif mode == "m1_liquidity" or dataset.ticks_source == "synthetic_from_m1":
+        warnings.append({
+            "code": "intrabar_m1_assumptions",
+            "severity": "info",
+            "title": "Синтетические микро-тики из M1",
+            "message": "Поток внутриминутных тиков восстановлен синтетически из OHLC минутных свечей; порядок срабатывания близких стопов и тейков внутри одной минуты приближённый.",
+        })
+    elif mode == "tf_closed":
+        warnings.append({
+            "code": "tf_closed_assumptions",
+            "severity": "info",
+            "title": "По закрытым свечам без внутрибаровых тиков",
+            "message": (
+                f"Индикаторы оцениваются по закрытым свечам {dataset.timeframe}, а защитные выходы (Adverse/Breakeven) — "
+                f"по закрытию свечей младшего ТФ {dataset.sub_timeframe or 'M1'} без моделирования внутрибаровых проколов."
+            ),
+        })
+
+    commission_info = {
+        "mode": adapter.commission_mode,
+        "rate": commission_rate,
+        "percent": round(commission_rate * 100.0, 6),
+        "per_contract_rub": round(adapter.commission_per_contract, 4),
+        "exchange_fee_rub": round(adapter.exchange_fee_per_contract, 4),
+        "tariff": commission_tariff,
+    }
+
     elapsed_ms = int(round((_REAL_TIME_FN() - t_started) * 1000))
     if progress_cb:
         progress_cb("Отчёт бэктеста сформирован", 100)
 
-    return {
+    report: Dict[str, Any] = {
         "ok": True,
         "strategy": strategy,
         "mode": mode,
         "broker_profile": broker_profile,
         "commission_rate": commission_rate,
+        "commission_info": commission_info,
+        "warnings": warnings,
         "elapsed_ms": elapsed_ms,
         "dataset": dataset.summary(),
         "summary": summary,
@@ -1592,6 +1829,9 @@ def run_backtest(
         "equity_curve": _downsample_equity_curve(adapter.equity_curve, max_points=400),
         "candles": chart_candles,
     }
+    if strategy == "futures" or adapter.is_futures:
+        report["clearing_events"] = list(adapter.clearing_events)
+    return report
 
 
 def _configure_stdio_for_json_cli() -> None:

@@ -75,7 +75,7 @@ class PaperAdapter(BaseExchangeAdapter):
         return "TQBR"
 
     @staticmethod
-    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_moex_futures_spec(ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         try:
             from ..utils import get_futures_spec_moex
         except ImportError:
@@ -87,7 +87,7 @@ class PaperAdapter(BaseExchangeAdapter):
                 except ImportError:
                     return None
         try:
-            return get_futures_spec_moex(ticker)
+            return get_futures_spec_moex(ticker, force_refresh=force_refresh)
         except Exception:
             return None
 
@@ -216,18 +216,24 @@ class PaperAdapter(BaseExchangeAdapter):
             step_price=1.0,
         )
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
         hint_cc = self._resolve_class_code(clean, class_code)
         want_futures = is_futures_class_code(hint_cc)
 
-        with self._lock:
-            cached = self._ticker_info_cache.get(clean)
-            if cached is not None and not (want_futures and not cached.is_futures):
-                return cached
+        if not force_refresh:
+            with self._lock:
+                cached = self._ticker_info_cache.get(clean)
+                if cached is not None and not (want_futures and not cached.is_futures):
+                    return cached
 
         if want_futures:
-            spec = self._load_moex_futures_spec(clean)
+            spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             info = self._build_futures_ticker_info(clean, spec)
             with self._lock:
                 self._ticker_class_cache[clean] = "SPBFUT"
@@ -260,7 +266,7 @@ class PaperAdapter(BaseExchangeAdapter):
             pass
 
         if class_code is None:
-            spec = self._load_moex_futures_spec(clean)
+            spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if spec:
                 info = self._build_futures_ticker_info(clean, spec)
                 with self._lock:

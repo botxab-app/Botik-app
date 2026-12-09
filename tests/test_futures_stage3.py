@@ -176,8 +176,9 @@ class FakeFuturesAdapter(BaseExchangeAdapter):
         self.recorded_calls.append(("get_ticker_price", class_code))
         return self.price
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None, force_refresh: bool = False) -> Optional[TickerInfo]:
         self.recorded_calls.append(("get_ticker_info", class_code))
+        self.recorded_calls.append(("get_ticker_info_force", force_refresh))
         return TickerInfo(
             ticker=ticker,
             class_code=class_code or self.class_code,
@@ -758,6 +759,435 @@ class TestFuturesStage3Bot(unittest.TestCase):
                     self.assertEqual(bot.get_effective_step_price(), 18.45)
                     self.assertEqual(bot.get_effective_initial_margin("buy"), 25000.0)
 
+    def test_position_sizing_skips_when_budget_below_single_contract_margin_unless_opted_in(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="SIM6",
+                price=90000.0,
+                price_step=1.0,
+                step_price=1.0,
+                initial_margin_buy=30000.0,
+                initial_margin_sell=30000.0,
+                cash=100000.0,
+            )
+            bot = _make_futures_bot(tmpdir, adapter)
+            self.assertFalse(bot.allow_min_one_contract)
+            # Депозит 100k, ГО = 30k: 10% (10k) и 29% (29k) < 30k -> вход пропущен (0)
+            self.assertEqual(bot.calculate_quantity(90000.0, 10, side="buy"), 0)
+            self.assertEqual(bot.calculate_quantity(90000.0, 29, side="buy"), 0)
+            # 30% (30k) -> 1 контракт; 100% (100k) -> 3 контракта
+            self.assertEqual(bot.calculate_quantity(90000.0, 30, side="buy"), 1)
+            self.assertEqual(bot.calculate_quantity(90000.0, 100, side="buy"), 3)
+            with patch.object(bot, "is_in_clearing_or_buffer", return_value=(False, "")):
+                self.assertFalse(bot.open_long(10, limit_price=90000.0))
+            self.assertEqual(len(adapter.sent_orders), 0)
+
+            # При явном opt-in allow_min_one_contract=True при нехватке % лимита берется 1 контракт
+            bot_opt = _make_futures_bot(tmpdir, adapter, allow_min_one_contract=True)
+            self.assertTrue(bot_opt.allow_min_one_contract)
+            self.assertEqual(bot_opt.calculate_quantity(90000.0, 10, side="buy"), 1)
+            self.assertEqual(bot_opt.calculate_quantity(90000.0, 100, side="buy"), 3)
+
+    def test_auto_close_on_expiration_defaults_true_and_triggers_at_threshold_days(self):
+        today_msk = datetime.now(timezone.utc).astimezone(MSK_TZ).date()
+        exp_in_2d = (today_msk + timedelta(days=2)).isoformat()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="SIM6",
+                price=90500.0,
+                price_step=1.0,
+                step_price=1.0,
+                expiration_date=exp_in_2d,
+            )
+            # По умолчанию auto_close_on_expiration=True
+            bot = _make_futures_bot(
+                tmpdir,
+                adapter,
+                close_before_expiration_days=2,
+            )
+            self.assertTrue(bot.auto_close_on_expiration)
+            bot.position_open = True
+            bot.current_quantity = 2.0
+            bot.average_price = 90000.0
+            adapter.pos_qty = 2.0
+            adapter.pos_avg = 90000.0
+
+            # За 2 дня до экспирации при close_before_expiration_days=2 позиция автозакрывается
+            sleep_sec = bot._pre_tick_guard(1000.0, 90500.0, True)
+            self.assertEqual(sleep_sec, 2.0)
+            self.assertEqual(bot._last_close_reason, "expiration")
+            self.assertEqual(len(adapter.sent_orders), 1)
+            self.assertEqual(adapter.sent_orders[0]["side"].lower(), "sell")
+            self.assertEqual(adapter.sent_orders[0]["quantity"], 2)
+
+            # При явном auto_close_on_expiration=False позиция не закрывается
+            adapter.sent_orders.clear()
+            bot_off = _make_futures_bot(
+                tmpdir,
+                adapter,
+                close_before_expiration_days=2,
+                auto_close_on_expiration=False,
+            )
+            self.assertFalse(bot_off.auto_close_on_expiration)
+            bot_off.position_open = True
+            bot_off.current_quantity = 2.0
+            bot_off.average_price = 90000.0
+            self.assertIsNone(bot_off._pre_tick_guard(1000.0, 90500.0, True))
+            self.assertEqual(len(adapter.sent_orders), 0)
+
+    def test_partial_fill_on_close_long_and_close_short_no_desync_or_phantom_flip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="RIM6",
+                price=110200.0,
+                price_step=10.0,
+                step_price=18.45,
+                initial_margin_buy=15000.0,
+                initial_margin_sell=16000.0,
+                cash=100000.0,
+            )
+            # Проверяем режим market-заявок, где раньше close_long() преждевременно обнулял current_quantity = 0
+            bot = _make_futures_bot(tmpdir, adapter, order_type="market", trade_mode="both")
+            bot.position_open = True
+            bot.current_quantity = 5.0
+            bot.average_price = 110000.0
+            bot.current_invested = 75000.0
+            bot._peak_position_price = 110300.0
+            adapter.pos_qty = 5.0
+            adapter.pos_avg = 110000.0
+
+            # Моделируем частичное исполнение закрывающего ордера: 2 из 5 контрактов исполнены сразу
+            def _partial_close_market(ticker, side, quantity, client_order_id=None):
+                oid = "ord_partial_close_1"
+                cid_val = client_order_id or "cid_partial_close_1"
+                adapter.sent_orders.append({
+                    "order_id": oid,
+                    "client_order_id": cid_val,
+                    "order_type": "market",
+                    "ticker": ticker,
+                    "side": side.value,
+                    "quantity": quantity,
+                    "price": 110200.0,
+                })
+                adapter.pos_qty = 3.0
+                res = OrderResult(
+                    success=True,
+                    order_id=oid,
+                    client_order_id=cid_val,
+                    status=OrderStatus.PARTIALLY_FILLED,
+                    executed_qty=2.0,
+                    avg_price=110200.0,
+                    commission=4.0,
+                    broker="bcs",
+                )
+                adapter.order_statuses[oid] = res
+                adapter.order_statuses[cid_val] = res
+                return res
+
+            with patch.object(adapter, "place_market_order", side_effect=_partial_close_market):
+                closed = bot.close_long()
+            self.assertTrue(closed)
+            # Позиция НЕ должна сброситься в 0 и НЕ должна перевернуться в фантомный SHORT: остаток = 3 контракта
+            self.assertTrue(bot.position_open)
+            self.assertFalse(bot.short_position_open)
+            self.assertEqual(bot.current_quantity, 3.0)
+            self.assertEqual(bot.short_quantity, 0.0)
+            self.assertEqual(bot._peak_position_price, 110300.0)
+            # Частичный P&L за 2 исполненных контракта (+200 пт -> 20 * 18.45 * 2 - 4 = 734.0 ₽) учтён сразу
+            self.assertAlmostEqual(bot.realized_pl, 734.0, places=2)
+
+            # Если в очереди стоял разворот REVERSE_TO_SHORT, а по частично исполненному закрытию наступил таймаут 120 с,
+            # бот отменяет остаток, создаёт PARTIAL_FILL_REMAINDER на 3 контракта и сохраняет pending_reverse_order
+            bot._register_deferred_order(
+                {
+                    "side": "sell",
+                    "price": 110200.0,
+                    "signal_price": 110200.0,
+                    "is_short": True,
+                    "is_closing": False,
+                    "signal_reason": "reverse",
+                },
+                reason="REVERSE_TO_SHORT",
+            )
+            active_cid = bot.active_orders[0]
+            bot._active_order_meta[active_cid]["partial_fill_at"] = datetime.now(timezone.utc).timestamp() - 130.0
+            bot.reconcile_active_orders(force=True)
+
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "PARTIAL_FILL_REMAINDER")
+            self.assertTrue(bot.deferred_order["is_closing"])
+            self.assertEqual(bot.deferred_order["quantity"], 3)
+            self.assertIn("pending_reverse_order", bot.deferred_order)
+            self.assertEqual(bot.deferred_order["pending_reverse_order"]["reason"], "REVERSE_TO_SHORT")
+            # P&L не задвоился при отмене частично исполненного ордера
+            self.assertAlmostEqual(bot.realized_pl, 734.0, places=2)
+
+            # Дозакрываем оставшиеся 3 контракта: позиция полностью закрывается, а REVERSE_TO_SHORT восстанавливается
+            bot.close_long()
+            self.assertFalse(bot.position_open)
+            self.assertFalse(bot.short_position_open)
+            self.assertEqual(bot.current_quantity, 0.0)
+            # Итоговый P&L за все 5 контрактов: 734.0 + (20 * 18.45 * 3) = 734.0 + 1107.0 = 1841.0 ₽
+            self.assertAlmostEqual(bot.realized_pl, 1841.0, places=2)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "REVERSE_TO_SHORT")
+            self.assertFalse(bot.deferred_order["is_closing"])
+
+            # Дополнительная проверка защиты _apply_local_execution(..., is_closing=True):
+            # даже если придёт дублирующий пакет закрытия сверх остатка, позиция не уйдёт в противоположный знак
+            bot._apply_local_execution("2", 5.0, 110200.0, is_closing=True)
+            self.assertFalse(bot.position_open)
+            self.assertFalse(bot.short_position_open)
+            self.assertEqual(bot.current_quantity, 0.0)
+            self.assertEqual(bot.short_quantity, 0.0)
+
+    def test_exchange_clock_offset_synchronization_for_clearing_windows(self):
+        from trading_bot.utils import (
+            get_exchange_clock_offset_sec,
+            set_exchange_clock_offset_sec,
+            update_exchange_clock_offset_from_response,
+        )
+
+        class _FakeResp:
+            def __init__(self, headers):
+                self.headers = headers
+
+        prev_offset = get_exchange_clock_offset_sec()
+        try:
+            set_exchange_clock_offset_sec(0.0)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                adapter = FakeFuturesAdapter(ticker="RIM6", price=110000.0, price_step=10.0, step_price=18.45)
+                adapter.server_time_utc = None
+                bot = _make_futures_bot(tmpdir, adapter, avoid_clearing_minutes=1)
+
+                # Локальные часы показывают 13:58:20 МСК (10:58:20 UTC) — еще вне 1-минутного буфера до 14:00,
+                # но сервер биржи опережает локальные часы на +105 секунд (на бирже уже 14:00:05 МСК — идет дневной клиринг!)
+                local_fake_utc = datetime(2026, 6, 1, 10, 58, 20, tzinfo=timezone.utc)
+                server_systime_msk = "2026-06-01 14:00:05"
+
+                with patch("trading_bot.utils.datetime") as mock_dt:
+                    mock_dt.now.return_value = local_fake_utc
+                    mock_dt.strptime = datetime.strptime
+                    mock_dt.fromisoformat = datetime.fromisoformat
+                    update_exchange_clock_offset_from_response(
+                        _FakeResp({}),
+                        local_now_utc=local_fake_utc,
+                        payload={
+                            "marketdata": {
+                                "columns": ["SECID", "SYSTIME"],
+                                "data": [["RIM6", server_systime_msk]],
+                            }
+                        },
+                    )
+                    self.assertAlmostEqual(get_exchange_clock_offset_sec(), 105.0, places=1)
+                    exch_now = bot.get_exchange_now_utc()
+                    self.assertEqual(exch_now, datetime(2026, 6, 1, 11, 0, 5, tzinfo=timezone.utc))
+                    in_clr, reason = bot.is_in_clearing_or_buffer()
+                    self.assertTrue(in_clr)
+                    self.assertEqual(reason, "day_clearing")
+                    in_actual, act_reason, clr_end = bot.is_in_actual_clearing()
+                    self.assertTrue(in_actual)
+                    self.assertEqual(act_reason, "day_clearing")
+                    self.assertEqual(clr_end, datetime(2026, 6, 1, 11, 5, 0, tzinfo=timezone.utc))
+        finally:
+            set_exchange_clock_offset_sec(prev_offset)
+
+    def test_protective_exits_and_broker_reject_during_forts_clearing_defer_without_spam(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="RIM6",
+                price=109000.0,
+                price_step=10.0,
+                step_price=18.45,
+                initial_margin_buy=15000.0,
+                initial_margin_sell=16000.0,
+                cash=100000.0,
+            )
+            bot = _make_futures_bot(
+                tmpdir,
+                adapter,
+                order_type="market",
+                adverse_exit_percent=1.0,
+                use_breakeven=True,
+                breakeven_percent=2.0,
+            )
+            bot.position_open = True
+            bot.current_quantity = 2.0
+            bot.average_price = 110000.0
+            bot.current_invested = 30000.0
+            adapter.pos_qty = 2.0
+            adapter.pos_avg = 110000.0
+
+            # 1. Во время дневного клиринга (14:02 МСК = 11:02 UTC) цена пробивает Adverse Exit (109000 при входе 110000):
+            # бот НЕ отправляет заявку в закрытую клиринговую сессию, а ставит CLEARING_DEFERRED_EXIT и кулдаун до 14:05:05 МСК
+            clearing_utc = datetime(2026, 6, 1, 11, 2, 0, tzinfo=timezone.utc)
+            clearing_end_utc = datetime(2026, 6, 1, 11, 5, 0, tzinfo=timezone.utc)
+            adapter.availability = TradingSessionAvailability(
+                available=False,
+                reason="Дневной клиринг FORTS (14:00–14:05 МСК)",
+                market_available=False,
+                limit_available=False,
+                session_key="2026-06-01:FORTS_DAY_CLEARING",
+            )
+            with patch.object(bot, "get_exchange_now_utc", return_value=clearing_utc), \
+                 patch.object(bot, "is_in_actual_clearing", return_value=(True, "day_clearing", clearing_end_utc)):
+                bot.run_tick()
+
+            self.assertEqual(len(adapter.sent_orders), 0)
+            self.assertTrue(bot.position_open)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "CLEARING_DEFERRED_EXIT")
+            self.assertTrue(bot.deferred_order["is_closing"])
+            self.assertEqual(bot.deferred_order["side"], "sell")
+            self.assertEqual(bot.deferred_order["signal_reason"], "adverse_exit")
+            self.assertEqual(bot.deferred_order["chases_count"], 0)
+
+            # 2. Если ордер был отправлен на самой границе 14:00:00 МСК и получил синхронный реджект клиринга от брокера:
+            # он НЕ должен увеличивать _market_reject_count и обязан поставить кулдаун до конца клиринга (~185 с)
+            bot.deferred_order = None
+            bot._clearing_cooldown_until_ts = 0.0
+            bot._order_retry_cooldown_until = 0.0
+            with patch("trading_bot.base_bot.get_exchange_now_utc", return_value=clearing_utc):
+                bot._handle_sync_order_reject(
+                    side="sell",
+                    qty=2,
+                    price=109000.0,
+                    is_short=False,
+                    is_closing=True,
+                    err_text="Биржа не принимает заявки: приостановлен режим торгов (клиринг FORTS)",
+                    is_limit=False,
+                )
+            self.assertEqual(getattr(bot, "_market_reject_count", 0), 0)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "CLEARING_DEFERRED_EXIT")
+            self.assertTrue(bot.deferred_order["is_closing"])
+            rem_cd = bot._order_retry_cooldown_until - time_module_now()
+            self.assertGreaterEqual(rem_cd, 175.0)
+
+            # 3. После окончания клиринга (14:05:10 МСК) рынок открывается и отложенный защитный выход закрывает позицию
+            post_clearing_utc = datetime(2026, 6, 1, 11, 5, 10, tzinfo=timezone.utc)
+            bot._clearing_cooldown_until_ts = 0.0
+            bot._order_retry_cooldown_until = 0.0
+            bot._last_adverse_exit_attempt_ts = 0.0
+            adapter.availability = TradingSessionAvailability(
+                available=True,
+                reason="FORTS основная сессия",
+                market_available=True,
+                limit_available=True,
+                session_key="2026-06-01:FORTS_MAIN",
+            )
+            with patch.object(bot, "get_exchange_now_utc", return_value=post_clearing_utc), \
+                 patch.object(bot, "is_in_actual_clearing", return_value=(False, "", None)):
+                bot.run_tick()
+
+            self.assertEqual(len(adapter.sent_orders), 1)
+            self.assertEqual(adapter.sent_orders[0]["side"].lower(), "sell")
+            self.assertEqual(adapter.sent_orders[0]["quantity"], 2)
+            self.assertFalse(bot.position_open)
+            self.assertEqual(bot.current_quantity, 0.0)
+
+    def test_trading_days_to_expiration_skips_weekends(self):
+        # Пятница 2026-06-12 МСК, экспирация в понедельник 2026-06-15:
+        # календарных дней = 3 (пт -> сб -> вс -> пн), но торговых дней (Пн-Пт) = 1!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="SIM6",
+                price=90500.0,
+                price_step=1.0,
+                step_price=1.0,
+                expiration_date="2026-06-15",
+            )
+            bot = _make_futures_bot(
+                tmpdir,
+                adapter,
+                close_before_expiration_days=1,
+                auto_close_on_expiration=True,
+            )
+            friday_noon_utc = datetime(2026, 6, 12, 9, 0, 0, tzinfo=timezone.utc)  # 12:00 MSK Friday
+            thursday_noon_utc = datetime(2026, 6, 11, 9, 0, 0, tzinfo=timezone.utc)  # 12:00 MSK Thursday
+
+            with patch.object(bot, "get_exchange_now_utc", return_value=thursday_noon_utc), \
+                 patch.object(bot, "is_in_clearing_or_buffer", return_value=(False, "")):
+                self.assertEqual(bot.get_days_to_expiration(), 2)
+                self.assertEqual(bot.get_calendar_days_to_expiration(), 4)
+                self.assertFalse(bot.is_expiration_entry_blocked())
+                self.assertTrue(bot.can_open_new_position(is_short=False))
+
+            with patch.object(bot, "get_exchange_now_utc", return_value=friday_noon_utc), \
+                 patch.object(bot, "is_in_clearing_or_buffer", return_value=(False, "")):
+                self.assertEqual(bot.get_days_to_expiration(), 1)
+                self.assertEqual(bot.get_calendar_days_to_expiration(), 3)
+                # При close_before_expiration_days=1 уже в пятницу перед понедельничной экспирацией
+                # новые входы блокируются, а открытая позиция автоматически закрывается
+                self.assertTrue(bot.is_expiration_entry_blocked())
+                self.assertFalse(bot.can_open_new_position(is_short=False))
+
+                bot.position_open = True
+                bot.current_quantity = 2.0
+                bot.average_price = 90000.0
+                adapter.pos_qty = 2.0
+                adapter.pos_avg = 90000.0
+                sleep_sec = bot._pre_tick_guard(1000.0, 90500.0, True)
+                self.assertEqual(sleep_sec, 2.0)
+                self.assertEqual(bot._last_close_reason, "expiration")
+                self.assertEqual(len(adapter.sent_orders), 1)
+                self.assertEqual(adapter.sent_orders[0]["side"].lower(), "sell")
+
+    def test_daily_and_post_clearing_futures_spec_refresh(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = FakeFuturesAdapter(
+                ticker="RIM6",
+                price=110000.0,
+                price_step=10.0,
+                step_price=18.45,
+                initial_margin_buy=12500.0,
+                initial_margin_sell=14000.0,
+                cash=100000.0,
+            )
+            morning_utc = datetime(2026, 6, 1, 7, 10, 0, tzinfo=timezone.utc)  # 10:10 MSK
+            with patch("trading_bot.futures_bot.get_exchange_now_utc", return_value=morning_utc):
+                bot = _make_futures_bot(tmpdir, adapter)
+
+            self.assertEqual(bot._last_spec_refresh_slot, "2026-06-01:morning")
+            bot.position_open = True
+            bot.current_quantity = 2.0
+            bot.current_invested = 25000.0  # 2 * 12500
+
+            # Повторный вызов в том же утреннем слоте не делает лишний force_refresh
+            self.assertFalse(bot.refresh_futures_spec(force=False, now_utc=morning_utc))
+
+            # После дневного клиринга (14:06 МСК = 11:06 UTC) НКЦ/MOEX обновили step_price и ГО:
+            adapter.step_price = 19.10
+            adapter.initial_margin_buy = 13500.0
+            adapter.initial_margin_sell = 15000.0
+            post_day_clearing_utc = datetime(2026, 6, 1, 11, 6, 0, tzinfo=timezone.utc)  # 14:06 MSK
+            refreshed = bot.refresh_futures_spec(force=False, now_utc=post_day_clearing_utc)
+            self.assertTrue(refreshed)
+            self.assertEqual(bot._last_spec_refresh_slot, "2026-06-01:post_day_clearing")
+            self.assertEqual(bot.step_price, 19.10)
+            self.assertEqual(bot.initial_margin_buy, 13500.0)
+            self.assertEqual(bot.initial_margin_sell, 15000.0)
+            # current_invested открытой LONG-позиции автоматически пересчитан по новому ГО (2 * 13500 = 27000)
+            self.assertEqual(bot.current_invested, 27000.0)
+
+            # После вечернего клиринга (19:06 МСК = 16:06 UTC) снова меняется step_price и ГО
+            adapter.step_price = 19.50
+            adapter.initial_margin_buy = 14200.0
+            post_evn_clearing_utc = datetime(2026, 6, 1, 16, 6, 0, tzinfo=timezone.utc)  # 19:06 MSK
+            refreshed_evn = bot.refresh_futures_spec(force=False, now_utc=post_evn_clearing_utc)
+            self.assertTrue(refreshed_evn)
+            self.assertEqual(bot._last_spec_refresh_slot, "2026-06-01:post_evening_clearing")
+            self.assertEqual(bot.step_price, 19.50)
+            self.assertEqual(bot.current_invested, 28400.0)
+
+
+def time_module_now() -> float:
+    import time
+    return time.time()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

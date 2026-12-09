@@ -95,9 +95,14 @@ const SNAKE_TO_CAMEL_PARAM_MAP: Record<string, string> = {
   close_before_expiration_days: 'closeBeforeExpirationDays',
   auto_close_on_expiration: 'autoCloseOnExpiration',
   avoid_clearing_minutes: 'avoidClearingMinutes',
+  allow_min_one_contract: 'allowMinOneContract',
   fallback_step_price: 'fallbackStepPrice',
   fallback_initial_margin: 'fallbackInitialMargin',
   expiration_date: 'expirationDate',
+  commission_mode: 'commissionMode',
+  commission_per_contract: 'commissionPerContract',
+  exchange_fee_per_contract: 'exchangeFeePerContract',
+  commission_tariff: 'commissionTariff',
 };
 
 function sanitizeParams(

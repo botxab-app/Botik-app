@@ -226,7 +226,10 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     initialConfig?.closeBeforeExpirationDays ?? liveFuturesState?.close_before_expiration_days ?? 1
   );
   const [autoCloseOnExpiration, setAutoCloseOnExpiration] = useState<boolean>(
-    initialConfig?.autoCloseOnExpiration ?? liveFuturesState?.auto_close_on_expiration ?? false
+    initialConfig?.autoCloseOnExpiration ?? liveFuturesState?.auto_close_on_expiration ?? true
+  );
+  const [allowMinOneContract, setAllowMinOneContract] = useState<boolean>(
+    initialConfig?.allowMinOneContract ?? liveFuturesState?.allow_min_one_contract ?? false
   );
   const [popularFutures, setPopularFutures] = useState<MoexSecurity[]>(POPULAR_MOEX_FUTURES);
   const [isLoadingFuturesCatalog, setIsLoadingFuturesCatalog] = useState<boolean>(false);
@@ -775,6 +778,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         avoidClearingMinutes,
         closeBeforeExpirationDays,
         autoCloseOnExpiration,
+        allowMinOneContract,
         stepPrice: selectedSecurity?.stepPrice ?? initialConfig?.stepPrice,
         initialMargin: selectedSecurity?.initialMargin ?? initialConfig?.initialMargin,
         expirationDate: selectedSecurity?.expirationDate ?? initialConfig?.expirationDate,
@@ -842,6 +846,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           avoidClearingMinutes,
           closeBeforeExpirationDays,
           autoCloseOnExpiration,
+          allowMinOneContract,
           stepPrice: selectedSecurity?.stepPrice,
           initialMargin: selectedSecurity?.initialMargin,
           expirationDate: selectedSecurity?.expirationDate,
@@ -1831,6 +1836,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setCloseBeforeExpirationDays={setCloseBeforeExpirationDays}
             autoCloseOnExpiration={autoCloseOnExpiration}
             setAutoCloseOnExpiration={setAutoCloseOnExpiration}
+            allowMinOneContract={allowMinOneContract}
+            setAllowMinOneContract={setAllowMinOneContract}
             selectedSecurity={selectedSecurity}
           />
         )}
@@ -2380,7 +2387,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   <div className="pt-2 border-t border-gray-200/60 dark:border-slate-700/60 flex items-center flex-wrap gap-2 text-[11px] font-mono text-cyan-700 dark:text-cyan-300">
                     <span>Клиринг: -{avoidClearingMinutes} мин</span>
                     <span>•</span>
-                    <span>До экспирации: {closeBeforeExpirationDays} дн.{autoCloseOnExpiration ? ' (автозакрытие)' : ''}</span>
+                    <span>До экспирации: {closeBeforeExpirationDays} дн.{autoCloseOnExpiration ? ' (автозакрытие)' : ' (без автозакрытия)'}</span>
+                    {allowMinOneContract && (
+                      <>
+                        <span>•</span>
+                        <span>Мин. 1 контр. (сверх %)</span>
+                      </>
+                    )}
                     {selectedSecurity?.expirationDate && (
                       <>
                         <span>•</span>

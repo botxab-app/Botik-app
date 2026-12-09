@@ -8,6 +8,7 @@ import {
   Eye,
   FlaskConical,
   Image as ImageIcon,
+  Info,
   Loader2,
   Lock,
   Share2,
@@ -120,8 +121,9 @@ export function buildBotConfigFromBacktestParams(
       ? {
           maxContracts: p.maxContracts,
           closeBeforeExpirationDays: p.closeBeforeExpirationDays ?? 1,
-          autoCloseOnExpiration: p.autoCloseOnExpiration ?? false,
+          autoCloseOnExpiration: p.autoCloseOnExpiration ?? true,
           avoidClearingMinutes: p.avoidClearingMinutes ?? 2,
+          allowMinOneContract: p.allowMinOneContract ?? false,
           fallbackStepPrice: p.fallbackStepPrice,
           fallbackInitialMargin: p.fallbackInitialMargin,
         }
@@ -423,6 +425,29 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                   </div>
                 )}
 
+                {Array.isArray(report.warnings) && report.warnings.length > 0 && (
+                  <div className="p-3 rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 space-y-1.5 text-xs">
+                    <div className="font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>Ограничения и допущения моделирования</span>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                      {report.warnings.map((w, idx) => (
+                        <li key={`${w.code}_${idx}`} className="flex items-start gap-1.5 leading-snug">
+                          {w.severity === 'warn' ? (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <Info className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+                          )}
+                          <span>
+                            <strong className="font-semibold">{w.title}:</strong> {w.message}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {/* 5-Column KPI Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 border border-gray-200 dark:border-slate-800 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-gray-200 dark:divide-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
                   <div className="p-3.5">
@@ -492,6 +517,9 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-slate-400">
                       Комиссия: {summary.total_commission_rub.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽
+                      {report.commission_info?.mode === 'per_contract'
+                        ? ` (${report.commission_info.per_contract_rub.toFixed(2)}+${report.commission_info.exchange_fee_rub.toFixed(2)} ₽)`
+                        : ''}
                     </div>
                   </div>
                 </div>
@@ -535,6 +563,12 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                           {(summary.expiration_date || report.dataset.expiration_date) && (
                             <span>
                               Эксп.: <strong>{summary.expiration_date || report.dataset.expiration_date}</strong>
+                            </span>
+                          )}
+                          {typeof summary.clearing_settlements_count === 'number' && summary.clearing_settlements_count > 0 && (
+                            <span>
+                              Клиринги: <strong>{summary.clearing_settlements_count}</strong>{' '}
+                              (ВМ: <strong>{(summary.clearing_settled_vm_rub ?? 0) >= 0 ? '+' : ''}{(summary.clearing_settled_vm_rub ?? 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽</strong>)
                             </span>
                           )}
                         </>

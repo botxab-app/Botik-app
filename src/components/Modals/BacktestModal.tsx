@@ -15,6 +15,7 @@ import {
   Globe,
   History,
   Image as ImageIcon,
+  Info,
   Loader2,
   Lock,
   Play,
@@ -92,12 +93,39 @@ const FALLBACK_CAPABILITIES: BacktestCapabilities = {
     paper: 0.0004,
   },
   brokerFuturesCommissions: {
-    bcs: 0.00005,
-    tinkoff: 0.00005,
-    tbank: 0.00005,
-    finam: 0.00005,
-    alor: 0.00005,
-    paper: 0.00005,
+    bcs: 0.00025,
+    tinkoff: 0.0004,
+    tbank: 0.0004,
+    finam: 0.00025,
+    alor: 0.0002,
+    paper: 0.0004,
+  },
+  brokerFuturesTariffs: {
+    bcs: [
+      { id: 'bcs_percent', label: 'БКС Процентный (0.025%)', mode: 'percent', commissionPercent: 0.025, exchangeFeePerContract: 0 },
+      { id: 'bcs_per_contract', label: 'БКС За контракт (3 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 3.0, exchangeFeePerContract: 1.5 },
+    ],
+    tinkoff: [
+      { id: 'tbank_investor', label: 'Т-Банк Инвестор (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+      { id: 'tbank_trader', label: 'Т-Банк Трейдер (0.015%)', mode: 'percent', commissionPercent: 0.015, exchangeFeePerContract: 0 },
+      { id: 'tbank_premium', label: 'Т-Банк Премиум (0.01%)', mode: 'percent', commissionPercent: 0.01, exchangeFeePerContract: 0 },
+    ],
+    tbank: [
+      { id: 'tbank_investor', label: 'Т-Банк Инвестор (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+      { id: 'tbank_trader', label: 'Т-Банк Трейдер (0.015%)', mode: 'percent', commissionPercent: 0.015, exchangeFeePerContract: 0 },
+      { id: 'tbank_premium', label: 'Т-Банк Премиум (0.01%)', mode: 'percent', commissionPercent: 0.01, exchangeFeePerContract: 0 },
+    ],
+    finam: [
+      { id: 'finam_percent', label: 'Финам Процентный (0.025%)', mode: 'percent', commissionPercent: 0.025, exchangeFeePerContract: 0 },
+      { id: 'finam_per_contract', label: 'Финам За контракт (1.77 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 1.77, exchangeFeePerContract: 1.5 },
+    ],
+    alor: [
+      { id: 'alor_percent', label: 'Алор Процентный (0.02%)', mode: 'percent', commissionPercent: 0.02, exchangeFeePerContract: 0 },
+      { id: 'alor_per_contract', label: 'Алор За контракт (1.5 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 1.5, exchangeFeePerContract: 1.5 },
+    ],
+    paper: [
+      { id: 'paper_default', label: 'Симуляция (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+    ],
   },
   limits: {
     maxConcurrentGlobal: 3,
@@ -113,7 +141,7 @@ function resolveDefaultCommissionPct(
   isFutures: boolean
 ): number {
   const rate = isFutures
-    ? (caps.brokerFuturesCommissions?.[brokerId] ?? 0.00005)
+    ? (caps.brokerFuturesCommissions?.[brokerId] ?? 0.00025)
     : (caps.brokerCommissions[brokerId] ?? 0.0004);
   return Number((rate * 100).toFixed(4));
 }
@@ -180,6 +208,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const [commissionPct, setCommissionPct] = useState<number>(() =>
     resolveDefaultCommissionPct(FALLBACK_CAPABILITIES, config.broker || 'bcs', isFuturesBot)
   );
+  const [commissionMode, setCommissionMode] = useState<'percent' | 'per_contract'>('percent');
+  const [commissionPerContract, setCommissionPerContract] = useState<number>(0);
+  const [exchangeFeePerContract, setExchangeFeePerContract] = useState<number>(0);
+  const [commissionTariff, setCommissionTariff] = useState<string>(() =>
+    (FALLBACK_CAPABILITIES.brokerFuturesTariffs?.[config.broker || 'bcs']?.[0]?.id) || ''
+  );
   const [spreadSteps, setSpreadSteps] = useState<number>(1);
   const [respectMoexSchedule, setRespectMoexSchedule] = useState<boolean>(true);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
@@ -195,7 +229,10 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     () => config.closeBeforeExpirationDays ?? 1
   );
   const [autoCloseOnExpiration, setAutoCloseOnExpiration] = useState<boolean>(
-    () => Boolean(config.autoCloseOnExpiration)
+    () => config.autoCloseOnExpiration ?? true
+  );
+  const [allowMinOneContract, setAllowMinOneContract] = useState<boolean>(
+    () => Boolean(config.allowMinOneContract)
   );
   const [fallbackStepPrice, setFallbackStepPrice] = useState<string>(() => {
     const v = config.fallbackStepPrice ?? config.stepPrice;
@@ -282,12 +319,17 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setTimeframe(config.timeframe || 'M5');
     const b = config.broker || 'bcs';
     setBroker(b);
+    setCommissionMode('percent');
+    setCommissionPerContract(0);
+    setExchangeFeePerContract(0);
+    setCommissionTariff(capabilities.brokerFuturesTariffs?.[b]?.[0]?.id || '');
     setCommissionPct(resolveDefaultCommissionPct(capabilities, b, isFuturesBot));
     setInitialCash(strategy === 'antigeil' ? Math.max(1000, config.E || 50000) : 100000);
     setMaxContracts(config.maxContracts && config.maxContracts > 0 ? String(config.maxContracts) : '');
     setAvoidClearingMinutes(config.avoidClearingMinutes ?? 2);
     setCloseBeforeExpirationDays(config.closeBeforeExpirationDays ?? 1);
-    setAutoCloseOnExpiration(Boolean(config.autoCloseOnExpiration));
+    setAutoCloseOnExpiration(config.autoCloseOnExpiration ?? true);
+    setAllowMinOneContract(Boolean(config.allowMinOneContract));
     const fbStep = config.fallbackStepPrice ?? config.stepPrice;
     setFallbackStepPrice(fbStep && fbStep > 0 ? String(fbStep) : '');
     const fbIm = config.fallbackInitialMargin ?? config.initialMargin;
@@ -303,6 +345,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     config.avoidClearingMinutes,
     config.closeBeforeExpirationDays,
     config.autoCloseOnExpiration,
+    config.allowMinOneContract,
     config.fallbackStepPrice,
     config.stepPrice,
     config.fallbackInitialMargin,
@@ -362,8 +405,34 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setErrorMsg(null);
   };
 
+  const applyTariffPreset = (tariffId: string, nextBroker = broker) => {
+    setCommissionTariff(tariffId);
+    const list = capabilities.brokerFuturesTariffs?.[nextBroker] || FALLBACK_CAPABILITIES.brokerFuturesTariffs?.[nextBroker] || [];
+    const preset = list.find((t) => t.id === tariffId);
+    if (!preset) return;
+    setCommissionMode(preset.mode);
+    if (preset.mode === 'per_contract') {
+      setCommissionPerContract(preset.commissionPerContract ?? 0);
+    } else if (typeof preset.commissionPercent === 'number') {
+      setCommissionPct(preset.commissionPercent);
+      setCommissionPerContract(0);
+    }
+    setExchangeFeePerContract(preset.exchangeFeePerContract ?? 0);
+  };
+
   const handleBrokerChange = (nextBroker: string) => {
     setBroker(nextBroker);
+    if (isFuturesBot) {
+      const list = capabilities.brokerFuturesTariffs?.[nextBroker] || FALLBACK_CAPABILITIES.brokerFuturesTariffs?.[nextBroker] || [];
+      if (list.length > 0) {
+        applyTariffPreset(list[0].id, nextBroker);
+        return;
+      }
+    }
+    setCommissionMode('percent');
+    setCommissionPerContract(0);
+    setExchangeFeePerContract(0);
+    setCommissionTariff('');
     setCommissionPct(resolveDefaultCommissionPct(capabilities, nextBroker, isFuturesBot));
   };
 
@@ -404,6 +473,14 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       endDate,
       initialCash,
       commissionPercent: commissionPct,
+      ...(isFuturesBot
+        ? {
+            commissionMode,
+            commissionPerContract,
+            exchangeFeePerContract,
+            ...(commissionTariff && commissionTariff !== 'custom' ? { commissionTariff } : {}),
+          }
+        : {}),
       spreadSteps,
       respectMoexSchedule,
       // Strategy-specific params
@@ -449,6 +526,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             closeBeforeExpirationDays,
             autoCloseOnExpiration,
             avoidClearingMinutes,
+            allowMinOneContract,
             fallbackStepPrice: Number.isFinite(parsedFbStep) && parsedFbStep > 0 ? parsedFbStep : null,
             fallbackInitialMargin: Number.isFinite(parsedFbIm) && parsedFbIm > 0 ? parsedFbIm : null,
             ...(config.expirationDate ? { expirationDate: config.expirationDate } : {}),
@@ -1086,7 +1164,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                       />
                     </div>
                   </div>
-                  <div className="flex items-center pb-1.5">
+                  <div className="flex flex-col gap-1.5 pb-0.5">
                     <label className="inline-flex items-center gap-2 text-xs text-cyan-950 dark:text-cyan-200 cursor-pointer select-none">
                       <input
                         type="checkbox"
@@ -1095,7 +1173,20 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                         disabled={isRunning}
                         className="w-4 h-4 accent-cyan-600 rounded"
                       />
-                      <span>Автозакрытие к экспирации</span>
+                      <span>Автозакрытие за {closeBeforeExpirationDays} дн. до эксп.</span>
+                    </label>
+                    <label
+                      className="inline-flex items-center gap-2 text-[11px] text-cyan-900/90 dark:text-cyan-300/90 cursor-pointer select-none"
+                      title="Разрешить вход 1 контрактом, даже если ГО превышает процентный лимит депозита"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={allowMinOneContract}
+                        onChange={(e) => setAllowMinOneContract(e.target.checked)}
+                        disabled={isRunning}
+                        className="w-3.5 h-3.5 accent-cyan-600 rounded"
+                      />
+                      <span>Мин. 1 контр. (сверх % лимита)</span>
                     </label>
                   </div>
                 </div>
@@ -1267,53 +1358,77 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
               </div>
 
               {showAdvanced && (
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 border-t border-gray-200/70 dark:border-slate-700/70">
-                  <div>
-                    <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
-                      Профиль брокера
-                    </label>
-                    <select
-                      value={broker}
-                      onChange={(e) => handleBrokerChange(e.target.value)}
-                      className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
-                    >
-                      {Object.values(SUPPORTED_BROKERS).map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.shortName}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
-                      Комиссия сделки (%)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={5}
-                      step={isFuturesBot ? 0.001 : 0.005}
-                      value={commissionPct}
-                      onChange={(e) => setCommissionPct(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
-                      Спред стакана (шагов цены)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={20}
-                      step={1}
-                      value={spreadSteps}
-                      onChange={(e) => setSpreadSteps(Math.max(0, Math.round(Number(e.target.value) || 0)))}
-                      className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
-                    />
-                  </div>
-                  <div className="flex items-end pb-1">
-                    <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-slate-300 cursor-pointer select-none">
+                <div className="space-y-3 pt-2 border-t border-gray-200/70 dark:border-slate-700/70">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                        Профиль брокера
+                      </label>
+                      <select
+                        value={broker}
+                        onChange={(e) => handleBrokerChange(e.target.value)}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
+                      >
+                        {Object.values(SUPPORTED_BROKERS).map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.shortName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {isFuturesBot && commissionMode === 'per_contract' ? (
+                      <div>
+                        <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                          Комиссия брокера (₽/контр.)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={10000}
+                          step={0.1}
+                          value={commissionPerContract}
+                          onChange={(e) => {
+                            setCommissionPerContract(Math.max(0, Number(e.target.value) || 0));
+                            setCommissionTariff('custom');
+                          }}
+                          className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                        />
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                          Комиссия сделки (%)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={5}
+                          step={isFuturesBot ? 0.005 : 0.005}
+                          value={commissionPct}
+                          onChange={(e) => {
+                            setCommissionPct(Math.max(0, Number(e.target.value) || 0));
+                            setCommissionTariff('custom');
+                          }}
+                          className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                        Спред стакана (шагов цены)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        step={1}
+                        value={spreadSteps}
+                        onChange={(e) => setSpreadSteps(Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="flex items-end pb-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-slate-300 cursor-pointer select-none">
                       <input
                         type="checkbox"
                         checked={respectMoexSchedule}
@@ -1324,6 +1439,73 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     </label>
                   </div>
                 </div>
+                {isFuturesBot && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-gray-200/50 dark:border-slate-700/50">
+                    <div>
+                      <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                        Тариф брокера FORTS
+                      </label>
+                      <select
+                        value={commissionTariff}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === 'custom') {
+                            setCommissionTariff('custom');
+                          } else {
+                            applyTariffPreset(val);
+                          }
+                        }}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
+                      >
+                        {(
+                          capabilities.brokerFuturesTariffs?.[broker] ||
+                          FALLBACK_CAPABILITIES.brokerFuturesTariffs?.[broker] ||
+                          []
+                        ).map((preset) => (
+                          <option key={preset.id} value={preset.id}>
+                            {preset.label}
+                          </option>
+                        ))}
+                        <option value="custom">Своя настройка</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                        Способ расчёта комиссии
+                      </label>
+                      <select
+                        value={commissionMode}
+                        onChange={(e) => {
+                          const nextMode = e.target.value === 'per_contract' ? 'per_contract' : 'percent';
+                          setCommissionMode(nextMode);
+                          setCommissionTariff('custom');
+                        }}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
+                      >
+                        <option value="percent">% от суммы контракта</option>
+                        <option value="per_contract">Фикс ₽ за контракт</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-gray-500 dark:text-slate-400 mb-1">
+                        Биржевой сбор (₽/контр.)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000}
+                        step={0.1}
+                        value={exchangeFeePerContract}
+                        onChange={(e) => {
+                          setExchangeFeePerContract(Math.max(0, Number(e.target.value) || 0));
+                          setCommissionTariff('custom');
+                        }}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
               )}
             </div>
           </div>
@@ -1578,9 +1760,43 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                   </span>
                 </div>
                 <div className="font-mono tabular-nums">
-                  Расчёт: {(report.elapsed_ms / 1000).toFixed(2)} с · Комиссия {(report.commission_rate * 100).toFixed(3)}%
+                  Расчёт: {(report.elapsed_ms / 1000).toFixed(2)} с ·{' '}
+                  {report.commission_info?.mode === 'per_contract'
+                    ? `Комиссия ${report.commission_info.per_contract_rub.toFixed(2)} ₽/контр.${
+                        report.commission_info.exchange_fee_rub > 0
+                          ? ` + бирж. сбор ${report.commission_info.exchange_fee_rub.toFixed(2)} ₽`
+                          : ''
+                      }`
+                    : `Комиссия ${(report.commission_rate * 100).toFixed(3)}%${
+                        report.commission_info?.exchange_fee_rub && report.commission_info.exchange_fee_rub > 0
+                          ? ` + сбор ${report.commission_info.exchange_fee_rub.toFixed(2)} ₽/контр.`
+                          : ''
+                      }`}
                 </div>
               </div>
+
+              {Array.isArray(report.warnings) && report.warnings.length > 0 && (
+                <div className="p-3 rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 space-y-1.5 text-xs">
+                  <div className="font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Ограничения и допущения моделирования</span>
+                  </div>
+                  <ul className="space-y-1 text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                    {report.warnings.map((w, idx) => (
+                      <li key={`${w.code}_${idx}`} className="flex items-start gap-1.5 leading-snug">
+                        {w.severity === 'warn' ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <Info className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+                        )}
+                        <span>
+                          <strong className="font-semibold">{w.title}:</strong> {w.message}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* 5-Column KPI Strip (single elevation, hairline dividers) */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 border border-gray-200 dark:border-slate-800 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-gray-200 dark:divide-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
@@ -1697,6 +1913,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                         {(summary.expiration_date || report.dataset.expiration_date) && (
                           <span>
                             Эксп.: <strong>{summary.expiration_date || report.dataset.expiration_date}</strong>
+                          </span>
+                        )}
+                        {typeof summary.clearing_settlements_count === 'number' && summary.clearing_settlements_count > 0 && (
+                          <span>
+                            Клиринги: <strong>{summary.clearing_settlements_count}</strong>{' '}
+                            (ВМ: <strong>{(summary.clearing_settled_vm_rub ?? 0) >= 0 ? '+' : ''}{(summary.clearing_settled_vm_rub ?? 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽</strong>)
                           </span>
                         )}
                       </>

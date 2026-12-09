@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { userStore, StoredUser } from './userStore';
 
@@ -75,12 +76,49 @@ export const BROKER_COMMISSION_DEFAULTS: Record<BacktestBroker, number> = {
 };
 
 export const BROKER_FUTURES_COMMISSION_DEFAULTS: Record<BacktestBroker, number> = {
-  bcs: 0.00005,
-  tinkoff: 0.00005,
-  tbank: 0.00005,
-  finam: 0.00005,
-  alor: 0.00005,
-  paper: 0.00005,
+  bcs: 0.00025,
+  tinkoff: 0.0004,
+  tbank: 0.0004,
+  finam: 0.00025,
+  alor: 0.0002,
+  paper: 0.0004,
+};
+
+export interface FuturesTariffPresetMeta {
+  id: string;
+  label: string;
+  mode: 'percent' | 'per_contract';
+  commissionPercent?: number;
+  commissionPerContract?: number;
+  exchangeFeePerContract?: number;
+}
+
+export const BROKER_FUTURES_TARIFFS: Record<BacktestBroker, FuturesTariffPresetMeta[]> = {
+  bcs: [
+    { id: 'bcs_percent', label: 'БКС Процентный (0.025%)', mode: 'percent', commissionPercent: 0.025, exchangeFeePerContract: 0 },
+    { id: 'bcs_per_contract', label: 'БКС За контракт (3 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 3.0, exchangeFeePerContract: 1.5 },
+  ],
+  tinkoff: [
+    { id: 'tbank_investor', label: 'Т-Банк Инвестор (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+    { id: 'tbank_trader', label: 'Т-Банк Трейдер (0.015%)', mode: 'percent', commissionPercent: 0.015, exchangeFeePerContract: 0 },
+    { id: 'tbank_premium', label: 'Т-Банк Премиум (0.01%)', mode: 'percent', commissionPercent: 0.01, exchangeFeePerContract: 0 },
+  ],
+  tbank: [
+    { id: 'tbank_investor', label: 'Т-Банк Инвестор (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+    { id: 'tbank_trader', label: 'Т-Банк Трейдер (0.015%)', mode: 'percent', commissionPercent: 0.015, exchangeFeePerContract: 0 },
+    { id: 'tbank_premium', label: 'Т-Банк Премиум (0.01%)', mode: 'percent', commissionPercent: 0.01, exchangeFeePerContract: 0 },
+  ],
+  finam: [
+    { id: 'finam_percent', label: 'Финам Процентный (0.025%)', mode: 'percent', commissionPercent: 0.025, exchangeFeePerContract: 0 },
+    { id: 'finam_per_contract', label: 'Финам За контракт (1.77 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 1.77, exchangeFeePerContract: 1.5 },
+  ],
+  alor: [
+    { id: 'alor_percent', label: 'Алор Процентный (0.02%)', mode: 'percent', commissionPercent: 0.02, exchangeFeePerContract: 0 },
+    { id: 'alor_per_contract', label: 'Алор За контракт (1.5 ₽ + сбор 1.5 ₽)', mode: 'per_contract', commissionPerContract: 1.5, exchangeFeePerContract: 1.5 },
+  ],
+  paper: [
+    { id: 'paper_default', label: 'Симуляция (0.04%)', mode: 'percent', commissionPercent: 0.04, exchangeFeePerContract: 0 },
+  ],
 };
 
 const TIMEFRAME_ALIASES: Record<string, BacktestTimeframe> = {
@@ -158,6 +196,10 @@ export interface NormalizedBacktestPayload {
   use_cache: boolean;
   respect_moex_schedule: boolean;
   commission_rate?: number;
+  commission_mode?: 'percent' | 'per_contract';
+  commission_per_contract?: number;
+  exchange_fee_per_contract?: number;
+  commission_tariff?: string;
   spread_steps?: number;
   liquidity_factor?: number;
   initial_cash?: number;
@@ -207,6 +249,7 @@ export interface NormalizedBacktestPayload {
   close_before_expiration_days?: number;
   auto_close_on_expiration?: boolean;
   avoid_clearing_minutes?: number;
+  allow_min_one_contract?: boolean;
   fallback_step_price?: number;
   fallback_initial_margin?: number;
   expiration_date?: string;
@@ -561,6 +604,28 @@ export function validateAndNormalizeBacktestRequest(
     commissionRate = pct / 100.0;
   }
 
+  const rawCommMode = String(pick(merged, 'commissionMode', 'commission_mode') ?? 'percent').trim().toLowerCase();
+  const commissionMode: 'percent' | 'per_contract' | undefined =
+    strategy === 'futures' && rawCommMode === 'per_contract' ? 'per_contract' : strategy === 'futures' ? 'percent' : undefined;
+
+  const rawPerContract = pick(merged, 'commissionPerContract', 'commission_per_contract');
+  const commissionPerContract =
+    strategy === 'futures' && rawPerContract !== undefined && rawPerContract !== ''
+      ? toBoundedNumber(rawPerContract, 'commissionPerContract', 0, 0, 10_000, true)
+      : undefined;
+
+  const rawExchangeFee = pick(merged, 'exchangeFeePerContract', 'exchange_fee_per_contract');
+  const exchangeFeePerContract =
+    strategy === 'futures' && rawExchangeFee !== undefined && rawExchangeFee !== ''
+      ? toBoundedNumber(rawExchangeFee, 'exchangeFeePerContract', 0, 0, 10_000, true)
+      : undefined;
+
+  const rawTariff = pick(merged, 'commissionTariff', 'commission_tariff');
+  const commissionTariff =
+    strategy === 'futures' && typeof rawTariff === 'string' && rawTariff.trim() !== ''
+      ? rawTariff.trim().slice(0, 48)
+      : undefined;
+
   const rawSpread = pick(merged, 'spreadSteps', 'spread_steps');
   const spreadSteps = rawSpread !== undefined && rawSpread !== ''
     ? toBoundedInt(rawSpread, 'spreadSteps', 1, 0, 50)
@@ -633,6 +698,10 @@ export function validateAndNormalizeBacktestRequest(
     use_cache: toBoolean(pick(merged, 'useCache', 'use_cache'), true),
     respect_moex_schedule: toBoolean(pick(merged, 'respectMoexSchedule', 'respect_moex_schedule'), true),
     ...(commissionRate !== undefined ? { commission_rate: commissionRate } : {}),
+    ...(commissionMode !== undefined ? { commission_mode: commissionMode } : {}),
+    ...(commissionPerContract !== undefined ? { commission_per_contract: commissionPerContract } : {}),
+    ...(exchangeFeePerContract !== undefined ? { exchange_fee_per_contract: exchangeFeePerContract } : {}),
+    ...(commissionTariff !== undefined ? { commission_tariff: commissionTariff } : {}),
     ...(spreadSteps !== undefined ? { spread_steps: spreadSteps } : {}),
     ...(liquidityFactor !== undefined ? { liquidity_factor: liquidityFactor } : {}),
     ...(initialCash !== undefined ? { initial_cash: initialCash } : {}),
@@ -772,6 +841,10 @@ export function validateAndNormalizeBacktestRequest(
             ),
             auto_close_on_expiration: toBoolean(
               pick(merged, 'autoCloseOnExpiration', 'auto_close_on_expiration'),
+              true
+            ),
+            allow_min_one_contract: toBoolean(
+              pick(merged, 'allowMinOneContract', 'allow_min_one_contract'),
               false
             ),
             avoid_clearing_minutes: toBoundedInt(
@@ -842,6 +915,7 @@ function buildSafePythonEnv(): Record<string, string> {
   const childEnv: Record<string, string> = {
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8',
+    MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX || '2',
     PYTHONPATH: pythonPaths.join(path.delimiter),
     ...(fs.existsSync(defaultCaBundle) ? { REQUESTS_CA_BUNDLE: defaultCaBundle } : {}),
   };
@@ -939,6 +1013,7 @@ class BacktestService {
       timeframes: SUPPORTED_BACKTEST_TIMEFRAMES,
       brokerCommissions: BROKER_COMMISSION_DEFAULTS,
       brokerFuturesCommissions: BROKER_FUTURES_COMMISSION_DEFAULTS,
+      brokerFuturesTariffs: BROKER_FUTURES_TARIFFS,
       limits: {
         maxConcurrentGlobal: MAX_GLOBAL_CONCURRENT,
         maxConcurrentPerUser: 1,
@@ -1060,6 +1135,14 @@ class BacktestService {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
       });
+
+      if (child.pid) {
+        try {
+          os.setPriority(child.pid, 10);
+        } catch {
+          // Ignore EPERM/ESRCH if container restricts priority changes
+        }
+      }
 
       const stdoutChunks: Buffer[] = [];
       let stdoutBytes = 0;

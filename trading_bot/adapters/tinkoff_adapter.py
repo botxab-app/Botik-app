@@ -465,7 +465,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return "TQBR"
 
     @staticmethod
-    def _load_moex_futures_spec(clean_ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_moex_futures_spec(clean_ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         try:
             from ..utils import get_futures_spec_moex
         except ImportError:
@@ -474,7 +474,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             except ImportError:
                 return None
         try:
-            return get_futures_spec_moex(clean_ticker)
+            return get_futures_spec_moex(clean_ticker, force_refresh=force_refresh)
         except Exception:
             return None
 
@@ -516,7 +516,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.debug(f"[Т-Банк Adapter] Ошибка FutureBy({instrument_id}, {class_code}): {e}")
         return None
 
-    def _cache_instrument_details(self, clean_ticker: str, inst: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    def _cache_instrument_details(
+        self,
+        clean_ticker: str,
+        inst: Dict[str, Any],
+        force_refresh: bool = False,
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Сохраняет figi, uid и спецификацию инструмента (включая ГО, step_price и экспирацию для фьючерсов) в кэш."""
         figi = str(inst.get("figi") or "").strip()
         uid = str(inst.get("uid") or inst.get("instrumentUid") or "").strip()
@@ -554,7 +559,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
             # Если каких-то фьючерсных полей нет (например, пришло только из GetInstrumentBy / FindInstrument), добираем с MOEX ISS
             if not step_price or (not margin_buy and not margin_sell) or not expiration_date:
-                moex_fut = self._load_moex_futures_spec(clean_ticker)
+                moex_fut = self._load_moex_futures_spec(clean_ticker, force_refresh=force_refresh)
                 if moex_fut:
                     if not step_price and float(moex_fut.get("step_price") or 0) > 0:
                         step_price = float(moex_fut["step_price"])
@@ -601,7 +606,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
         )
         return (uid or figi or None), (figi or uid or None)
 
-    def resolve_instrument_id(self, ticker: str, class_code: Optional[str] = None) -> Optional[str]:
+    def resolve_instrument_id(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[str]:
         """
         Возвращает актуальный instrument_id (предпочтительно UID, иначе FIGI) для методов T-Invest API v1.
         Приоритет 1: FutureBy (для SPBFUT) / GetInstrumentBy (для TQBR/TQTF).
@@ -615,7 +625,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         cached_cc = self._ticker_class_cache.get(clean)
         cache_matches = (hint_fut is None) or (cached_cc is not None and is_futures_class_code(cached_cc) == hint_fut)
 
-        if cache_matches:
+        if not force_refresh and cache_matches:
             if clean in self._uid_cache:
                 return self._uid_cache[clean]
             if clean in self._figi_cache:
@@ -660,7 +670,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             for k, v in fut_extra.items():
                                 if v not in (None, "", 0):
                                     inst[k] = v
-                    iid, _ = self._cache_instrument_details(clean, inst)
+                    iid, _ = self._cache_instrument_details(clean, inst, force_refresh=force_refresh)
                     if iid:
                         return iid
             except Exception:
@@ -702,7 +712,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         for k, v in fut_extra.items():
                             if v not in (None, "", 0):
                                 inst_copy[k] = v
-                iid, _ = self._cache_instrument_details(clean, inst_copy)
+                iid, _ = self._cache_instrument_details(clean, inst_copy, force_refresh=force_refresh)
                 if iid:
                     return iid
         except Exception as e:
@@ -751,12 +761,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 if str(b.get("currency", "")).upper() == "RUB":
                     blocked_val += quotation_to_float(b)
 
+            avail_val = max(0.0, rub_val - blocked_val)
             bal = AccountBalance(
                 currency="RUB",
-                available=max(0.0, rub_val - blocked_val),
+                available=avail_val,
                 blocked=blocked_val,
                 total=rub_val,
-                settle_terms={"T1": rub_val, "T365": max(0.0, rub_val - blocked_val)},
+                settle_terms={"T0": avail_val, "T1": rub_val, "T365": avail_val},
                 broker=self._broker_id,
             )
             with self._portfolio_cache_lock:
@@ -804,12 +815,18 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 avg_p = quotation_to_float(pos.get("averagePositionPrice"))
                 cur_p = quotation_to_float(pos.get("currentPrice"))
                 exp_yield = quotation_to_float(pos.get("expectedYield"))
+                if exp_yield == 0.0 and pos.get("varMargin"):
+                    exp_yield = quotation_to_float(pos.get("varMargin"))
 
                 # В современном API поле ticker приходит напрямую в PortfolioPosition (поле 32),
                 # иначе определяем по кэшу instrumentUid / figi
                 ticker_name = str(pos.get("ticker") or "").strip().upper()
                 figi = str(pos.get("figi") or "").strip()
                 uid = str(pos.get("instrumentUid") or "").strip()
+                raw_cc = str(pos.get("classCode") or "").strip().upper()
+                inst_type = str(pos.get("instrumentType") or "").strip().lower()
+                is_fut = is_futures_class_code(raw_cc) or inst_type in ("futures", "future")
+                pos_cc = "SPBFUT" if is_fut else (raw_cc or "TQBR")
 
                 if not ticker_name:
                     ticker_name = (
@@ -818,6 +835,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         or figi
                         or uid
                     )
+                if ticker_name and is_fut:
+                    self._ticker_class_cache[ticker_name] = "SPBFUT"
 
                 positions.append(
                     Position(
@@ -828,6 +847,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         unrealized_pnl=exp_yield,
                         currency="RUB",
                         broker=self._broker_id,
+                        class_code=pos_cc,
                     )
                 )
             with self._portfolio_cache_lock:
@@ -838,21 +858,27 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
         return []
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[TickerInfo]:
         clean = (ticker or "").strip().upper()
         hint_fut = is_futures_class_code(class_code) if class_code else None
-        cached = self._ticker_info_cache.get(clean)
-        if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
-            return cached
+        if not force_refresh:
+            cached = self._ticker_info_cache.get(clean)
+            if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
+                return cached
 
-        self.resolve_instrument_id(clean, class_code=class_code)
+        self.resolve_instrument_id(clean, class_code=class_code, force_refresh=force_refresh)
         cached = self._ticker_info_cache.get(clean)
         if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
             return cached
 
         # Резерв спецификации фьючерса через MOEX ISS FORTS RFUD
         if hint_fut or (hint_fut is None and clean not in KNOWN_LOT_SIZES):
-            moex_fut = self._load_moex_futures_spec(clean)
+            moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if moex_fut:
                 step = float(moex_fut.get("price_step") or 0.01)
                 scale = int(moex_fut.get("price_scale") if moex_fut.get("price_scale") is not None else _calc_price_scale(step))
@@ -2083,7 +2109,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 )
 
             if st == "SECURITY_TRADING_STATUS_BREAK_IN_TRADING":
-                # Во время технического клиринга / перерыва доверяем limitOrderAvailableFlag
+                if is_futures_class_code(eff_cc):
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"Т-Банк API: клиринг FORTS ({st}) — подача заявок приостановлена",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLEARING",
+                        sessions=norm_sessions,
+                    )
+                # Во время технического клиринга / перерыва на фондовой секции доверяем limitOrderAvailableFlag
                 if not api_avail or not limit_avail:
                     return TradingSessionAvailability(
                         available=False,

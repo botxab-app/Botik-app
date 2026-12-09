@@ -96,7 +96,7 @@ class AlorAdapter(BaseExchangeAdapter):
         return "TQBR"
 
     @staticmethod
-    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_moex_futures_spec(ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         try:
             from ..utils import get_futures_spec_moex
         except ImportError:
@@ -108,7 +108,7 @@ class AlorAdapter(BaseExchangeAdapter):
                 except ImportError:
                     return None
         try:
-            return get_futures_spec_moex(ticker)
+            return get_futures_spec_moex(ticker, force_refresh=force_refresh)
         except Exception:
             return None
 
@@ -213,24 +213,77 @@ class AlorAdapter(BaseExchangeAdapter):
         try:
             url = f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/summary"
             resp = self.session.get(url, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
+            if resp.status_code == 200 and isinstance(resp.json(), dict):
                 data = resp.json()
-                # В Alor Open API v2 доступные средства для покупок передаются в buyingPower (или buyingPowerAtMorning)
-                buying_power = float(
-                    data.get("buyingPower")
-                    or data.get("buyingPowerAtMorning")
-                    or data.get("portfolioEvaluation")
+                # В Alor Open API v2 доступные средства для покупок (включая FORTS портфель G-типа):
+                # freeMoney / moneyFree / buyingPower, а заблокированное ГО — initialMargin / moneyBlocked
+                portfolio_eval = float(
+                    data.get("portfolioEvaluation")
                     or data.get("portfolioLiquidationValue")
+                    or data.get("moneyAmount")
                     or 0.0
                 )
-                raw_free = data.get("freeMoney") or data.get("moneyFree")
-                free_money = float(raw_free) if raw_free is not None and float(raw_free) > 0 else buying_power
+                raw_bp = (
+                    data.get("buyingPower")
+                    if data.get("buyingPower") is not None
+                    else data.get("buyingPowerAtMorning")
+                )
+                buying_power = float(raw_bp) if raw_bp is not None else portfolio_eval
+                raw_free = (
+                    data.get("freeMoney")
+                    if data.get("freeMoney") is not None
+                    else (
+                        data.get("moneyFree")
+                        if data.get("moneyFree") is not None
+                        else (
+                            data.get("openPlanPosition")
+                            if data.get("openPlanPosition") is not None
+                            else raw_bp
+                        )
+                    )
+                )
+                raw_blocked = (
+                    data.get("initialMargin")
+                    if data.get("initialMargin") is not None
+                    else data.get("moneyBlocked")
+                )
+                blocked_val = float(raw_blocked) if raw_blocked is not None and float(raw_blocked) >= 0 else 0.0
+                if raw_free is not None:
+                    free_money = max(0.0, float(raw_free))
+                elif blocked_val > 0 and portfolio_eval >= blocked_val:
+                    free_money = max(0.0, portfolio_eval - blocked_val)
+                else:
+                    free_money = max(0.0, buying_power)
+
+                # Если summary вернул нули для срочного портфеля G-типа, пробуем /fortsrisk
+                if free_money <= 0 and buying_power <= 0 and blocked_val <= 0:
+                    try:
+                        fr_url = f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/fortsrisk"
+                        fr_resp = self.session.get(fr_url, headers=self._headers(), timeout=5)
+                        if fr_resp.status_code == 200 and isinstance(fr_resp.json(), dict):
+                            fr = fr_resp.json()
+                            fr_free = fr.get("moneyFree") if fr.get("moneyFree") is not None else fr.get("freeMoney")
+                            fr_blocked = fr.get("moneyBlocked") if fr.get("moneyBlocked") is not None else fr.get("initialMargin")
+                            fr_total = fr.get("moneyAmount") or fr.get("balanceMoney") or fr.get("portfolioLiquidationValue")
+                            if fr_free is not None:
+                                free_money = max(0.0, float(fr_free))
+                            if fr_blocked is not None:
+                                blocked_val = max(0.0, float(fr_blocked))
+                            if fr_total is not None:
+                                portfolio_eval = max(portfolio_eval, float(fr_total))
+                                buying_power = max(buying_power, float(fr_total))
+                    except Exception:
+                        pass
+
+                if blocked_val <= 0 and max(portfolio_eval, buying_power) > free_money:
+                    blocked_val = max(0.0, max(portfolio_eval, buying_power) - free_money)
+                total_val = max(portfolio_eval, buying_power, free_money + blocked_val)
                 bal = AccountBalance(
                     currency="RUB",
                     available=free_money,
-                    blocked=max(0.0, buying_power - free_money),
-                    total=max(buying_power, free_money),
-                    settle_terms={"T1": free_money},
+                    blocked=blocked_val,
+                    total=total_val,
+                    settle_terms={"T0": free_money, "T1": free_money, "T365": free_money},
                     broker=self._broker_id
                 )
                 with self._portfolio_cache_lock:
@@ -273,14 +326,19 @@ class AlorAdapter(BaseExchangeAdapter):
                     if not sym:
                         continue
                     board = str(item.get("board") or item.get("instrumentGroup") or "").strip().upper()
-                    if is_futures_class_code(board):
+                    is_fut = is_futures_class_code(board)
+                    if is_fut:
                         self._ticker_class_cache[sym] = "SPBFUT"
+                        pos_cc = "SPBFUT"
                     elif board:
                         self._ticker_class_cache.setdefault(sym, board)
-                    qty = float(item.get("qty", 0.0))
-                    avg_p = float(item.get("avgPrice", 0.0))
-                    cur_p = float(item.get("marketPrice", 0.0))
-                    pnl = float(item.get("unrealisedPnL", 0.0))
+                        pos_cc = board
+                    else:
+                        pos_cc = self._resolve_class_code(sym)
+                    qty = float(item.get("qty") or item.get("qtyUnits") or 0.0)
+                    avg_p = float(item.get("avgPrice") or 0.0)
+                    cur_p = float(item.get("marketPrice") or item.get("currentPrice") or 0.0)
+                    pnl = float(item.get("unrealisedPnL") or item.get("dailyUnrealisedPl") or 0.0)
                     positions.append(Position(
                         ticker=sym,
                         quantity=qty,
@@ -288,7 +346,8 @@ class AlorAdapter(BaseExchangeAdapter):
                         current_price=cur_p,
                         unrealized_pnl=pnl,
                         currency="RUB",
-                        broker=self._broker_id
+                        broker=self._broker_id,
+                        class_code=pos_cc,
                     ))
                 with self._portfolio_cache_lock:
                     self._positions_cache = list(positions)
@@ -298,14 +357,20 @@ class AlorAdapter(BaseExchangeAdapter):
             logger.error(f"[Алор Adapter] Ошибка получения позиций: {e}")
         return []
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
         hint_cc = self._resolve_class_code(clean, class_code)
         want_futures = is_futures_class_code(hint_cc)
 
-        cached = self._ticker_info_cache.get(clean)
-        if cached is not None and not (want_futures and not cached.is_futures):
-            return cached
+        if not force_refresh:
+            cached = self._ticker_info_cache.get(clean)
+            if cached is not None and not (want_futures and not cached.is_futures):
+                return cached
 
         lot_size = 1
         price_step = 0.01
@@ -360,7 +425,7 @@ class AlorAdapter(BaseExchangeAdapter):
                 pass
 
         if is_futures_class_code(resolved_class):
-            spec = self._load_moex_futures_spec(clean)
+            spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if spec:
                 if price_step <= 0 or price_step == 0.01:
                     price_step = float(spec.get("price_step") or price_step)
@@ -647,36 +712,107 @@ class AlorAdapter(BaseExchangeAdapter):
         except Exception:
             return False
 
+    @staticmethod
+    def _parse_alor_order_dict(o: Dict[str, Any], fallback_oid: str = "", fallback_cid: str = "") -> OrderResult:
+        oid = str(o.get("id") or o.get("orderId") or o.get("orderNumber") or fallback_oid or "")
+        cid = str(o.get("comment") or o.get("clientOrderId") or fallback_cid or oid)
+        st_raw = str(o.get("status") or "").strip().lower()
+        filled_qty = float(
+            o.get("filledQtyBatch")
+            if o.get("filledQtyBatch") is not None
+            else (
+                o.get("filledQtyUnits")
+                if o.get("filledQtyUnits") is not None
+                else (o.get("filled") or 0.0)
+            )
+        )
+        total_qty = float(
+            o.get("qtyBatch")
+            if o.get("qtyBatch") is not None
+            else (o.get("qtyUnits") if o.get("qtyUnits") is not None else (o.get("qty") or 0.0))
+        )
+        avg_price = float(o.get("avgPrice") or o.get("price") or 0.0)
+
+        if st_raw in ("filled", "executed"):
+            status = OrderStatus.FILLED
+            if filled_qty <= 0 and total_qty > 0:
+                filled_qty = total_qty
+        elif st_raw in ("working", "new", "active"):
+            status = OrderStatus.PARTIALLY_FILLED if filled_qty > 0 else OrderStatus.NEW
+        elif st_raw in ("partiallyfilled", "partially_filled"):
+            status = OrderStatus.PARTIALLY_FILLED
+        elif st_raw in ("canceled", "cancelled", "expired"):
+            status = OrderStatus.CANCELLED
+        elif st_raw in ("rejected", "refused", "error"):
+            status = OrderStatus.REJECTED
+        else:
+            status = OrderStatus.PENDING if st_raw else OrderStatus.UNKNOWN
+
+        return OrderResult(
+            success=(status != OrderStatus.REJECTED),
+            order_id=oid,
+            client_order_id=cid,
+            status=status,
+            executed_qty=filled_qty,
+            avg_price=avg_price,
+            broker="alor",
+            raw_data=o,
+        )
+
     def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+        if not self.authenticate() or not self.portfolio:
+            return None
+        oid = str(order_id or "").strip()
+        cid = str(client_order_id or "").strip()
+        try:
+            if oid:
+                url = f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/orders/{oid}"
+                resp = self.session.get(url, headers=self._headers(), timeout=8)
+                if resp.status_code == 200 and isinstance(resp.json(), dict):
+                    return self._parse_alor_order_dict(resp.json(), fallback_oid=oid, fallback_cid=cid)
+
+            for list_url in (
+                f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/orders",
+                f"{self.BASE_URL}/md/v2/clients/{self.portfolio}/orders",
+            ):
+                resp = self.session.get(list_url, headers=self._headers(), timeout=8)
+                if resp.status_code == 200 and isinstance(resp.json(), list):
+                    for item in resp.json():
+                        if not isinstance(item, dict):
+                            continue
+                        item_oid = str(item.get("id") or item.get("orderId") or item.get("orderNumber") or "").strip()
+                        item_cid = str(item.get("comment") or item.get("clientOrderId") or "").strip()
+                        if (oid and item_oid == oid) or (cid and (item_cid == cid or item_oid == cid)):
+                            return self._parse_alor_order_dict(item, fallback_oid=oid, fallback_cid=cid)
+                    break
+        except Exception as e:
+            logger.debug(f"[Alor Adapter] Ошибка get_order_status({order_id}): {e}")
         return None
 
     def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
         if not self.authenticate() or not self.portfolio:
             return []
         try:
-            url = f"{self.BASE_URL}/md/v2/clients/{self.portfolio}/orders"
-            resp = self.session.get(url, headers=self._headers(), timeout=10)
-            if resp.status_code == 200:
-                orders = resp.json()
-                clean = (ticker or "").strip().upper()
-                results = []
-                for o in (orders if isinstance(orders, list) else []):
-                    t = str(o.get("symbol") or o.get("ticker") or "").strip().upper()
-                    if clean and t != clean:
-                        continue
-                    st = str(o.get("status") or "").lower()
-                    if st in ("filled", "canceled", "rejected"):
-                        continue
-                    oid = str(o.get("id") or o.get("orderId") or "")
-                    results.append(OrderResult(
-                        success=True,
-                        order_id=oid,
-                        client_order_id=oid,
-                        status=OrderStatus.NEW,
-                        broker=self._broker_id,
-                        raw_data=o
-                    ))
-                return results
+            for url in (
+                f"{self.BASE_URL}/md/v2/Clients/MOEX/{self.portfolio}/orders",
+                f"{self.BASE_URL}/md/v2/clients/{self.portfolio}/orders",
+            ):
+                resp = self.session.get(url, headers=self._headers(), timeout=10)
+                if resp.status_code == 200 and isinstance(resp.json(), list):
+                    orders = resp.json()
+                    clean = (ticker or "").strip().upper()
+                    results = []
+                    for o in orders:
+                        if not isinstance(o, dict):
+                            continue
+                        t = str(o.get("symbol") or o.get("ticker") or "").strip().upper()
+                        if clean and t != clean:
+                            continue
+                        parsed = self._parse_alor_order_dict(o)
+                        if not parsed.is_active:
+                            continue
+                        results.append(parsed)
+                    return results
         except Exception as e:
             logger.debug(f"[Alor Adapter] Ошибка запроса активных заявок: {e}")
         return []

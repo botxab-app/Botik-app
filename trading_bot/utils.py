@@ -9,7 +9,8 @@ except ImportError:
     except ImportError:
         from http_client import requests
 from typing import Optional, Dict, List, Tuple, Any
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 import time as time_module
 
 try:
@@ -21,6 +22,104 @@ except ImportError:
 _FUTURES_BOARD_ALIASES = ("SPBFUT", "RFUD", "FORTS", "FUT")
 _MOEX_FUTURES_SPEC_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _MOEX_FUTURES_SPEC_TTL = 300.0  # 5 минут
+_EXCHANGE_CLOCK_OFFSET_SEC: float = 0.0
+_EXCHANGE_CLOCK_MAX_DRIFT_SEC: float = 600.0  # Защита от некорректных заголовков (±10 мин)
+_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def get_exchange_clock_offset_sec() -> float:
+    """Возвращает измеренное смещение серверного времени биржи относительно локальных часов (в секундах)."""
+    return float(_EXCHANGE_CLOCK_OFFSET_SEC or 0.0)
+
+
+def set_exchange_clock_offset_sec(offset_sec: float) -> None:
+    """Явная установка смещения часов биржевого сервера (в секундах)."""
+    global _EXCHANGE_CLOCK_OFFSET_SEC
+    val = float(offset_sec or 0.0)
+    if abs(val) <= _EXCHANGE_CLOCK_MAX_DRIFT_SEC:
+        _EXCHANGE_CLOCK_OFFSET_SEC = val
+
+
+def update_exchange_clock_offset_from_response(
+    resp: Any = None,
+    md_row: Optional[Dict[str, Any]] = None,
+    local_now_utc: Optional[datetime] = None,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
+    """
+    Обновляет смещение времени биржевого сервера (server_utc - local_utc) по:
+    1) полю SYSTIME из блока marketdata MOEX ISS ('YYYY-MM-DD HH:MM:SS' МСК UTC+3);
+    2) HTTP-заголовку Date ответа биржи/брокера (RFC 2822 UTC).
+    """
+    global _EXCHANGE_CLOCK_OFFSET_SEC
+    ref_local = local_now_utc or datetime.now(timezone.utc)
+    if ref_local.tzinfo is None:
+        ref_local = ref_local.replace(tzinfo=timezone.utc)
+
+    if md_row is None and isinstance(payload, dict):
+        md_block = payload.get("marketdata") or {}
+        md_cols = md_block.get("columns") or []
+        md_data = md_block.get("data") or []
+        if md_cols and md_data and isinstance(md_data[0], (list, tuple)):
+            md_row = dict(zip(md_cols, md_data[0]))
+
+    server_utc: Optional[datetime] = None
+    if isinstance(md_row, dict):
+        raw_sys = str(md_row.get("SYSTIME") or "").strip()
+        if raw_sys and ("-" in raw_sys and ":" in raw_sys):
+            try:
+                dt_msk = datetime.fromisoformat(raw_sys.replace("Z", "+00:00"))
+                if dt_msk.tzinfo is None:
+                    dt_msk = dt_msk.replace(tzinfo=_MSK_TZ)
+                server_utc = dt_msk.astimezone(timezone.utc)
+            except Exception:
+                server_utc = None
+
+    if server_utc is None and resp is not None:
+        headers = getattr(resp, "headers", None)
+        if headers and hasattr(headers, "get"):
+            date_hdr = headers.get("Date") or headers.get("date")
+            if date_hdr:
+                try:
+                    dt_hdr = parsedate_to_datetime(str(date_hdr))
+                    if dt_hdr is not None:
+                        if dt_hdr.tzinfo is None:
+                            dt_hdr = dt_hdr.replace(tzinfo=timezone.utc)
+                        server_utc = dt_hdr.astimezone(timezone.utc)
+                except Exception:
+                    server_utc = None
+
+    if server_utc is not None:
+        offset = (server_utc - ref_local).total_seconds()
+        if abs(offset) <= _EXCHANGE_CLOCK_MAX_DRIFT_SEC:
+            _EXCHANGE_CLOCK_OFFSET_SEC = float(offset)
+            return _EXCHANGE_CLOCK_OFFSET_SEC
+    return None
+
+
+def get_exchange_now_utc(now_utc: Optional[datetime] = None, adapter: Optional[Any] = None) -> datetime:
+    """
+    Возвращает текущее время UTC, синхронизированное с часами биржевого сервера / адаптера брокера.
+    При переданном явном now_utc возвращает его без смещения.
+    """
+    if now_utc is not None:
+        return now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    if adapter is not None:
+        srv_fn = getattr(adapter, "get_server_time_utc", None)
+        if callable(srv_fn):
+            try:
+                srv_dt = srv_fn()
+                if isinstance(srv_dt, datetime):
+                    return srv_dt if srv_dt.tzinfo is not None else srv_dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                pass
+        ad_off = getattr(adapter, "exchange_clock_offset_sec", None)
+        if ad_off is not None:
+            try:
+                return datetime.now(timezone.utc) + timedelta(seconds=float(ad_off))
+            except Exception:
+                pass
+    return datetime.now(timezone.utc) + timedelta(seconds=float(_EXCHANGE_CLOCK_OFFSET_SEC or 0.0))
 
 
 def _is_futures_board(class_code: Optional[str]) -> bool:
@@ -89,6 +188,7 @@ def get_futures_spec_moex(ticker: str, force_refresh: bool = False) -> Optional[
         md_cols = md_block.get("columns", [])
         md_rows = md_block.get("data", [])
         md = dict(zip(md_cols, md_rows[0])) if (md_rows and md_cols) else {}
+        update_exchange_clock_offset_from_response(resp=resp, md_row=md)
 
         min_step = safe_float(sec.get("MINSTEP"), 0.0)
         step_price = safe_float(sec.get("STEPPRICE"), 0.0)
@@ -298,10 +398,12 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
             rows = md.get("data", [])
             if rows and cols:
                 row_dict = dict(zip(cols, rows[0]))
+                update_exchange_clock_offset_from_response(resp=resp, md_row=row_dict)
                 status = str(row_dict.get("TRADINGSTATUS") or "").strip().upper() or None
                 session = str(row_dict.get("TRADINGSESSION") or "").strip() or None
                 _MOEX_STATUS_CACHE[cache_key] = (now_ts, status, session)
                 return status, session
+            update_exchange_clock_offset_from_response(resp=resp)
     except Exception as e:
         logger.debug(f"[MOEX ISS] Ошибка запроса статуса торгов {clean_ticker} ({clean_board}): {e}")
 
@@ -362,10 +464,8 @@ def get_market_availability(
             except Exception as e:
                 logger.debug(f"[get_market_availability] Ошибка is_trading_available адаптера: {e}")
 
-    # 2. Оценка фазы торгов по МСК (UTC+3) с учетом площадки (TQBR или FORTS)
-    ref_utc = target_dt
-    if ref_utc is not None and ref_utc.tzinfo is None:
-        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    # 2. Оценка фазы торгов по МСК (UTC+3) с учетом площадки (TQBR или FORTS) и синхронизации часов с биржей
+    ref_utc = get_exchange_now_utc(target_dt, adapter=adapter)
     win_key, mkt_win, lim_win, win_label = classify_market_msk_window(ref_utc, class_code=class_code)
 
     # Ночь или клиринг FORTS: торги закрыты для всех заявок

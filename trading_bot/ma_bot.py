@@ -929,6 +929,86 @@ class MABot(BCSBaseBot):
     def _get_deferred_adverse_threshold_pct(self, sig_price: float, side: str) -> float:
         return max(1.0, float(getattr(self, "adverse_exit_percent", 1.0)) * 1.5)
 
+    def _should_defer_exit_for_clearing(self) -> Tuple[bool, str, float]:
+        """
+        Возвращает (True, reason, remaining_seconds), если прямо сейчас идет биржевой клиринг
+        или активен защитный кулдаун после клирингового реджекта, и защитный выход следует
+        отложить в deferred_order до окончания клиринга вместо отправки заведомо отклоняемой заявки.
+        В базовом MABot возвращает (False, "", 0.0), переопределяется в FuturesBot для FORTS.
+        """
+        now_ts = time_module.time()
+        clr_until = float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0)
+        if now_ts < clr_until:
+            return True, "clearing_reject_cooldown", max(1.0, clr_until - now_ts)
+        return False, "", 0.0
+
+    def _defer_protective_exit_until_session_open(
+        self,
+        side: str,
+        curr_p: float,
+        stop_reason: str,
+        clr_reason: str,
+        clr_rem_sec: float,
+        bar_key: Optional[str] = None,
+        sources: Optional[List[str]] = None,
+    ) -> None:
+        """
+        Ставит защитный выход (Adverse Exit, Trailing Stop, Breakeven, Breakdown Cross) в очередь
+        deferred_order на время клиринга FORTS (14:00–14:05 / 18:50–19:05 МСК), не отправляя ордер
+        в закрытую клиринговую сессию и не вызывая цикл реджектов.
+        """
+        now_ts = time_module.time()
+        side_norm = 'sell' if str(side).lower() in ('sell', '2') else 'buy'
+        rem_cd = max(5.0, float(clr_rem_sec or 30.0))
+        self._clearing_cooldown_until_ts = max(
+            float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0),
+            now_ts + rem_cd,
+        )
+        self._order_retry_cooldown_until = max(
+            float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+            now_ts + rem_cd,
+        )
+        qty_to_close = (
+            int(self.current_quantity)
+            if (side_norm == 'sell' and self.position_open and self.current_quantity > 0)
+            else (int(self.short_quantity) if (side_norm == 'buy' and self.short_position_open and self.short_quantity > 0) else 0)
+        )
+        existing_def = getattr(self, 'deferred_order', None)
+        already_queued = (
+            isinstance(existing_def, dict)
+            and bool(existing_def.get('is_closing'))
+            and str(existing_def.get('side', '')).lower() == side_norm
+        )
+        if not already_queued:
+            self._register_deferred_order(
+                {
+                    'side': side_norm,
+                    'quantity': qty_to_close,
+                    'price': curr_p,
+                    'signal_price': curr_p,
+                    'is_short': False,
+                    'is_closing': True,
+                    'signal_reason': stop_reason,
+                    'signal_kind': stop_reason,
+                    'signal_sources': list(sources or []),
+                },
+                reason="CLEARING_DEFERRED_EXIT",
+            )
+        if stop_reason in ("adverse_exit", "trailing_stop"):
+            if bar_key:
+                self._adverse_exit_bar_key = bar_key
+            self._last_adverse_exit_ts = now_ts
+            self._adverse_exit_locked_side = 'BUY' if side_norm == 'sell' else 'SELL'
+            self._post_adverse_bias_pending = True
+            self._latched_macd_signal = None
+            self._latched_ma_signal = None
+        if now_ts - float(getattr(self, '_last_clearing_exit_defer_log_ts', 0.0) or 0.0) >= 30.0:
+            self._last_clearing_exit_defer_log_ts = now_ts
+            logger.info(
+                f"⏸️ [Clearing Exit Guard] Защитный выход ({stop_reason.upper()}, {side_norm.upper()}) по {self.ticker} "
+                f"отложен до завершения клиринга ({clr_reason}, ожидание ~{rem_cd:.0f} с)."
+            )
+
     def evaluate_closed_sub_bar_protection(
         self,
         sub_price: float,
@@ -937,7 +1017,7 @@ class MABot(BCSBaseBot):
         """
         Проверяет ситуативные защитные выходы (Breakeven, Adverse Exit, Trailing Stop)
         на закрытой свече младшего таймфрейма без пересчёта индикаторов старшего ТФ.
-        Возвращает True, если позиция была закрыта.
+        Возвращает True, если позиция была закрыта (или выход поставлен в очередь на время клиринга).
         """
         curr_p = float(sub_price or 0.0)
         if curr_p <= 0:
@@ -953,6 +1033,11 @@ class MABot(BCSBaseBot):
             min(self._get_max_breakeven_percent(), float(getattr(self, 'breakeven_percent', 1.5) or 1.5)),
         )
         bar_key = main_bar_key or self._get_current_bar_key()
+        defer_clr, clr_reason, clr_rem = self._should_defer_exit_for_clearing()
+        if not defer_clr and not self.is_market_open():
+            defer_clr = True
+            clr_reason = "session_closed"
+            clr_rem = self.get_clearing_cooldown_seconds()
 
         if self.position_open and self.average_price > 0:
             prev_peak = getattr(self, '_peak_position_price', None)
@@ -964,6 +1049,11 @@ class MABot(BCSBaseBot):
 
             gain_pct = self._compute_protection_gain_pct('long', curr_p, self.average_price)
             if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                if defer_clr:
+                    self._defer_protective_exit_until_session_open(
+                        'sell', curr_p, "breakeven", clr_reason, clr_rem, bar_key=bar_key
+                    )
+                    return False
                 self._last_adverse_exit_attempt_ts = now_loop
                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                     self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по LONG")
@@ -976,7 +1066,8 @@ class MABot(BCSBaseBot):
                 finally:
                     self._next_order_context = None
                 if closed_ok:
-                    self._peak_position_price = None
+                    if not self.position_open:
+                        self._peak_position_price = None
                     self._adverse_exit_bar_key = None
                     self._last_adverse_exit_ts = 0.0
                     self._adverse_exit_locked_side = None
@@ -991,11 +1082,16 @@ class MABot(BCSBaseBot):
             ref_stop_base = peak_p if use_trailing else self.average_price
             loss_pct = self._compute_protection_loss_pct('long', curr_p, ref_stop_base)
             if loss_pct >= adverse_threshold_pct:
+                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                if defer_clr:
+                    self._defer_protective_exit_until_session_open(
+                        'sell', curr_p, stop_reason, clr_reason, clr_rem, bar_key=bar_key
+                    )
+                    return False
                 self._last_adverse_exit_attempt_ts = now_loop
                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                 self.cancel_orders_by_side('buy')
-                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
                 self._last_close_reason = stop_reason
                 self._last_close_sources = []
                 self._next_order_context = {'reason': stop_reason, 'sources': []}
@@ -1005,7 +1101,8 @@ class MABot(BCSBaseBot):
                     self._next_order_context = None
                 if closed_ok:
                     now_adv = time_module.time()
-                    self._peak_position_price = None
+                    if not self.position_open:
+                        self._peak_position_price = None
                     self._adverse_exit_bar_key = bar_key
                     self._last_adverse_exit_ts = now_adv
                     self._adverse_exit_locked_side = 'BUY'
@@ -1027,6 +1124,11 @@ class MABot(BCSBaseBot):
 
             gain_pct = self._compute_protection_gain_pct('short', curr_p, self.short_average_price)
             if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                if defer_clr:
+                    self._defer_protective_exit_until_session_open(
+                        'buy', curr_p, "breakeven", clr_reason, clr_rem, bar_key=bar_key
+                    )
+                    return False
                 self._last_adverse_exit_attempt_ts = now_loop
                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                     self.clear_deferred_order("Сработала защита прибыли BREAKEVEN по SHORT")
@@ -1039,7 +1141,8 @@ class MABot(BCSBaseBot):
                 finally:
                     self._next_order_context = None
                 if closed_ok:
-                    self._peak_position_price = None
+                    if not self.short_position_open:
+                        self._peak_position_price = None
                     self._adverse_exit_bar_key = None
                     self._last_adverse_exit_ts = 0.0
                     self._adverse_exit_locked_side = None
@@ -1054,11 +1157,16 @@ class MABot(BCSBaseBot):
             ref_stop_base = peak_p if use_trailing else self.short_average_price
             loss_pct = self._compute_protection_loss_pct('short', curr_p, ref_stop_base)
             if loss_pct >= adverse_threshold_pct:
+                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                if defer_clr:
+                    self._defer_protective_exit_until_session_open(
+                        'buy', curr_p, stop_reason, clr_reason, clr_rem, bar_key=bar_key
+                    )
+                    return False
                 self._last_adverse_exit_attempt_ts = now_loop
                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                 self.cancel_orders_by_side('sell')
-                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
                 self._last_close_reason = stop_reason
                 self._last_close_sources = []
                 self._next_order_context = {'reason': stop_reason, 'sources': []}
@@ -1068,7 +1176,8 @@ class MABot(BCSBaseBot):
                     self._next_order_context = None
                 if closed_ok:
                     now_adv = time_module.time()
-                    self._peak_position_price = None
+                    if not self.short_position_open:
+                        self._peak_position_price = None
                     self._adverse_exit_bar_key = bar_key
                     self._last_adverse_exit_ts = now_adv
                     self._adverse_exit_locked_side = 'SELL'
@@ -1866,7 +1975,11 @@ class MABot(BCSBaseBot):
 
         side = str(deferred.get("side") or "buy").lower()
         target_sig = "BUY" if side in ("buy", "long", "1") else "SELL"
-        is_closing = bool(deferred.get("is_closing", False))
+        def_reason_raw = str(deferred.get("reason") or "")
+        is_closing = bool(deferred.get("is_closing", False)) or (
+            (def_reason_raw == "REVERSE_TO_SHORT" and self.position_open)
+            or (def_reason_raw == "REVERSE_TO_LONG" and self.short_position_open)
+        )
 
         # Если это заявка на закрытие уже открытой позиции — закрывать нужно в любом случае
         if is_closing:
@@ -2389,10 +2502,11 @@ class MABot(BCSBaseBot):
                     0.1,
                     min(self._get_max_breakeven_percent(), float(getattr(self, 'breakeven_percent', 1.5) or 1.5)),
                 )
-                if curr_p and connection_ready and market_open:
+                defer_clr_exit, clr_exit_reason, clr_exit_rem = self._should_defer_exit_for_clearing()
+                if curr_p and connection_ready and (market_open or defer_clr_exit):
                     # Проверка адекватности спреда стакана (защита от неликвидного стакана / аукциона без блокировки реальных ценовых гэпов)
                     spread_sane, _ = self._is_orderbook_spread_sane(max_spread_pct=1.5)
-                    price_sane = bool(spread_sane)
+                    price_sane = bool(spread_sane) if market_open else True
 
                     has_deferred_closing = bool(
                         getattr(self, 'deferred_order', None) and self.deferred_order.get('is_closing')
@@ -2412,6 +2526,12 @@ class MABot(BCSBaseBot):
                             # 1. Проверка фиксации накопленной прибыли (Breakeven), без кулдауна и без блокировки стороны
                             gain_pct = self._compute_protection_gain_pct('long', curr_p, self.average_price)
                             if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                                if defer_clr_exit or not market_open:
+                                    self._defer_protective_exit_until_session_open(
+                                        'sell', curr_p, "breakeven", clr_exit_reason or "session_closed", clr_exit_rem, bar_key=curr_bar_key
+                                    )
+                                    self.save_state()
+                                    return 2.0
                                 if self.has_pending_sell_orders():
                                     logger.debug(
                                         f"⏳ [BREAKEVEN] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
@@ -2459,7 +2579,8 @@ class MABot(BCSBaseBot):
                                 finally:
                                     self._next_order_context = None
                                 if closed_ok:
-                                    self._peak_position_price = None
+                                    if not self.position_open:
+                                        self._peak_position_price = None
                                     self._adverse_exit_bar_key = None
                                     self._last_adverse_exit_ts = 0.0
                                     self._adverse_exit_locked_side = None
@@ -2475,6 +2596,13 @@ class MABot(BCSBaseBot):
                             ref_stop_base = peak_p if use_trailing else self.average_price
                             loss_pct = self._compute_protection_loss_pct('long', curr_p, ref_stop_base)
                             if loss_pct >= adverse_threshold_pct:
+                                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                                if defer_clr_exit or not market_open:
+                                    self._defer_protective_exit_until_session_open(
+                                        'sell', curr_p, stop_reason, clr_exit_reason or "session_closed", clr_exit_rem, bar_key=curr_bar_key
+                                    )
+                                    self.save_state()
+                                    return 2.0
                                 if self.has_pending_sell_orders():
                                     logger.debug(
                                         f"⏳ [ADVERSE-EXIT] Заявка на закрытие LONG по {self.ticker} уже активна на бирже, "
@@ -2521,7 +2649,6 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против LONG")
                                 self.cancel_orders_by_side('buy')
-                                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
                                 self._last_close_reason = stop_reason
                                 self._last_close_sources = []
                                 self._next_order_context = {'reason': stop_reason, 'sources': []}
@@ -2531,7 +2658,8 @@ class MABot(BCSBaseBot):
                                     self._next_order_context = None
                                 if closed_ok:
                                     now_adv = time_module.time()
-                                    self._peak_position_price = None
+                                    if not self.position_open:
+                                        self._peak_position_price = None
                                     self._adverse_exit_bar_key = curr_bar_key
                                     self._last_adverse_exit_ts = now_adv
                                     self._adverse_exit_locked_side = 'BUY'
@@ -2557,6 +2685,12 @@ class MABot(BCSBaseBot):
                             # 1. Проверка фиксации накопленной прибыли (Breakeven), без кулдауна и без блокировки стороны
                             gain_pct = self._compute_protection_gain_pct('short', curr_p, self.short_average_price)
                             if use_breakeven and gain_pct >= breakeven_threshold_pct:
+                                if defer_clr_exit or not market_open:
+                                    self._defer_protective_exit_until_session_open(
+                                        'buy', curr_p, "breakeven", clr_exit_reason or "session_closed", clr_exit_rem, bar_key=curr_bar_key
+                                    )
+                                    self.save_state()
+                                    return 2.0
                                 if self.has_pending_buy_orders():
                                     logger.debug(
                                         f"⏳ [BREAKEVEN] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
@@ -2604,7 +2738,8 @@ class MABot(BCSBaseBot):
                                 finally:
                                     self._next_order_context = None
                                 if closed_ok:
-                                    self._peak_position_price = None
+                                    if not self.short_position_open:
+                                        self._peak_position_price = None
                                     self._adverse_exit_bar_key = None
                                     self._last_adverse_exit_ts = 0.0
                                     self._adverse_exit_locked_side = None
@@ -2620,6 +2755,13 @@ class MABot(BCSBaseBot):
                             ref_stop_base = peak_p if use_trailing else self.short_average_price
                             loss_pct = self._compute_protection_loss_pct('short', curr_p, ref_stop_base)
                             if loss_pct >= adverse_threshold_pct:
+                                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
+                                if defer_clr_exit or not market_open:
+                                    self._defer_protective_exit_until_session_open(
+                                        'buy', curr_p, stop_reason, clr_exit_reason or "session_closed", clr_exit_rem, bar_key=curr_bar_key
+                                    )
+                                    self.save_state()
+                                    return 2.0
                                 if self.has_pending_buy_orders():
                                     logger.debug(
                                         f"⏳ [ADVERSE-EXIT] Заявка на закрытие SHORT по {self.ticker} уже активна на бирже, "
@@ -2666,7 +2808,6 @@ class MABot(BCSBaseBot):
                                 if getattr(self, 'deferred_order', None) and not self.deferred_order.get('is_closing'):
                                     self.clear_deferred_order("Сработал защитный выход ADVERSE-EXIT против SHORT")
                                 self.cancel_orders_by_side('sell')
-                                stop_reason = "trailing_stop" if use_trailing else "adverse_exit"
                                 self._last_close_reason = stop_reason
                                 self._last_close_sources = []
                                 self._next_order_context = {'reason': stop_reason, 'sources': []}
@@ -2676,7 +2817,8 @@ class MABot(BCSBaseBot):
                                     self._next_order_context = None
                                 if closed_ok:
                                     now_adv = time_module.time()
-                                    self._peak_position_price = None
+                                    if not self.short_position_open:
+                                        self._peak_position_price = None
                                     self._adverse_exit_bar_key = curr_bar_key
                                     self._last_adverse_exit_ts = now_adv
                                     self._adverse_exit_locked_side = 'SELL'
@@ -2817,10 +2959,18 @@ class MABot(BCSBaseBot):
                 # Защита: Слом тренда до раскрытия веера (обратное пересечение быстрой и медленной MA).
                 # На свече после ADVERSE-EXIT по индикаторам не закрываем (работает только ADVERSE-EXIT).
                 div_res = getattr(self, '_divergence_v2_result', None)
-                if div_res and div_res.get('breakdown_cross') and connection_ready and market_open and not same_adverse_bar:
+                if div_res and div_res.get('breakdown_cross') and connection_ready and (market_open or defer_clr_exit) and not same_adverse_bar:
                     b_side = div_res.get('breakdown_side')
                     if b_side == 'SELL':
                         if self.position_open:
+                            if defer_clr_exit or not market_open:
+                                self._defer_protective_exit_until_session_open(
+                                    'sell', curr_p or self.cached_price or 0.0, "breakdown_cross",
+                                    clr_exit_reason or "session_closed", clr_exit_rem,
+                                    bar_key=curr_bar_key, sources=["ma_divergence_v2_price"],
+                                )
+                                self.save_state()
+                                return 2.0
                             if self.has_pending_sell_orders():
                                 logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие LONG уже активна на бирже, ожидаем исполнения...")
                                 self.save_state()
@@ -2847,6 +2997,8 @@ class MABot(BCSBaseBot):
                                     self.close_long()
                                 finally:
                                     self._next_order_context = None
+                                if not self.position_open:
+                                    self._peak_position_price = None
                                 self.last_signal = 'SELL'
                                 self.save_state()
                                 return 2.0
@@ -2856,6 +3008,14 @@ class MABot(BCSBaseBot):
                             self.cancel_orders_by_side('buy')
                     elif b_side == 'BUY':
                         if self.short_position_open:
+                            if defer_clr_exit or not market_open:
+                                self._defer_protective_exit_until_session_open(
+                                    'buy', curr_p or self.cached_price or 0.0, "breakdown_cross",
+                                    clr_exit_reason or "session_closed", clr_exit_rem,
+                                    bar_key=curr_bar_key, sources=["ma_divergence_v2_price"],
+                                )
+                                self.save_state()
+                                return 2.0
                             if self.has_pending_buy_orders():
                                 logger.debug("⏳ [BREAKDOWN-CROSS] Заявка на закрытие SHORT уже активна на бирже, ожидаем исполнения...")
                                 self.save_state()
@@ -2882,7 +3042,8 @@ class MABot(BCSBaseBot):
                                     self.close_short()
                                 finally:
                                     self._next_order_context = None
-                                self._peak_position_price = None
+                                if not self.short_position_open:
+                                    self._peak_position_price = None
                                 self.last_signal = 'BUY'
                                 self.save_state()
                                 return 2.0
@@ -3108,7 +3269,8 @@ class MABot(BCSBaseBot):
                                 finally:
                                     self._next_order_context = None
                                 if closed_short_ok:
-                                    self._peak_position_price = None
+                                    if not self.short_position_open:
+                                        self._peak_position_price = None
                                     self.last_signal = 'BUY'
                                     self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
@@ -3129,7 +3291,10 @@ class MABot(BCSBaseBot):
                                             reason="REVERSE_TO_LONG"
                                         )
                                 elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                    self._order_retry_cooldown_until = time_module.time() + 30.0
+                                    self._order_retry_cooldown_until = max(
+                                        float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                        time_module.time() + 30.0,
+                                    )
                         else:
                             if self.has_pending_sell_orders():
                                 logger.info("🔺 Сигнал BUY: отмена неисполненных встречных заявок на продажу при развороте тренда")
@@ -3206,13 +3371,20 @@ class MABot(BCSBaseBot):
                                             details={"signal": "BUY", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
                                     elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                        max_ch = 20 if is_passive_topup else 5
-                                        new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
-                                        self.deferred_order['chases_count'] = new_chases
-                                        self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases > max_ch:
-                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
-                                            self._last_chase_count = 0
+                                        now_fail = time_module.time()
+                                        def_r = str(self.deferred_order.get('reason') or '')
+                                        in_clr_cd = now_fail < float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0)
+                                        self._order_retry_cooldown_until = max(
+                                            float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                            now_fail + 30.0,
+                                        )
+                                        if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
+                                            max_ch = 20 if is_passive_topup else 5
+                                            new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                            self.deferred_order['chases_count'] = new_chases
+                                            if new_chases > max_ch:
+                                                self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
+                                                self._last_chase_count = 0
 
                     elif signal == 'SELL':
                         is_partial_topup = bool(is_deferred_execution and deferred_reason in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'))
@@ -3249,7 +3421,8 @@ class MABot(BCSBaseBot):
                                 finally:
                                     self._next_order_context = None
                                 if closed_long_ok:
-                                    self._peak_position_price = None
+                                    if not self.position_open:
+                                        self._peak_position_price = None
                                     self.last_signal = 'SELL'
                                     self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
@@ -3270,7 +3443,10 @@ class MABot(BCSBaseBot):
                                             reason="REVERSE_TO_SHORT"
                                         )
                                 elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                    self._order_retry_cooldown_until = time_module.time() + 30.0
+                                    self._order_retry_cooldown_until = max(
+                                        float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                        time_module.time() + 30.0,
+                                    )
                         else:
                             if self.has_pending_buy_orders():
                                 logger.info("🔻 Сигнал SELL: отмена неисполненных встречных заявок на покупку при развороте тренда")
@@ -3353,13 +3529,20 @@ class MABot(BCSBaseBot):
                                             details={"signal": "SELL", "strategies": self.strategies, "price": curr_p, "isDeferred": is_deferred_execution}
                                         )
                                     elif is_deferred_execution and getattr(self, 'deferred_order', None):
-                                        max_ch = 20 if is_passive_topup else 5
-                                        new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
-                                        self.deferred_order['chases_count'] = new_chases
-                                        self._order_retry_cooldown_until = time_module.time() + 30.0
-                                        if new_chases > max_ch:
-                                            self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
-                                            self._last_chase_count = 0
+                                        now_fail = time_module.time()
+                                        def_r = str(self.deferred_order.get('reason') or '')
+                                        in_clr_cd = now_fail < float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0)
+                                        self._order_retry_cooldown_until = max(
+                                            float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                            now_fail + 30.0,
+                                        )
+                                        if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
+                                            max_ch = 20 if is_passive_topup else 5
+                                            new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
+                                            self.deferred_order['chases_count'] = new_chases
+                                            if new_chases > max_ch:
+                                                self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
+                                                self._last_chase_count = 0
 
                 self.save_state()
                 return 5.0

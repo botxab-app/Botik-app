@@ -136,6 +136,7 @@ export interface BotConfig {
   closeBeforeExpirationDays?: number;
   autoCloseOnExpiration?: boolean;
   avoidClearingMinutes?: number;
+  allowMinOneContract?: boolean;
   fallbackStepPrice?: number;
   fallbackInitialMargin?: number;
   stepPrice?: number;
@@ -283,6 +284,7 @@ export interface PresetConfig {
   closeBeforeExpirationDays?: number;
   autoCloseOnExpiration?: boolean;
   avoidClearingMinutes?: number;
+  allowMinOneContract?: boolean;
   fallbackStepPrice?: number;
   fallbackInitialMargin?: number;
   stepPrice?: number;

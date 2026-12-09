@@ -1840,6 +1840,9 @@ class UserStore {
       if (futuresStateFallback.avoid_clearing_minutes !== undefined) {
         stateRecovered.avoidClearingMinutes = Number(futuresStateFallback.avoid_clearing_minutes);
       }
+      if (futuresStateFallback.allow_min_one_contract !== undefined) {
+        stateRecovered.allowMinOneContract = Boolean(futuresStateFallback.allow_min_one_contract);
+      }
       if (futuresStateFallback.step_price !== undefined && Number(futuresStateFallback.step_price) > 0) {
         stateRecovered.stepPrice = Number(futuresStateFallback.step_price);
       }
@@ -1951,8 +1954,9 @@ class UserStore {
           classCode: String(bot.classCode || 'SPBFUT').trim().toUpperCase(),
           maxContracts: num(bot.maxContracts, 0),
           closeBeforeExpirationDays: num(bot.closeBeforeExpirationDays, 1),
-          autoCloseOnExpiration: Boolean(bot.autoCloseOnExpiration),
+          autoCloseOnExpiration: bot.autoCloseOnExpiration === undefined ? true : Boolean(bot.autoCloseOnExpiration),
           avoidClearingMinutes: num(bot.avoidClearingMinutes, 2),
+          allowMinOneContract: Boolean(bot.allowMinOneContract),
           fallbackStepPrice: num(bot.fallbackStepPrice, 0),
           fallbackInitialMargin: num(bot.fallbackInitialMargin, 0),
         });

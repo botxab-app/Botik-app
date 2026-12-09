@@ -148,6 +148,56 @@ class TestFuturesStage4(unittest.TestCase):
             self.assertEqual(kw["avoid_clearing_minutes"], 3)
             self.assertEqual(kw["fallback_step_price"], 10.5)
             self.assertEqual(kw["fallback_initial_margin"], 9500.0)
+            self.assertFalse(kw["allow_min_one_contract"])
+
+    def test_defaults_and_cli_no_auto_close_and_allow_min_one_contract(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, spec = robot_host.api_config_to_robot_spec(
+                {
+                    "id": "fut-def-1",
+                    "botType": "futures",
+                    "ticker": "SIM7",
+                    "broker": "paper",
+                },
+                "",
+                tmpdir,
+            )
+            self.assertTrue(spec["params"]["auto_close_on_expiration"])
+            self.assertFalse(spec["params"]["allow_min_one_contract"])
+
+            created = {}
+
+            class DummyBot:
+                def __init__(self, **kwargs):
+                    created["kwargs"] = kwargs
+                    self.is_active = True
+
+                def set_daily_loss_limit(self, val):
+                    pass
+
+                def save_state(self):
+                    pass
+
+                def run(self):
+                    pass
+
+            fake_adapter = FakeFuturesAdapter(ticker="SIM7", cash=200000.0)
+            with patch.object(multik_runner, "FuturesBot", DummyBot), \
+                 patch.object(multik_runner.ExchangeAdapterFactory, "create", return_value=fake_adapter), \
+                 patch.object(sys, "argv", [
+                     "futures_runner.py",
+                     "--bot-id", "fut-cli-2",
+                     "--ticker", "SIM7",
+                     "--broker", "paper",
+                     "--workdir", tmpdir,
+                     "--no-auto-close-on-expiration",
+                     "--allow-min-one-contract",
+                 ]):
+                futures_runner.main()
+
+            kw = created["kwargs"]
+            self.assertFalse(kw["auto_close_on_expiration"])
+            self.assertTrue(kw["allow_min_one_contract"])
 
 
 if __name__ == "__main__":

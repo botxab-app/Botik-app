@@ -66,9 +66,11 @@ def main():
 
     # FORTS / Futures-specific parameters
     parser.add_argument("--max-contracts", type=int, default=0, help="Жесткий лимит контрактов (0 = без жесткого лимита)")
-    parser.add_argument("--close-before-expiration-days", type=int, default=1, help="За сколько дней до экспирации блокировать новые входы")
-    parser.add_argument("--auto-close-on-expiration", action="store_true", help="Принудительно закрывать позицию перед экспирацией")
+    parser.add_argument("--close-before-expiration-days", type=int, default=1, help="За сколько дней до экспирации блокировать новые входы и автозакрывать")
+    parser.add_argument("--auto-close-on-expiration", dest="auto_close_on_expiration", action="store_true", default=True, help="Принудительно закрывать позицию за N дней до экспирации (по умолчанию вкл.)")
+    parser.add_argument("--no-auto-close-on-expiration", dest="auto_close_on_expiration", action="store_false", help="Отключить автозакрытие перед экспирацией")
     parser.add_argument("--avoid-clearing-minutes", type=int, default=2, help="Защитный буфер в минутах до клиринга FORTS")
+    parser.add_argument("--allow-min-one-contract", action="store_true", default=False, help="Разрешить вход 1 контрактом, даже если ГО превышает процентный лимит депозита")
     parser.add_argument("--fallback-step-price", type=float, default=0.0, help="Резервная стоимость шага цены в рублях")
     parser.add_argument("--fallback-initial-margin", type=float, default=0.0, help="Резервное ГО на 1 контракт в рублях")
 
@@ -214,6 +216,7 @@ def main():
             close_before_expiration_days=args.close_before_expiration_days,
             auto_close_on_expiration=args.auto_close_on_expiration,
             avoid_clearing_minutes=args.avoid_clearing_minutes,
+            allow_min_one_contract=args.allow_min_one_contract,
             fallback_step_price=args.fallback_step_price if args.fallback_step_price and args.fallback_step_price > 0 else None,
             fallback_initial_margin=args.fallback_initial_margin if args.fallback_initial_margin and args.fallback_initial_margin > 0 else None,
         )

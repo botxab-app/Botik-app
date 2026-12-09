@@ -288,14 +288,14 @@ class TestFuturesStage6(unittest.TestCase):
         self.assertAlmostEqual(first_tr["pnl_pct"], round(expected_roe_pct, 3), places=2)
 
     def test_run_backtest_futures_tf_closed_and_auto_close_on_expiration(self):
-        # Warmup and entry on 2027-02-26 (3 days before 2027-03-01 expiration, outside closeBeforeExpirationDays=1),
+        # Warmup and entry on Thursday 2027-02-25 (2 trading days before Monday 2027-03-01 expiration, outside closeBeforeExpirationDays=1),
         # then test spans into 2027-03-01 (expiration day -> triggers auto_close_on_expiration)
-        warmup_start = datetime(2027, 2, 26, 8, 0, 0, tzinfo=timezone.utc)
+        warmup_start = datetime(2027, 2, 25, 8, 0, 0, tzinfo=timezone.utc)
         warmup_m1 = _make_m1_candles(warmup_start, [100.0] * 40, volume=5000, wick=0.05)
         warmup_tf = aggregate_candles(warmup_m1, 5)
 
-        # Enter LONG on 2027-02-26 on breakout above flat 100.0 -> hold into 2027-03-01 expiration
-        day1_start = datetime(2027, 2, 26, 12, 0, 0, tzinfo=timezone.utc)
+        # Enter LONG on 2027-02-25 on breakout above flat 100.0 -> hold into 2027-03-01 expiration
+        day1_start = datetime(2027, 2, 25, 12, 0, 0, tzinfo=timezone.utc)
         day1_closes = [100.0, 100.5, 101.0, 101.5, 102.0, 102.2, 102.5, 102.8, 103.0, 103.2]
         day1_m1 = _make_m1_candles(day1_start, day1_closes, volume=6000, wick=0.05)
 
@@ -476,7 +476,7 @@ class TestFuturesStage6(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertAlmostEqual(report["summary"]["step_price"], 7.8)
             self.assertAlmostEqual(report["summary"]["initial_margin"], 15000.0)
-            self.assertAlmostEqual(report["commission_rate"], 0.00005, places=6)
+            self.assertAlmostEqual(report["commission_rate"], 0.00025, places=6)
 
     def test_adapter_futures_reversal_uses_released_margin_for_market_and_limit(self):
         from trading_bot.adapters.backtest_adapter import BROKER_DEFAULT_FUTURES_COMMISSION
@@ -596,7 +596,7 @@ class TestFuturesStage6(unittest.TestCase):
             dataset=dataset,
         )
         self.assertTrue(report["ok"])
-        self.assertAlmostEqual(report["commission_rate"], 0.00005, places=6)
+        self.assertAlmostEqual(report["commission_rate"], 0.00025, places=6)
         self.assertTrue(len(report["fills"]) >= 1, "Expected fill at 15:00 MSK close of 14:00 MSK H1 bar")
         self.assertEqual(report["fills"][0]["time"], "2026-11-10T12:00:00Z")
         ts_list = [pt["ts_ms"] for pt in report["equity_curve"]]
@@ -1165,6 +1165,435 @@ class TestFuturesStage6(unittest.TestCase):
         self.assertEqual(len(rep_be["trades"]), 1)
         self.assertEqual(rep_be["trades"][0]["exit_reason"], "breakeven")
         self.assertAlmostEqual(rep_be["trades"][0]["exit_price"], 2795.0, places=2)
+
+    def test_futures_per_contract_commission_exchange_fee_and_report_warnings(self):
+        # 1. Фиксированная комиссия ₽/контракт + биржевой сбор в BacktestExchangeAdapter
+        si_info = TickerInfo(
+            ticker="SIM7",
+            lot_size=1,
+            price_step=1.0,
+            price_scale=0,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=1.0,
+            initial_margin_buy=15000.0,
+            initial_margin_sell=15000.0,
+            expiration_date="2027-06-17",
+            basic_asset="SI",
+        )
+        adapter = BacktestExchangeAdapter(
+            ticker_info=si_info,
+            initial_cash=100000.0,
+            mode="m1_fast",
+            commission_mode="per_contract",
+            commission_per_contract=3.0,
+            exchange_fee_per_contract=1.5,
+            broker_profile="bcs",
+            spread_steps=0,
+            respect_moex_schedule=False,
+        )
+        t0 = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+        adapter.update_market_price(90000.0, dt_utc=t0)
+        res = adapter.place_market_order("SIM7", OrderSide.BUY, 2)
+        self.assertEqual(res.status, OrderStatus.FILLED)
+        # 2 контракта * (3.0 + 1.5) = 9.0 ₽
+        self.assertAlmostEqual(res.commission, 9.0, places=4)
+        self.assertAlmostEqual(adapter.total_commission_paid, 9.0, places=4)
+        self.assertAlmostEqual(adapter.blocked_margin, 30000.0, places=2)
+        self.assertAlmostEqual(adapter.cash, 100000.0 - 30000.0 - 9.0, places=2)
+
+        # 2. Предупреждения бэктеста: пп. 4.2 (постоянные ГО/STEPPRICE), 4.3 (>90 дн., выход за экспирацию, 1 контракт), 4.4 (M1)
+        m1_bars = [
+            {"time": "2026-11-10T07:00:00Z", "open": 90000.0, "high": 90100.0, "low": 89950.0, "close": 90050.0, "volume": 1000},
+            {"time": "2026-11-10T07:01:00Z", "open": 90050.0, "high": 90200.0, "low": 90000.0, "close": 90150.0, "volume": 1200},
+        ]
+        # Контракт экспирировался 2026-11-05 (< end_dt 2026-11-10 -> outside_expiration_range),
+        # а для early_low_liquidity протестируем отдельным кейсом.
+        info_expired = TickerInfo(
+            ticker="SIZ6",
+            lot_size=1,
+            price_step=1.0,
+            price_scale=0,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=1.0,
+            initial_margin_buy=15000.0,
+            initial_margin_sell=15000.0,
+            expiration_date="2026-11-05",
+            basic_asset="SI",
+        )
+        ds_exp = HistoricalDataset(
+            ticker="SIZ6",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=datetime(2026, 11, 10, 7, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 10, 8, 0, 0, tzinfo=timezone.utc),
+            ticker_info=info_expired,
+            warmup_m1_candles=[],
+            m1_candles=m1_bars,
+            warmup_tf_candles=[{"time": "2026-11-09T10:00:00Z", "open": 90000.0, "high": 90050.0, "low": 89950.0, "close": 90000.0, "volume": 500}] * 10,
+            tf_candles=[],
+        )
+        rep = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIZ6",
+                "mode": "m1_fast",
+                "timeframe": "M5",
+                "broker": "tbank",
+                "commissionMode": "per_contract",
+                "commissionPerContract": 2.5,
+                "exchangeFeePerContract": 1.5,
+                "commissionTariff": "custom_test",
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 5,
+            },
+            dataset=ds_exp,
+        )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["commission_info"]["mode"], "per_contract")
+        self.assertAlmostEqual(rep["commission_info"]["per_contract_rub"], 2.5, places=4)
+        self.assertAlmostEqual(rep["commission_info"]["exchange_fee_rub"], 1.5, places=4)
+        codes = {w["code"] for w in rep.get("warnings", [])}
+        self.assertIn("constant_futures_spec", codes)
+        self.assertIn("single_contract_no_roll", codes)
+        self.assertIn("outside_expiration_range", codes)
+        self.assertIn("intrabar_m1_assumptions", codes)
+
+        # Проверка раннего периода (>90 дней до экспирации)
+        ds_early = HistoricalDataset(
+            ticker="SIM7",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=datetime(2026, 11, 10, 7, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 10, 8, 0, 0, tzinfo=timezone.utc),
+            ticker_info=si_info,
+            warmup_m1_candles=[],
+            m1_candles=m1_bars,
+            warmup_tf_candles=[{"time": "2026-11-09T10:00:00Z", "open": 90000.0, "high": 90050.0, "low": 89950.0, "close": 90000.0, "volume": 500}] * 10,
+            tf_candles=[],
+        )
+        rep_early = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIM7",
+                "mode": "m1_fast",
+                "timeframe": "M5",
+                "broker": "tbank",
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 5,
+            },
+            dataset=ds_early,
+        )
+        self.assertAlmostEqual(rep_early["commission_rate"], 0.0004, places=6)
+        early_codes = {w["code"] for w in rep_early.get("warnings", [])}
+        self.assertIn("early_low_liquidity", early_codes)
+
+    def test_run_backtest_stage1_allow_min_one_contract_and_threshold_auto_close(self):
+        # Сквозная проверка пп. 3.1 и 3.2 внутри run_backtest:
+        # Депозит 100k, ГО 30k, maxPositionPercent=15% (15k < 30k):
+        # 1) Без allowMinOneContract входы пропускаются (0 исполнений)
+        # 2) С allowMinOneContract=True позиция открывается 1 контрактом и автоматически закрывается
+        #    за 2 дня до экспирации (2027-03-03 -> закрытие на баре 2027-03-01 при closeBeforeExpirationDays=2)
+        si_info = TickerInfo(
+            ticker="SIH7",
+            lot_size=1,
+            price_step=1.0,
+            price_scale=0,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=1.0,
+            initial_margin_buy=30000.0,
+            initial_margin_sell=30000.0,
+            expiration_date="2027-03-03",
+            basic_asset="SI",
+        )
+        warmup_start = datetime(2027, 2, 25, 7, 0, 0, tzinfo=timezone.utc)
+        warmup_tf = [
+            {
+                "time": (warmup_start + timedelta(minutes=15 * i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "open": 90000.0,
+                "high": 90020.0,
+                "low": 89980.0,
+                "close": 90000.0,
+                "volume": 2000,
+            }
+            for i in range(12)
+        ]
+        # На 2027-02-26 (5 дней до экспирации > 2) происходит бычий кросс MA -> вход в LONG.
+        # На 2027-03-01 остаётся ровно 2 дня до экспирации (days == 2 <= close_before_expiration_days=2) -> автозакрытие по умолчанию!
+        test_tf = [
+            {"time": "2027-02-26T08:00:00Z", "open": 90000.0, "high": 90020.0, "low": 89980.0, "close": 90000.0, "volume": 2000},
+            {"time": "2027-02-26T08:15:00Z", "open": 90000.0, "high": 90600.0, "low": 90000.0, "close": 90500.0, "volume": 4000},
+            {"time": "2027-02-26T08:30:00Z", "open": 90500.0, "high": 90700.0, "low": 90450.0, "close": 90600.0, "volume": 3500},
+            {"time": "2027-03-01T07:15:00Z", "open": 90600.0, "high": 90800.0, "low": 90550.0, "close": 90700.0, "volume": 3000},
+        ]
+        dataset = HistoricalDataset(
+            ticker="SIH7",
+            timeframe="M15",
+            interval_minutes=15,
+            start_dt_utc=datetime(2027, 2, 26, 8, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2027, 3, 1, 8, 0, 0, tzinfo=timezone.utc),
+            ticker_info=si_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_tf,
+            tf_candles=test_tf,
+            sub_timeframe="M5",
+            sub_interval_minutes=5,
+            sub_candles_by_main_time={},
+        )
+
+        # 1) allowMinOneContract не включен (default False) -> 15% от 100k = 15k < 30k ГО -> 0 сделок
+        rep_skipped = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIH7",
+                "mode": "tf_closed",
+                "timeframe": "M15",
+                "initialCash": 100000,
+                "maxPositionPercent": 15,
+                "closeBeforeExpirationDays": 2,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+            },
+            dataset=dataset,
+        )
+        self.assertTrue(rep_skipped["ok"])
+        self.assertEqual(len(rep_skipped["fills"]), 0)
+        self.assertEqual(rep_skipped["summary"]["total_trades"], 0)
+
+        # 2) allowMinOneContract=True и autoCloseOnExpiration по умолчанию (не передан явно -> True)
+        rep_allowed = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIH7",
+                "mode": "tf_closed",
+                "timeframe": "M15",
+                "initialCash": 100000,
+                "maxPositionPercent": 15,
+                "allowMinOneContract": True,
+                "closeBeforeExpirationDays": 2,
+                "commissionMode": "per_contract",
+                "commissionPerContract": 3.0,
+                "exchangeFeePerContract": 1.5,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+            },
+            dataset=dataset,
+        )
+        self.assertTrue(rep_allowed["ok"])
+        self.assertEqual(len(rep_allowed["trades"]), 1)
+        trade = rep_allowed["trades"][0]
+        self.assertEqual(trade["quantity"], 1)
+        self.assertEqual(trade["exit_reason"], "expiration")
+        # Вход (1 контр. * 4.5 ₽) + выход (1 контр. * 4.5 ₽) = 9.0 ₽ комиссии
+        self.assertAlmostEqual(rep_allowed["summary"]["total_commission_rub"], 9.0, places=2)
+
+    def test_adapter_forts_clearing_vm_settlement_across_1400_and_1850_msk(self):
+        # Этап 4: точное начисление вариационной маржи в клиринги 14:00 и 18:50 МСК
+        # BRH7: point_multiplier = 780 RUB/pt, IM = 15000 RUB, initial_cash = 100000 RUB, zero comm
+        adapter = BacktestExchangeAdapter(
+            ticker_info=self.br_info,
+            initial_cash=100000.0,
+            mode="m1_fast",
+            commission_rate=0.0,
+            spread_steps=0,
+            respect_moex_schedule=True,
+            allow_short=True,
+        )
+        # 12:00 MSK (09:00 UTC): открываем LONG 2 @ 70.00 -> blocked_margin = 30000, cash = 70000
+        t_open = datetime(2026, 11, 10, 9, 0, 0, tzinfo=timezone.utc)
+        adapter.update_market_price(70.0, dt_utc=t_open)
+        r_buy = adapter.place_market_order("BRH7", OrderSide.BUY, 2)
+        self.assertEqual(r_buy.status, OrderStatus.FILLED)
+        self.assertAlmostEqual(adapter.cash, 70000.0, places=2)
+        self.assertAlmostEqual(adapter.blocked_margin, 30000.0, places=2)
+
+        # 14:00 MSK (11:00 UTC) дневной клиринг по 71.00 -> ВМ = +1.00 * 2 * 780 = +1560 ₽
+        t_day_clr = datetime(2026, 11, 10, 11, 0, 0, tzinfo=timezone.utc)
+        adapter.update_market_price(71.0, dt_utc=t_day_clr)
+        self.assertEqual(adapter.clearing_settlements_count, 1)
+        self.assertAlmostEqual(adapter.clearing_settled_vm_rub, 1560.0, places=2)
+        self.assertAlmostEqual(adapter.cash, 71560.0, places=2)
+        self.assertAlmostEqual(adapter.realized_pnl, 1560.0, places=2)
+        self.assertAlmostEqual(adapter.position_avg_price, 70.0, places=2)
+        self.assertAlmostEqual(adapter.position_settlement_price, 71.0, places=2)
+        self.assertAlmostEqual(adapter.get_equity(71.0), 101560.0, places=2)
+
+        # Повторный тик внутри того же клиринга (14:03 MSK) не должен повторно начислять ВМ
+        adapter.update_market_price(71.0, dt_utc=datetime(2026, 11, 10, 11, 3, 0, tzinfo=timezone.utc))
+        self.assertEqual(adapter.clearing_settlements_count, 1)
+
+        # 18:50 MSK (15:50 UTC) вечерний клиринг по 69.50 -> ВМ = (69.50 - 71.00) * 2 * 780 = -2340 ₽
+        t_evn_clr = datetime(2026, 11, 10, 15, 50, 0, tzinfo=timezone.utc)
+        adapter.update_market_price(69.5, dt_utc=t_evn_clr)
+        self.assertEqual(adapter.clearing_settlements_count, 2)
+        self.assertAlmostEqual(adapter.clearing_settled_vm_rub, -780.0, places=2)
+        self.assertAlmostEqual(adapter.cash, 69220.0, places=2)
+        self.assertAlmostEqual(adapter.realized_pnl, -780.0, places=2)
+        self.assertAlmostEqual(adapter.position_settlement_price, 69.5, places=2)
+        self.assertAlmostEqual(adapter.get_equity(69.5), 99220.0, places=2)
+
+        # 19:10 MSK (16:10 UTC): закрываем LONG 2 @ 70.50 -> ВМ с вечернего клиринга = (70.50 - 69.50) * 2 * 780 = +1560 ₽
+        # Итоговый баланс = 69220 + 30000 + 1560 = 100780 ₽ == 100000 + (70.50 - 70.00) * 2 * 780
+        adapter.update_market_price(70.5, dt_utc=datetime(2026, 11, 10, 16, 10, 0, tzinfo=timezone.utc))
+        r_sell = adapter.place_market_order("BRH7", OrderSide.SELL, 2)
+        self.assertEqual(r_sell.status, OrderStatus.FILLED)
+        self.assertEqual(adapter.position_qty, 0.0)
+        self.assertAlmostEqual(adapter.blocked_margin, 0.0, places=2)
+        self.assertAlmostEqual(adapter.cash, 100780.0, places=2)
+        self.assertAlmostEqual(adapter.realized_pnl, 780.0, places=2)
+
+    def test_run_backtest_clearing_vm_and_forced_expiration_settlement_all_modes(self):
+        # Этап 4: клиринговая ВМ (14:00 и 18:50 МСК) + принудительная экспирация на последнем баре
+        # при autoCloseOnExpiration=False на примерах m1_fast и tf_closed.
+        si_info = TickerInfo(
+            ticker="SIM7",
+            lot_size=1,
+            price_step=1.0,
+            price_scale=0,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=1.0,
+            initial_margin_buy=15000.0,
+            initial_margin_sell=15000.0,
+            expiration_date="2027-06-15",
+            basic_asset="SI",
+        )
+        # Прогрев до 13:50 МСК (10:50 UTC) 2027-06-15 (день экспирации) -> flat around 90000
+        warmup_start = datetime(2027, 6, 15, 7, 0, 0, tzinfo=timezone.utc)
+        warmup_m1 = _make_m1_candles(warmup_start, [90000.0] * 30, volume=5000, wick=1.0)
+        warmup_tf = aggregate_candles(warmup_m1, 5)
+
+        # При closeBeforeExpirationDays=0? No, autoCloseOnExpiration=False! Но can_open_new_position блокирует вход при days <= closeBeforeExpirationDays,
+        # поэтому для проверки входа до экспирации используем 2027-06-11 (за 4 дня до 2027-06-15) и держим через клиринг в 2027-06-15!
+        warmup_early = _make_m1_candles(datetime(2027, 6, 11, 7, 0, 0, tzinfo=timezone.utc), [90000.0] * 30, volume=5000, wick=1.0)
+        warmup_early_tf = aggregate_candles(warmup_early, 5)
+
+        # 2027-06-11 13:50..14:15 MSK (10:50..11:15 UTC): кросс MA вверх при 13:52 MSK -> проходит дневной клиринг 14:00 MSK @ 90400
+        # Далее в 2027-06-15 18:45 MSK (15:45 UTC) позиция всё ещё открыта (autoCloseOnExpiration=False) и экспирируется принудительно @ 91000!
+        m1_day1 = _make_m1_candles(
+            datetime(2027, 6, 11, 10, 50, 0, tzinfo=timezone.utc),
+            [90000.0, 90100.0, 90200.0, 90250.0, 90300.0, 90350.0, 90350.0, 90350.0, 90350.0, 90350.0,
+             90400.0, 90400.0, 90400.0, 90400.0, 90400.0, 90400.0, 90500.0, 90600.0, 90700.0, 90800.0],
+            volume=5000,
+            wick=0.0,
+        )
+        m1_exp_day = _make_m1_candles(
+            datetime(2027, 6, 15, 15, 40, 0, tzinfo=timezone.utc),  # 18:40..18:49 MSK (до вечернего клиринга)
+            [90850.0, 90900.0, 90950.0, 91000.0, 91000.0],
+            volume=5000,
+            wick=0.0,
+        )
+        all_m1 = m1_day1 + m1_exp_day
+        all_tf = aggregate_candles(all_m1, 5)
+
+        dataset_m1 = HistoricalDataset(
+            ticker="SIM7",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=datetime(2027, 6, 11, 10, 50, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2027, 6, 15, 15, 45, 0, tzinfo=timezone.utc),
+            ticker_info=si_info,
+            warmup_m1_candles=warmup_early,
+            m1_candles=all_m1,
+            warmup_tf_candles=warmup_early_tf,
+            tf_candles=all_tf,
+        )
+
+        rep_m1 = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIM7",
+                "classCode": "SPBFUT",
+                "mode": "m1_fast",
+                "timeframe": "M5",
+                "initialCash": 50000,
+                "commissionPercent": 0.0,
+                "tradeMode": "long",
+                "maxPositionPercent": 40,  # 20k -> 1 контракт (IM=15k)
+                "closeBeforeExpirationDays": 1,
+                "autoCloseOnExpiration": False,
+                "avoidClearingMinutes": 1,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+                "adverseExitPercent": 50.0,
+            },
+            dataset=dataset_m1,
+        )
+        self.assertTrue(rep_m1["ok"])
+        self.assertIsNone(rep_m1["summary"]["open_position_at_end"])
+        self.assertTrue(rep_m1["summary"]["expiration_settled"])
+        self.assertAlmostEqual(rep_m1["summary"]["expiration_settlement_price"], 91000.0, places=2)
+        self.assertGreaterEqual(rep_m1["summary"]["clearing_settlements_count"], 2)  # min 14:00 (2027-06-11) + 18:50 + 14:00 (2027-06-15)
+        self.assertTrue(len(rep_m1["clearing_events"]) >= 2)
+        exp_settled_trades = [t for t in rep_m1["trades"] if t.get("exit_reason") == "expiration_settlement"]
+        self.assertEqual(len(exp_settled_trades), 1)
+        self.assertAlmostEqual(exp_settled_trades[0]["exit_price"], 91000.0, places=2)
+        # Эквити на конец совпадает с итоговым realized_pnl_rub + initial_cash (не осталось незафиксированной ВМ)
+        self.assertAlmostEqual(
+            rep_m1["summary"]["final_equity"] - rep_m1["summary"]["initial_cash"],
+            rep_m1["summary"]["realized_pnl_rub"],
+            places=2,
+        )
+        self.assertAlmostEqual(rep_m1["summary"]["unrealized_pnl_rub"], 0.0, places=2)
+        w_codes = {w["code"] for w in rep_m1.get("warnings", [])}
+        self.assertIn("forced_expiration_settlement", w_codes)
+
+        # Проверяем также режим tf_closed на том же сценарии с явной ценой экспирации (expirationSettlementPrice=91250)
+        dataset_tf = HistoricalDataset(
+            ticker="SIM7",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=datetime(2027, 6, 11, 10, 50, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2027, 6, 15, 15, 45, 0, tzinfo=timezone.utc),
+            ticker_info=si_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_early_tf,
+            tf_candles=all_tf,
+            sub_timeframe="M1",
+            sub_interval_minutes=1,
+            sub_candles_by_main_time={},
+        )
+        rep_tf = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "SIM7",
+                "classCode": "SPBFUT",
+                "mode": "tf_closed",
+                "timeframe": "M5",
+                "initialCash": 50000,
+                "commissionPercent": 0.0,
+                "tradeMode": "long",
+                "maxPositionPercent": 40,
+                "closeBeforeExpirationDays": 1,
+                "autoCloseOnExpiration": False,
+                "expirationSettlementPrice": 91250.0,
+                "avoidClearingMinutes": 0,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+                "adverseExitPercent": 50.0,
+            },
+            dataset=dataset_tf,
+        )
+        self.assertTrue(rep_tf["ok"])
+        self.assertIsNone(rep_tf["summary"]["open_position_at_end"])
+        self.assertTrue(rep_tf["summary"]["expiration_settled"])
+        self.assertAlmostEqual(rep_tf["summary"]["expiration_settlement_price"], 91250.0, places=2)
+        self.assertEqual(rep_tf["trades"][-1]["exit_reason"], "expiration_settlement")
+        self.assertAlmostEqual(rep_tf["trades"][-1]["exit_price"], 91250.0, places=2)
 
 
 if __name__ == "__main__":

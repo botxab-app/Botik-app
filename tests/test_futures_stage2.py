@@ -20,6 +20,8 @@ from trading_bot.adapters.paper_adapter import PaperAdapter
 from trading_bot.tinkoff_grpc import (
     PRICE_TYPE_POINT,
     decode_future_resp,
+    decode_portfolio_resp,
+    decode_positions_resp,
     encode_quotation,
     _encode_bytes_field,
     _encode_string_field,
@@ -611,6 +613,177 @@ class TestFuturesStage2Adapters(unittest.TestCase):
                     avail_clearing = adapter.get_trading_availability("SiM6", order_type="limit", class_code="SPBFUT")
                     self.assertFalse(avail_clearing.available)
 
+    # ------------------------------------------------------------------
+    # 6. Stage 5: Alor get_order_status & FORTS balance, Finam portfolio_forts,
+    #    T-Bank futures positions & varMargin, and force_refresh across adapters
+    # ------------------------------------------------------------------
+    def test_stage5_adapters_force_refresh_alor_order_status_and_forts_balances(self):
+        # 1. Alor: get_order_status (direct endpoint + list fallback), get_positions class_code=SPBFUT,
+        #    get_balance with initialMargin / fortsrisk fallback and T0 settle_terms, and force_refresh
+        alor = AlorAdapter(refresh_token="alor_rt", portfolio="7500001")
+        alor.jwt_token = "alor_jwt"
+        alor.jwt_expiry = 9999999999.0
+
+        step_price_holder = {"val": 18.45, "margin": 24500.0}
+
+        def alor_fake_get(url, params=None, headers=None, timeout=None):
+            if "/orders/555111" in url:
+                return _FakeResp(200, {
+                    "id": "555111",
+                    "symbol": "RIM6",
+                    "side": "buy",
+                    "status": "filled",
+                    "qtyBatch": 3,
+                    "filledQtyBatch": 3,
+                    "avgPrice": 113250.0,
+                    "commission": 4.5,
+                })
+            if "/orders/555222" in url:
+                return _FakeResp(404, {})
+            if url.endswith("/orders"):
+                return _FakeResp(200, [
+                    {
+                        "id": "555222",
+                        "symbol": "RIM6",
+                        "side": "sell",
+                        "status": "working",
+                        "qtyBatch": 2,
+                        "filledQtyBatch": 1,
+                        "price": 113500.0,
+                    }
+                ])
+            if "/summary" in url:
+                return _FakeResp(200, {
+                    "portfolioEvaluation": 150000.0,
+                    "buyingPower": 110000.0,
+                    "initialMargin": 40000.0,
+                    "profit": 1250.0,
+                })
+            if "/positions" in url:
+                return _FakeResp(200, [
+                    {
+                        "symbol": "RIM6",
+                        "board": "RFUD",
+                        "qtyUnits": 2,
+                        "avgPrice": 113000.0,
+                        "currentPrice": 113250.0,
+                        "unrealisedPl": 922.5,
+                        "isCurrency": False,
+                    }
+                ])
+            if "/Securities/MOEX/RIM6" in url:
+                return _FakeResp(200, {
+                    "symbol": "RIM6",
+                    "board": "RFUD",
+                    "lotsize": 1,
+                    "minstep": 10.0,
+                    "decimals": 0,
+                    "pricestep": step_price_holder["val"],
+                    "marginbuy": step_price_holder["margin"],
+                    "marginsell": step_price_holder["margin"],
+                })
+            return _FakeResp(404, {})
+
+        with patch.object(alor.session, "get", side_effect=alor_fake_get):
+            ord1 = alor.get_order_status("555111")
+            self.assertIsNotNone(ord1)
+            self.assertEqual(ord1.status, OrderStatus.FILLED)
+            self.assertEqual(ord1.executed_qty, 3.0)
+            self.assertEqual(ord1.avg_price, 113250.0)
+
+            ord2 = alor.get_order_status("555222")
+            self.assertIsNotNone(ord2)
+            self.assertEqual(ord2.status, OrderStatus.PARTIALLY_FILLED)
+            self.assertEqual(ord2.executed_qty, 1.0)
+
+            alor_bal = alor.get_balance(force_refresh=True)
+            self.assertIsNotNone(alor_bal)
+            self.assertEqual(alor_bal.available, 110000.0)
+            self.assertEqual(alor_bal.total, 150000.0)
+            self.assertEqual(alor_bal.settle_terms.get("T0"), 110000.0)
+
+            alor_positions = alor.get_positions(force_refresh=True)
+            self.assertEqual(len(alor_positions), 1)
+            self.assertEqual(alor_positions[0].class_code, "SPBFUT")
+
+            info_v1 = alor.get_ticker_info("RIM6", class_code="SPBFUT")
+            self.assertEqual(info_v1.step_price, 18.45)
+            step_price_holder["val"] = 19.20
+            step_price_holder["margin"] = 26000.0
+            # Without force_refresh returns cached 18.45; with force_refresh=True fetches 19.20
+            self.assertEqual(alor.get_ticker_info("RIM6", class_code="SPBFUT", force_refresh=False).step_price, 18.45)
+            info_v2 = alor.get_ticker_info("RIM6", class_code="SPBFUT", force_refresh=True)
+            self.assertEqual(info_v2.step_price, 19.20)
+            self.assertEqual(info_v2.initial_margin_buy, 26000.0)
+
+        # 2. Finam: portfolio_forts available_cash + money_reserved when cash[] is empty
+        finam = FinamAdapter(api_token="finam_tok", client_id="F777")
+        finam.jwt_token = "finam_jwt"
+        finam.jwt_expiry = 9999999999.0
+        finam._auth_verified = True
+        finam.last_clock_sync_time = 9999999999.0
+        finam._use_grpc = False
+        with patch.object(
+            finam.session,
+            "request",
+            return_value=_FakeResp(
+                200,
+                {
+                    "equity": {"value": "60000.0"},
+                    "unrealized_pnl": {"value": "500.0"},
+                    "cash": [],
+                    "positions": [],
+                    "portfolio_forts": {
+                        "available_cash": {"value": "20000.0"},
+                        "money_reserved": {"value": "40000.0"},
+                    },
+                },
+            ),
+        ):
+            f_bal = finam.get_balance(force_refresh=True)
+            self.assertIsNotNone(f_bal)
+            # Доступно именно 20000 (за вычетом 40000 заблокированного ГО), а НЕ полные 60000 equity!
+            self.assertEqual(f_bal.available, 20000.0)
+            self.assertEqual(f_bal.total, 60000.0)
+            self.assertEqual(f_bal.settle_terms.get("T0"), 20000.0)
+
+        # 3. T-Bank gRPC: decode_positions_resp field 5 (futures) and decode_portfolio_resp varMargin (field 26)
+        fut_pos_item = (
+            _encode_string_field(1, "FUTFIGI001")
+            + _encode_varint_field(2, 0)
+            + _encode_varint_field(3, 4)
+            + _encode_string_field(5, "FUT-UID-001")
+            + _encode_string_field(6, "SiM6")
+            + _encode_string_field(7, "SPBFUT")
+        )
+        pos_resp = decode_positions_resp(_encode_bytes_field(5, fut_pos_item))
+        self.assertEqual(len(pos_resp["futures"]), 1)
+        self.assertEqual(pos_resp["futures"][0]["ticker"], "SiM6")
+        self.assertEqual(pos_resp["futures"][0]["balance"], 4)
+
+        port_pos_item = (
+            _encode_string_field(1, "FUTFIGI001")
+            + _encode_string_field(2, "futures")
+            + _encode_bytes_field(3, _encode_quotation(4, 0))
+            + _encode_bytes_field(4, _encode_money("rub", 90000, 0))
+            + _encode_bytes_field(8, _encode_money("rub", 90500, 0))
+            + _encode_string_field(25, "FUT-UID-001")
+            + _encode_bytes_field(26, _encode_money("rub", 2000, 0))
+            + _encode_string_field(32, "SiM6")
+            + _encode_string_field(33, "SPBFUT")
+        )
+        port_payload = (
+            _encode_bytes_field(5, _encode_money("rub", 85000, 0))
+            + _encode_bytes_field(6, _encode_money("rub", 110000, 0))
+            + _encode_bytes_field(7, port_pos_item)
+            + _encode_bytes_field(10, _encode_money("rub", 25000, 0))
+        )
+        port_resp = decode_portfolio_resp(port_payload)
+        self.assertEqual(port_resp["totalAmountFutures"]["units"], "25000")
+        self.assertEqual(port_resp["positions"][0]["varMargin"]["units"], "2000")
+        self.assertEqual(port_resp["positions"][0]["classCode"], "SPBFUT")
+
 
 if __name__ == "__main__":
     unittest.main()
+

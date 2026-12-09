@@ -289,8 +289,9 @@ export default function App() {
         ? {
             maxContracts: partial.maxContracts ?? 5,
             closeBeforeExpirationDays: partial.closeBeforeExpirationDays ?? 1,
-            autoCloseOnExpiration: partial.autoCloseOnExpiration ?? false,
+            autoCloseOnExpiration: partial.autoCloseOnExpiration ?? true,
             avoidClearingMinutes: partial.avoidClearingMinutes ?? 2,
+            allowMinOneContract: partial.allowMinOneContract ?? false,
             fallbackStepPrice: partial.fallbackStepPrice,
             fallbackInitialMargin: partial.fallbackInitialMargin,
             stepPrice: partial.stepPrice,
@@ -1208,8 +1209,9 @@ export default function App() {
         ? {
             maxContracts: preset.maxContracts ?? 5,
             closeBeforeExpirationDays: preset.closeBeforeExpirationDays ?? 1,
-            autoCloseOnExpiration: preset.autoCloseOnExpiration ?? false,
+            autoCloseOnExpiration: preset.autoCloseOnExpiration ?? true,
             avoidClearingMinutes: preset.avoidClearingMinutes ?? 2,
+            allowMinOneContract: preset.allowMinOneContract ?? false,
             fallbackStepPrice: preset.fallbackStepPrice,
             fallbackInitialMargin: preset.fallbackInitialMargin,
             stepPrice: preset.stepPrice,

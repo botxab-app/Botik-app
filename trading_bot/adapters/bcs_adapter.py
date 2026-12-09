@@ -407,6 +407,9 @@ class BcsAdapter(BaseExchangeAdapter):
                 rub_available = terms_avail[first_t]
                 rub_locked = terms_locked.get(first_t, 0.0)
 
+            if "T0" not in terms_avail and rub_available > 0:
+                terms_avail["T0"] = rub_available
+
             return AccountBalance(
                 currency="RUB",
                 available=rub_available,
@@ -580,7 +583,7 @@ class BcsAdapter(BaseExchangeAdapter):
         return []
 
     @staticmethod
-    def _load_moex_futures_spec(ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_moex_futures_spec(ticker: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         try:
             from ..utils import get_futures_spec_moex
         except ImportError:
@@ -589,15 +592,20 @@ class BcsAdapter(BaseExchangeAdapter):
             except ImportError:
                 return None
         try:
-            return get_futures_spec_moex(ticker)
+            return get_futures_spec_moex(ticker, force_refresh=force_refresh)
         except Exception as e:
             logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS FORTS {ticker}: {e}")
             return None
 
-    def _fetch_moex_instrument_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def _fetch_moex_instrument_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         clean = ticker.strip().upper()
         if is_futures_class_code(class_code):
-            spec = self._load_moex_futures_spec(clean)
+            spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if spec:
                 min_step = float(spec.get("price_step") or 0.0)
                 if min_step > 0:
@@ -640,7 +648,7 @@ class BcsAdapter(BaseExchangeAdapter):
             logger.debug(f"[BCS Adapter] Ошибка запроса MOEX ISS спецификации {ticker}: {e}")
 
         if not class_code:
-            spec = self._load_moex_futures_spec(clean)
+            spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if spec:
                 min_step = float(spec.get("price_step") or 0.0)
                 if min_step > 0:
@@ -841,10 +849,15 @@ class BcsAdapter(BaseExchangeAdapter):
 
         return items[0]
 
-    def get_ticker_info(self, ticker: str, class_code: Optional[str] = None) -> Optional[TickerInfo]:
+    def get_ticker_info(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[TickerInfo]:
         clean = ticker.strip().upper()
         hint_cc = "SPBFUT" if (class_code and is_futures_class_code(class_code)) else (str(class_code).strip().upper() if class_code else None)
-        if clean in self._ticker_info_cache:
+        if not force_refresh and clean in self._ticker_info_cache:
             cached_info = self._ticker_info_cache[clean]
             if not hint_cc or cached_info.class_code == hint_cc or (is_futures_class_code(hint_cc) and cached_info.is_futures):
                 return cached_info
@@ -886,7 +899,7 @@ class BcsAdapter(BaseExchangeAdapter):
                             # На срочном рынке FORTS (SPBFUT) заявки выставляются в контрактах (1 контракт = 1 лот),
                             # даже если БКС в поле lotSize возвращает LOTVOLUME (например, 10 для IMOEXF).
                             lot = 1
-                            moex_fut = self._load_moex_futures_spec(clean)
+                            moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
                             if moex_fut:
                                 if step <= 0 and float(moex_fut.get("price_step") or 0) > 0:
                                     step = float(moex_fut["price_step"])
@@ -904,7 +917,7 @@ class BcsAdapter(BaseExchangeAdapter):
                                 if display_name == clean and moex_fut.get("name"):
                                     display_name = str(moex_fut["name"])
                         elif lot <= 0:
-                            moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc)
+                            moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc, force_refresh=force_refresh)
                             if moex_meta and int(moex_meta.get("lot_size") or 0) > 0:
                                 lot = int(moex_meta["lot_size"])
                             else:
@@ -943,7 +956,7 @@ class BcsAdapter(BaseExchangeAdapter):
 
         # Fallback к MOEX ISS только если БКС API недоступен или не вернул инструмент
         if not info:
-            moex_meta = self._fetch_moex_instrument_info(clean, class_code=hint_cc)
+            moex_meta = self._fetch_moex_instrument_info(clean, class_code=hint_cc, force_refresh=force_refresh)
             if moex_meta:
                 moex_step = float(moex_meta.get("min_step") or 0.0)
                 moex_lot = int(moex_meta.get("lot_size") or 0)
@@ -1909,6 +1922,16 @@ class BcsAdapter(BaseExchangeAdapter):
                 is_clearing = bool(matched_session.get("is_clearing"))
                 is_evening = ":EVENING" in win_key
                 block_evening_mkt = is_evening and not is_futures
+
+                if is_clearing and is_futures:
+                    return TradingSessionAvailability(
+                        available=False,
+                        reason=f"БКС API: клиринг FORTS '{s_type}' ({s_status or 'CLEARING'}) — подача заявок приостановлена",
+                        market_available=False,
+                        limit_available=False,
+                        session_key=f"{win_key}:CLEARING",
+                        sessions=norm_sessions,
+                    )
 
                 if is_clearing and ("CLEARING" not in win_key and "CLEARING" not in s_type.upper() and "CLEARING" not in s_status):
                     return TradingSessionAvailability(
