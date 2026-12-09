@@ -218,7 +218,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               >
                 <Sliders className="w-4 h-4" />
-                <span>Шаблоны</span>
+                <span>Маркетплейс</span>
               </button>
 
               <button
@@ -450,7 +450,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   : 'text-gray-500 dark:text-slate-400'
               }`}
             >
-              Шаблоны
+              Маркетплейс
             </button>
             <button
               onClick={() => setActiveTab('statistics')}

@@ -100,7 +100,7 @@ const ILLUSTRATION_OPTIONS: Array<{
 ];
 
 const INTERNAL_TARGETS: Array<{ id: BannerInternalTarget; label: string }> = [
-  { id: 'presets', label: 'Раздел «Шаблоны и Маркетплейс»' },
+  { id: 'presets', label: 'Раздел «Маркетплейс»' },
   { id: 'bonuses', label: 'Раздел «Бонусный кошелек»' },
   { id: 'wizard', label: 'Раздел «Мастер создания робота»' },
   { id: 'pro_modal', label: 'Окно «Тарифы Plus / PRO»' },
@@ -306,7 +306,7 @@ export const AdminBannersView: React.FC<AdminBannersViewProps> = ({ adminUserId 
             </span>
           </div>
           <p className="text-xs text-gray-500 dark:text-slate-400">
-            Настройте 4 цвета, 4 3D-иллюстрации, две строки текста и действие кнопки для разделов «Панель роботов» и «Шаблоны»
+            Настройте 4 цвета, 4 3D-иллюстрации, две строки текста и действие кнопки для разделов «Панель роботов» и «Маркетплейс»
           </p>
         </div>
 
@@ -558,7 +558,7 @@ export const AdminBannersView: React.FC<AdminBannersViewProps> = ({ adminUserId 
                       )}
                       {item.showOnPresets && (
                         <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-slate-800 font-medium">
-                          Шаблоны
+                          Маркетплейс
                         </span>
                       )}
                       <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 font-semibold">
@@ -645,7 +645,7 @@ export const AdminBannersView: React.FC<AdminBannersViewProps> = ({ adminUserId 
                     onChange={(e) => updateSelectedBanner({ showOnPresets: e.target.checked })}
                     className="rounded text-indigo-600 focus:ring-indigo-500"
                   />
-                  <span className="text-gray-700 dark:text-slate-200">В «Шаблонах»</span>
+                  <span className="text-gray-700 dark:text-slate-200">В «Маркетплейсе»</span>
                 </label>
               </div>
             </div>

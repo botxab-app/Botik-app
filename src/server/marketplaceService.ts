@@ -46,175 +46,7 @@ export interface MarketplacePresetRecord {
   updatedAt: string;
 }
 
-const SEED_MARKETPLACE_PRESETS: MarketplacePresetRecord[] = [
-  {
-    id: 'mkt-seed-multik-sber',
-    authorId: 'user-admin-1',
-    authorName: 'BOTIK PRO Team',
-    priceBonus: 35,
-    pnlPct: 118.82,
-    tradesCount: 48,
-    cyclesCompleted: 0,
-    purchasesCount: 660,
-    sparkline: [5, 14, 19, 28, 34, 42, 51, 59, 68, 79, 95, 118.82],
-    purchasedBy: [],
-    createdAt: '2026-10-15T10:00:00.000Z',
-    updatedAt: '2026-10-30T10:00:00.000Z',
-    presetConfig: {
-      id: 'preset-mkt-multik-sber',
-      name: 'Быстрый Скальпер',
-      badge: 'Скальпинг',
-      description: 'Импульсная мультистратегия на 5-минутном таймфрейме для голубых фишек MOEX',
-      icon: 'Zap',
-      explanation: 'Проверенный сетап Multik PRO с комбинацией пересечения скользящих средних и импульса гистограммы MACD. Автоматический защитный выход при контртренде.',
-      recommendedWallet: 50000,
-      C: 0.8,
-      P: 1.5,
-      Z: 0.8,
-      orderType: 'market',
-      riskLevel: 'medium',
-      tags: ['SBER', 'MULTIK', 'Скальпинг'],
-      ticker: 'SBER',
-      botType: 'multik',
-      tradeMode: 'both',
-      timeframe: 'M5',
-      maxPositionPercent: 50,
-      dailyLossLimit: 2.5,
-      adverseExitPercent: 0.65,
-      strategies: ['ma_cross', 'macd_hist'],
-      signalCombineMode: 'any',
-      useMa: true,
-      fastPeriod: 7,
-      slowPeriod: 21,
-      maStrategy: 'cross',
-      useMacd: false,
-      useMacdHist: true,
-      histBarsThreshold: 3,
-      useRsi: false,
-      isCustom: true,
-      isMarketplace: true,
-      priceBonus: 35,
-    }
-  },
-  {
-    id: 'mkt-seed-antigeil-sber',
-    authorId: 'user-demo-1',
-    authorName: 'Александр Трейдер',
-    priceBonus: 25,
-    pnlPct: 84.45,
-    tradesCount: 36,
-    cyclesCompleted: 14,
-    purchasesCount: 412,
-    sparkline: [3, 9, 15, 22, 29, 37, 44, 52, 64, 73, 84.45],
-    purchasedBy: [],
-    createdAt: '2026-10-18T12:00:00.000Z',
-    updatedAt: '2026-10-30T12:00:00.000Z',
-    presetConfig: {
-      id: 'preset-mkt-antigeil-sber',
-      name: 'Антигейл Сбер-Профи',
-      badge: 'Проверенный',
-      description: 'Умная сетка усреднения с мягким коэффициентом и быстрой разгрузкой циклов',
-      icon: 'ShieldCheck',
-      explanation: 'Сбалансированный профиль Антимартингейл для SBER. Оптимальный шаг добора при просадках и быстрый тейк-профит каждого цикла.',
-      recommendedWallet: 50000,
-      C: 0.75,
-      P: 1.35,
-      Z: 0.85,
-      orderType: 'limit',
-      riskLevel: 'low',
-      tags: ['SBER', 'ANTIGEIL', 'Проверенный'],
-      ticker: 'SBER',
-      botType: 'antigeil',
-      isCustom: true,
-      isMarketplace: true,
-      priceBonus: 25,
-    }
-  },
-  {
-    id: 'mkt-seed-multik-ydex',
-    authorId: 'user-admin-1',
-    authorName: 'BOTIK PRO Team',
-    priceBonus: 50,
-    pnlPct: 142.10,
-    tradesCount: 62,
-    cyclesCompleted: 0,
-    purchasesCount: 289,
-    sparkline: [8, 19, 31, 45, 53, 69, 82, 96, 114, 128, 142.10],
-    purchasedBy: [],
-    createdAt: '2026-10-20T09:30:00.000Z',
-    updatedAt: '2026-10-30T15:00:00.000Z',
-    presetConfig: {
-      id: 'preset-mkt-multik-ydex',
-      name: 'Импульс Техно (YDEX)',
-      badge: 'Для волатильности',
-      description: 'Трендовый сетап Multik на волатильные IT-бумаги (Яндекс, Т-Технологии)',
-      icon: 'Target',
-      explanation: 'Использует расхождение скользящих средних (MA Divergence) в сочетании с фильтром RSI для ловли сильных внутридневных движений.',
-      recommendedWallet: 80000,
-      C: 0.8,
-      P: 1.5,
-      Z: 1.0,
-      orderType: 'market',
-      riskLevel: 'high',
-      tags: ['YDEX', 'MULTIK', 'Для волатильности'],
-      ticker: 'YDEX',
-      botType: 'multik',
-      tradeMode: 'both',
-      timeframe: 'M15',
-      maxPositionPercent: 60,
-      dailyLossLimit: 3.0,
-      adverseExitPercent: 0.8,
-      strategies: ['ma_divergence', 'rsi'],
-      signalCombineMode: 'majority',
-      useMa: true,
-      fastPeriod: 9,
-      slowPeriod: 25,
-      maStrategy: 'divergence',
-      divergencePercent: 0.45,
-      useRsi: true,
-      rsiPeriod: 14,
-      rsiOverbought: 68,
-      rsiOversold: 32,
-      isCustom: true,
-      isMarketplace: true,
-      priceBonus: 50,
-    }
-  },
-  {
-    id: 'mkt-seed-antigeil-lkoh',
-    authorId: 'user-demo-plus',
-    authorName: 'Plus Трейдер',
-    priceBonus: 20,
-    pnlPct: 64.20,
-    tradesCount: 28,
-    cyclesCompleted: 11,
-    purchasesCount: 195,
-    sparkline: [4, 11, 18, 24, 31, 39, 46, 53, 58, 64.20],
-    purchasedBy: [],
-    createdAt: '2026-10-22T14:20:00.000Z',
-    updatedAt: '2026-10-30T16:00:00.000Z',
-    presetConfig: {
-      id: 'preset-mkt-antigeil-lkoh',
-      name: 'Дивидендный Эшелон',
-      badge: 'Консервативный',
-      description: 'Надежная сетка под акции Лукойла и Роснефти с широким запасом хода',
-      icon: 'Scale',
-      explanation: 'Консервативный шаг усреднения -1.8% и коэффициент 0.65x позволяют выдерживать затяжные коррекции рынка без риска исчерпания лимита.',
-      recommendedWallet: 100000,
-      C: 0.65,
-      P: 1.8,
-      Z: 0.95,
-      orderType: 'limit',
-      riskLevel: 'low',
-      tags: ['LKOH', 'ANTIGEIL', 'Консервативный'],
-      ticker: 'LKOH',
-      botType: 'antigeil',
-      isCustom: true,
-      isMarketplace: true,
-      priceBonus: 20,
-    }
-  }
-];
+const SEED_MARKETPLACE_PRESETS: MarketplacePresetRecord[] = [];
 
 function buildSmoothSparkline(targetPnl: number, realSeries?: number[]): number[] {
   const numericTarget = Number(targetPnl) || 0;
@@ -297,9 +129,18 @@ class MarketplaceService {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const list: MarketplacePresetRecord[] = JSON.parse(raw);
-        if (Array.isArray(list) && list.length > 0) {
+        if (Array.isArray(list)) {
+          let removedSeed = false;
           for (const item of list) {
+            if (!item || typeof item.id !== 'string') continue;
+            if (item.id.startsWith('mkt-seed-')) {
+              removedSeed = true;
+              continue;
+            }
             this.cache.set(item.id, item);
+          }
+          if (removedSeed) {
+            this.saveToDisk();
           }
           return;
         }
@@ -308,7 +149,6 @@ class MarketplaceService {
       console.error('[MarketplaceService] Error loading marketplace_presets.json:', e);
     }
 
-    // Seed initial showcase items if empty
     for (const seed of SEED_MARKETPLACE_PRESETS) {
       this.cache.set(seed.id, { ...seed });
     }
@@ -323,14 +163,17 @@ class MarketplaceService {
   private async syncFromPostgres(): Promise<void> {
     if (!isPostgresConfigured()) return;
     try {
+      await query(`DELETE FROM marketplace_presets WHERE id LIKE 'mkt-seed-%'`);
       const res = await query<any>(`SELECT * FROM marketplace_presets ORDER BY created_at DESC`);
       if (res.rows.length === 0 && this.cache.size > 0) {
-        // Push seeds to Postgres
         for (const item of Array.from(this.cache.values())) {
-          await this.upsertPostgres(item);
+          if (!item.id.startsWith('mkt-seed-')) {
+            await this.upsertPostgres(item);
+          }
         }
       } else {
         for (const r of res.rows) {
+          if (typeof r.id === 'string' && r.id.startsWith('mkt-seed-')) continue;
           const rec: MarketplacePresetRecord = {
             id: r.id,
             authorId: r.author_id,
@@ -593,7 +436,14 @@ class MarketplaceService {
 
       // 1. Clean up accidental purchased clones AND unverified/synthetic user showcase entries
       for (const [id, rec] of Array.from(this.cache.entries())) {
-        if (id.startsWith('mkt-seed-')) continue;
+        if (id.startsWith('mkt-seed-')) {
+          this.cache.delete(id);
+          cacheChanged = true;
+          if (isPostgresConfigured()) {
+            query(`DELETE FROM marketplace_presets WHERE id = $1`, [id]).catch(() => {});
+          }
+          continue;
+        }
 
         const cfg = rec.presetConfig;
         const isAccidentalPurchasedClone =
