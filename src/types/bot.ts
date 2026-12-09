@@ -117,10 +117,12 @@ export interface BotConfig {
   maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
   divergencePercent?: number;
   divergenceEntryDistance?: number;
+  maHysteresis?: number;
   useMacd?: boolean;
   macdFast?: number;
   macdSlow?: number;
   macdSignal?: number;
+  macdHysteresis?: number;
   useMacdHist?: boolean;
   histBarsThreshold?: number;
   useRsi?: boolean;
@@ -262,10 +264,12 @@ export interface PresetConfig {
   maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
   divergencePercent?: number;
   divergenceEntryDistance?: number;
+  maHysteresis?: number;
   useMacd?: boolean;
   macdFast?: number;
   macdSlow?: number;
   macdSignal?: number;
+  macdHysteresis?: number;
   useMacdHist?: boolean;
   histBarsThreshold?: number;
   useRsi?: boolean;

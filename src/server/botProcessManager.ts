@@ -85,10 +85,12 @@ export interface ActiveBotConfig {
   maStrategy?: string;
   divergencePercent?: number;
   divergenceEntryDistance?: number;
+  maHysteresis?: number;
   useMacd?: boolean;
   macdFast?: number;
   macdSlow?: number;
   macdSignal?: number;
+  macdHysteresis?: number;
   useMacdHist?: boolean;
   histBarsThreshold?: number;
   useRsi?: boolean;
@@ -1370,9 +1372,11 @@ class BotProcessManager {
           '--ma-strategy', config.maStrategy || 'cross',
           '--divergence-percent', String(config.divergencePercent ?? 0.5),
           '--divergence-distance', String(config.divergenceEntryDistance ?? 0.01),
+          '--ma-hysteresis', String(config.maHysteresis ?? 0.0),
           '--macd-fast', String(config.macdFast ?? 12),
           '--macd-slow', String(config.macdSlow ?? 26),
           '--macd-signal', String(config.macdSignal ?? 9),
+          '--macd-hysteresis', String(config.macdHysteresis ?? 0.0),
           '--hist-bars-threshold', String(config.histBarsThreshold ?? 3),
           '--rsi-period', String(config.rsiPeriod ?? 14),
           '--rsi-overbought', String(config.rsiOverbought ?? 70),

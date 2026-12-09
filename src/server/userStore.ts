@@ -1805,10 +1805,12 @@ class UserStore {
       if (multikStateFallback.ma_strategy !== undefined) stateRecovered.maStrategy = multikStateFallback.ma_strategy;
       if (multikStateFallback.divergence_percent !== undefined) stateRecovered.divergencePercent = multikStateFallback.divergence_percent;
       if (multikStateFallback.divergence_entry_distance !== undefined) stateRecovered.divergenceEntryDistance = multikStateFallback.divergence_entry_distance;
+      if (multikStateFallback.ma_hysteresis !== undefined) stateRecovered.maHysteresis = multikStateFallback.ma_hysteresis;
       if (multikStateFallback.use_macd !== undefined) stateRecovered.useMacd = multikStateFallback.use_macd;
       if (multikStateFallback.macd_fast !== undefined) stateRecovered.macdFast = multikStateFallback.macd_fast;
       if (multikStateFallback.macd_slow !== undefined) stateRecovered.macdSlow = multikStateFallback.macd_slow;
       if (multikStateFallback.macd_signal !== undefined) stateRecovered.macdSignal = multikStateFallback.macd_signal;
+      if (multikStateFallback.macd_hysteresis !== undefined) stateRecovered.macdHysteresis = multikStateFallback.macd_hysteresis;
       if (multikStateFallback.use_macd_hist !== undefined) stateRecovered.useMacdHist = multikStateFallback.use_macd_hist;
       if (multikStateFallback.hist_bars_threshold !== undefined) stateRecovered.histBarsThreshold = multikStateFallback.hist_bars_threshold;
       if (multikStateFallback.use_rsi !== undefined) stateRecovered.useRsi = multikStateFallback.use_rsi;
@@ -1924,10 +1926,12 @@ class UserStore {
         maStrategy: String(bot.maStrategy || 'crossover').trim().toLowerCase(),
         divergencePercent: num(bot.divergencePercent, 2.0),
         divergenceEntryDistance: num(bot.divergenceEntryDistance, 0.5),
+        maHysteresis: num(bot.maHysteresis, 0),
         useMacd: bot.useMacd !== undefined ? Boolean(bot.useMacd) : strategies.includes('macd'),
         macdFast: num(bot.macdFast, 8),
         macdSlow: num(bot.macdSlow, 18),
         macdSignal: num(bot.macdSignal, 5),
+        macdHysteresis: num(bot.macdHysteresis, 0),
         useMacdHist: bot.useMacdHist !== undefined ? Boolean(bot.useMacdHist) : strategies.includes('macd_hist'),
         histBarsThreshold: num(bot.histBarsThreshold, 1),
         useRsi: bot.useRsi !== undefined ? Boolean(bot.useRsi) : strategies.includes('rsi'),
@@ -2008,12 +2012,16 @@ class UserStore {
             position_side: parsed.position_side || parsed.multik_state?.position_side || 'LONG',
             deferred_order: null,
             post_adverse_bias_pending: false,
-            entry_bar_key: null,
             adverse_exit_bar_key: null,
             adverse_exit_locked_side: null,
             peak_position_price: null,
-            last_entry_trade_ts: 0,
             last_adverse_exit_ts: 0,
+            ma_confirmed_side: null,
+            ma_hyst_active: false,
+            ma_hyst_origin_side: null,
+            macd_confirmed_side: null,
+            macd_hyst_active: false,
+            macd_hyst_origin_side: null,
             config_signature: null,
             updated_at: new Date().toISOString(),
           };
@@ -2025,12 +2033,16 @@ class UserStore {
               position_side: parsed.multik_state.position_side || parsed.position_side || 'LONG',
               own_position_confirmed: Boolean(parsed.multik_state.own_position_confirmed ?? parsed.own_position_confirmed),
               post_adverse_bias_pending: false,
-              entry_bar_key: null,
               adverse_exit_bar_key: null,
               adverse_exit_locked_side: null,
               peak_position_price: null,
-              last_entry_trade_ts: 0,
               last_adverse_exit_ts: 0,
+              ma_confirmed_side: null,
+              ma_hyst_active: false,
+              ma_hyst_origin_side: null,
+              macd_confirmed_side: null,
+              macd_hyst_active: false,
+              macd_hyst_origin_side: null,
             };
           }
           if (parsed.futures_state && typeof parsed.futures_state === 'object') {

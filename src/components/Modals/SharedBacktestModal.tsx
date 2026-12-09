@@ -103,10 +103,12 @@ export function buildBotConfigFromBacktestParams(
     maStrategy: p.maStrategy || 'cross',
     divergencePercent: p.divergencePercent ?? 0.5,
     divergenceEntryDistance: p.divergenceEntryDistance ?? 0.01,
+    maHysteresis: p.maHysteresis ?? 0,
     useMacd: p.useMacd ?? false,
     macdFast: p.macdFast ?? 12,
     macdSlow: p.macdSlow ?? 26,
     macdSignal: p.macdSignal ?? 9,
+    macdHysteresis: p.macdHysteresis ?? 0,
     useMacdHist: p.useMacdHist ?? false,
     histBarsThreshold: p.histBarsThreshold ?? 3,
     useBias: p.useBias ?? false,
@@ -374,6 +376,13 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                       ) : (
                         <span className="font-mono tabular-nums">
                           {(record.params.tradeMode || 'both').toUpperCase()} · {record.params.strategies?.join(' + ') || 'ma_cross'} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%{record.strategy === 'futures' ? ' ГО' : ''}
+                          {(Number(record.params.maHysteresis) > 0 || Number(record.params.macdHysteresis) > 0) && (
+                            <>
+                              {Number(record.params.maHysteresis) > 0 ? ` · Гист. MA ±${record.params.maHysteresis}` : ''}
+                              {Number(record.params.macdHysteresis) > 0 ? ` · Гист. MACD ±${record.params.macdHysteresis}` : ''}
+                              {record.strategy === 'futures' ? ' пт.' : ' ₽'}
+                            </>
+                          )}
                           {record.strategy === 'futures' && (
                             <>
                               {typeof record.params.maxContracts === 'number' && record.params.maxContracts > 0

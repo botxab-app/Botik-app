@@ -1187,16 +1187,20 @@ class TestP0P1P2BotFixes(unittest.TestCase):
             bot.macd_line, bot.signal_line = 0.5, 0.1
             self.assertEqual(bot._evaluate_bias_trend_signal(), "BUY")
 
-            # 4) Bar guard fields persist and restore across save_state / _load_saved_deferred_order
-            bot._entry_bar_key = "2026-11-16T10:15"
+            # 4) Adverse bar guard and hysteresis state fields persist and restore across save_state / _load_saved_deferred_order
             bot._adverse_exit_bar_key = "2026-11-16T10:00"
             bot._post_adverse_bias_pending = True
+            bot._ma_confirmed_side = "BUY"
+            bot._ma_hyst_active = True
+            bot._ma_hyst_origin_side = "BUY"
             bot.save_state()
 
             bot2 = self._create_ma_bot(tmpdir, fake, trade_mode="both")
-            self.assertEqual(bot2._entry_bar_key, "2026-11-16T10:15")
             self.assertEqual(bot2._adverse_exit_bar_key, "2026-11-16T10:00")
             self.assertTrue(bot2._post_adverse_bias_pending)
+            self.assertEqual(bot2._ma_confirmed_side, "BUY")
+            self.assertTrue(bot2._ma_hyst_active)
+            self.assertEqual(bot2._ma_hyst_origin_side, "BUY")
 
     def test_p1_daily_loss_limit_logs_warning_and_p2_execution_ws_instant_fill(self):
         import json as _json
@@ -1286,29 +1290,24 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                 state["step"] += 1
                 s = state["step"]
                 if s == 1:
-                    # Still on bar T (10:00), position opened on T; return opposite SELL signal -> MUST BE BLOCKED by same_entry_bar!
+                    # Still on bar T (10:00), position opened on T; return opposite SELL signal -> immediately closes LONG & stages REVERSE_TO_SHORT!
                     bot.position_open = True
                     bot.current_quantity = 500.0
                     bot.average_price = 100.0
                     fake.pos_qty = 500.0
                     fake.pos_avg = 100.0
                     state["sig"] = "SELL"
-                elif s == 2:
-                    # New bar T+1 (10:15, >120s after entry): close_long + REVERSE_TO_SHORT allowed; simulate pending sell doesn't arm Anti-Drebezg, then close executes
-                    state["bar"] = "2026-11-16T10:15"
-                    state["sig"] = "SELL"
-                    bot._last_entry_trade_ts = 0.0
                     bot._last_signal_trade_ts = 0.0
-                    bot._last_fill_ts_for_whipsaw = 0.0
                     bot._last_signals = {"ma_cross": "SELL"}
                     fake.next_send_behavior = (True, OrderStatus.FILLED, 500.0, None)
-                elif s == 3:
-                    # After close_long on 10:15, position_open=False while deferred_order=REVERSE_TO_SHORT waits -> signal=None triggers deferred open_short
+                elif s == 2:
+                    # After close_long, position_open=False while deferred_order=REVERSE_TO_SHORT waits -> signal=None triggers deferred open_short
+                    state["bar"] = "2026-11-16T10:15"
                     bot.position_open = False
                     bot.current_quantity = 0.0
                     fake.pos_qty = 0.0
                     state["sig"] = None
-                elif s == 4:
+                elif s == 3:
                     # SHORT opened on 10:15 -> now simulate ADVERSE-EXIT against SHORT on 10:15 (+2.0% move against SHORT)
                     bot.short_position_open = True
                     bot.short_quantity = 500.0
@@ -1318,32 +1317,20 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                     bot.cached_price = 102.0
                     bot._last_adverse_exit_attempt_ts = 0.0
                     state["sig"] = None
-                elif s == 5:
+                elif s == 4:
                     # Still on bar 10:15 after ADVERSE-EXIT: closing filled, new BUY crossover MUST BE BLOCKED by same_adverse_bar!
                     bot.short_position_open = False
                     bot.short_quantity = 0.0
                     fake.pos_qty = 0.0
                     state["sig"] = "BUY"
-                elif s == 6:
+                elif s == 5:
                     # Next bar T+2 (10:30): check_signal() is None, post-adverse Bias evaluates aligned indicators -> opens SELL (SHORT)
                     state["bar"] = "2026-11-16T10:30"
                     state["sig"] = None
                     bot.fast_ma, bot.slow_ma = 99.0, 100.0
                     bot.macd_line, bot.signal_line = -0.5, 0.0
                     bot._last_signal_trade_ts = 0.0
-                    bot._last_fill_ts_for_whipsaw = 0.0
-                elif s == 7:
-                    # Also verify P0.3: if a closing order is pending while _close_confirm_signal is set, next loop clears _close_confirm_signal
-                    bot._close_confirm_signal = "BUY"
-                    bot._close_confirm_started_ts = 1.0
-                    bot._register_active_order("cid_pending_close", meta={"side": "buy", "quantity": 100, "price": 102.0, "is_closing": True})
-                    state["mkt"] = True
-                    state["bar"] = "2026-11-16T10:45"
-                    state["sig"] = None
-                elif s == 8:
-                    # _close_confirm_signal must have been cleared because closing order was pending!
-                    self.assertIsNone(bot._close_confirm_signal)
-                    bot._remove_active_order("cid_pending_close")
+                elif s == 6:
                     # Verify SIGNAL_OUTSIDE_SESSION is blocked when daily_loss_exceeded=True
                     bot.short_position_open = False
                     bot.short_quantity = 0.0
@@ -1370,13 +1357,10 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                  patch("time.sleep", side_effect=fake_sleep):
                 bot.run()
 
-            # Step 0 opened LONG, Step 1 (SELL on same bar 10:00) was blocked, Step 2 closed LONG on 10:15,
-            # Step 3 opened SHORT via REVERSE_TO_SHORT on 10:15, Step 4 triggered ADVERSE-EXIT closing SHORT on 10:15,
-            # Step 5 (BUY on same bar 10:15) was blocked, Step 6 opened SHORT via Post-Adverse Bias on 10:30!
+            # Expect: BUY (open long), SELL (close long immediately), SELL (reverse open short), BUY (adverse exit close short), SELL (post-adverse bias short)
             sides_orders = [(o["side"], o["quantity"]) for o in fake.sent_orders]
-            # Expect: BUY (open long), SELL (close long), SELL (reverse open short), BUY (adverse exit close short), SELL (post-adverse bias short)
             self.assertEqual([s for s, _ in sides_orders], ["BUY", "SELL", "SELL", "BUY", "SELL"])
-            # Step 8 (outside session with daily_loss_exceeded) must NOT register deferred opening order
+            # Step 6 (outside session with daily_loss_exceeded) must NOT register deferred opening order
             self.assertIsNone(bot.deferred_order)
 
 
@@ -1700,10 +1684,11 @@ class TestProductionAuditFixes(unittest.TestCase):
                     "bot_id": "test_sig_guard",
                     "ticker": "VTBR",
                     "post_adverse_bias_pending": True,
-                    "entry_bar_key": "2026-11-24T00:00",
                     "adverse_exit_bar_key": "2026-11-24T00:00",
-                    "last_entry_trade_ts": time.time(),
                     "last_adverse_exit_ts": time.time(),
+                    "ma_confirmed_side": "BUY",
+                    "ma_hyst_active": True,
+                    "ma_hyst_origin_side": "BUY",
                     "deferred_order": {
                         "side": "BUY",
                         "reason": "SIGNAL_BUY",
@@ -1740,10 +1725,11 @@ class TestProductionAuditFixes(unittest.TestCase):
             # None of VTBR's stale flags must leak into HYDR
             self.assertFalse(bot_hydr._post_adverse_bias_pending)
             self.assertIsNone(bot_hydr.deferred_order)
-            self.assertIsNone(bot_hydr._entry_bar_key)
             self.assertIsNone(bot_hydr._adverse_exit_bar_key)
-            self.assertEqual(bot_hydr._last_entry_trade_ts, 0.0)
             self.assertEqual(bot_hydr._last_adverse_exit_ts, 0.0)
+            self.assertIsNone(bot_hydr._ma_confirmed_side)
+            self.assertFalse(bot_hydr._ma_hyst_active)
+            self.assertIsNone(bot_hydr._ma_hyst_origin_side)
 
             # 2) Same ticker HYDR, save state with post_adverse_bias_pending=True, then restart with DIFFERENT strategy
             bot_hydr._post_adverse_bias_pending = True
@@ -1939,19 +1925,15 @@ class TestProductionAuditFixes(unittest.TestCase):
             bot.average_price = 100.0
             fake.pos_qty = 500.0
             bot._own_position_confirmed = True
-            bot._entry_bar_key = "2026-11-16T09:00"
-            bot._last_entry_trade_ts = 0.0
             bot._last_signal_trade_ts = 0.0
-            bot._last_fill_ts_for_whipsaw = 0.0
 
-            # Bar 2 state: Fast MA > Slow MA (MA is still BUY), MACD is BEARISH (SELL)
-            bot.fast_ma = 102.0
-            bot.slow_ma = 100.0
-            bot.macd_line = -0.50
-            bot.signal_line = 0.0
+            # Bar 2 state: Fast MA > Slow MA (MA is still BUY), MACD crosses bearish (SELL)
+            bot.prev_fast_ma, bot.prev_slow_ma = 101.0, 100.0
+            bot.fast_ma, bot.slow_ma = 102.0, 100.0
+            bot.prev_macd_line, bot.prev_signal_line = 0.20, 0.0
+            bot.macd_line, bot.signal_line = -0.50, 0.0
 
-            state = {"step": 0, "bar": "2026-11-16T10:00", "sig": "SELL"}
-            bot._last_signals = {"macd": "SELL"}
+            state = {"step": 0, "bar": "2026-11-16T10:00"}
 
             open_calls = []
             orig_open_long = bot.open_long
@@ -1969,29 +1951,26 @@ class TestProductionAuditFixes(unittest.TestCase):
                 s = state["step"]
                 if s == 1:
                     # Step 0 closed LONG via macd on bar 10:00; now next bar 11:00 and flat!
-                    # MA is STILL BUY (102 > 100), MACD is STILL SELL (-0.50 < 0.0) -> catchup MUST NOT fire!
+                    # MA is STILL BUY (102 > 100), MACD is STILL SELL (-0.50 < 0.0) -> MUST NOT re-enter!
                     state["bar"] = "2026-11-16T11:00"
                     bot.position_open = False
                     bot.current_quantity = 0.0
                     fake.pos_qty = 0.0
                     bot._last_signal_trade_ts = 0.0
-                    bot._last_fill_ts_for_whipsaw = 0.0
-                    state["sig"] = None
-                    bot._last_signals = {}
+                    bot.prev_macd_line = bot.macd_line
+                    bot.macd_line = -0.40
                 elif s == 2:
-                    # Step 2: MACD itself flips back to BUY (+0.60 > 0.0) -> NOW catchup MUST fire!
+                    # Step 2: MACD itself crosses back to BUY (+0.60 > 0.0) -> NOW check_signal() fires BUY!
+                    bot.prev_macd_line = bot.macd_line
                     bot.macd_line = 0.60
                     bot.signal_line = 0.0
                     bot._last_signal_trade_ts = 0.0
-                    bot._last_fill_ts_for_whipsaw = 0.0
-                    state["sig"] = None
                 else:
                     bot.is_active = False
 
             bot.is_active = True
             with patch.object(bot, "ensure_valid_token", return_value=True), \
                  patch.object(bot, "_get_current_bar_key", side_effect=lambda: state["bar"]), \
-                 patch.object(bot, "check_signal", side_effect=lambda: state["sig"]), \
                  patch.object(bot, "is_market_open", return_value=True), \
                  patch.object(bot, "get_current_price", return_value=100.0), \
                  patch.object(bot, "sync_positions", return_value=True), \
@@ -2004,160 +1983,346 @@ class TestProductionAuditFixes(unittest.TestCase):
             # Step 1 (flat, MA still BUY, MACD still SELL) MUST NOT re-enter; Step 2 (MACD reversed to BUY) MUST!
             self.assertEqual(open_calls, [2])
 
-    def test_daily_timeframe_one_hour_lock_and_intraday_suppressed_close_release(self):
+    def test_ma_cross_two_phase_hysteresis_behavior(self):
+        """Verify two-phase symmetric hysteresis for MA Cross:
+        1) Approach to 0 before crossing ignores threshold.
+        2) Crossing 0 with |diff| < H enters Phase 2 corridor without signaling.
+        3) Oscillating inside (-H, +H) produces None.
+        4) Breaking out to opposite side signals reversal and immediately resets/forgets hysteresis.
+        5) Breaking back out to origin side produces None (hold) and immediately resets/forgets hysteresis.
+        """
         from trading_bot.ma_bot import MABot
 
         fake = FakeBrokerAdapter(price=100.0)
-        fake.balance_available = 100000.0
-        fake.next_send_behavior = (True, OrderStatus.FILLED, 100.0, None)
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Part A: Intraday same_entry_bar suppresses SELL, then releases it via [Bar Guard Release] on next bar
             with patch.object(MABot, "_load_historical_candles", return_value=None), \
                  patch.object(MABot, "start_candle_subscription", return_value=None), \
                  patch.object(MABot, "update_indicators", return_value=None):
-                bot_h1 = MABot(
+                bot = MABot(
                     refresh_token="dummy_refresh_token_over_20_chars",
                     ticker="SBER",
                     fast_period=5,
                     slow_period=13,
-                    interval_minutes=60,
+                    interval_minutes=5,
                     max_position_percent=50.0,
-                    trade_mode="long",
-                    order_type="limit",
+                    trade_mode="both",
+                    order_type="market",
                     clear_console=False,
-                    strategies=["macd"],
-                    use_ma=False,
-                    use_macd=True,
+                    strategies=["ma_cross"],
+                    use_ma=True,
+                    ma_strategy="cross",
+                    ma_hysteresis=0.5,
+                    use_macd=False,
                     use_bias=False,
                     use_candle_subscription=False,
-                    candle_timeframe="H1",
-                    bot_id="test_bar_guard_release",
-                    name="TestBarGuardRelease",
+                    candle_timeframe="M5",
+                    bot_id="test_ma_hyst",
+                    name="TestMaHyst",
                     workdir=tmpdir,
                     adapter=fake,
                     broker="bcs",
                 )
 
-            bot_h1.position_open = True
-            bot_h1.current_quantity = 500.0
-            bot_h1.average_price = 100.0
-            fake.pos_qty = 500.0
-            bot_h1._own_position_confirmed = True
-            bot_h1._entry_bar_key = "2026-11-16T10:00"
-            bot_h1._last_entry_trade_ts = time.time()
-            bot_h1.macd_line = -0.50
-            bot_h1.signal_line = 0.0
-            bot_h1._last_signals = {"macd": "SELL"}
+            def tick(fast: float, slow: float):
+                bot.fast_ma = fast
+                bot.slow_ma = slow
+                return bot.check_signal_ma_cross()
 
-            h1_state = {"step": 0, "bar": "2026-11-16T10:00", "sig": "SELL"}
-            close_calls = []
-            orig_close_long = bot_h1.close_long
+            # Cold-start: fast > slow (+1.0) establishes BUY trend cleanly
+            self.assertEqual(tick(101.0, 100.0), None)  # prev_fast_ma was None on first tick, seeds prev
+            # Wait: check_signal_ma_cross initializes _ma_confirmed_side='BUY' via first call when prev=None
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
+            self.assertFalse(bot._ma_hyst_active)
 
-            def spy_close_long(*args, **kwargs):
-                close_calls.append(h1_state["step"])
-                return orig_close_long(*args, **kwargs)
+            # Approaching zero from + side (+0.2 < H=0.5) MUST ignore threshold and keep BUY, hyst_active=False
+            bot.prev_fast_ma, bot.prev_slow_ma = 101.0, 100.0
+            self.assertIsNone(tick(100.2, 100.0))
+            self.assertFalse(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
 
-            def fake_sleep_h1(sec):
-                if sec < 1.0:
-                    return
-                for oid in list(bot_h1.active_orders):
-                    bot_h1._remove_active_order(oid)
-                h1_state["step"] += 1
-                if h1_state["step"] == 1:
-                    # Next bar opens! No fresh crossover (sig=None), only persisted bearish MACD state -> must release!
-                    h1_state["bar"] = "2026-11-16T11:00"
-                    h1_state["sig"] = None
-                    bot_h1._last_entry_trade_ts = 0.0
-                    bot_h1._last_signal_trade_ts = 0.0
-                    bot_h1._last_fill_ts_for_whipsaw = 0.0
-                else:
-                    bot_h1.is_active = False
+            # Crossing 0 into (-H, +H) corridor: +0.2 -> -0.2 arms hysteresis!
+            bot.prev_fast_ma, bot.prev_slow_ma = 100.2, 100.0
+            self.assertIsNone(tick(99.8, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_hyst_origin_side, "BUY")
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
 
-            bot_h1.is_active = True
-            with patch.object(bot_h1, "ensure_valid_token", return_value=True), \
-                 patch.object(bot_h1, "_get_current_bar_key", side_effect=lambda: h1_state["bar"]), \
-                 patch.object(bot_h1, "check_signal", side_effect=lambda: h1_state["sig"]), \
-                 patch.object(bot_h1, "is_market_open", return_value=True), \
-                 patch.object(bot_h1, "get_current_price", return_value=100.0), \
-                 patch.object(bot_h1, "sync_positions", return_value=True), \
-                 patch.object(bot_h1, "update_balance", return_value=None), \
-                 patch.object(bot_h1, "_sync_bcs_historical_candles", return_value=None), \
-                 patch.object(bot_h1, "close_long", side_effect=spy_close_long), \
-                 patch("time.sleep", side_effect=fake_sleep_h1):
-                bot_h1.run()
+            # Bouncing inside (-0.5, +0.5): +0.3 -> -0.4 -> +0.1 produces None & keeps origin='BUY'
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.8, 100.0
+            self.assertIsNone(tick(100.3, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            bot.prev_fast_ma, bot.prev_slow_ma = 100.3, 100.0
+            self.assertIsNone(tick(99.6, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
 
-            # Step 0 suppressed on entry bar; Step 1 released via [Bar Guard Release] and closed!
-            self.assertEqual(close_calls, [1])
+            # Scenario A: Exit opposite side (-0.6 <= -0.5) -> fires SELL and IMMEDIATELY FORGETS hysteresis
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.6, 100.0
+            self.assertEqual(tick(99.4, 100.0), "SELL")
+            self.assertEqual(bot._ma_confirmed_side, "SELL")
+            self.assertFalse(bot._ma_hyst_active)
+            self.assertIsNone(bot._ma_hyst_origin_side)
 
-            # Part B: Daily (D) timeframe uses 1-hour (3600s) lock instead of full-day bar lock
+            # Approaching 0 again from - side (-0.1) does NOT trigger and does NOT arm hysteresis
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.4, 100.0
+            self.assertIsNone(tick(99.9, 100.0))
+            self.assertFalse(bot._ma_hyst_active)
+
+            # Now cross 0 into (+0.2) from SELL -> arms new hysteresis (origin='SELL')
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.9, 100.0
+            self.assertIsNone(tick(100.2, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_hyst_origin_side, "SELL")
+            self.assertEqual(bot._ma_confirmed_side, "SELL")
+
+            # Scenario B: Exit back to SAME origin side (-0.6 <= -0.5) -> None (hold SELL!) & FORGETS hysteresis
+            bot.prev_fast_ma, bot.prev_slow_ma = 100.2, 100.0
+            self.assertIsNone(tick(99.4, 100.0))
+            self.assertEqual(bot._ma_confirmed_side, "SELL")
+            self.assertFalse(bot._ma_hyst_active)
+            self.assertIsNone(bot._ma_hyst_origin_side)
+
+            # Next zero cross (+0.1) forms a BRAND NEW hysteresis window (origin='SELL')
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.4, 100.0
+            self.assertIsNone(tick(100.1, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_hyst_origin_side, "SELL")
+
+            # Strong single-tick cross jumping completely past +H (+0.8 >= 0.5) triggers BUY immediately with no hysteresis leftover
+            bot.prev_fast_ma, bot.prev_slow_ma = 99.4, 100.0
+            bot._ma_hyst_active = False
+            bot._ma_hyst_origin_side = None
+            bot._ma_confirmed_side = "SELL"
+            self.assertEqual(tick(100.8, 100.0), "BUY")
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
+            self.assertFalse(bot._ma_hyst_active)
+
+            # Exact 0.0 touch from BUY when H > 0 immediately arms hysteresis corridor (origin='BUY')
+            bot.prev_fast_ma, bot.prev_slow_ma = 100.8, 100.0
+            self.assertIsNone(tick(100.0, 100.0))
+            self.assertTrue(bot._ma_hyst_active)
+            self.assertEqual(bot._ma_hyst_origin_side, "BUY")
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
+
+            # Bouncing back out to +0.6 >= H=0.5 holds position (None) and forgets hysteresis
+            bot.prev_fast_ma, bot.prev_slow_ma = 100.0, 100.0
+            self.assertIsNone(tick(100.6, 100.0))
+            self.assertFalse(bot._ma_hyst_active)
+            self.assertIsNone(bot._ma_hyst_origin_side)
+            self.assertEqual(bot._ma_confirmed_side, "BUY")
+
+    def test_macd_hysteresis_futures_points_and_initial_bias_bypass(self):
+        """Verify MACD symmetric hysteresis in points on FuturesBot and initial/Bias threshold bypass."""
+        from trading_bot.futures_bot import FuturesBot
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=90000.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
             with patch.object(MABot, "_load_historical_candles", return_value=None), \
                  patch.object(MABot, "start_candle_subscription", return_value=None), \
                  patch.object(MABot, "update_indicators", return_value=None):
-                bot_d = MABot(
+                bot = FuturesBot(
                     refresh_token="dummy_refresh_token_over_20_chars",
-                    ticker="HYDR",
+                    ticker="SiH6",
                     fast_period=5,
                     slow_period=13,
-                    interval_minutes=1440,
+                    interval_minutes=5,
                     max_position_percent=50.0,
-                    trade_mode="long",
-                    order_type="limit",
+                    trade_mode="both",
+                    order_type="market",
                     clear_console=False,
                     strategies=["macd"],
                     use_ma=False,
                     use_macd=True,
-                    use_bias=False,
+                    macd_hysteresis=15.0,
+                    use_bias=True,
                     use_candle_subscription=False,
-                    candle_timeframe="D",
-                    bot_id="test_daily_1h_lock",
-                    name="TestDaily1hLock",
+                    candle_timeframe="M5",
+                    bot_id="test_fut_macd_hyst",
+                    name="TestFutMacdHyst",
                     workdir=tmpdir,
                     adapter=fake,
                     broker="bcs",
                 )
 
-            bot_d.position_open = True
-            bot_d.current_quantity = 500.0
-            bot_d.average_price = 100.0
-            fake.pos_qty = 500.0
-            bot_d._own_position_confirmed = True
-            bot_d._entry_bar_key = "2026-11-24"  # SAME daily bar!
-            bot_d._last_entry_trade_ts = time.time() - 3700  # > 1 hour ago -> must be UNLOCKED!
-            bot_d._last_signal_trade_ts = 0.0
-            bot_d._last_fill_ts_for_whipsaw = 0.0
-            bot_d.macd_line = -0.50
-            bot_d.signal_line = 0.0
-            bot_d._last_signals = {"macd": "SELL"}
+            # Bias ignores hysteresis completely: even +2.0 pt (> 1e-12) counts as BUY on Bias!
+            bot.macd_line, bot.signal_line = 2.0, 0.0
+            self.assertEqual(bot._evaluate_bias_trend_signal(), "BUY")
 
-            d_state = {"step": 0}
-            d_close_calls = []
-            orig_d_close_long = bot_d.close_long
+            # Seed initial confirmed BUY
+            bot.prev_macd_line, bot.prev_signal_line = None, None
+            self.assertIsNone(bot.check_signal_macd())
+            self.assertEqual(bot._macd_confirmed_side, "BUY")
 
-            def spy_d_close_long(*args, **kwargs):
-                d_close_calls.append(d_state["step"])
-                return orig_d_close_long(*args, **kwargs)
+            # Crossing 0 to -5 pt (< 15 pt) -> arms hysteresis, returns None
+            bot.prev_macd_line, bot.prev_signal_line = 2.0, 0.0
+            bot.macd_line, bot.signal_line = -5.0, 0.0
+            self.assertIsNone(bot.check_signal_macd())
+            self.assertTrue(bot._macd_hyst_active)
+            self.assertEqual(bot._macd_hyst_origin_side, "BUY")
 
-            def fake_sleep_d(sec):
-                if sec < 1.0:
-                    return
-                d_state["step"] += 1
-                bot_d.is_active = False
+            # Breakout at -15.0 pt -> triggers SELL and resets hysteresis
+            bot.prev_macd_line, bot.prev_signal_line = -5.0, 0.0
+            bot.macd_line, bot.signal_line = -15.0, 0.0
+            self.assertEqual(bot.check_signal_macd(), "SELL")
+            self.assertEqual(bot._macd_confirmed_side, "SELL")
+            self.assertFalse(bot._macd_hyst_active)
 
-            bot_d.is_active = True
-            with patch.object(bot_d, "ensure_valid_token", return_value=True), \
-                 patch.object(bot_d, "_get_current_bar_key", return_value="2026-11-24"), \
-                 patch.object(bot_d, "check_signal", return_value="SELL"), \
-                 patch.object(bot_d, "is_market_open", return_value=True), \
-                 patch.object(bot_d, "get_current_price", return_value=100.0), \
-                 patch.object(bot_d, "sync_positions", return_value=True), \
-                 patch.object(bot_d, "update_balance", return_value=None), \
-                 patch.object(bot_d, "_sync_bcs_historical_candles", return_value=None), \
-                 patch.object(bot_d, "close_long", side_effect=spy_d_close_long), \
-                 patch("time.sleep", side_effect=fake_sleep_d):
-                bot_d.run()
+    def test_majority_all_weighted_trend_voting_and_veto(self):
+        """Verify MAJORITY, ALL, and WEIGHTED modes vote using confirmed trend states with veto protection."""
+        from trading_bot.ma_bot import MABot
 
-            # Even though it is the SAME daily bar, >1 hour elapsed -> SELL executed on step 0!
-            self.assertEqual(d_close_calls, [0])
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def make_multi_bot(mode: str, weights=None):
+                with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                     patch.object(MABot, "start_candle_subscription", return_value=None), \
+                     patch.object(MABot, "update_indicators", return_value=None):
+                    return MABot(
+                        refresh_token="dummy_refresh_token_over_20_chars",
+                        ticker="SBER",
+                        fast_period=5,
+                        slow_period=13,
+                        interval_minutes=5,
+                        max_position_percent=50.0,
+                        trade_mode="both",
+                        order_type="market",
+                        clear_console=False,
+                        strategies=["ma_cross", "macd", "rsi"],
+                        signal_combine_mode=mode,
+                        strategy_weights=weights,
+                        use_ma=True,
+                        ma_strategy="cross",
+                        use_macd=True,
+                        use_rsi=True,
+                        use_bias=False,
+                        use_candle_subscription=False,
+                        candle_timeframe="M5",
+                        bot_id=f"test_vote_{mode}",
+                        name=f"TestVote_{mode}",
+                        workdir=tmpdir,
+                        adapter=fake,
+                        broker="bcs",
+                    )
+
+            # 1) MAJORITY: MA crosses BUY (impulse='BUY'), MACD is already in bullish trend ('BUY'), RSI is 'NEUTRAL'
+            bot_maj = make_multi_bot("majority")
+            bot_maj.prev_fast_ma, bot_maj.prev_slow_ma = 99.0, 100.0
+            bot_maj.fast_ma, bot_maj.slow_ma = 101.0, 100.0  # impulse BUY
+            bot_maj.prev_macd_line, bot_maj.prev_signal_line = 0.4, 0.0
+            bot_maj.macd_line, bot_maj.signal_line = 0.5, 0.0  # already BUY trend, no fresh cross!
+            bot_maj.rsi_value = 50.0
+            bot_maj.prev_rsi_value = 50.0  # neutral
+            self.assertEqual(bot_maj.check_signal(), "BUY")  # 2 BUY > 1.5!
+
+            # 2) MAJORITY VETO: MA crosses SELL (impulse='SELL'), while MACD is BUY trend and RSI is bullish trend (35 <= 42, no RSI impulse!)
+            # Votes: 2 BUY (trend only) vs 1 SELL (impulse) -> MUST NOT enter BUY without impulse, and MUST NOT enter SELL (outvoted) -> None!
+            bot_veto = make_multi_bot("majority")
+            bot_veto.prev_fast_ma, bot_veto.prev_slow_ma = 101.0, 100.0
+            bot_veto.fast_ma, bot_veto.slow_ma = 99.0, 100.0  # impulse SELL
+            bot_veto.prev_macd_line, bot_veto.prev_signal_line = 0.4, 0.0
+            bot_veto.macd_line, bot_veto.signal_line = 0.5, 0.0  # trend BUY
+            bot_veto.rsi_value = 35.0
+            bot_veto.prev_rsi_value = 36.0  # bullish trend (<= 42), > 30 oversold so NO RSI impulse
+            self.assertIsNone(bot_veto.check_signal())
+
+            # 3) MAJORITY respects MA confirmed hysteresis trend state (origin side held inside buffer)
+            bot_hyst_maj = make_multi_bot("majority")
+            bot_hyst_maj.ma_hysteresis = 0.5
+            bot_hyst_maj.prev_fast_ma, bot_hyst_maj.prev_slow_ma = 100.2, 100.0
+            bot_hyst_maj.fast_ma, bot_hyst_maj.slow_ma = 99.8, 100.0  # -0.2 inside hysteresis buffer; confirmed stays BUY
+            bot_hyst_maj._ma_confirmed_side = "BUY"
+            bot_hyst_maj._ma_hyst_active = True
+            bot_hyst_maj._ma_hyst_origin_side = "BUY"
+            bot_hyst_maj.prev_macd_line, bot_hyst_maj.prev_signal_line = -0.1, 0.0
+            bot_hyst_maj.macd_line, bot_hyst_maj.signal_line = 0.2, 0.0  # MACD impulse BUY!
+            bot_hyst_maj.rsi_value = 50.0
+            bot_hyst_maj.prev_rsi_value = 50.0
+            # Even though raw MA diff is -0.2, MA confirmed trend state is still BUY! So MA(BUY) + MACD(BUY) = 2/3 -> BUY!
+            self.assertEqual(bot_hyst_maj.check_signal(), "BUY")
+
+            # 4) ALL: requires impulse + ALL active strategies in that direction
+            bot_all = make_multi_bot("all")
+            bot_all.prev_fast_ma, bot_all.prev_slow_ma = 99.0, 100.0
+            bot_all.fast_ma, bot_all.slow_ma = 101.0, 100.0  # impulse BUY
+            bot_all.prev_macd_line, bot_all.prev_signal_line = 0.3, 0.0
+            bot_all.macd_line, bot_all.signal_line = 0.4, 0.0  # BUY trend
+            bot_all.rsi_value = 25.0
+            bot_all.prev_rsi_value = 25.0  # BUY trend (oversold)
+            self.assertEqual(bot_all.check_signal(), "BUY")
+
+            bot_all.rsi_value = 50.0  # RSI neutral -> not ALL BUY
+            bot_all.prev_fast_ma, bot_all.prev_slow_ma = 99.0, 100.0
+            bot_all.fast_ma, bot_all.slow_ma = 101.0, 100.0
+            self.assertIsNone(bot_all.check_signal())
+
+            # 5) WEIGHTED: votes by weight + impulse check
+            bot_w = make_multi_bot("weighted", weights={"ma_cross": 0.6, "macd": 0.3, "rsi": 0.1})
+            bot_w.prev_fast_ma, bot_w.prev_slow_ma = 99.0, 100.0
+            bot_w.fast_ma, bot_w.slow_ma = 101.0, 100.0  # impulse BUY (0.6 > 0.5 threshold)
+            bot_w.prev_macd_line, bot_w.prev_signal_line = -0.3, 0.0
+            bot_w.macd_line, bot_w.signal_line = -0.2, 0.0  # SELL (0.3)
+            bot_w.rsi_value = 50.0
+            self.assertEqual(bot_w.check_signal(), "BUY")
+
+    def test_edge_cases_closed_candles_and_sync_latch_preservation(self):
+        """Verify closed_candles_only skips intrabar price indicator updates and candle sync preserves pre-latched signals."""
+        from trading_bot.ma_bot import MABot
+
+        fake = FakeBrokerAdapter(price=100.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            candles = [
+                {"time": f"2026-01-01T10:{i:02d}:00Z", "open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0 + i * 0.1, "volume": 10}
+                for i in range(20)
+            ]
+            with patch.object(MABot, "_load_historical_candles", return_value=None), \
+                 patch.object(MABot, "start_candle_subscription", return_value=None):
+                bot = MABot(
+                    refresh_token="dummy_refresh_token_over_20_chars",
+                    ticker="SBER",
+                    fast_period=5,
+                    slow_period=13,
+                    interval_minutes=5,
+                    max_position_percent=50.0,
+                    trade_mode="both",
+                    order_type="market",
+                    clear_console=False,
+                    strategies=["ma_cross", "macd"],
+                    use_ma=True,
+                    ma_strategy="cross",
+                    use_macd=True,
+                    use_bias=False,
+                    use_candle_subscription=False,
+                    candle_timeframe="M5",
+                    closed_candles_only=True,
+                    bot_id="test_edge_closed_sync",
+                    name="TestEdgeClosedSync",
+                    workdir=tmpdir,
+                    adapter=fake,
+                    broker="alor",
+                )
+
+            # 1) closed_candles_only=True MUST NOT call _update_live_candle or update_indicators on _on_price_update
+            with patch.object(bot, "_update_live_candle", return_value=True) as mock_live, \
+                 patch.object(bot, "update_indicators") as mock_upd:
+                bot._on_price_update(105.0)
+                mock_live.assert_not_called()
+                mock_upd.assert_not_called()
+
+            # 2) _sync_bcs_historical_candles preserves pre-latched signals when confirmed side didn't change
+            bot._ma_confirmed_side = "BUY"
+            bot._macd_confirmed_side = "SELL"
+            bot._latched_ma_signal = "BUY"
+            bot._latched_macd_signal = "SELL"
+
+            with patch.object(bot, "get_candles", return_value=candles), \
+                 patch.object(bot, "update_indicators") as mock_sync_upd:
+                ok = bot._sync_bcs_historical_candles(reason="test_sync")
+                self.assertTrue(ok)
+                mock_sync_upd.assert_called_once()
+
+            self.assertEqual(bot._latched_ma_signal, "BUY")
+            self.assertEqual(bot._latched_macd_signal, "SELL")
 
 
 if __name__ == "__main__":

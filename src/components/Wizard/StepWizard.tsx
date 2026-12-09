@@ -154,6 +154,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [divergenceEntryDistance, setDivergenceEntryDistance] = useState<number>(
     initialConfig?.divergenceEntryDistance ?? liveMultikState?.divergence_entry_distance ?? 0.01
   );
+  const [maHysteresis, setMaHysteresis] = useState<number>(
+    initialConfig?.maHysteresis ?? liveMultikState?.ma_hysteresis ?? 0
+  );
   const [useMacd, setUseMacd] = useState<boolean>(
     initialConfig?.useMacd ?? liveMultikState?.use_macd ?? Boolean(initialConfig?.strategies?.includes('macd'))
   );
@@ -165,6 +168,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   );
   const [macdSignal, setMacdSignal] = useState<number>(
     initialConfig?.macdSignal ?? liveMultikState?.macd_signal ?? 9
+  );
+  const [macdHysteresis, setMacdHysteresis] = useState<number>(
+    initialConfig?.macdHysteresis ?? liveMultikState?.macd_hysteresis ?? 0
   );
   const [useMacdHist, setUseMacdHist] = useState<boolean>(
     initialConfig?.useMacdHist ?? liveMultikState?.use_macd_hist ?? Boolean(initialConfig?.strategies?.includes('macd_hist'))
@@ -744,10 +750,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         maStrategy,
         divergencePercent,
         divergenceEntryDistance,
+        maHysteresis,
         useMacd,
         macdFast,
         macdSlow,
         macdSignal,
+        macdHysteresis,
         useMacdHist,
         histBarsThreshold,
         useRsi,
@@ -807,10 +815,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           maStrategy,
           divergencePercent,
           divergenceEntryDistance,
+          maHysteresis,
           useMacd,
           macdFast,
           macdSlow,
           macdSignal,
+          macdHysteresis,
           useMacdHist,
           histBarsThreshold,
           useRsi,
@@ -904,25 +914,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               )}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {currentStep > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowBacktestModal(true)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:text-indigo-700 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800/70 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer whitespace-nowrap"
-                title="Проверить текущие параметры стратегии на истории рынка"
-              >
-                <FlaskConical className="w-3.5 h-3.5" />
-                <span>Бэктест</span>
-              </button>
-            )}
-            <button
-              onClick={onCancel}
-              className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
-            >
-              Отмена
-            </button>
-          </div>
+          <button
+            onClick={onCancel}
+            className="shrink-0 text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-transparent shadow-2xs hover:bg-gray-50 dark:hover:bg-slate-700 dark:active:bg-slate-700 dark:focus:bg-slate-800 transition-colors cursor-pointer"
+          >
+            Отмена
+          </button>
         </div>
 
         {/* STEPPER BAR (Only when robot type chosen) */}
@@ -1658,6 +1655,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setMaStrategy={setMaStrategy}
             divergenceEntryDistance={divergenceEntryDistance}
             setDivergenceEntryDistance={setDivergenceEntryDistance}
+            maHysteresis={maHysteresis}
+            setMaHysteresis={setMaHysteresis}
             useMacd={useMacd}
             setUseMacd={setUseMacd}
             macdFast={macdFast}
@@ -1666,6 +1665,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setMacdSlow={setMacdSlow}
             macdSignal={macdSignal}
             setMacdSignal={setMacdSignal}
+            macdHysteresis={macdHysteresis}
+            setMacdHysteresis={setMacdHysteresis}
             useMacdHist={useMacdHist}
             setUseMacdHist={setUseMacdHist}
             histBarsThreshold={histBarsThreshold}
@@ -2417,6 +2418,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                         Breakeven (+{breakevenPercent}%{isFutures ? ' ГО' : ''})
                       </span>
                     )}
+                    {(maHysteresis > 0 || macdHysteresis > 0) && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px] font-mono">
+                        Гистерезис:{maHysteresis > 0 ? ` MA ±${maHysteresis}` : ''}{macdHysteresis > 0 ? ` MACD ±${macdHysteresis}` : ''} {isFutures ? 'пт.' : '₽'}
+                      </span>
+                    )}
                   </span>
                   <span className="text-gray-400 dark:text-slate-500 font-mono">ТФ: {timeframe}</span>
                 </div>
@@ -2446,22 +2452,35 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             )}
 
             {/* Pre-launch Historical Backtest Prompt */}
-            <div className="p-3.5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="text-xs text-gray-700 dark:text-slate-300">
-                <strong className="text-gray-900 dark:text-white block">
-                  Проверьте стратегию на истории до запуска
-                </strong>
-                <span>
-                  Доступны 3 режима точности: по минутным свечам, с учётом спреда/ликвидности и по реальным биржевым сделкам.
-                </span>
+            <div className="p-4 rounded-2xl bg-gradient-to-r from-indigo-50/90 via-violet-50/50 to-white dark:from-indigo-950/50 dark:via-slate-900/90 dark:to-slate-900 border border-indigo-200 dark:border-indigo-800/60 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div className="w-10 h-10 rounded-xl bg-indigo-600/10 dark:bg-indigo-500/20 border border-indigo-200/80 dark:border-indigo-700/50 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0 mt-0.5">
+                  <FlaskConical className="w-5 h-5" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <strong className="text-sm font-bold text-gray-900 dark:text-white">
+                      Проверьте стратегию на истории до запуска
+                    </strong>
+                    {tradingMode === 'live' && (
+                      <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-950/70 border border-amber-200 dark:border-amber-800/60 px-2 py-0.5 rounded-md">
+                        Рекомендуется перед Live
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-600 dark:text-slate-300 leading-relaxed">
+                    Оцените доходность, просадку и сделки в 3 режимах точности: по свечам, с учётом спреда/ликвидности и по реальным биржевым сделкам.
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowBacktestModal(true)}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700/70 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-indigo-500 dark:hover:bg-indigo-400 active:scale-[0.98] text-white text-xs sm:text-sm font-semibold shadow-sm transition-all whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <FlaskConical className="w-4 h-4" />
                 <span>Запустить бэктест</span>
+                <ArrowRight className="w-4 h-4 opacity-80" />
               </button>
             </div>
 

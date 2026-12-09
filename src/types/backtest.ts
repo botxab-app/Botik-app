@@ -242,10 +242,12 @@ export interface BacktestRunRequest {
   maStrategy?: 'cross' | 'divergence' | 'divergence_v2_price';
   divergencePercent?: number;
   divergenceEntryDistance?: number;
+  maHysteresis?: number;
   useMacd?: boolean;
   macdFast?: number;
   macdSlow?: number;
   macdSignal?: number;
+  macdHysteresis?: number;
   useMacdHist?: boolean;
   histBarsThreshold?: number;
   adverseExitPercent?: number;

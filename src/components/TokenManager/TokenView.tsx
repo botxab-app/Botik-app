@@ -290,7 +290,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
       setKeyTestResults(prev => ({
         ...prev,
         [key.id]: isConfigured
-          ? { valid: true, message: `Ключ «${key.name}» зашифрован (AES-256-GCM) в хранилище и готов к исполнению сделок.` }
+          ? { valid: true, message: `Ключ «${key.name}» зашифрован 256-битным алгоритмом в хранилище и готов к исполнению сделок.` }
           : { valid: false, message: `Токен некорректен или слишком короткий.` }
       }));
     }, 500);
@@ -340,7 +340,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span>
-            <strong>Изолированное хранение:</strong> Все API-ключи шифруются на сервере алгоритмом <strong>AES-256-GCM</strong> и передаются роботам через защищенные изолированные процессы.
+            <strong>Изолированное хранение:</strong> Все API-ключи шифруются на сервере <strong><span className="whitespace-nowrap">256-битным</span> алгоритмом</strong> и передаются роботам через защищенные изолированные процессы.
           </span>
         </div>
         <span className="text-[11px] text-emerald-700 dark:text-emerald-400/90 font-medium">
@@ -587,7 +587,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
                     {editingKey ? 'Редактировать API-ключ' : 'Добавить API-ключ брокера'}
                   </h2>
                   <p className="text-xs text-gray-500 dark:text-slate-400">
-                    Ключ будет зашифрован алгоритмом AES-256-GCM
+                    Ключ будет зашифрован 256-битным алгоритмом
                   </p>
                 </div>
               </div>

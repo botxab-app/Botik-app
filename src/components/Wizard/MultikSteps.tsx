@@ -41,6 +41,8 @@ interface MultikStepProps {
   setMaStrategy: (v: 'cross' | 'divergence' | 'divergence_v2_price') => void;
   divergenceEntryDistance: number;
   setDivergenceEntryDistance: (v: number) => void;
+  maHysteresis: number;
+  setMaHysteresis: (v: number) => void;
   
   useMacd: boolean;
   setUseMacd: (v: boolean) => void;
@@ -50,6 +52,8 @@ interface MultikStepProps {
   setMacdSlow: (v: number) => void;
   macdSignal: number;
   setMacdSignal: (v: number) => void;
+  macdHysteresis: number;
+  setMacdHysteresis: (v: number) => void;
   
   useMacdHist: boolean;
   setUseMacdHist: (v: boolean) => void;
@@ -229,8 +233,8 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' 
 export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   'botType' |
   'strategies' | 'setStrategies' | 'useMa' | 'setUseMa' | 'fastPeriod' | 'setFastPeriod' | 'slowPeriod' | 'setSlowPeriod' | 
-  'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' |
-  'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' |
+  'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' | 'maHysteresis' | 'setMaHysteresis' |
+  'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' | 'macdHysteresis' | 'setMacdHysteresis' |
   'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
   'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
   botType = 'multik',
@@ -246,6 +250,8 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   setMaStrategy,
   divergenceEntryDistance,
   setDivergenceEntryDistance,
+  maHysteresis = 0,
+  setMaHysteresis,
   useMacd,
   setUseMacd,
   macdFast,
@@ -254,6 +260,8 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   setMacdSlow,
   macdSignal,
   setMacdSignal,
+  macdHysteresis = 0,
+  setMacdHysteresis,
   useMacdHist,
   setUseMacdHist,
   histBarsThreshold,
@@ -408,6 +416,42 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                   className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
                 />
               </div>
+              {maStrategy === 'cross' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                      Порог гистерезиса (±{isFutures ? 'пт.' : '₽'}):
+                    </label>
+                    <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono font-medium">
+                      0 = откл.
+                    </span>
+                  </div>
+                  <input
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    placeholder="0"
+                    value={maHysteresis}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (!isNaN(val)) {
+                        setMaHysteresis(Math.max(0, val));
+                      } else if (e.target.value === '') {
+                        setMaHysteresis(0);
+                      }
+                    }}
+                    onBlur={() => {
+                      setMaHysteresis(Math.max(0, Number(maHysteresis) || 0));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+                  />
+                  <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                    {isFutures
+                      ? 'Симметричная буферная зона ±пт. после пересечения MA (игнорируется при начальном входе; сбрасывается после выхода за предел)'
+                      : 'Симметричная буферная зона ±₽ после пересечения MA (до 6 знаков; игнорируется до пересечения и сбрасывается после выхода)'}
+                  </span>
+                </div>
+              )}
               {(maStrategy === 'divergence_v2_price' || maStrategy === 'divergence') && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
@@ -478,7 +522,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         </div>
 
         {useMacd && (
-          <div className="grid grid-cols-3 gap-3 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-gray-200/60 dark:border-slate-700/60">
             <div>
               <label className="text-xs text-gray-500 dark:text-slate-400 block mb-1">Fast EMA:</label>
               <input
@@ -511,6 +555,38 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
                 onChange={(e) => setMacdSignal(Math.max(2, parseInt(e.target.value) || 9))}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
               />
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                  Гистерезис (±{isFutures ? 'пт.' : '₽'}):
+                </label>
+                <span className="text-[10px] text-purple-600 dark:text-purple-400 font-mono font-medium">
+                  0 = откл.
+                </span>
+              </div>
+              <input
+                type="number"
+                step="0.000001"
+                min="0"
+                placeholder="0"
+                value={macdHysteresis}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!isNaN(val)) {
+                    setMacdHysteresis(Math.max(0, val));
+                  } else if (e.target.value === '') {
+                    setMacdHysteresis(0);
+                  }
+                }}
+                onBlur={() => {
+                  setMacdHysteresis(Math.max(0, Number(macdHysteresis) || 0));
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
+              />
+              <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                Симметричный коридор разницы MACD−Signal ({isFutures ? '±пт.' : '±₽'}) после пересечения
+              </span>
             </div>
           </div>
         )}
@@ -728,10 +804,10 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
 }) => {
   const isFutures = botType === 'futures';
   const modes = [
-    { id: 'any', label: 'ANY (Любой сигнал)', desc: 'Достаточно сигнала от любого одного индикатора (самый чувствительный)' },
-    { id: 'all', label: 'ALL (Все индикаторы)', desc: 'Все включенные индикаторы должны совпасть одновременно (строгий фильтр)' },
-    { id: 'majority', label: 'MAJORITY (Большинство)', desc: 'Большинство индикаторов голосуют за вход' },
-    { id: 'weighted', label: 'WEIGHTED (Взвешенный)', desc: 'Сумма весов активных стратегий превышает порог уверенности' },
+    { id: 'any', label: 'ANY (Любой импульс)', desc: 'Срабатывает при сигнале любого одного индикатора (для фильтрации пилы задайте гистерезис в MA Cross / MACD)' },
+    { id: 'all', label: 'ALL (Полное согласие)', desc: 'Импульс индикатора должен быть подтверждён трендовыми состояниями всех остальных активных стратегий' },
+    { id: 'majority', label: 'MAJORITY (Голосование по тренду)', desc: 'Импульс индикатора вступает в силу, если большинство активных стратегий подтверждают это направление по тренду' },
+    { id: 'weighted', label: 'WEIGHTED (Взвешенный)', desc: 'Сумма весов импульса и подтверждающих трендов активных стратегий превышает порог уверенности' },
   ];
 
   const getStrategyMeta = (strat: string) => {

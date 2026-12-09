@@ -428,6 +428,8 @@ def api_config_to_robot_spec(
             "ma_strategy": ma_strat,
             "divergence_percent": float(cfg.get("divergencePercent") if cfg.get("divergencePercent") is not None else cfg.get("divergence_percent", 0.5)),
             "divergence_entry_distance": float(cfg.get("divergenceEntryDistance") if cfg.get("divergenceEntryDistance") is not None else cfg.get("divergence_entry_distance", 0.01)),
+            "ma_hysteresis": max(0.0, float((cfg.get("maHysteresis") if cfg.get("maHysteresis") is not None else cfg.get("ma_hysteresis", 0.0)) or 0.0)),
+            "macd_hysteresis": max(0.0, float((cfg.get("macdHysteresis") if cfg.get("macdHysteresis") is not None else cfg.get("macd_hysteresis", 0.0)) or 0.0)),
             "use_ma": use_ma,
             "use_macd": use_macd,
             "use_macd_hist": use_macd_hist,

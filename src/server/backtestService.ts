@@ -185,10 +185,12 @@ export interface NormalizedBacktestPayload {
   ma_strategy: 'cross' | 'divergence' | 'divergence_v2_price';
   divergence_percent: number;
   divergence_entry_distance: number;
+  ma_hysteresis: number;
   use_macd: boolean;
   macd_fast: number;
   macd_slow: number;
   macd_signal: number;
+  macd_hysteresis: number;
   use_macd_hist: boolean;
   hist_bars_threshold: number;
   adverse_exit_percent: number;
@@ -693,10 +695,26 @@ export function validateAndNormalizeBacktestRequest(
       50,
       true
     ),
+    ma_hysteresis: toBoundedNumber(
+      pick(merged, 'maHysteresis', 'ma_hysteresis'),
+      'maHysteresis',
+      0,
+      0,
+      100000,
+      true
+    ),
     use_macd: toBoolean(pick(merged, 'useMacd', 'use_macd'), false),
     macd_fast: toBoundedInt(pick(merged, 'macdFast', 'macd_fast'), 'macdFast', 12, 1, 100),
     macd_slow: toBoundedInt(pick(merged, 'macdSlow', 'macd_slow'), 'macdSlow', 26, 2, 200),
     macd_signal: toBoundedInt(pick(merged, 'macdSignal', 'macd_signal'), 'macdSignal', 9, 1, 100),
+    macd_hysteresis: toBoundedNumber(
+      pick(merged, 'macdHysteresis', 'macd_hysteresis'),
+      'macdHysteresis',
+      0,
+      0,
+      100000,
+      true
+    ),
     use_macd_hist: toBoolean(pick(merged, 'useMacdHist', 'use_macd_hist'), false),
     hist_bars_threshold: toBoundedInt(
       pick(merged, 'histBarsThreshold', 'hist_bars_threshold'),

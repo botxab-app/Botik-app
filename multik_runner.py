@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--ma-strategy", default="cross", choices=["cross", "divergence", "divergence_v2_price"])
     parser.add_argument("--divergence-percent", type=float, default=0.5)
     parser.add_argument("--divergence-distance", type=float, default=0.01)
+    parser.add_argument("--ma-hysteresis", type=float, default=0.0)
+    parser.add_argument("--macd-hysteresis", type=float, default=0.0)
     parser.add_argument("--use-ma", dest="use_ma", action="store_true", default=None, help="Enable Moving Averages strategy")
     parser.add_argument("--no-use-ma", dest="use_ma", action="store_false", help="Disable Moving Averages strategy")
     parser.add_argument("--use-macd", action="store_true")
@@ -176,6 +178,8 @@ def main():
         ma_strategy="divergence_v2_price" if args.ma_strategy == "divergence" else args.ma_strategy,
         divergence_percent=args.divergence_percent,
         divergence_entry_distance=args.divergence_distance,
+        ma_hysteresis=max(0.0, float(args.ma_hysteresis or 0.0)),
+        macd_hysteresis=max(0.0, float(args.macd_hysteresis or 0.0)),
         use_ma=args.use_ma if args.use_ma is not None else any(s.startswith("ma_") for s in strategy_list),
         use_macd=args.use_macd or any("macd" in s for s in strategy_list),
         use_macd_hist=args.use_macd_hist or any("macd_hist" in s for s in strategy_list),

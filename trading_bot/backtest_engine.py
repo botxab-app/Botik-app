@@ -642,6 +642,8 @@ def _build_mabot_kwargs(
         "ma_strategy": str(_pick(config, "ma_strategy", "maStrategy", default="cross")).strip().lower(),
         "divergence_percent": float(_pick(config, "divergence_percent", "divergencePercent", default=0.5)),
         "divergence_entry_distance": float(_pick(config, "divergence_entry_distance", "divergenceEntryDistance", default=0.01)),
+        "ma_hysteresis": max(0.0, float(_pick(config, "ma_hysteresis", "maHysteresis", default=0.0) or 0.0)),
+        "macd_hysteresis": max(0.0, float(_pick(config, "macd_hysteresis", "macdHysteresis", default=0.0) or 0.0)),
         "use_ma": _to_bool(_pick(config, "use_ma", "useMa", default=True), True),
         "use_macd": _to_bool(_pick(config, "use_macd", "useMacd", default=False), False),
         "use_macd_hist": _to_bool(_pick(config, "use_macd_hist", "useMacdHist", default=False), False),
