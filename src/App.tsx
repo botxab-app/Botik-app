@@ -283,7 +283,6 @@ export default function App() {
       rsiPeriod: partial.rsiPeriod ?? 14,
       rsiOverbought: partial.rsiOverbought ?? 70,
       rsiOversold: partial.rsiOversold ?? 30,
-      openTestPosition: partial.openTestPosition ?? false,
       ...(isFutures
         ? {
             maxContracts: partial.maxContracts ?? 5,
@@ -1201,7 +1200,6 @@ export default function App() {
       rsiOverbought: preset.rsiOverbought ?? 70,
       rsiOversold: preset.rsiOversold ?? 30,
       useBias: preset.useBias ?? false,
-      openTestPosition: preset.openTestPosition ?? false,
       ...(isFutures
         ? {
             maxContracts: preset.maxContracts ?? 5,

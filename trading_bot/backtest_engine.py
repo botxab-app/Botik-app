@@ -636,7 +636,6 @@ def _build_mabot_kwargs(
         "trade_mode": str(_pick(config, "trade_mode", "tradeMode", default="long")).strip().lower(),
         "order_type": str(_pick(config, "order_type", "orderType", default="market")).strip().lower(),
         "clear_console": False,
-        "open_test_position": False,
         "strategies": strategies,
         "signal_combine_mode": str(_pick(config, "signal_combine_mode", "signalCombineMode", default="any")).strip().lower(),
         "strategy_weights": _pick(config, "strategy_weights", "strategyWeights", default=None),
@@ -1205,41 +1204,73 @@ def run_backtest(
                     if is_trend_strategy:
                         has_pending = bool(bot_obj.has_pending_orders())
                         use_be = bool(getattr(bot_obj, "use_breakeven", False))
-                        be_pct = max(0.1, min(100.0, float(getattr(bot_obj, "breakeven_percent", 1.5) or 1.5)))
+                        max_be_pct = (
+                            float(bot_obj._get_max_breakeven_percent())
+                            if hasattr(bot_obj, "_get_max_breakeven_percent")
+                            else 100.0
+                        )
+                        be_pct = max(0.1, min(max_be_pct, float(getattr(bot_obj, "breakeven_percent", 1.5) or 1.5)))
                         adv_pct = max(0.05, float(getattr(bot_obj, "adverse_exit_percent", 0.7) or 0.7))
                         use_tr = bool(getattr(bot_obj, "use_trailing_stop", False))
+                        is_fut_roe = (
+                            (strategy == "futures" or adapter.is_futures)
+                            and hasattr(bot_obj, "_get_protection_margin_and_qty")
+                        )
+                        fut_mult = adapter._point_multiplier() if is_fut_roe else 1.0
 
                         need_sub = False
                         if bot_obj.position_open and bot_obj.average_price > 0:
                             avg_p = float(bot_obj.average_price)
-                            be_price = avg_p * (1.0 + be_pct / 100.0)
                             cur_peak = float(getattr(bot_obj, "_peak_position_price", None) or avg_p)
                             if cur_peak < avg_p:
                                 cur_peak = avg_p
                             pot_peak = max(cur_peak, main_high) if use_tr else avg_p
-                            adv_trigger = pot_peak * (1.0 - adv_pct / 100.0)
+                            if is_fut_roe and fut_mult > 0:
+                                eff_qty, margin_used = bot_obj._get_protection_margin_and_qty("long", avg_p)
+                                rub_per_pt = eff_qty * fut_mult
+                                if margin_used > 0 and rub_per_pt > 0:
+                                    be_delta_pts = (be_pct / 100.0) * margin_used / rub_per_pt
+                                    adv_delta_pts = (adv_pct / 100.0) * margin_used / rub_per_pt
+                                    be_price = avg_p + be_delta_pts - 1e-6
+                                    adv_trigger = pot_peak - adv_delta_pts + 1e-6
+                                else:
+                                    be_price = avg_p * (1.0 + be_pct / 100.0)
+                                    adv_trigger = pot_peak * (1.0 - adv_pct / 100.0)
+                            else:
+                                be_price = avg_p * (1.0 + be_pct / 100.0)
+                                adv_trigger = pot_peak * (1.0 - adv_pct / 100.0)
                             need_sub = (
                                 (use_be and main_high >= be_price)
                                 or (main_low <= adv_trigger)
+                                or (use_tr and main_high > cur_peak)
                                 or has_pending
                             )
-                            if not need_sub and use_tr and pot_peak > cur_peak:
-                                bot_obj._peak_position_price = pot_peak
                         elif bot_obj.short_position_open and bot_obj.short_average_price > 0:
                             avg_p = float(bot_obj.short_average_price)
-                            be_price = avg_p * (1.0 - be_pct / 100.0)
                             cur_peak = float(getattr(bot_obj, "_peak_position_price", None) or avg_p)
                             if cur_peak <= 0 or cur_peak > avg_p:
                                 cur_peak = avg_p
                             pot_peak = min(cur_peak, main_low) if use_tr else avg_p
-                            adv_trigger = pot_peak * (1.0 + adv_pct / 100.0)
+                            if is_fut_roe and fut_mult > 0:
+                                eff_qty, margin_used = bot_obj._get_protection_margin_and_qty("short", avg_p)
+                                rub_per_pt = eff_qty * fut_mult
+                                if margin_used > 0 and rub_per_pt > 0:
+                                    be_delta_pts = (be_pct / 100.0) * margin_used / rub_per_pt
+                                    adv_delta_pts = (adv_pct / 100.0) * margin_used / rub_per_pt
+                                    be_price = avg_p - be_delta_pts + 1e-6
+                                    adv_trigger = pot_peak + adv_delta_pts - 1e-6
+                                else:
+                                    be_price = avg_p * (1.0 - be_pct / 100.0)
+                                    adv_trigger = pot_peak * (1.0 + adv_pct / 100.0)
+                            else:
+                                be_price = avg_p * (1.0 - be_pct / 100.0)
+                                adv_trigger = pot_peak * (1.0 + adv_pct / 100.0)
                             need_sub = (
                                 (use_be and main_low <= be_price)
                                 or (main_high >= adv_trigger)
+                                or (use_tr and main_low < cur_peak)
                                 or has_pending
                             )
-                            if not need_sub and use_tr and pot_peak < cur_peak:
-                                bot_obj._peak_position_price = pot_peak
                         elif has_pending:
                             need_sub = True
 

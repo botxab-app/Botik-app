@@ -205,9 +205,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [useBias, setUseBias] = useState<boolean>(
     initialConfig?.useBias ?? liveMultikState?.use_bias ?? false
   );
-  const [openTestPosition, setOpenTestPosition] = useState<boolean>(
-    initialConfig?.openTestPosition ?? false
-  );
   // Futures FORTS Specific States
   const [classCode, setClassCode] = useState<string>(
     initialConfig?.classCode || liveFuturesState?.class_code || (initialConfig?.botType === 'futures' ? 'SPBFUT' : 'TQBR')
@@ -763,8 +760,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         useTrailingStop,
         useBreakeven,
         breakevenPercent,
-        useBias,
-        openTestPosition
+        useBias
       } : {}),
       ...(isFutures ? {
         maxContracts: maxContracts && maxContracts > 0 ? maxContracts : undefined,
@@ -1080,6 +1076,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   setBotType('multik');
                   setClassCode('TQBR');
                   setHasChosenBotType(true);
+                  if (initialConfig?.adverseExitPercent === undefined && liveMultikState?.adverse_exit_percent === undefined && adverseExitPercent === 7.0) {
+                    setAdverseExitPercent(0.7);
+                  }
+                  if (initialConfig?.breakevenPercent === undefined && liveMultikState?.breakeven_percent === undefined && breakevenPercent === 15.0) {
+                    setBreakevenPercent(1.5);
+                  }
                   if (!initialConfig?.color) setColor('#9333ea');
                   if (!initialConfig?.ticker && !POPULAR_MOEX_STOCKS.some(s => s.ticker === ticker)) {
                     setTicker('SBER');
@@ -1146,6 +1148,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   setBotType('futures');
                   setClassCode('SPBFUT');
                   setHasChosenBotType(true);
+                  if (initialConfig?.adverseExitPercent === undefined && liveMultikState?.adverse_exit_percent === undefined && adverseExitPercent === 0.7) {
+                    setAdverseExitPercent(7.0);
+                  }
+                  if (initialConfig?.breakevenPercent === undefined && liveMultikState?.breakeven_percent === undefined && breakevenPercent === 1.5) {
+                    setBreakevenPercent(15.0);
+                  }
                   if (!initialConfig?.color) setColor('#0891b2');
                   if (!initialConfig?.ticker) {
                     const topFuture = popularFutures[0] || POPULAR_MOEX_FUTURES[0];
@@ -1814,8 +1822,6 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setBreakevenPercent={setBreakevenPercent}
             useBias={useBias}
             setUseBias={setUseBias}
-            openTestPosition={openTestPosition}
-            setOpenTestPosition={setOpenTestPosition}
             maxContracts={maxContracts}
             setMaxContracts={setMaxContracts}
             avoidClearingMinutes={avoidClearingMinutes}
@@ -2403,12 +2409,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     )}
                     {useTrailingStop && (
                       <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-semibold text-[10px]">
-                        Трейлинг ({adverseExitPercent}%)
+                        Трейлинг ({adverseExitPercent}%{isFutures ? ' ГО' : ''})
                       </span>
                     )}
                     {useBreakeven && (
                       <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
-                        Breakeven (+{breakevenPercent}%)
+                        Breakeven (+{breakevenPercent}%{isFutures ? ' ГО' : ''})
                       </span>
                     )}
                   </span>

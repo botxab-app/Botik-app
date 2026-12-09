@@ -373,7 +373,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                         </span>
                       ) : (
                         <span className="font-mono tabular-nums">
-                          {(record.params.tradeMode || 'both').toUpperCase()} · {record.params.strategies?.join(' + ') || 'ma_cross'} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%
+                          {(record.params.tradeMode || 'both').toUpperCase()} · {record.params.strategies?.join(' + ') || 'ma_cross'} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%{record.strategy === 'futures' ? ' ГО' : ''}
                           {record.strategy === 'futures' && (
                             <>
                               {typeof record.params.maxContracts === 'number' && record.params.maxContracts > 0

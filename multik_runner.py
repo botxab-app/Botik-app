@@ -58,7 +58,6 @@ def main():
     parser.add_argument("--use-breakeven", action="store_true", help="Включить защиту накопленной прибыли (Breakeven) внутри тренда")
     parser.add_argument("--breakeven-percent", type=float, default=1.5, help="Порог фиксации накопленной прибыли (Breakeven) в процентах (0.1 - 100)")
     parser.add_argument("--use-bias", action="store_true", help="Вход по текущему направлению тренда (Bias) только для первой сделки")
-    parser.add_argument("--open-test-position", action="store_true")
     parser.add_argument("--broker", default="bcs", choices=["bcs", "tinkoff", "tbank", "finam", "alor", "paper"], help="Биржевой адаптер")
     parser.add_argument("--account-id", default="", help="Идентификатор счета или портфеля")
     parser.add_argument("--token", default="")
@@ -171,7 +170,6 @@ def main():
         trade_mode=args.trade_mode,
         order_type=args.order_type,
         clear_console=False,
-        open_test_position=args.open_test_position,
         strategies=strategy_list,
         signal_combine_mode=args.signal_combine_mode,
         strategy_weights=strategy_weights,

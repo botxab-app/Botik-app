@@ -261,7 +261,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
 
     const stratStr = formatStrategyNames(effectiveBot.strategies);
     const explanationText = isBotFutures
-      ? `Пользовательский шаблон срочного рынка FORTS (${effectiveBot.classCode || 'SPBFUT'}) для контракта ${effectiveBot.ticker}. Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, стратегии: ${stratStr}, лимит ГО: ${effectiveBot.maxPositionPercent || 50}%, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
+      ? `Пользовательский шаблон срочного рынка FORTS (${effectiveBot.classCode || 'SPBFUT'}) для контракта ${effectiveBot.ticker}. Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, стратегии: ${stratStr}, лимит ГО: ${effectiveBot.maxPositionPercent || 50}%, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}% от ГО.`
       : isBotMultik
         ? `Пользовательский шаблон мультистратегии Multik, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Режим: ${effectiveBot.tradeMode?.toUpperCase() || 'BOTH'}, таймфрейм: ${effectiveBot.timeframe || 'M5'}, активные стратегии: ${stratStr}, объединение сигналов: ${effectiveBot.signalCombineMode || 'any'}, защитный стоп: ${effectiveBot.adverseExitPercent ?? 0.7}%.`
         : `Пользовательский шаблон стратегии, сформированный на базе конфигурации ${effectiveBot.name} (${effectiveBot.ticker}). Шаг усреднения: -${effectiveBot.P}%, множитель: ${effectiveBot.C}x, тейк-профит: +${effectiveBot.Z}%, тип заявок: ${effectiveBot.orderType === 'limit' ? 'Лимитные' : 'Рыночные'}.`;
@@ -350,7 +350,6 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         rsiOverbought: effectiveBot.rsiOverbought,
         rsiOversold: effectiveBot.rsiOversold,
         useBias: effectiveBot.useBias,
-        openTestPosition: effectiveBot.openTestPosition,
       } : {}),
       ...(isBotFutures ? {
         classCode: effectiveBot.classCode || 'SPBFUT',
@@ -484,7 +483,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
                   <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>
                     <span className="text-[9px] text-gray-400 block font-sans">Защит. стоп</span>
                     <span className="font-bold text-rose-600 dark:text-rose-400">
-                      {effectiveBot.adverseExitPercent ? `-${effectiveBot.adverseExitPercent}%` : 'Выкл'}
+                      {effectiveBot.adverseExitPercent ? `-${effectiveBot.adverseExitPercent}%${isFutures ? ' ГО' : ''}` : 'Выкл'}
                     </span>
                   </div>
                   <div className={`p-1.5 bg-white dark:bg-slate-900 rounded-lg border ${isFutures ? 'border-cyan-100' : 'border-purple-100'} dark:border-slate-800`}>

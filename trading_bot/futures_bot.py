@@ -41,7 +41,6 @@ class FuturesBot(MABot):
         trade_mode: str = "both",
         order_type: str = "market",
         clear_console: bool = True,
-        open_test_position: bool = False,
         strategies: Optional[List[str]] = None,
         signal_combine_mode: str = "any",
         strategy_weights: Optional[Dict[str, float]] = None,
@@ -127,7 +126,6 @@ class FuturesBot(MABot):
             trade_mode=trade_mode,
             order_type=order_type,
             clear_console=clear_console,
-            open_test_position=open_test_position,
             strategies=strategies,
             signal_combine_mode=signal_combine_mode,
             strategy_weights=strategy_weights,
@@ -588,6 +586,83 @@ class FuturesBot(MABot):
                 else self._compute_position_invested(self.short_quantity, self.short_average_price, side="short")
             )
         return cash + blocked_margin + self.get_unrealized_pnl_rub()
+
+    # ---------- Защитные выходы (Adverse Exit / Trailing / Breakeven) от ГО (ROE %) ----------
+
+    @staticmethod
+    def _get_max_breakeven_percent() -> float:
+        return 1000.0
+
+    def _get_protection_margin_and_qty(self, side: str, ref_price: float) -> Tuple[float, float]:
+        is_short = str(side or "").strip().lower() in ("short", "sell", "2")
+        if is_short:
+            qty = float(getattr(self, "short_quantity", 0.0) or 0.0)
+            inv = float(getattr(self, "short_invested", 0.0) or 0.0)
+            avg_p = float(getattr(self, "short_average_price", 0.0) or ref_price or 0.0)
+        else:
+            qty = float(getattr(self, "current_quantity", 0.0) or 0.0)
+            inv = float(getattr(self, "current_invested", 0.0) or 0.0)
+            avg_p = float(getattr(self, "average_price", 0.0) or ref_price or 0.0)
+
+        eff_qty = qty if qty > 0 else 1.0
+        margin_used = (
+            inv
+            if (qty > 0 and inv > 0)
+            else self._compute_position_invested(eff_qty, avg_p, side=("short" if is_short else "long"))
+        )
+        if margin_used <= 0:
+            unit_im = self.get_effective_initial_margin(
+                side=("sell" if is_short else "buy"),
+                ref_price=avg_p,
+            )
+            if unit_im > 0:
+                margin_used = eff_qty * unit_im
+        return eff_qty, margin_used
+
+    def _roe_pct_to_price_delta(self, roe_pct: float, side: str = "buy", ref_price: float = 0.0) -> float:
+        """Переводит процент от ГО (ROE %) в изменение цены контракта в пунктах."""
+        unit_im = self.get_effective_initial_margin(side=side, ref_price=ref_price)
+        ps = float(getattr(self, "price_step", 0.0) or 0.0)
+        sp = self.get_effective_step_price()
+        if unit_im <= 0 or ps <= 0 or sp <= 0:
+            return 0.0
+        rub_per_point = sp / ps
+        if rub_per_point <= 0:
+            return 0.0
+        return (float(roe_pct) / 100.0) * unit_im / rub_per_point
+
+    def _compute_protection_gain_pct(self, side: str, curr_p: float, entry_p: float) -> float:
+        if entry_p <= 0 or curr_p <= 0:
+            return 0.0
+        is_short = str(side or "").strip().lower() in ("short", "sell", "2")
+        delta_pts = (entry_p - curr_p) if is_short else (curr_p - entry_p)
+        eff_qty, margin_used = self._get_protection_margin_and_qty(side, entry_p)
+        ps = float(getattr(self, "price_step", 0.0) or 0.0)
+        sp = self.get_effective_step_price()
+        if margin_used > 0 and ps > 0 and sp > 0:
+            rub = self.points_to_rubles(delta_pts, contracts=eff_qty)
+            return (rub / margin_used) * 100.0
+        return super()._compute_protection_gain_pct(side, curr_p, entry_p)
+
+    def _compute_protection_loss_pct(self, side: str, curr_p: float, ref_p: float) -> float:
+        if ref_p <= 0 or curr_p <= 0:
+            return 0.0
+        is_short = str(side or "").strip().lower() in ("short", "sell", "2")
+        loss_pts = (curr_p - ref_p) if is_short else (ref_p - curr_p)
+        eff_qty, margin_used = self._get_protection_margin_and_qty(side, ref_p)
+        ps = float(getattr(self, "price_step", 0.0) or 0.0)
+        sp = self.get_effective_step_price()
+        if margin_used > 0 and ps > 0 and sp > 0:
+            rub = self.points_to_rubles(loss_pts, contracts=eff_qty)
+            return (rub / margin_used) * 100.0
+        return super()._compute_protection_loss_pct(side, curr_p, ref_p)
+
+    def _get_deferred_adverse_threshold_pct(self, sig_price: float, side: str) -> float:
+        adv_roe_pct = float(getattr(self, "adverse_exit_percent", 1.0) or 1.0) * 1.5
+        delta_pts = self._roe_pct_to_price_delta(adv_roe_pct, side=side, ref_price=sig_price)
+        if delta_pts > 0 and sig_price > 0:
+            return max(0.3, (delta_pts / sig_price) * 100.0)
+        return super()._get_deferred_adverse_threshold_pct(sig_price, side)
 
     # ---------- Защита от клиринга FORTS и экспирации контракта ----------
 

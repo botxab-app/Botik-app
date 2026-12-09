@@ -1053,19 +1053,29 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return self._post_order(ticker, side, OrderType.LIMIT, quantity, price=price, client_order_id=client_order_id)
 
     @staticmethod
+    def _get_futures_point_multiplier(info: Optional[TickerInfo]) -> float:
+        if info and getattr(info, "is_futures", False):
+            ps = float(getattr(info, "price_step", 0.0) or 0.0)
+            sp = float(getattr(info, "step_price", 0.0) or 0.0)
+            if ps > 0 and sp > 0:
+                return sp / ps
+        return 1.0
+
+    @staticmethod
     def _extract_order_avg_price(
         res: Dict[str, Any],
         exec_qty: float,
         lot_size: int,
         fallback_price: Optional[float] = None,
+        point_multiplier: float = 1.0,
     ) -> float:
         """
-        Извлекает фактическую цену исполнения ЗА 1 АКЦИЮ из ответа PostOrder / GetOrderState.
+        Извлекает фактическую цену исполнения ЗА 1 БУМАГУ/КОНТРАКТ из ответа PostOrder / GetOrderState.
         В T-Invest API:
-        - initialSecurityPrice — цена за 1 бумагу (акцию).
+        - initialSecurityPrice — цена за 1 бумагу (акцию/пункты контракта).
         - executedOrderPrice — исполненная цена (для 1 бумаги/лота, либо сумма при специфических режимах).
-        - totalOrderAmount — общая сумма всей заявки за все лоты.
-        Исключает ошибочное деление цены 1 бумаги на количество купленных акций (exec_qty).
+        - totalOrderAmount — общая сумма всей заявки в валюте расчётов.
+        Для фьючерсов totalOrderAmount переводится в пункты котировки через point_multiplier = step_price / price_step.
         """
         sec_p = quotation_to_float(res.get("initialSecurityPrice"))
         exec_ord_p = quotation_to_float(res.get("executedOrderPrice"))
@@ -1095,9 +1105,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if sec_p > 0:
             return sec_p
 
-        # 4. Если есть общая сумма заявки totalOrderAmount и количество акций exec_qty
+        # 4. Если есть общая сумма заявки totalOrderAmount и количество бумаг/контрактов exec_qty
         if total_amt > 0 and exec_qty > 0:
-            per_share = total_amt / exec_qty
+            mult = float(point_multiplier or 1.0) if (point_multiplier and float(point_multiplier) > 0) else 1.0
+            per_share = (total_amt / exec_qty) / mult
             if ref <= 0 or abs(per_share - ref) / ref <= 0.15:
                 return per_share
 
@@ -1170,7 +1181,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                avg_p = self._extract_order_avg_price(
+                    res,
+                    float(exec_qty),
+                    lot_size,
+                    price,
+                    point_multiplier=self._get_futures_point_multiplier(info),
+                )
                 comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 tracking_sfx = f" [tracking_id: {self._grpc_client.last_tracking_id}]" if self._grpc_client.last_tracking_id else ""
                 logger.info(
@@ -1223,7 +1240,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                avg_p = self._extract_order_avg_price(
+                    res,
+                    float(exec_qty),
+                    lot_size,
+                    price,
+                    point_multiplier=self._get_futures_point_multiplier(info),
+                )
                 comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 logger.info(f"⚡ [Т-Банк Adapter] Ордер {side.value} {quantity} {clean} размещен! [ID: {oid}]")
                 return OrderResult(
@@ -1355,6 +1378,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             )
 
         clean = (ticker or "").strip().upper()
+        info = None
         lot_size = 1
         step = 0.01
         scale = 2
@@ -1390,7 +1414,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                avg_p = self._extract_order_avg_price(
+                    res,
+                    float(exec_qty),
+                    lot_size,
+                    price,
+                    point_multiplier=self._get_futures_point_multiplier(info),
+                )
                 comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 logger.info(
                     f"🔄 [Т-Банк gRPC] Заявка {order_id} переставлена через ReplaceOrder -> [ID: {new_oid}, цена: {price}]"
@@ -1436,7 +1466,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
                 exec_qty = lots_exec * lot_size
-                avg_p = self._extract_order_avg_price(res, float(exec_qty), lot_size, price)
+                avg_p = self._extract_order_avg_price(
+                    res,
+                    float(exec_qty),
+                    lot_size,
+                    price,
+                    point_multiplier=self._get_futures_point_multiplier(info),
+                )
                 comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
                 return OrderResult(
                     success=st not in (OrderStatus.REJECTED, OrderStatus.CANCELLED),
@@ -1532,6 +1568,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 figi = str(res.get("figi") or "")
                 ticker_name = self._id_to_ticker.get(uid) or self._id_to_ticker.get(figi) or ""
             lot_size = 1
+            t_info = None
             if ticker_name:
                 t_info = self.get_ticker_info(ticker_name)
                 if t_info and t_info.lot_size > 0:
@@ -1539,7 +1576,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
             lots_exec = int(res.get("lotsExecuted", 0) or 0)
             exec_qty = float(lots_exec * lot_size)
-            avg_p = self._extract_order_avg_price(res, exec_qty, lot_size)
+            avg_p = self._extract_order_avg_price(
+                res,
+                exec_qty,
+                lot_size,
+                point_multiplier=self._get_futures_point_multiplier(t_info),
+            )
             exec_comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))
             srv_comm = quotation_to_float(res.get("serviceCommission"))
             total_comm = exec_comm + srv_comm
@@ -1600,6 +1642,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     continue
 
                 lot_size = 1
+                t_info = None
                 ref_ticker = o_ticker or clean
                 if ref_ticker:
                     t_info = self.get_ticker_info(ref_ticker)
@@ -1609,7 +1652,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 lots_req = int(o.get("lotsRequested", 0) or 0)
                 lots_exec = int(o.get("lotsExecuted", 0) or 0)
                 exec_qty = float(lots_exec * lot_size)
-                avg_p = self._extract_order_avg_price(o, exec_qty, lot_size)
+                avg_p = self._extract_order_avg_price(
+                    o,
+                    exec_qty,
+                    lot_size,
+                    point_multiplier=self._get_futures_point_multiplier(t_info),
+                )
                 comm = quotation_to_float(o.get("executedCommission")) or quotation_to_float(o.get("initialCommission"))
                 oid = str(o.get("orderId") or "")
                 enriched = dict(o)

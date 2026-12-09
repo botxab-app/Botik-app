@@ -104,10 +104,10 @@ export interface BotConfig {
   timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
   maxPositionPercent?: number;
   dailyLossLimit?: number;
-  adverseExitPercent?: number; // Порог защитного выхода против тренда (%, по умолчанию 0.7%)
+  adverseExitPercent?: number; // Порог защитного выхода против тренда (% от цены для Multik; % от ГО / ROE для Futures)
   useTrailingStop?: boolean; // Подтягивание ADVERSE-EXIT за максимальной ценой в сделке (Трейлинг)
   useBreakeven?: boolean; // Защита накопленной прибыли внутри тренда (Breakeven / Тейк-профит)
-  breakevenPercent?: number; // Порог закрытия в прибыль по Breakeven (0.1% - 100%, по умолчанию 1.5%)
+  breakevenPercent?: number; // Порог закрытия в прибыль по Breakeven (% от цены 0.1–100 для Multik; % от ГО 0.1–1000 для Futures)
   strategies?: string[];
   signalCombineMode?: 'any' | 'all' | 'majority' | 'weighted';
   strategyWeights?: Record<string, number>;
@@ -128,7 +128,6 @@ export interface BotConfig {
   rsiOverbought?: number;
   rsiOversold?: number;
   useBias?: boolean;
-  openTestPosition?: boolean;
   // Специфичные настройки для робота "Futures" (FORTS / SPBFUT):
   classCode?: string;
   maxContracts?: number;
@@ -274,7 +273,6 @@ export interface PresetConfig {
   rsiOverbought?: number;
   rsiOversold?: number;
   useBias?: boolean;
-  openTestPosition?: boolean;
   // Futures FORTS properties
   classCode?: string;
   maxContracts?: number;

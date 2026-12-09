@@ -744,7 +744,7 @@ class BacktestExchangeAdapter(BaseExchangeAdapter):
         self.total_commission_paid += comm
         order.executed_qty += qty
         order.remaining_qty = max(0, order.remaining_qty - qty)
-        order.total_fill_value += notional
+        order.total_fill_value += float(qty) * float(fill_price)
         order.commission += comm
         order.updated_at_utc = self.current_time_utc
 

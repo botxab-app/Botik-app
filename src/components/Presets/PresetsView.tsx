@@ -987,7 +987,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <div className="p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/80 border border-gray-200 dark:border-transparent">
                             <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Защит. стоп:</span>
                             <span className="text-rose-600 dark:text-rose-400 font-bold text-sm">
-                              {preset.adverseExitPercent ? `-${preset.adverseExitPercent}%` : 'Выкл'}
+                              {preset.adverseExitPercent ? `-${preset.adverseExitPercent}%${isFutures ? ' ГО' : ''}` : 'Выкл'}
                             </span>
                           </div>
 

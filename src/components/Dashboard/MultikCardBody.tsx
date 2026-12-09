@@ -409,9 +409,9 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           <div className="flex justify-between items-center text-gray-500 dark:text-slate-400">
             <span>{isFutures ? 'ГО в сделке:' : 'Объем в сделке:'} <strong className="text-gray-900 dark:text-slate-200 font-mono">{activeInvested.toFixed(0)} ₽</strong></span>
             <span className="text-[11px]">
-              Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> {isFutures ? 'ГО' : 'депо'} • Защита: <strong className={`${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'} font-mono`}>{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{useTrailingStop ? ' (Трейлинг)' : ''}</strong>
+              Лимит: <strong className="text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}%</strong> {isFutures ? 'ГО' : 'депо'} • Защита: <strong className={`${isFutures ? 'text-cyan-600 dark:text-cyan-400' : 'text-purple-600 dark:text-purple-400'} font-mono`}>{multikState.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{isFutures ? ' ГО' : ''}{useTrailingStop ? ' (Трейлинг)' : ''}</strong>
               {useBreakeven && (
-                <> • Breakeven: <strong className="text-emerald-600 dark:text-emerald-400 font-mono">+{breakevenPercent}%</strong></>
+                <> • Breakeven: <strong className="text-emerald-600 dark:text-emerald-400 font-mono">+{breakevenPercent}%{isFutures ? ' ГО' : ''}</strong></>
               )}
             </span>
           </div>
@@ -482,8 +482,8 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               </span>
             )}
             {useBreakeven && (
-              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300" title={`Защита накопленной прибыли (Breakeven): +${breakevenPercent}%`}>
-                BE +{breakevenPercent}%
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300" title={`Защита накопленной прибыли (Breakeven): +${breakevenPercent}%${isFutures ? ' от ГО' : ''}`}>
+                BE +{breakevenPercent}%{isFutures ? ' ГО' : ''}
               </span>
             )}
             {useBias && (

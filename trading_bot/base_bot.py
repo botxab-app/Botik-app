@@ -1633,9 +1633,10 @@ class BCSBaseBot:
                         return
                     self._processed_execution_ids.add(trade_id)
 
+            p_unit = self._get_price_unit() if hasattr(self, "_get_price_unit") else "₽"
             logger.info(
                 f"⚡ [Финам TradesStream] Сделка {trade_id or '-'} по ордеру {order_id}: "
-                f"{'BUY' if 'BUY' in side_str else 'SELL'} {tq:.0f} шт. по {tp:.4f} ₽ "
+                f"{'BUY' if 'BUY' in side_str else 'SELL'} {tq:.0f} шт. по {tp:.4f} {p_unit} "
                 f"(комиссия: {comm:.4f} ₽)"
             )
 
@@ -1686,7 +1687,7 @@ class BCSBaseBot:
                         self._save_daily_loss_state()
                         logger.info(
                             f"🔄 [Финам TradesStream] Уточнен P&L по ордеру {order_id} из фактической сделки: "
-                            f"цена {old_price:.4f} -> {agg_avg_price:.4f} ₽, комиссия {agg_comm:.4f} ₽, "
+                            f"цена {old_price:.4f} -> {agg_avg_price:.4f} {p_unit}, комиссия {agg_comm:.4f} ₽, "
                             f"скорректированный P&L сделки: {new_pl:+.2f} ₽ (итого: {self.realized_pl:+.2f} ₽)"
                         )
 
@@ -3171,6 +3172,9 @@ class BCSBaseBot:
         """Возвращает объем задействованного капитала для позиции (акции: qty*avg, фьючерсы: заблокированное ГО)."""
         return float(qty or 0.0) * float(avg_price or 0.0)
 
+    def _get_price_unit(self) -> str:
+        return "пт." if is_futures_class_code(getattr(self, "class_code", None)) else "₽"
+
     def _calculate_raw_trade_pl(self, side: str, qty: float, entry_price: float, exit_price: float) -> float:
         """Рассчитывает валовый P&L в рублях до вычета комиссии (переопределяется во FuturesBot через step_price)."""
         pts = (float(entry_price) - float(exit_price)) if str(side) == '1' else (float(exit_price) - float(entry_price))
@@ -3477,16 +3481,17 @@ class BCSBaseBot:
                         pass
 
                 scale = getattr(self, 'price_scale', 3) or 3
+                p_unit = self._get_price_unit()
                 if is_additional_fill and matched_hist is not None:
                     logger.info(
                         f"💰 [P&L] Доисполнение сделки закрытия {self.ticker}: {pl:+.2f} ₽ "
-                        f"(+{closing_qty:.0f} шт. по {price:.{scale}f} ₽; всего по ордеру {matched_hist['quantity']:.0f} шт., "
+                        f"(+{closing_qty:.0f} шт. по {price:.{scale}f} {p_unit}; всего по ордеру {matched_hist['quantity']:.0f} шт., "
                         f"сделка: {matched_hist['pl']:+.2f} ₽). Итоговый P&L: {self.realized_pl:+.2f} ₽ | Сделок: {self.trades_count}"
                     )
                 else:
                     logger.info(
                         f"💰 [P&L] Зафиксирована сделка закрытия {self.ticker}: {pl:+.2f} ₽ "
-                        f"({closing_qty:.0f} шт., вход {entry_avg:.{scale}f} ₽ -> выход {price:.{scale}f} ₽). "
+                        f"({closing_qty:.0f} шт., вход {entry_avg:.{scale}f} {p_unit} -> выход {price:.{scale}f} {p_unit}). "
                         f"Итоговый P&L: {self.realized_pl:+.2f} ₽ | Сделок: {self.trades_count}"
                     )
 
@@ -3501,7 +3506,7 @@ class BCSBaseBot:
                         category="take_profit",
                         severity="success",
                         title=f"🎯 {bot_name_val}: Фиксация прибыли",
-                        message=f"Закрытие позиции {self.ticker}: профит +{pl:.2f} ₽ (объём {closing_qty:.0f} шт. по {price:.{scale}f} ₽). Итоговый накопленный P&L: {self.realized_pl:.2f} ₽.",
+                        message=f"Закрытие позиции {self.ticker}: профит +{pl:.2f} ₽ (объём {closing_qty:.0f} шт. по {price:.{scale}f} {p_unit}). Итоговый накопленный P&L: {self.realized_pl:.2f} ₽.",
                         ticker=self.ticker,
                         bot_name=bot_name_val,
                         broker=broker_val,
@@ -3519,7 +3524,7 @@ class BCSBaseBot:
                         category="trades",
                         severity="info",
                         title=f"📤 {bot_name_val}: Закрытие позиции",
-                        message=f"Закрытие позиции {self.ticker}: результат {pl:.2f} ₽ (объём {closing_qty:.0f} шт. по {price:.{scale}f} ₽). Накопленный P&L: {self.realized_pl:.2f} ₽.",
+                        message=f"Закрытие позиции {self.ticker}: результат {pl:.2f} ₽ (объём {closing_qty:.0f} шт. по {price:.{scale}f} {p_unit}). Накопленный P&L: {self.realized_pl:.2f} ₽.",
                         ticker=self.ticker,
                         bot_name=bot_name_val,
                         broker=broker_val,

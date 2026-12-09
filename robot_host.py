@@ -422,7 +422,6 @@ def api_config_to_robot_spec(
             "max_position_percent": float(cfg.get("maxPositionPercent") if cfg.get("maxPositionPercent") is not None else cfg.get("max_position_percent", 50.0)),
             "trade_mode": str(cfg.get("tradeMode") or cfg.get("trade_mode") or "both").strip().lower(),
             "order_type": str(cfg.get("orderType") or cfg.get("order_type") or "market").strip().lower(),
-            "open_test_position": bool(cfg.get("openTestPosition") or cfg.get("open_test_position", False)),
             "strategies": strategy_list,
             "signal_combine_mode": str(cfg.get("signalCombineMode") or cfg.get("signal_combine_mode") or "any").strip().lower(),
             "strategy_weights": strategy_weights,

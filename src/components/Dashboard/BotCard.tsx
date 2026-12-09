@@ -543,7 +543,7 @@ export const BotCard: React.FC<BotCardProps> = ({
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">Защита позиции:</span>
                     <span className="font-mono text-rose-600 dark:text-rose-300">
-                      {multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%
+                      {multikState?.adverse_exit_percent ?? config.adverseExitPercent ?? 0.7}%{isFutures ? ' ГО' : ''}
                       {(multikState?.use_trailing_stop ?? config.useTrailingStop) ? ' (Трейлинг)' : ''}
                     </span>
                   </div>
@@ -551,7 +551,7 @@ export const BotCard: React.FC<BotCardProps> = ({
                     <div className="flex justify-between items-center">
                       <span className="text-gray-500 dark:text-slate-400">Защита прибыли (BE):</span>
                       <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                        +{multikState?.breakeven_percent ?? config.breakevenPercent ?? 1.5}%
+                        +{multikState?.breakeven_percent ?? config.breakevenPercent ?? 1.5}%{isFutures ? ' ГО' : ''}
                       </span>
                     </div>
                   ) : null}

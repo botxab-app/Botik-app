@@ -251,14 +251,27 @@ class TestFuturesStage6(unittest.TestCase):
         self.assertEqual(report["summary"]["initial_margin"], 15000.0)
         self.assertEqual(report["summary"]["max_contracts"], 2)
 
-        # Verify fills respected max_contracts <= 2 and never opened during clearing buffer 13:57..14:05 MSK (10:57..11:05 UTC)
+        # Verify fills respected max_contracts <= 2, no fills occurred during actual clearing 14:00..14:04 MSK,
+        # and no new positions opened during clearing buffer 13:57..14:05 MSK (protective adverse_exit closes stay active in buffer)
         self.assertTrue(len(report["fills"]) >= 1)
+        protective_exit_times = {
+            tr["exit_time"]
+            for tr in report["trades"]
+            if tr.get("exit_reason") in ("adverse_exit", "trailing_stop", "breakeven")
+        }
         for fl in report["fills"]:
             self.assertLessEqual(int(fl["quantity"]), 4)  # max reverse 2 -> 2 is 4, opening <= 2
             dt_utc = datetime.fromisoformat(fl["time"].replace("Z", "+00:00"))
             dt_msk = dt_utc + timedelta(hours=3)
             hm = (dt_msk.hour, dt_msk.minute)
-            self.assertFalse((13, 57) <= hm <= (14, 4), f"Fill executed during clearing/buffer at {hm} MSK")
+            self.assertFalse((14, 0) <= hm <= (14, 4), f"Fill executed during clearing at {hm} MSK")
+            if (13, 57) <= hm <= (13, 59):
+                self.assertIn(fl["time"], protective_exit_times, f"Non-protective fill executed in clearing buffer at {hm} MSK")
+        for tr in report["trades"]:
+            dt_utc = datetime.fromisoformat(tr["entry_time"].replace("Z", "+00:00"))
+            dt_msk = dt_utc + timedelta(hours=3)
+            hm = (dt_msk.hour, dt_msk.minute)
+            self.assertFalse((13, 57) <= hm <= (14, 4), f"Trade opened during clearing/buffer at {hm} MSK")
 
         # Verify trades occurred and PnL uses 780x point multiplier + ГО ROE%
         self.assertTrue(len(report["trades"]) >= 1)
@@ -589,7 +602,572 @@ class TestFuturesStage6(unittest.TestCase):
         ts_list = [pt["ts_ms"] for pt in report["equity_curve"]]
         self.assertEqual(ts_list, sorted(ts_list), "Simulated clock in tf_closed must be monotonic")
 
+    def test_futures_order_avg_price_and_tf_closed_adverse_exit_long_short(self):
+        # Contract with point_multiplier = 10 (price_step=0.5, step_price=5.0), like IMOEXF
+        imoexf_info = TickerInfo(
+            ticker="IMOEXF",
+            lot_size=1,
+            price_step=0.5,
+            price_scale=1,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=5.0,
+            initial_margin_buy=6000.0,
+            initial_margin_sell=6000.0,
+        )
+        adapter = BacktestExchangeAdapter(
+            ticker_info=imoexf_info,
+            initial_cash=100000.0,
+            mode="tf_closed",
+            commission_rate=0.0,
+            spread_steps=0,
+            respect_moex_schedule=False,
+            allow_short=True,
+        )
+        adapter.update_market_price(2772.0, dt_utc=datetime(2026, 11, 10, 10, 0, 0, tzinfo=timezone.utc))
+        ord_res = adapter.place_market_order("IMOEXF", OrderSide.BUY, 2)
+        self.assertEqual(ord_res.status, OrderStatus.FILLED)
+        # avg_price must be in quote points (2772.0), NOT RUB notional (27720.0)
+        self.assertAlmostEqual(ord_res.avg_price, 2772.0, places=4)
+        st_res = adapter.get_order_status(ord_res.order_id)
+        self.assertAlmostEqual(st_res.avg_price, 2772.0, places=4)
+
+        # Warmup: flat around 2770 -> cross up on day 1 -> drop -1.5% in sub_bars on day 2
+        warmup_d = [
+            {
+                "time": f"2026-10-{10 + i:02d}T05:00:00Z",
+                "open": 2770.0,
+                "high": 2775.0,
+                "low": 2765.0,
+                "close": 2770.0 - i * 0.5,
+                "volume": 10000,
+            }
+            for i in range(10)
+        ]
+        day1_time = "2026-11-02T05:00:00Z"
+        day2_time = "2026-11-03T05:00:00Z"
+        test_d = [
+            {"time": day1_time, "open": 2765.0, "high": 2785.0, "low": 2764.0, "close": 2780.0, "volume": 12000},
+            {"time": day2_time, "open": 2780.0, "high": 2815.0, "low": 2730.0, "close": 2735.0, "volume": 15000},
+        ]
+        sub_map = {
+            day1_time: [
+                {"time": "2026-11-02T07:00:00Z", "open": 2768.0, "high": 2772.0, "low": 2767.0, "close": 2770.0, "volume": 2000},
+                {"time": "2026-11-02T19:00:00Z", "open": 2775.0, "high": 2782.0, "low": 2774.0, "close": 2780.0, "volume": 2000},
+            ],
+            day2_time: [
+                {"time": "2026-11-03T07:00:00Z", "open": 2780.0, "high": 2815.0, "low": 2760.0, "close": 2765.0, "volume": 2000},
+                {"time": "2026-11-03T10:00:00Z", "open": 2765.0, "high": 2766.0, "low": 2735.0, "close": 2740.0, "volume": 2000},
+                {"time": "2026-11-03T19:00:00Z", "open": 2740.0, "high": 2742.0, "low": 2730.0, "close": 2735.0, "volume": 2000},
+            ],
+        }
+        dataset = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="D",
+            interval_minutes=1440,
+            start_dt_utc=datetime(2026, 11, 2, 0, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 3, 23, 59, 0, tzinfo=timezone.utc),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_d,
+            tf_candles=test_d,
+            sub_timeframe="H1",
+            sub_interval_minutes=60,
+            sub_candles_by_main_time=sub_map,
+        )
+
+        for use_tr, expected_reason in [(False, "adverse_exit"), (True, "trailing_stop")]:
+            rep = run_backtest(
+                {
+                    "strategy": "futures",
+                    "ticker": "IMOEXF",
+                    "classCode": "SPBFUT",
+                    "mode": "tf_closed",
+                    "timeframe": "D",
+                    "initialCash": 100000,
+                    "tradeMode": "long",
+                    "strategies": ["ma_cross"],
+                    "fastPeriod": 2,
+                    "slowPeriod": 5,
+                    "adverseExitPercent": 5.0,
+                    "useTrailingStop": use_tr,
+                },
+                dataset=dataset,
+            )
+            self.assertTrue(rep["ok"])
+            self.assertTrue(len(rep["trades"]) >= 1, f"Expected closed LONG trade for useTrailingStop={use_tr}")
+            self.assertEqual(rep["trades"][0]["side"], "LONG")
+            self.assertEqual(rep["trades"][0]["exit_reason"], expected_reason)
+            self.assertAlmostEqual(rep["trades"][0]["entry_price"], 2780.0, places=2)
+            self.assertAlmostEqual(rep["trades"][0]["exit_price"], 2740.0, places=2)
+
+        # Symmetric SHORT case: cross down on day 1 -> bounce +40 pt (+400 RUB = 6.67% GO) in sub_bars on day 2
+        # Include an intrabar lower wick (2725.0) on day 2 to ensure tf_closed does not update trailing peak from wicks.
+        warmup_short_d = [
+            {
+                "time": f"2026-10-{10 + i:02d}T05:00:00Z",
+                "open": 2770.0,
+                "high": 2775.0,
+                "low": 2765.0,
+                "close": 2770.0 + i * 0.5,
+                "volume": 10000,
+            }
+            for i in range(10)
+        ]
+        test_short_d = [
+            {"time": day1_time, "open": 2775.0, "high": 2776.0, "low": 2755.0, "close": 2760.0, "volume": 12000},
+            {"time": day2_time, "open": 2760.0, "high": 2810.0, "low": 2725.0, "close": 2805.0, "volume": 15000},
+        ]
+        sub_short_map = {
+            day1_time: [
+                {"time": "2026-11-02T07:00:00Z", "open": 2772.0, "high": 2773.0, "low": 2768.0, "close": 2770.0, "volume": 2000},
+                {"time": "2026-11-02T19:00:00Z", "open": 2765.0, "high": 2766.0, "low": 2758.0, "close": 2760.0, "volume": 2000},
+            ],
+            day2_time: [
+                {"time": "2026-11-03T07:00:00Z", "open": 2760.0, "high": 2780.0, "low": 2725.0, "close": 2775.0, "volume": 2000},
+                {"time": "2026-11-03T10:00:00Z", "open": 2775.0, "high": 2805.0, "low": 2774.0, "close": 2800.0, "volume": 2000},
+                {"time": "2026-11-03T19:00:00Z", "open": 2800.0, "high": 2810.0, "low": 2798.0, "close": 2805.0, "volume": 2000},
+            ],
+        }
+        dataset_short = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="D",
+            interval_minutes=1440,
+            start_dt_utc=datetime(2026, 11, 2, 0, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 3, 23, 59, 0, tzinfo=timezone.utc),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_short_d,
+            tf_candles=test_short_d,
+            sub_timeframe="H1",
+            sub_interval_minutes=60,
+            sub_candles_by_main_time=sub_short_map,
+        )
+
+        for use_tr, expected_reason in [(False, "adverse_exit"), (True, "trailing_stop")]:
+            rep = run_backtest(
+                {
+                    "strategy": "futures",
+                    "ticker": "IMOEXF",
+                    "classCode": "SPBFUT",
+                    "mode": "tf_closed",
+                    "timeframe": "D",
+                    "initialCash": 100000,
+                    "tradeMode": "short",
+                    "strategies": ["ma_cross"],
+                    "fastPeriod": 2,
+                    "slowPeriod": 5,
+                    "adverseExitPercent": 5.0,
+                    "useTrailingStop": use_tr,
+                },
+                dataset=dataset_short,
+            )
+            self.assertTrue(rep["ok"])
+            self.assertTrue(len(rep["trades"]) >= 1, f"Expected closed SHORT trade for useTrailingStop={use_tr}")
+            self.assertEqual(rep["trades"][0]["side"], "SHORT")
+            self.assertEqual(rep["trades"][0]["exit_reason"], expected_reason)
+            self.assertAlmostEqual(rep["trades"][0]["entry_price"], 2760.0, places=2)
+            self.assertAlmostEqual(rep["trades"][0]["exit_price"], 2800.0, places=2)
+
+    def test_futures_roe_adverse_exit_trailing_breakeven_m1_fast_and_tf_closed(self):
+        from trading_bot.futures_bot import FuturesBot
+        from trading_bot.ma_bot import MABot
+
+        imoexf_info = TickerInfo(
+            ticker="IMOEXF",
+            lot_size=1,
+            price_step=0.5,
+            price_scale=1,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=5.0,
+            initial_margin_buy=6000.0,
+            initial_margin_sell=6000.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_fut = BacktestExchangeAdapter(
+                ticker_info=imoexf_info,
+                initial_cash=100000.0,
+                mode="m1_fast",
+                commission_rate=0.0,
+                spread_steps=0,
+                respect_moex_schedule=False,
+                allow_short=True,
+            )
+            bot_fut = FuturesBot(
+                refresh_token="dummy",
+                ticker="IMOEXF",
+                class_code="SPBFUT",
+                adapter=adapter_fut,
+                workdir=tmpdir,
+                backtest_mode=True,
+                adverse_exit_percent=5.0,
+                use_breakeven=True,
+                breakeven_percent=150.0,
+                fallback_step_price=5.0,
+                fallback_initial_margin=6000.0,
+            )
+            bot_fut.position_open = True
+            bot_fut.current_quantity = 2
+            bot_fut.average_price = 2800.0
+            bot_fut.current_invested = 12000.0
+
+            # +30 pt on IMOEXF = +300 RUB per contract = +5.0% of 6000 IM (NOT 30/2800 = 1.07% price)
+            self.assertAlmostEqual(bot_fut._compute_protection_gain_pct("long", 2830.0, 2800.0), 5.0, places=4)
+            self.assertAlmostEqual(bot_fut._compute_protection_loss_pct("long", 2770.0, 2800.0), 5.0, places=4)
+            self.assertAlmostEqual(bot_fut._roe_pct_to_price_delta(5.0, side="buy", ref_price=2800.0), 30.0, places=4)
+            self.assertEqual(bot_fut._get_max_breakeven_percent(), 1000.0)
+            self.assertEqual(bot_fut.breakeven_percent, 150.0)
+
+            spot_info = TickerInfo(ticker="SBER", lot_size=10, price_step=0.01, price_scale=2, can_short=True, class_code="TQBR")
+            adapter_spot = BacktestExchangeAdapter(
+                ticker_info=spot_info,
+                initial_cash=100000.0,
+                mode="m1_fast",
+                commission_rate=0.0,
+                spread_steps=0,
+                respect_moex_schedule=False,
+                allow_short=True,
+            )
+            bot_spot = MABot(
+                refresh_token="dummy",
+                ticker="SBER",
+                class_code="TQBR",
+                adapter=adapter_spot,
+                workdir=tmpdir,
+                backtest_mode=True,
+                use_breakeven=True,
+                breakeven_percent=150.0,
+            )
+            self.assertEqual(bot_spot._get_max_breakeven_percent(), 100.0)
+            self.assertEqual(bot_spot.breakeven_percent, 100.0)
+            self.assertAlmostEqual(bot_spot._compute_protection_gain_pct("long", 115.0, 100.0), 15.0, places=4)
+
+        # End-to-end m1_fast Breakeven at +15% GO (+90 pt = +900 RUB/contract = ~3.2% price move)
+        # Price move is +3.2%, which would NOT trigger a 15% price-based breakeven, proving ГО% math.
+        start_dt = datetime(2026, 11, 10, 7, 0, 0, tzinfo=timezone.utc)
+        warmup_closes = [2770.0] * 25
+        # Cross up around minute 26 at 2780.0 -> rally +60 pt (+10% GO) -> +95 pt (+15.83% GO >= 15% GO)
+        m1_closes = (
+            [2769.0] * 10
+            + [2772.0, 2775.0, 2778.0, 2780.0, 2780.0]
+            + [2810.0, 2840.0, 2860.0, 2875.0, 2875.0]
+        )
+        warmup_m1 = _make_m1_candles(start_dt - timedelta(minutes=len(warmup_closes)), warmup_closes, wick=0.0)
+        m1_bars = _make_m1_candles(start_dt, m1_closes, wick=0.0)
+        tf_bars = aggregate_candles(m1_bars, 5)
+        warmup_tf = aggregate_candles(warmup_m1, 5)
+
+        dataset_be = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=start_dt,
+            end_dt_utc=start_dt + timedelta(minutes=len(m1_bars)),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=warmup_m1,
+            m1_candles=m1_bars,
+            warmup_tf_candles=warmup_tf,
+            tf_candles=tf_bars,
+        )
+        rep_be = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "IMOEXF",
+                "classCode": "SPBFUT",
+                "mode": "m1_fast",
+                "timeframe": "M5",
+                "initialCash": 100000,
+                "tradeMode": "long",
+                "respectMoexSchedule": False,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+                "adverseExitPercent": 8.0,
+                "useBreakeven": True,
+                "breakevenPercent": 15.0,
+            },
+            dataset=dataset_be,
+        )
+        self.assertTrue(rep_be["ok"])
+        be_trades = [t for t in rep_be["trades"] if t.get("exit_reason") == "breakeven"]
+        self.assertTrue(len(be_trades) >= 1, f"Expected breakeven exit at +15% GO, got trades={rep_be['trades']}")
+        self.assertGreater(be_trades[0]["pnl_rub"], 0.0)
+
+        # End-to-end m1_fast Trailing Stop in % GO:
+        # Rise +10% GO (+60 pt from ~2780 to 2840), then pull back -6% GO (-36 pt from 2840 to 2804) -> triggers trailing_stop (5% GO)
+        m1_trail_closes = (
+            [2769.0] * 10
+            + [2772.0, 2775.0, 2778.0, 2780.0, 2780.0]
+            + [2810.0, 2840.0, 2830.0, 2804.0, 2800.0]
+        )
+        m1_trail_bars = _make_m1_candles(start_dt, m1_trail_closes, wick=0.0)
+        dataset_tr = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="M5",
+            interval_minutes=5,
+            start_dt_utc=start_dt,
+            end_dt_utc=start_dt + timedelta(minutes=len(m1_trail_bars)),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=warmup_m1,
+            m1_candles=m1_trail_bars,
+            warmup_tf_candles=warmup_tf,
+            tf_candles=aggregate_candles(m1_trail_bars, 5),
+        )
+        rep_tr = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "IMOEXF",
+                "classCode": "SPBFUT",
+                "mode": "m1_fast",
+                "timeframe": "M5",
+                "initialCash": 100000,
+                "tradeMode": "long",
+                "respectMoexSchedule": False,
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 4,
+                "adverseExitPercent": 5.0,
+                "useTrailingStop": True,
+            },
+            dataset=dataset_tr,
+        )
+        self.assertTrue(rep_tr["ok"])
+        tr_trades = [t for t in rep_tr["trades"] if t.get("exit_reason") == "trailing_stop"]
+        self.assertTrue(len(tr_trades) >= 1, f"Expected trailing_stop exit in % GO, got trades={rep_tr['trades']}")
+        self.assertGreater(tr_trades[0]["pnl_rub"], 0.0)
+
+    def test_futures_unbounded_emergency_stop_on_large_gap_and_spike(self):
+        from trading_bot.futures_bot import FuturesBot
+
+        imoexf_info = TickerInfo(
+            ticker="IMOEXF",
+            lot_size=1,
+            price_step=0.5,
+            price_scale=1,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=5.0,
+            initial_margin_buy=6000.0,
+            initial_margin_sell=6000.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) evaluate_closed_sub_bar_protection must still fire when loss_pct > 50% ГО (no upper cap)
+            adapter_sub = BacktestExchangeAdapter(
+                ticker_info=imoexf_info,
+                initial_cash=100000.0,
+                mode="tf_closed",
+                commission_rate=0.0,
+                spread_steps=0,
+                respect_moex_schedule=False,
+                allow_short=True,
+            )
+            adapter_sub.update_market_price(2780.0, dt_utc=datetime(2026, 11, 10, 10, 0, 0, tzinfo=timezone.utc))
+            adapter_sub.place_market_order("IMOEXF", OrderSide.BUY, 1)
+
+            bot_sub = FuturesBot(
+                refresh_token="dummy",
+                ticker="IMOEXF",
+                class_code="SPBFUT",
+                adapter=adapter_sub,
+                workdir=tmpdir,
+                backtest_mode=True,
+                closed_candles_only=True,
+                adverse_exit_percent=10.0,
+                fallback_step_price=5.0,
+                fallback_initial_margin=6000.0,
+            )
+            bot_sub.position_open = True
+            bot_sub.current_quantity = 1
+            bot_sub.average_price = 2780.0
+            bot_sub.current_invested = 6000.0
+            bot_sub._own_position_confirmed = True
+
+            # Drop -480 pt = -4800 RUB = -80% ГО (> 50% ГО and > 17% price move)
+            adapter_sub.update_market_price(2300.0, dt_utc=datetime(2026, 11, 10, 10, 5, 0, tzinfo=timezone.utc))
+            closed_sub = bot_sub.evaluate_closed_sub_bar_protection(2300.0, main_bar_key="2026-11-10T10:05:00Z")
+            self.assertTrue(closed_sub, "Emergency stop in evaluate_closed_sub_bar_protection must NOT be capped at 50%")
+            self.assertFalse(bot_sub.position_open)
+
+            # 2) run_tick must still fire when loss_pct > 25% ГО AND gap > 15% of price (no upper cap / gap block)
+            adapter_tick = BacktestExchangeAdapter(
+                ticker_info=imoexf_info,
+                initial_cash=100000.0,
+                mode="m1_fast",
+                commission_rate=0.0,
+                spread_steps=0,
+                respect_moex_schedule=False,
+                allow_short=True,
+            )
+            adapter_tick.update_market_price(2780.0, dt_utc=datetime(2026, 11, 10, 10, 0, 0, tzinfo=timezone.utc))
+            adapter_tick.place_market_order("IMOEXF", OrderSide.BUY, 1)
+
+            bot_tick = FuturesBot(
+                refresh_token="dummy",
+                ticker="IMOEXF",
+                class_code="SPBFUT",
+                adapter=adapter_tick,
+                workdir=tmpdir,
+                backtest_mode=True,
+                closed_candles_only=False,
+                adverse_exit_percent=10.0,
+                fallback_step_price=5.0,
+                fallback_initial_margin=6000.0,
+            )
+            bot_tick.position_open = True
+            bot_tick.current_quantity = 1
+            bot_tick.average_price = 2780.0
+            bot_tick.current_invested = 6000.0
+            bot_tick._own_position_confirmed = True
+            bot_tick.candles = [
+                {"time": f"2026-11-10T09:{40 + i:02d}:00Z", "open": 2780.0, "high": 2781.0, "low": 2779.0, "close": 2780.0, "volume": 100}
+                for i in range(20)
+            ]
+
+            # Gap down -20.8% in price (2780 -> 2200) = -5800 RUB = -96.67% ГО (> 25% cap & > 15% price gap)
+            adapter_tick.update_market_price(2200.0, dt_utc=datetime(2026, 11, 10, 10, 1, 0, tzinfo=timezone.utc))
+            bot_tick.run_tick()
+            self.assertFalse(bot_tick.position_open, "Emergency stop in run_tick must NOT be skipped on >25% loss or >15% price gap")
+
+    def test_futures_tf_closed_sub_bar_descent_triggers_on_small_price_move_within_roe(self):
+        imoexf_info = TickerInfo(
+            ticker="IMOEXF",
+            lot_size=1,
+            price_step=0.5,
+            price_scale=1,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=5.0,
+            initial_margin_buy=6000.0,
+            initial_margin_sell=6000.0,
+        )
+        warmup_d = [
+            {
+                "time": f"2026-10-{10 + i:02d}T05:00:00Z",
+                "open": 2770.0,
+                "high": 2775.0,
+                "low": 2765.0,
+                "close": 2770.0 - i * 0.5,
+                "volume": 10000,
+            }
+            for i in range(10)
+        ]
+        day1_time = "2026-11-02T05:00:00Z"
+        day2_time = "2026-11-03T05:00:00Z"
+
+        # Case 1: adverseExitPercent = 2.0% ГО (= 120 RUB = 12 pt on IMOEXF).
+        # Day 2 main candle low=2762.0 (-18 pt = -0.65% of price, < 2.0% price!) and close=2780.0 (unchanged).
+        # Spot price% logic would skip sub-bars; ГО% logic MUST descend and exit on sub-bar close=2765.0 (-2.5% ГО).
+        dataset_adv = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="D",
+            interval_minutes=1440,
+            start_dt_utc=datetime(2026, 11, 2, 0, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 3, 23, 59, 0, tzinfo=timezone.utc),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_d,
+            tf_candles=[
+                {"time": day1_time, "open": 2765.0, "high": 2785.0, "low": 2764.0, "close": 2780.0, "volume": 12000},
+                {"time": day2_time, "open": 2780.0, "high": 2782.0, "low": 2762.0, "close": 2780.0, "volume": 15000},
+            ],
+            sub_timeframe="H1",
+            sub_interval_minutes=60,
+            sub_candles_by_main_time={
+                day1_time: [
+                    {"time": "2026-11-02T07:00:00Z", "open": 2768.0, "high": 2772.0, "low": 2767.0, "close": 2770.0, "volume": 2000},
+                    {"time": "2026-11-02T19:00:00Z", "open": 2775.0, "high": 2782.0, "low": 2774.0, "close": 2780.0, "volume": 2000},
+                ],
+                day2_time: [
+                    {"time": "2026-11-03T07:00:00Z", "open": 2780.0, "high": 2781.0, "low": 2762.0, "close": 2765.0, "volume": 2000},
+                    {"time": "2026-11-03T19:00:00Z", "open": 2765.0, "high": 2782.0, "low": 2765.0, "close": 2780.0, "volume": 2000},
+                ],
+            },
+        )
+        rep_adv = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "IMOEXF",
+                "classCode": "SPBFUT",
+                "mode": "tf_closed",
+                "timeframe": "D",
+                "initialCash": 100000,
+                "tradeMode": "long",
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 5,
+                "adverseExitPercent": 2.0,
+            },
+            dataset=dataset_adv,
+        )
+        self.assertTrue(rep_adv["ok"])
+        self.assertEqual(len(rep_adv["trades"]), 1)
+        self.assertEqual(rep_adv["trades"][0]["exit_reason"], "adverse_exit")
+        self.assertAlmostEqual(rep_adv["trades"][0]["exit_price"], 2765.0, places=2)
+
+        # Case 2: breakevenPercent = 2.0% ГО (= +12 pt). Day 2 main candle high=2798.0 (+0.65% price < 2.0% price).
+        # ГО% logic MUST descend into sub-bars and exit on sub-bar close=2795.0 (+2.5% ГО).
+        dataset_be = HistoricalDataset(
+            ticker="IMOEXF",
+            timeframe="D",
+            interval_minutes=1440,
+            start_dt_utc=datetime(2026, 11, 2, 0, 0, 0, tzinfo=timezone.utc),
+            end_dt_utc=datetime(2026, 11, 3, 23, 59, 0, tzinfo=timezone.utc),
+            ticker_info=imoexf_info,
+            warmup_m1_candles=[],
+            m1_candles=[],
+            warmup_tf_candles=warmup_d,
+            tf_candles=[
+                {"time": day1_time, "open": 2765.0, "high": 2785.0, "low": 2764.0, "close": 2780.0, "volume": 12000},
+                {"time": day2_time, "open": 2780.0, "high": 2798.0, "low": 2779.0, "close": 2780.0, "volume": 15000},
+            ],
+            sub_timeframe="H1",
+            sub_interval_minutes=60,
+            sub_candles_by_main_time={
+                day1_time: [
+                    {"time": "2026-11-02T07:00:00Z", "open": 2768.0, "high": 2772.0, "low": 2767.0, "close": 2770.0, "volume": 2000},
+                    {"time": "2026-11-02T19:00:00Z", "open": 2775.0, "high": 2782.0, "low": 2774.0, "close": 2780.0, "volume": 2000},
+                ],
+                day2_time: [
+                    {"time": "2026-11-03T07:00:00Z", "open": 2780.0, "high": 2798.0, "low": 2779.0, "close": 2795.0, "volume": 2000},
+                    {"time": "2026-11-03T19:00:00Z", "open": 2795.0, "high": 2796.0, "low": 2779.0, "close": 2780.0, "volume": 2000},
+                ],
+            },
+        )
+        rep_be = run_backtest(
+            {
+                "strategy": "futures",
+                "ticker": "IMOEXF",
+                "classCode": "SPBFUT",
+                "mode": "tf_closed",
+                "timeframe": "D",
+                "initialCash": 100000,
+                "tradeMode": "long",
+                "strategies": ["ma_cross"],
+                "fastPeriod": 2,
+                "slowPeriod": 5,
+                "adverseExitPercent": 5.0,
+                "useBreakeven": True,
+                "breakevenPercent": 2.0,
+            },
+            dataset=dataset_be,
+        )
+        self.assertTrue(rep_be["ok"])
+        self.assertEqual(len(rep_be["trades"]), 1)
+        self.assertEqual(rep_be["trades"][0]["exit_reason"], "breakeven")
+        self.assertAlmostEqual(rep_be["trades"][0]["exit_price"], 2795.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

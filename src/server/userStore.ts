@@ -1909,7 +1909,6 @@ class UserStore {
       brokerAccountId: String(bot.brokerAccountId || bot.accountId || '').trim(),
       keyId: String(bot.keyId || '').trim(),
       orderType: bot.orderType === 'limit' ? 'limit' : 'market',
-      openTestPosition: Boolean(bot.openTestPosition),
     };
 
     if (botType === 'multik' || botType === 'futures') {

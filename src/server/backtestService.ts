@@ -710,7 +710,7 @@ export function validateAndNormalizeBacktestRequest(
       'adverseExitPercent',
       0.7,
       0.05,
-      50,
+      strategy === 'futures' ? 1000 : 50,
       true
     ),
     use_trailing_stop: toBoolean(pick(merged, 'useTrailingStop', 'use_trailing_stop'), false),
@@ -720,7 +720,7 @@ export function validateAndNormalizeBacktestRequest(
       'breakevenPercent',
       1.5,
       0.05,
-      100,
+      strategy === 'futures' ? 1000 : 100,
       true
     ),
     use_bias: toBoolean(pick(merged, 'useBias', 'use_bias'), false),

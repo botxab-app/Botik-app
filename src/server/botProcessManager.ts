@@ -102,7 +102,6 @@ export interface ActiveBotConfig {
   useBreakeven?: boolean;
   breakevenPercent?: number;
   useBias?: boolean;
-  openTestPosition?: boolean;
   classCode?: string;
   maxContracts?: number;
   closeBeforeExpirationDays?: number;
@@ -1426,7 +1425,6 @@ class BotProcessManager {
         if (config.useTrailingStop) args.push('--use-trailing-stop');
         if (config.useBreakeven) args.push('--use-breakeven');
         if (config.useBias) args.push('--use-bias');
-        if (config.openTestPosition) args.push('--open-test-position');
       } else {
         // Antigeil (default)
         args = [

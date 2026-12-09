@@ -81,8 +81,6 @@ interface MultikStepProps {
   setBreakevenPercent?: (v: number) => void;
   useBias?: boolean;
   setUseBias?: (v: boolean) => void;
-  openTestPosition: boolean;
-  setOpenTestPosition: (v: boolean) => void;
   // Специфичные настройки для FORTS (Futures)
   maxContracts?: number;
   setMaxContracts?: (v: number | undefined) => void;
@@ -694,7 +692,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   'strategies' | 'strategyWeights' | 'setStrategyWeights' | 'signalCombineMode' | 'setSignalCombineMode' | 
   'maxPositionPercent' | 'setMaxPositionPercent' | 'dailyLossLimit' | 'setDailyLossLimit' | 'adverseExitPercent' | 'setAdverseExitPercent' |
   'useTrailingStop' | 'setUseTrailingStop' | 'useBreakeven' | 'setUseBreakeven' | 'breakevenPercent' | 'setBreakevenPercent' |
-  'useBias' | 'setUseBias' | 'openTestPosition' | 'setOpenTestPosition' |
+  'useBias' | 'setUseBias' |
   'maxContracts' | 'setMaxContracts' | 'avoidClearingMinutes' | 'setAvoidClearingMinutes' |
   'closeBeforeExpirationDays' | 'setCloseBeforeExpirationDays' | 'autoCloseOnExpiration' | 'setAutoCloseOnExpiration' |
   'selectedSecurity'>> = ({
@@ -718,8 +716,6 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
   setBreakevenPercent,
   useBias = false,
   setUseBias,
-  openTestPosition,
-  setOpenTestPosition,
   maxContracts,
   setMaxContracts,
   avoidClearingMinutes = 2,
@@ -985,24 +981,37 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
         <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2">
           <div className="flex items-center justify-between">
             <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400 block">
-              Защита против тренда (%)
+              {isFutures ? 'Защита против тренда (% от ГО)' : 'Защита против тренда (%)'}
             </label>
             <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300">
-              {adverseExitPercent}%
+              {adverseExitPercent}%{isFutures ? ' ГО' : ''}
             </span>
           </div>
           <input
             type="number"
             min={0.1}
-            max={100.0}
-            step={0.1}
+            max={isFutures ? 1000.0 : 100.0}
+            step={isFutures ? 0.5 : 0.1}
             value={adverseExitPercent}
-            onChange={(e) => setAdverseExitPercent?.(Math.min(100.0, Math.max(0.1, parseFloat(e.target.value) || 0.7)))}
+            onChange={(e) => {
+              const val = parseFloat(e.target.value);
+              const maxVal = isFutures ? 1000.0 : 100.0;
+              if (!isNaN(val)) {
+                setAdverseExitPercent?.(Math.min(maxVal, Math.max(0.1, val)));
+              }
+            }}
             className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono"
           />
           <p className="text-[11px] text-gray-400 dark:text-slate-500">
-            Порог защитного стоп-выхода ADVERSE-EXIT (после срабатывания блокирует повторный вход в ту же сторону до новой свечи).
+            {isFutures
+              ? 'Порог защитного стоп-выхода ADVERSE-EXIT в % от ГО (ROE, без верхнего ограничения при гэпах). Рекомендуется 5–15% ГО (при плече ~10x это ~0.5–1.5% цены).'
+              : 'Порог защитного стоп-выхода ADVERSE-EXIT (после срабатывания блокирует повторный вход в ту же сторону до новой свечи).'}
           </p>
+          {isFutures && adverseExitPercent < 2.0 && (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+              Внимание: при пороге &lt; 2% от ГО и плече ~10x стоп соответствует движению цены &lt; 0.2% и может часто срабатывать от шума.
+            </p>
+          )}
         </div>
       </div>
 
@@ -1025,7 +1034,7 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
                 </span>
               </div>
               <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed">
-                Подтягивает порог защитного выхода ({adverseExitPercent}%) вслед за лучшей достигнутой ценой в сделке только в сторону уменьшения риска. При закрытии по Трейлингу включаются кулдаун и блокировка повторного входа в ту же сторону до открытия новой свечи.
+                Подтягивает порог защитного выхода ({adverseExitPercent}%{isFutures ? ' от ГО' : ''}) вслед за лучшей достигнутой ценой в сделке только в сторону уменьшения риска. При закрытии по Трейлингу включаются кулдаун и блокировка повторного входа в ту же сторону до открытия новой свечи.
               </p>
             </div>
             <input
@@ -1050,11 +1059,13 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
                   Защита накопленной прибыли (Breakeven)
                 </span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-emerald-100 dark:bg-emerald-900/70 text-emerald-700 dark:text-emerald-300">
-                  0.1% – 100%
+                  {isFutures ? '0.1% – 1000% ГО' : '0.1% – 100%'}
                 </span>
               </div>
               <p className="text-xs text-gray-500 dark:text-slate-400 leading-relaxed">
-                Фиксирует прибыль внутри тренда при достижении заданного % (эффективно в боковике 1–2%). Выход по Breakeven работает <strong>без кулдауна</strong> и позволяет дальше заходить в любом направлении по Post-Adverse Bias.
+                {isFutures
+                  ? <>Фиксирует прибыль внутри тренда при достижении заданного % от ГО (ROE, например 10–30% ГО при плече ~10x). Выход по Breakeven работает <strong>без кулдауна</strong> и позволяет дальше заходить в любом направлении по Post-Adverse Bias.</>
+                  : <>Фиксирует прибыль внутри тренда при достижении заданного % (эффективно в боковике 1–2%). Выход по Breakeven работает <strong>без кулдауна</strong> и позволяет дальше заходить в любом направлении по Post-Adverse Bias.</>}
               </p>
             </div>
             <input
@@ -1068,24 +1079,27 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           {useBreakeven && (
             <div className="pt-2 border-t border-emerald-200/60 dark:border-emerald-800/60 flex items-center justify-between gap-3">
               <label className="text-xs font-semibold text-gray-700 dark:text-slate-300">
-                Порог фиксации прибыли (%):
+                {isFutures ? 'Порог фиксации прибыли (% от ГО):' : 'Порог фиксации прибыли (%):'}
               </label>
               <div className="flex items-center gap-2">
                 <input
                   type="number"
                   min={0.1}
-                  max={100.0}
-                  step={0.1}
+                  max={isFutures ? 1000.0 : 100.0}
+                  step={isFutures ? 0.5 : 0.1}
                   value={breakevenPercent}
                   onChange={(e) => {
                     const val = parseFloat(e.target.value);
+                    const maxVal = isFutures ? 1000.0 : 100.0;
                     if (!isNaN(val)) {
-                      setBreakevenPercent?.(Math.min(100.0, Math.max(0.1, val)));
+                      setBreakevenPercent?.(Math.min(maxVal, Math.max(0.1, val)));
                     }
                   }}
                   className="w-28 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-sm font-bold font-mono text-emerald-700 dark:text-emerald-300 text-right"
                 />
-                <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400">%</span>
+                <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  {isFutures ? '% ГО' : '%'}
+                </span>
               </div>
             </div>
           )}
@@ -1245,24 +1259,6 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
           </div>
         </div>
       )}
-
-      {/* Test position */}
-      <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 flex items-center justify-between">
-        <div>
-          <div className="font-bold text-sm text-gray-900 dark:text-white">Тестовая позиция при старте</div>
-          <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-            {isFutures
-              ? 'Открыть 1 минимальный контракт сразу при запуске бота для моментальной проверки связи'
-              : 'Открыть минимальный лот сразу при запуске бота для моментальной проверки связи'}
-          </p>
-        </div>
-        <input
-          type="checkbox"
-          checked={openTestPosition}
-          onChange={(e) => setOpenTestPosition(e.target.checked)}
-          className={`w-5 h-5 rounded cursor-pointer ${isFutures ? 'accent-cyan-600' : 'accent-purple-600'}`}
-        />
-      </div>
     </div>
   );
 };

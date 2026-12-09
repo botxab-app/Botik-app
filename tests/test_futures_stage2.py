@@ -173,6 +173,70 @@ class TestFuturesStage2Adapters(unittest.TestCase):
                 self.assertFalse(avail_eq.market_available)
                 self.assertTrue(avail_eq.limit_available)
 
+    def test_tinkoff_extract_order_avg_price_futures_point_multiplier(self):
+        imoexf_info = TickerInfo(
+            ticker="IMOEXF",
+            lot_size=1,
+            price_step=0.5,
+            price_scale=1,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T0",
+            step_price=5.0,
+            initial_margin_buy=6000.0,
+            initial_margin_sell=6000.0,
+        )
+        sber_info = TickerInfo(
+            ticker="SBER",
+            lot_size=10,
+            price_step=0.01,
+            price_scale=2,
+            can_short=True,
+            class_code="TQBR",
+        )
+        self.assertAlmostEqual(TinkoffAdapter._get_futures_point_multiplier(imoexf_info), 10.0, places=4)
+        self.assertAlmostEqual(TinkoffAdapter._get_futures_point_multiplier(sber_info), 1.0, places=4)
+
+        raw_fut_order = {
+            "orderId": "fut_fallback_1",
+            "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
+            "ticker": "IMOEXF",
+            "lotsExecuted": 2,
+            # Total RUB notional = 2 contracts * 2772.0 pt * 10 RUB/pt = 55440 RUB
+            "totalOrderAmount": {"units": "55440", "nano": 0},
+        }
+        avg_pt = TinkoffAdapter._extract_order_avg_price(
+            raw_fut_order,
+            exec_qty=2.0,
+            lot_size=1,
+            fallback_price=2770.0,
+            point_multiplier=TinkoffAdapter._get_futures_point_multiplier(imoexf_info),
+        )
+        self.assertAlmostEqual(avg_pt, 2772.0, places=4)
+
+        raw_eq_order = {
+            "orderId": "eq_fallback_1",
+            "lotsExecuted": 2,
+            "totalOrderAmount": {"units": "6000", "nano": 0},
+        }
+        avg_eq = TinkoffAdapter._extract_order_avg_price(
+            raw_eq_order,
+            exec_qty=20.0,
+            lot_size=10,
+            fallback_price=300.0,
+            point_multiplier=TinkoffAdapter._get_futures_point_multiplier(sber_info),
+        )
+        self.assertAlmostEqual(avg_eq, 300.0, places=4)
+
+        adapter = TinkoffAdapter(api_token="t.test", account_id="acc1")
+        adapter._use_grpc = False
+        adapter._auth_verified = True
+        with patch.object(adapter, "get_ticker_info", return_value=imoexf_info), \
+             patch.object(adapter, "_rest_post", return_value=(200, raw_fut_order, "")):
+            st = adapter.get_order_status("fut_fallback_1")
+        self.assertIsNotNone(st)
+        self.assertAlmostEqual(st.avg_price, 2772.0, places=4)
+
     # ------------------------------------------------------------------
     # 2. BCS
     # ------------------------------------------------------------------
