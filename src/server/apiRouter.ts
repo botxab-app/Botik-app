@@ -689,7 +689,7 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
       return res.json({ success: true, data: matches });
     }
 
-    const url = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
+    const url = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&engine=stock&market=shares&iss.meta=off`;
     const response = await fetch(url, {
       headers: { 'User-Agent': 'Botik-Martingale/3.0' },
       signal: AbortSignal.timeout(5000)
@@ -732,7 +732,10 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
       // Skip inactive securities
       if (isTraded === 0) continue;
 
-      const boardId = boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]).toUpperCase() : 'TQBR';
+      const boardId = boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]).toUpperCase().trim() : '';
+      // Strictly keep only TQBR board for stock robots (Antigeil / Multik)
+      if (boardId !== 'TQBR') continue;
+
       const shortName = shortNameIdx !== -1 && row[shortNameIdx] ? String(row[shortNameIdx]) : ticker;
       const fullName = nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : shortName;
       const group = groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares';
@@ -742,27 +745,23 @@ apiRouter.get('/moex/search', async (req: Request, res: Response) => {
         ticker,
         shortName,
         fullName,
-        boardId,
-        classCode: boardId === 'RFUD' ? 'SPBFUT' : boardId,
+        boardId: 'TQBR',
+        classCode: 'TQBR',
         group
       });
-
-      if (results.length >= 12) break;
     }
 
-    // Sort: exact matches first, then TQBR, then others
+    // Sort: exact matches first, then ticker prefix matches, then others
     const upperQ = q.toUpperCase();
     results.sort((a, b) => {
-      if (a.ticker === upperQ) return -1;
-      if (b.ticker === upperQ) return 1;
+      if (a.ticker === upperQ && b.ticker !== upperQ) return -1;
+      if (b.ticker === upperQ && a.ticker !== upperQ) return 1;
       if (a.ticker.startsWith(upperQ) && !b.ticker.startsWith(upperQ)) return -1;
       if (!a.ticker.startsWith(upperQ) && b.ticker.startsWith(upperQ)) return 1;
-      if (a.boardId === 'TQBR' && b.boardId !== 'TQBR') return -1;
-      if (a.boardId !== 'TQBR' && b.boardId === 'TQBR') return 1;
       return 0;
     });
 
-    res.json({ success: true, data: results });
+    res.json({ success: true, data: results.slice(0, 12) });
   } catch (err: any) {
     console.warn('[MOEX Search] Error:', err.message);
     res.json({ success: true, data: [] });

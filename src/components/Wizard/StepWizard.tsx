@@ -293,7 +293,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       try {
         const results = await searchMoexSecurities(
           query,
-          botType === 'futures' ? { market: 'forts', classCode: 'SPBFUT' } : undefined
+          botType === 'futures'
+            ? { market: 'forts', classCode: 'SPBFUT' }
+            : { market: 'shares', classCode: 'TQBR' }
         );
         setSearchResults(results);
         setShowDropdown(true);

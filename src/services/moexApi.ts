@@ -644,6 +644,9 @@ export async function searchMoexSecurities(
     if (isForts) {
       qs.set('market', 'forts');
       qs.set('classCode', 'SPBFUT');
+    } else {
+      qs.set('market', 'shares');
+      qs.set('classCode', 'TQBR');
     }
     const res = await fetch(`/api/moex/search?${qs.toString()}`, {
       signal: AbortSignal.timeout(5000),
@@ -654,12 +657,22 @@ export async function searchMoexSecurities(
         const seen = new Set<string>();
         const merged: MoexSearchResult[] = [];
         for (const item of [...json.data, ...localMatches]) {
+          if (!isForts && (item.boardId || '').toUpperCase() !== 'TQBR') continue;
           const key = item.ticker.toUpperCase();
           if (!seen.has(key)) {
             seen.add(key);
             merged.push(item);
           }
         }
+        merged.sort((a, b) => {
+          const aTick = a.ticker.toUpperCase();
+          const bTick = b.ticker.toUpperCase();
+          if (aTick === upperQ && bTick !== upperQ) return -1;
+          if (bTick === upperQ && aTick !== upperQ) return 1;
+          if (aTick.startsWith(upperQ) && !bTick.startsWith(upperQ)) return -1;
+          if (!aTick.startsWith(upperQ) && bTick.startsWith(upperQ)) return 1;
+          return 0;
+        });
         return merged.slice(0, 12);
       }
     }
@@ -701,7 +714,7 @@ export async function searchMoexSecurities(
   }
 
   try {
-    const directUrl = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&iss.meta=off`;
+    const directUrl = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&engine=stock&market=shares&iss.meta=off`;
     const directRes = await fetch(directUrl, { signal: AbortSignal.timeout(4000) });
     if (directRes.ok) {
       const data = await directRes.json();
@@ -723,26 +736,38 @@ export async function searchMoexSecurities(
           if (!tick || seen.has(tick)) continue;
           if (isTradedIdx !== -1 && Number(row[isTradedIdx]) === 0) continue;
 
+          const boardId = boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]).toUpperCase().trim() : '';
+          if (boardId !== 'TQBR') continue;
+
           seen.add(tick);
           directList.push({
             ticker: tick,
             shortName: shortNameIdx !== -1 && row[shortNameIdx] ? String(row[shortNameIdx]) : tick,
             fullName: nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : tick,
-            boardId: boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]) : 'TQBR',
+            boardId: 'TQBR',
+            classCode: 'TQBR',
             group: groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares',
           });
-
-          if (directList.length >= 10) break;
         }
 
         const finalMerged: MoexSearchResult[] = [];
         const finalSeen = new Set<string>();
         for (const item of [...directList, ...localMatches]) {
+          if ((item.boardId || '').toUpperCase() !== 'TQBR') continue;
           if (!finalSeen.has(item.ticker)) {
             finalSeen.add(item.ticker);
             finalMerged.push(item);
           }
         }
+        finalMerged.sort((a, b) => {
+          const aTick = a.ticker.toUpperCase();
+          const bTick = b.ticker.toUpperCase();
+          if (aTick === upperQ && bTick !== upperQ) return -1;
+          if (bTick === upperQ && aTick !== upperQ) return 1;
+          if (aTick.startsWith(upperQ) && !bTick.startsWith(upperQ)) return -1;
+          if (!aTick.startsWith(upperQ) && bTick.startsWith(upperQ)) return 1;
+          return 0;
+        });
         return finalMerged.slice(0, 10);
       }
     }
