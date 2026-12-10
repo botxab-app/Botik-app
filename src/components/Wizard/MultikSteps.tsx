@@ -85,6 +85,16 @@ interface MultikStepProps {
   setBreakevenPercent?: (v: number) => void;
   useBias?: boolean;
   setUseBias?: (v: boolean) => void;
+  useElliott?: boolean;
+  setUseElliott?: (v: boolean) => void;
+  elliottZigzagPct?: number;
+  setElliottZigzagPct?: (v: number) => void;
+  elliottPivotBars?: number;
+  setElliottPivotBars?: (v: number) => void;
+  elliottClusterTolerancePct?: number;
+  setElliottClusterTolerancePct?: (v: number) => void;
+  elliottRequireConfirmation?: boolean;
+  setElliottRequireConfirmation?: (v: boolean) => void;
   // Специфичные настройки для FORTS (Futures)
   maxContracts?: number;
   setMaxContracts?: (v: number | undefined) => void;
@@ -238,7 +248,9 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   'maStrategy' | 'setMaStrategy' | 'divergenceEntryDistance' | 'setDivergenceEntryDistance' | 'maHysteresis' | 'setMaHysteresis' |
   'useMacd' | 'setUseMacd' | 'macdFast' | 'setMacdFast' | 'macdSlow' | 'setMacdSlow' | 'macdSignal' | 'setMacdSignal' | 'macdHysteresis' | 'setMacdHysteresis' |
   'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
-  'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold'>> = ({
+  'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold' |
+  'useElliott' | 'setUseElliott' | 'elliottZigzagPct' | 'setElliottZigzagPct' | 'elliottPivotBars' | 'setElliottPivotBars' |
+  'elliottClusterTolerancePct' | 'setElliottClusterTolerancePct' | 'elliottRequireConfirmation' | 'setElliottRequireConfirmation'>> = ({
   botType = 'multik',
   strategies,
   setStrategies,
@@ -276,6 +288,16 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   setRsiOverbought,
   rsiOversold,
   setRsiOversold,
+  useElliott = false,
+  setUseElliott,
+  elliottZigzagPct = 0.8,
+  setElliottZigzagPct,
+  elliottPivotBars = 3,
+  setElliottPivotBars,
+  elliottClusterTolerancePct = 0.45,
+  setElliottClusterTolerancePct,
+  elliottRequireConfirmation = true,
+  setElliottRequireConfirmation,
 }) => {
   const isFutures = botType === 'futures';
   const toggleStrategy = (name: string) => {
@@ -747,6 +769,167 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         )}
       </div>
 
+      {/* 5. ELLIOTT WAVE THEORY + FIBONACCI CLUSTERS */}
+      <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="font-bold text-base text-gray-900 dark:text-white">Волны Эллиотта (Elliott Wave)</h3>
+                <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Волны · Кластеры Фибоначчи
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Анализ 7 волновых моделей, ортодоксальных точек, дивергенции MACD и схождения уровней Фибоначчи (прогрев 600 свечей)
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useElliott;
+              setUseElliott?.(next);
+              if (next) {
+                if (!strategies.includes('elliott_wave')) {
+                  setStrategies(prev => [...prev, 'elliott_wave']);
+                }
+              } else {
+                setStrategies(prev => prev.filter(s => s !== 'elliott_wave'));
+              }
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              useElliott
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useElliott ? '✓ Включена' : '+ Включить Эллиотта'}
+          </button>
+        </div>
+
+        {useElliott && (
+          <div className="space-y-4 pt-3 border-t border-gray-200/60 dark:border-slate-700/60">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Мин. шаг Зигзага (%):
+                  </label>
+                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-mono">0.05–20%</span>
+                </div>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0.05}
+                  max={20}
+                  value={elliottZigzagPct}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val)) {
+                      setElliottZigzagPct?.(Math.min(20, Math.max(0.05, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Минимальный разворот цены для фиксации свинга волны (0.8% по умолчанию)
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Баров подтверждения:
+                  </label>
+                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-mono">1–20</span>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  step={1}
+                  value={elliottPivotBars}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) {
+                      setElliottPivotBars?.(Math.min(20, Math.max(1, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Глубина подтверждения экстремума справа/слева (без перерисовки)
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Допуск Фибо-кластера (%):
+                  </label>
+                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-mono">0.05–10%</span>
+                </div>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0.05}
+                  max={10}
+                  value={elliottClusterTolerancePct}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val)) {
+                      setElliottClusterTolerancePct?.(Math.min(10, Math.max(0.05, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Ширина зоны схождения сеток и расширений Фибоначчи
+                </span>
+              </div>
+            </div>
+
+            <label className="p-3 rounded-xl bg-white dark:bg-slate-900/80 border border-gray-200 dark:border-slate-700 flex items-start justify-between gap-3 cursor-pointer">
+              <div className="space-y-0.5">
+                <span className="font-bold text-xs text-gray-900 dark:text-white block">
+                  Подтверждение Price Action и дивергенции MACD перед входом в кластере
+                </span>
+                <span className="text-[11px] text-gray-500 dark:text-slate-400 block leading-snug">
+                  В точке разворота коррекции (волны 2, 4, C, Y, E) алгоритм дожидается разворотного паттерна (пин-бар / поглощение) или дивергенции MACD вместо слепого лимитного касания уровня.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(elliottRequireConfirmation)}
+                onChange={(e) => setElliottRequireConfirmation?.(e.target.checked)}
+                className="w-4 h-4 mt-0.5 accent-amber-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+              <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/60 border border-gray-200/80 dark:border-slate-700/70">
+                <span className="font-bold text-gray-900 dark:text-white block mb-0.5">
+                  Модели и правила разметки
+                </span>
+                <span className="text-gray-600 dark:text-slate-400 leading-relaxed">
+                  Распознаёт импульс, начальную/конечную диагонали, зигзаг, двойной зигзаг, флет (обычный/расширенный/бегущий) и треугольники с контролем правил непересечения и уровня отмены.
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/60 border border-gray-200/80 dark:border-slate-700/70">
+                <span className="font-bold text-gray-900 dark:text-white block mb-0.5">
+                  Автостоп отмены и цели 3 / 5 / C
+                </span>
+                <span className="text-gray-600 dark:text-slate-400 leading-relaxed">
+                  При пробое уровня отмены волнового сценария позиция закрывается автоматически, а в целевом кластере Фибоначчи при дивергенции фиксируется окончание импульса.
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Warning when no indicators are active */}
       {strategies.length === 0 && (
         <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-3 shadow-xs">
@@ -756,7 +939,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
               Внимание: Все индикаторы отключены
             </span>
             <p className="text-amber-800 dark:text-amber-300">
-              Для генерации торговых сигналов включите хотя бы один индикатор (Скользящие средние MA, MACD, Гистограмму MACD или RSI). Без активных индикаторов робот не сможет совершать сделки.
+              Для генерации торговых сигналов включите хотя бы одну стратегию (Скользящие средние MA, MACD, Гистограмму MACD, RSI или Волны Эллиотта). Без активных стратегий робот не сможет совершать сделки.
             </p>
           </div>
         </div>
@@ -845,6 +1028,14 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
         category: 'Зоны перекупленности',
         icon: Activity,
         color: 'text-emerald-600 dark:text-emerald-400',
+      };
+    }
+    if (strat === 'elliott_wave' || strat === 'elliott') {
+      return {
+        name: 'Волны Эллиотта (Фибо-кластеры)',
+        category: 'Волновой анализ + MACD',
+        icon: TrendingUp,
+        color: 'text-amber-600 dark:text-amber-400',
       };
     }
     return {

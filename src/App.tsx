@@ -285,6 +285,13 @@ export default function App() {
       rsiPeriod: partial.rsiPeriod ?? 14,
       rsiOverbought: partial.rsiOverbought ?? 70,
       rsiOversold: partial.rsiOversold ?? 30,
+      useElliott: Boolean(
+        partial.useElliott || partial.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+      ),
+      elliottZigzagPct: partial.elliottZigzagPct ?? 1.5,
+      elliottPivotBars: partial.elliottPivotBars ?? 3,
+      elliottClusterTolerancePct: partial.elliottClusterTolerancePct ?? 0.6,
+      elliottRequireConfirmation: partial.elliottRequireConfirmation ?? true,
       ...(isFutures
         ? {
             maxContracts: partial.maxContracts ?? 5,
@@ -1205,6 +1212,13 @@ export default function App() {
       rsiOverbought: preset.rsiOverbought ?? 70,
       rsiOversold: preset.rsiOversold ?? 30,
       useBias: preset.useBias ?? false,
+      useElliott: Boolean(
+        preset.useElliott || preset.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+      ),
+      elliottZigzagPct: preset.elliottZigzagPct ?? 1.5,
+      elliottPivotBars: preset.elliottPivotBars ?? 3,
+      elliottClusterTolerancePct: preset.elliottClusterTolerancePct ?? 0.6,
+      elliottRequireConfirmation: preset.elliottRequireConfirmation ?? true,
       ...(isFutures
         ? {
             maxContracts: preset.maxContracts ?? 5,

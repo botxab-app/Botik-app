@@ -5,6 +5,12 @@ from collections import Counter
 from typing import Dict, Optional, Any, List
 
 
+try:
+    from .elliott_wave import ElliottWaveTracker
+except ImportError:
+    from elliott_wave import ElliottWaveTracker
+
+
 # ====================== ТИПЫ СТРАТЕГИЙ ======================
 class StrategyType:
     """Типы стратегий для комбинирования"""
@@ -16,6 +22,7 @@ class StrategyType:
     RSI = 'rsi'
     RSI_DIVERGENCE = 'rsi_divergence'
     RSI_MACD = 'rsi_macd'
+    ELLIOTT_WAVE = 'elliott_wave'
 
 
 # ====================== КОМБАЙНЕР СИГНАЛОВ ======================

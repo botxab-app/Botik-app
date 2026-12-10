@@ -211,6 +211,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const [useBias, setUseBias] = useState<boolean>(
     initialConfig?.useBias ?? liveMultikState?.use_bias ?? false
   );
+  const [useElliott, setUseElliott] = useState<boolean>(
+    initialConfig?.useElliott ??
+      liveMultikState?.use_elliott ??
+      Boolean(initialConfig?.strategies?.some((s) => String(s).toLowerCase().includes('elliott')))
+  );
+  const [elliottZigzagPct, setElliottZigzagPct] = useState<number>(
+    initialConfig?.elliottZigzagPct ?? liveMultikState?.elliott_zigzag_pct ?? 0.8
+  );
+  const [elliottPivotBars, setElliottPivotBars] = useState<number>(
+    initialConfig?.elliottPivotBars ?? liveMultikState?.elliott_pivot_bars ?? 3
+  );
+  const [elliottClusterTolerancePct, setElliottClusterTolerancePct] = useState<number>(
+    initialConfig?.elliottClusterTolerancePct ?? liveMultikState?.elliott_cluster_tolerance_pct ?? 0.45
+  );
+  const [elliottRequireConfirmation, setElliottRequireConfirmation] = useState<boolean>(
+    initialConfig?.elliottRequireConfirmation ?? liveMultikState?.elliott_require_confirmation ?? true
+  );
   // Futures FORTS Specific States
   const [classCode, setClassCode] = useState<string>(
     initialConfig?.classCode || liveFuturesState?.class_code || (initialConfig?.botType === 'futures' ? 'SPBFUT' : 'TQBR')
@@ -773,7 +790,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         useTrailingStop,
         useBreakeven,
         breakevenPercent,
-        useBias
+        useBias,
+        useElliott,
+        elliottZigzagPct,
+        elliottPivotBars,
+        elliottClusterTolerancePct,
+        elliottRequireConfirmation,
       } : {}),
       ...(isFutures ? {
         maxContracts: maxContracts && maxContracts > 0 ? maxContracts : undefined,
@@ -840,6 +862,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           useBreakeven,
           breakevenPercent,
           useBias,
+          useElliott,
+          elliottZigzagPct,
+          elliottPivotBars,
+          elliottClusterTolerancePct,
+          elliottRequireConfirmation,
         }
       : {}),
     ...(isFutures
@@ -860,7 +887,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const stepTitles = isTrendBot ? [
     { num: 1, title: isFutures ? 'Фьючерс' : 'Акция', desc: isFutures ? 'Контракт FORTS' : 'Выбор тикера' },
     { num: 2, title: 'Режим & ТФ', desc: 'Long/Short/Both' },
-    { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI' },
+    { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI / Эллиотт' },
     { num: 4, title: 'Сигналы & Риск', desc: isFutures ? 'ГО, лимиты, FORTS' : 'Комбинация и лимиты' },
     { num: 5, title: 'Готово', desc: 'Запуск экземпляра' }
   ] : [
@@ -1686,6 +1713,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setRsiOverbought={setRsiOverbought}
             rsiOversold={rsiOversold}
             setRsiOversold={setRsiOversold}
+            useElliott={useElliott}
+            setUseElliott={setUseElliott}
+            elliottZigzagPct={elliottZigzagPct}
+            setElliottZigzagPct={setElliottZigzagPct}
+            elliottPivotBars={elliottPivotBars}
+            setElliottPivotBars={setElliottPivotBars}
+            elliottClusterTolerancePct={elliottClusterTolerancePct}
+            setElliottClusterTolerancePct={setElliottClusterTolerancePct}
+            elliottRequireConfirmation={elliottRequireConfirmation}
+            setElliottRequireConfirmation={setElliottRequireConfirmation}
           />
         )}
 
@@ -2436,6 +2473,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {(maHysteresis > 0 || macdHysteresis > 0) && (
                       <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px] font-mono">
                         Гистерезис:{maHysteresis > 0 ? ` MA ±${maHysteresis}` : ''}{macdHysteresis > 0 ? ` MACD ±${macdHysteresis}` : ''} {isFutures ? 'пт.' : '₽'}
+                      </span>
+                    )}
+                    {useElliott && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px] font-mono">
+                        Эллиотт: ZZ {elliottZigzagPct}% · Пивот {elliottPivotBars} · Фибо ±{elliottClusterTolerancePct}%
                       </span>
                     )}
                   </span>

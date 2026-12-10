@@ -104,6 +104,11 @@ export interface ActiveBotConfig {
   useBreakeven?: boolean;
   breakevenPercent?: number;
   useBias?: boolean;
+  useElliott?: boolean;
+  elliottZigzagPct?: number;
+  elliottPivotBars?: number;
+  elliottClusterTolerancePct?: number;
+  elliottRequireConfirmation?: boolean;
   classCode?: string;
   maxContracts?: number;
   closeBeforeExpirationDays?: number;
@@ -1382,6 +1387,9 @@ class BotProcessManager {
           '--rsi-period', String(config.rsiPeriod ?? 14),
           '--rsi-overbought', String(config.rsiOverbought ?? 70),
           '--rsi-oversold', String(config.rsiOversold ?? 30),
+          '--elliott-zigzag-pct', String(config.elliottZigzagPct ?? 0.8),
+          '--elliott-pivot-bars', String(config.elliottPivotBars ?? 3),
+          '--elliott-cluster-tolerance-pct', String(config.elliottClusterTolerancePct ?? 0.45),
           '--max-pos', String(config.maxPositionPercent ?? 50.0),
           '--daily-loss', String(config.dailyLossLimit ?? 0.0),
           '--adverse-exit-percent', String(config.adverseExitPercent ?? 0.7),
@@ -1435,6 +1443,14 @@ class BotProcessManager {
         if (config.useTrailingStop) args.push('--use-trailing-stop');
         if (config.useBreakeven) args.push('--use-breakeven');
         if (config.useBias) args.push('--use-bias');
+        if (config.useElliott || config.strategies?.includes('elliott_wave')) {
+          args.push('--use-elliott');
+        }
+        if (config.elliottRequireConfirmation === false) {
+          args.push('--no-elliott-require-confirmation');
+        } else {
+          args.push('--elliott-require-confirmation');
+        }
       } else {
         // Antigeil (default)
         args = [

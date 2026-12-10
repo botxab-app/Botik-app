@@ -91,6 +91,11 @@ const SNAKE_TO_CAMEL_PARAM_MAP: Record<string, string> = {
   rsi_period: 'rsiPeriod',
   rsi_overbought: 'rsiOverbought',
   rsi_oversold: 'rsiOversold',
+  use_elliott: 'useElliott',
+  elliott_zigzag_pct: 'elliottZigzagPct',
+  elliott_pivot_bars: 'elliottPivotBars',
+  elliott_cluster_tolerance_pct: 'elliottClusterTolerancePct',
+  elliott_require_confirmation: 'elliottRequireConfirmation',
   max_contracts: 'maxContracts',
   close_before_expiration_days: 'closeBeforeExpirationDays',
   auto_close_on_expiration: 'autoCloseOnExpiration',
@@ -196,8 +201,9 @@ function stripStrategyFromParams(
 
 function stripIndicatorsFromReport(report: BacktestReport): BacktestReport {
   if (!report || !Array.isArray(report.candles)) return report;
+  const { elliott: _ew, ...restReport } = report;
   return {
-    ...report,
+    ...restReport,
     candles: report.candles.map((c) => {
       const {
         fast_ma: _f,

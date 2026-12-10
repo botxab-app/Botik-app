@@ -21,6 +21,7 @@ import { AntigeilCardBody } from './AntigeilCardBody';
 import { MultikCardBody } from './MultikCardBody';
 import { loadBrokerKeysCache } from '../../services/botStorage';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import { formatStrategyList } from '../../utils/elliottDisplay';
 
 interface BotCardProps {
   config: BotConfig;
@@ -517,9 +518,17 @@ export const BotCard: React.FC<BotCardProps> = ({
                   <div className="flex justify-between items-center gap-2">
                     <span className="text-gray-500 dark:text-slate-400 shrink-0">Стратегии:</span>
                     <span className="font-medium text-emerald-600 dark:text-emerald-400 text-right truncate">
-                      {config.strategies?.join(' + ') || 'ma_cross'}
+                      {formatStrategyList(config.strategies)}
                     </span>
                   </div>
+                  {(config.useElliott || multikState?.use_elliott || config.strategies?.some(s => String(s).toLowerCase().includes('elliott'))) && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-gray-500 dark:text-slate-400 shrink-0">Волны Эллиотта:</span>
+                      <span className="font-mono text-amber-600 dark:text-amber-300 text-right">
+                        ZZ {multikState?.elliott_zigzag_pct ?? config.elliottZigzagPct ?? 1.5}% · ±{multikState?.elliott_cluster_tolerance_pct ?? config.elliottClusterTolerancePct ?? 0.6}%
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">{isFutures ? 'Лимит ГО:' : 'Лимит объема:'}</span>
                     <span className="font-mono text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}% {isFutures ? 'депо (ГО)' : 'депо'}</span>

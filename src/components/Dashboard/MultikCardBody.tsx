@@ -10,9 +10,10 @@ import {
   Zap,
   SlidersHorizontal
 } from 'lucide-react';
-import { BotConfig, BotState } from '../../types/bot';
+import { BotConfig, BotState, ElliottStateSnapshot } from '../../types/bot';
 import { BotProcessStatus } from '../../services/botApiService';
 import { formatMoexPrice, formatIndicatorValue } from '../../utils/formatPrice';
+import { formatElliottPatternName, formatStrategyList } from '../../utils/elliottDisplay';
 
 interface MultikCardBodyProps {
   config: BotConfig;
@@ -94,12 +95,24 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     config.strategies?.some(s => s.toLowerCase().includes('rsi')) ||
     rsiValue !== null
   );
+  const ew = (multikState.elliott || null) as ElliottStateSnapshot | null;
+  const hasElliott = Boolean(
+    config.useElliott ||
+    multikState.use_elliott ||
+    config.strategies?.some(s => String(s).toLowerCase().includes('elliott')) ||
+    ew
+  );
   const useBias = Boolean(config.useBias ?? multikState.use_bias);
   const useTrailingStop = Boolean(config.useTrailingStop ?? multikState.use_trailing_stop);
   const useBreakeven = Boolean(config.useBreakeven ?? multikState.use_breakeven);
   const breakevenPercent = Number(multikState.breakeven_percent ?? config.breakevenPercent ?? 1.5);
 
-  const hasLiveIndicatorData = fastMa !== null || slowMa !== null || macdLine !== null || rsiValue !== null;
+  const hasLiveIndicatorData =
+    fastMa !== null ||
+    slowMa !== null ||
+    macdLine !== null ||
+    rsiValue !== null ||
+    Boolean(ew?.pattern_type || ew?.current_wave);
 
   // Theme tokens: cyan for FuturesBot, purple for Multik
   const radarBoxClass = isFutures
@@ -126,6 +139,170 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
   const rsiNeutralTextClass = isFutures
     ? 'text-cyan-700 dark:text-cyan-300'
     : 'text-purple-700 dark:text-purple-300';
+
+  const elliottZigzagPct = Number(multikState.elliott_zigzag_pct ?? config.elliottZigzagPct ?? 1.5);
+  const elliottPivotBars = Number(multikState.elliott_pivot_bars ?? config.elliottPivotBars ?? 3);
+  const elliottTolerancePct = Number(multikState.elliott_cluster_tolerance_pct ?? config.elliottClusterTolerancePct ?? 0.6);
+
+  const renderElliottCompactStrip = () => {
+    if (!hasElliott) return null;
+    const dirArrow = ew?.pattern_direction === 'up' ? '↑' : ew?.pattern_direction === 'down' ? '↓' : '';
+    const patternLabel = formatElliottPatternName(ew?.pattern_type, ew?.sub_type);
+    const waveLabel = ew?.current_wave ? `W${ew.current_wave}` : null;
+    const cluster = ew?.primary_cluster;
+    return (
+      <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} space-y-1 text-[11px]`}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+            <span className="text-[9px] font-semibold text-gray-400 dark:text-slate-400 uppercase tracking-wider">
+              Эллиотт
+            </span>
+            <span className="font-semibold text-gray-800 dark:text-slate-200 truncate">
+              {patternLabel}{dirArrow ? ` ${dirArrow}` : ''}
+            </span>
+            {waveLabel && (
+              <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${radarBadgeClass}`}>
+                {waveLabel}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
+            {ew?.in_cluster && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/50 font-semibold">
+                Кластер
+              </span>
+            )}
+            {ew?.trend_state === 'BUY' ? (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold">
+                BUY
+              </span>
+            ) : ew?.trend_state === 'SELL' ? (
+              <span className="px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 font-bold">
+                SELL
+              </span>
+            ) : (
+              <span className="text-gray-400 dark:text-slate-500">Ожидание</span>
+            )}
+          </div>
+        </div>
+
+        {(ew?.invalidation_price != null || cluster || ew?.price_action_confirmed || ew?.divergence_detected || ew?.wave3_max_macd_confirmed) && (
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums">
+            <div className="flex flex-wrap items-center gap-2">
+              {ew?.invalidation_price != null && (
+                <span>
+                  Отмена:{' '}
+                  <strong className="text-rose-600 dark:text-rose-400">
+                    {formatMoexPrice(ew.invalidation_price, scale)} {quoteUnit}
+                  </strong>
+                </span>
+              )}
+              {cluster && (
+                <span>
+                  Фибо {cluster.target_wave ? `W${cluster.target_wave}` : ''}:{' '}
+                  <strong className="text-gray-800 dark:text-slate-200">
+                    {formatMoexPrice(cluster.low_price, scale)}–{formatMoexPrice(cluster.high_price, scale)}
+                  </strong>
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 font-sans">
+              {ew?.price_action_confirmed && (
+                <span className="text-emerald-600 dark:text-emerald-400 font-medium">PA ✓</span>
+              )}
+              {ew?.divergence_detected && (
+                <span className="text-amber-600 dark:text-amber-400 font-medium">MACD див.</span>
+              )}
+              {ew?.wave3_max_macd_confirmed && (
+                <span className="text-indigo-600 dark:text-indigo-400 font-medium">W3 MACD</span>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderElliottDetailsBlock = () => {
+    if (!hasElliott) return null;
+    const cluster = ew?.primary_cluster;
+    const ratiosText = cluster?.ratios?.length
+      ? cluster.ratios.map((r) => `${Number(r).toFixed(1)}%`).join(' / ')
+      : null;
+
+    return (
+      <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-2`}>
+        <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
+          <span>Волны Эллиотта</span>
+          <span className="font-mono normal-case font-medium">
+            ZZ {elliottZigzagPct}% • Pivot {elliottPivotBars} • Допуск ±{elliottTolerancePct}%
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 text-center">
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Паттерн</span>
+            <span className="font-semibold text-gray-800 dark:text-slate-200 text-[11px] block truncate">
+              {formatElliottPatternName(ew?.pattern_type, ew?.sub_type)}
+            </span>
+          </div>
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Активная волна</span>
+            <span className="font-mono font-bold text-gray-800 dark:text-slate-200 text-xs">
+              {ew?.current_wave ? `W${ew.current_wave}` : '—'}{' '}
+              {ew?.pattern_direction === 'up' ? '↑' : ew?.pattern_direction === 'down' ? '↓' : ''}
+            </span>
+          </div>
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Отмена разметки</span>
+            <span className="font-mono font-bold text-rose-600 dark:text-rose-400 text-xs">
+              {ew?.invalidation_price != null ? formatMoexPrice(ew.invalidation_price, scale) : '—'}
+            </span>
+          </div>
+        </div>
+
+        {cluster && (
+          <div className="px-2 py-1.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-900/40 text-[10px] space-y-0.5">
+            <div className="flex items-center justify-between font-mono tabular-nums">
+              <span className="font-semibold text-amber-900 dark:text-amber-200">
+                Кластер {cluster.role === 'exit' ? 'цели' : 'входа'} {cluster.target_wave ? `(W${cluster.target_wave})` : ''}
+              </span>
+              <span className="font-bold text-amber-950 dark:text-amber-100">
+                {formatMoexPrice(cluster.low_price, scale)} – {formatMoexPrice(cluster.high_price, scale)} {quoteUnit}
+              </span>
+            </div>
+            {ratiosText && (
+              <div className="text-[10px] text-amber-800/90 dark:text-amber-300/80 font-mono">
+                Совпадения Фибо ({cluster.distinct_sources_count ?? cluster.ratios?.length ?? 1} ист.): {ratiosText}
+              </div>
+            )}
+          </div>
+        )}
+
+        {(ew?.extended_wave || ew?.alternation_expected || ew?.divergence_reason) && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-gray-500 dark:text-slate-400">
+            {ew?.extended_wave && (
+              <span>Удлинение: <strong className="font-mono text-gray-700 dark:text-slate-200">W{ew.extended_wave}</strong></span>
+            )}
+            {ew?.alternation_expected && (
+              <span>Чередование: <strong className="text-gray-700 dark:text-slate-200">{ew.alternation_expected}</strong></span>
+            )}
+            {ew?.divergence_reason && (
+              <span>Дивергенция: <strong className="text-amber-600 dark:text-amber-400">{ew.divergence_reason}</strong></span>
+            )}
+          </div>
+        )}
+
+        {Array.isArray(ew?.notes) && ew.notes.length > 0 && (
+          <div className="text-[10px] text-gray-500 dark:text-slate-400 leading-snug space-y-0.5 border-t border-gray-100 dark:border-slate-800 pt-1.5">
+            {ew.notes.slice(0, 2).map((note, idx) => (
+              <div key={idx} className="truncate" title={note}>• {note}</div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderFortsStripAndAlerts = () => {
     if (!isFutures) return null;
@@ -243,6 +420,11 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
             </div>
             <div className="flex items-center gap-1">
+              {hasElliott && (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300" title="Волны Эллиотта (Фибо-кластеры)">
+                  EW{ew?.current_wave ? ` W${ew.current_wave}` : ''}
+                </span>
+              )}
               {useBias && (
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300" title="Вход по текущему тренду (Bias) для первой сделки">
                   BIAS
@@ -257,7 +439,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           {!hasLiveIndicatorData && !isServerProcessRunning ? (
             <div className={`py-2.5 px-3 rounded-xl bg-white/70 dark:bg-slate-900/60 border ${chipBorderClass} text-center space-y-1`}>
               <div className={`text-[11px] font-semibold ${radarTitleClass}`}>
-                Стратегия: {config.strategies?.join(' + ') || 'MA Cross'} ({multikState.timeframe || config.timeframe || 'M5'})
+                Стратегия: {formatStrategyList(config.strategies)} ({multikState.timeframe || config.timeframe || 'M5'})
               </div>
               <div className="text-[10px] text-gray-500 dark:text-slate-400">
                 Запустите робота для сбора данных и расчёта живых сигналов
@@ -308,6 +490,8 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               </div>
             </div>
           )}
+
+          {(hasLiveIndicatorData || isServerProcessRunning) && renderElliottCompactStrip()}
 
           <button
             type="button"
@@ -397,6 +581,8 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                   </span>
                 </div>
               )}
+
+              {renderElliottDetailsBlock()}
             </div>
           )}
         </div>
@@ -416,7 +602,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </span>
           </div>
           <div className="flex items-center justify-between text-[11px] text-gray-400 dark:text-slate-400 pt-0.5">
-            <span>Стратегии: <strong className="text-gray-700 dark:text-slate-300">{config.strategies?.join(', ') || 'MA Cross'}</strong></span>
+            <span>Стратегии: <strong className="text-gray-700 dark:text-slate-300">{formatStrategyList(config.strategies)}</strong></span>
             {dailyLossLimit > 0 ? (
               <span className="text-rose-600 dark:text-rose-400 font-medium">Лимит дня: -{dailyLossLimit} ₽</span>
             ) : <span>Лимит дня: Без лимита</span>}
@@ -476,6 +662,11 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             <span>Радар сигналов ({multikState.timeframe || config.timeframe || 'M5'})</span>
           </div>
           <div className="flex items-center gap-1 flex-wrap justify-end">
+            {hasElliott && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300" title="Волны Эллиотта (Фибо-кластеры)">
+                EW{ew?.current_wave ? ` W${ew.current_wave}` : ''}
+              </span>
+            )}
             {useTrailingStop && (
               <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300" title="Трейлинг защитного стопа ADVERSE-EXIT за пиком цены">
                 TRAIL
@@ -560,6 +751,8 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             </div>
           </div>
         )}
+
+        {(hasLiveIndicatorData || isServerProcessRunning) && renderElliottCompactStrip()}
 
         {/* ACCORDION TOGGLE BUTTON */}
         <button
@@ -651,6 +844,8 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                 </span>
               </div>
             )}
+
+            {renderElliottDetailsBlock()}
 
             {config.signalCombineMode === 'weighted' && config.strategyWeights && Object.keys(config.strategyWeights).length > 0 && (
               <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${drawerCardBorderClass} text-[10px] text-gray-600 dark:text-slate-300 flex items-center justify-between`}>

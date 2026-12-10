@@ -23,6 +23,7 @@ import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
 import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { formatExitReason, formatTradeReason } from '../../utils/backtestReason';
+import { formatElliottPatternName, formatStrategyList } from '../../utils/elliottDisplay';
 
 interface SharedBacktestModalProps {
   shareToken?: string | null;
@@ -117,6 +118,13 @@ export function buildBotConfigFromBacktestParams(
     rsiPeriod: p.rsiPeriod ?? 14,
     rsiOverbought: p.rsiOverbought ?? 70,
     rsiOversold: p.rsiOversold ?? 30,
+    useElliott: Boolean(
+      p.useElliott || p.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+    ),
+    elliottZigzagPct: p.elliottZigzagPct ?? 1.5,
+    elliottPivotBars: p.elliottPivotBars ?? 3,
+    elliottClusterTolerancePct: p.elliottClusterTolerancePct ?? 0.6,
+    elliottRequireConfirmation: p.elliottRequireConfirmation ?? true,
     ...(isFutures
       ? {
           maxContracts: p.maxContracts,
@@ -377,7 +385,12 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                         </span>
                       ) : (
                         <span className="font-mono tabular-nums">
-                          {(record.params.tradeMode || 'both').toUpperCase()} · {record.params.strategies?.join(' + ') || 'ma_cross'} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%{record.strategy === 'futures' ? ' ГО' : ''}
+                          {(record.params.tradeMode || 'both').toUpperCase()} · {formatStrategyList(record.params.strategies)} · MA {record.params.fastPeriod ?? 9}/{record.params.slowPeriod ?? 21} · Стоп {record.params.adverseExitPercent ?? 0.7}%{record.strategy === 'futures' ? ' ГО' : ''}
+                          {(record.params.useElliott || record.params.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))) && (
+                            <>
+                              {` · Эллиотт ZZ ${record.params.elliottZigzagPct ?? 1.5}% (Pivot ${record.params.elliottPivotBars ?? 3}, ±${record.params.elliottClusterTolerancePct ?? 0.6}%)`}
+                            </>
+                          )}
                           {(Number(record.params.maHysteresis) > 0 || Number(record.params.macdHysteresis) > 0) && (
                             <>
                               {Number(record.params.maHysteresis) > 0 ? ` · Гист. MA ±${record.params.maHysteresis}` : ''}
@@ -595,6 +608,43 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                   )}
                 </div>
 
+                {canViewConfig && (report.elliott || summary.elliott) && (
+                  <div className="px-4 py-2.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-amber-950 dark:text-amber-200 font-mono tabular-nums">
+                      <span className="font-sans font-semibold text-amber-800 dark:text-amber-300">
+                        Эллиотт: {formatElliottPatternName((report.elliott || summary.elliott)?.pattern_type, (report.elliott || summary.elliott)?.sub_type)}
+                        {(report.elliott || summary.elliott)?.pattern_direction === 'up'
+                          ? ' ↑'
+                          : (report.elliott || summary.elliott)?.pattern_direction === 'down'
+                            ? ' ↓'
+                            : ''}
+                      </span>
+                      {(report.elliott || summary.elliott)?.current_wave && (
+                        <span>
+                          Волна: <strong>W{(report.elliott || summary.elliott)?.current_wave}</strong>
+                        </span>
+                      )}
+                      {(report.elliott || summary.elliott)?.invalidation_price != null && (
+                        <span>
+                          Отмена:{' '}
+                          <strong className="text-rose-600 dark:text-rose-400">
+                            {formatMoexPrice((report.elliott || summary.elliott)!.invalidation_price!, priceScale)} {isFuturesReport ? 'пт.' : '₽'}
+                          </strong>
+                        </span>
+                      )}
+                      {(report.elliott || summary.elliott)?.primary_cluster && (
+                        <span>
+                          Кластер:{' '}
+                          <strong>
+                            {formatMoexPrice((report.elliott || summary.elliott)!.primary_cluster!.low_price, priceScale)}–
+                            {formatMoexPrice((report.elliott || summary.elliott)!.primary_cluster!.high_price, priceScale)}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* VIEW TABS */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
@@ -691,6 +741,7 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                       priceScale={priceScale}
                       rsiOverbought={summary.rsi_overbought ?? record?.params?.rsiOverbought}
                       rsiOversold={summary.rsi_oversold ?? record?.params?.rsiOversold}
+                      elliott={canViewConfig ? (report.elliott ?? summary.elliott ?? null) : null}
                     />
                   )}
 

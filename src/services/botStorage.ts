@@ -316,6 +316,14 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
       signal_line: null,
       histogram: null,
       rsi_value: null,
+      use_elliott: Boolean(
+        config.useElliott || config.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+      ),
+      elliott_zigzag_pct: config.elliottZigzagPct ?? 1.5,
+      elliott_pivot_bars: config.elliottPivotBars ?? 3,
+      elliott_cluster_tolerance_pct: config.elliottClusterTolerancePct ?? 0.6,
+      elliott_require_confirmation: config.elliottRequireConfirmation ?? true,
+      elliott: null,
     } : undefined,
     futuresState: isFutures ? {
       class_code: config.classCode || 'SPBFUT',

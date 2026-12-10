@@ -1824,6 +1824,11 @@ class UserStore {
       if (multikStateFallback.use_breakeven !== undefined) stateRecovered.useBreakeven = Boolean(multikStateFallback.use_breakeven);
       if (multikStateFallback.breakeven_percent !== undefined) stateRecovered.breakevenPercent = multikStateFallback.breakeven_percent;
       if (multikStateFallback.use_bias !== undefined) stateRecovered.useBias = Boolean(multikStateFallback.use_bias);
+      if (multikStateFallback.use_elliott !== undefined) stateRecovered.useElliott = Boolean(multikStateFallback.use_elliott);
+      if (multikStateFallback.elliott_zigzag_pct !== undefined) stateRecovered.elliottZigzagPct = multikStateFallback.elliott_zigzag_pct;
+      if (multikStateFallback.elliott_pivot_bars !== undefined) stateRecovered.elliottPivotBars = multikStateFallback.elliott_pivot_bars;
+      if (multikStateFallback.elliott_cluster_tolerance_pct !== undefined) stateRecovered.elliottClusterTolerancePct = multikStateFallback.elliott_cluster_tolerance_pct;
+      if (multikStateFallback.elliott_require_confirmation !== undefined) stateRecovered.elliottRequireConfirmation = Boolean(multikStateFallback.elliott_require_confirmation);
     }
 
     if (futuresStateFallback && Object.keys(futuresStateFallback).length > 0) {
@@ -1877,6 +1882,9 @@ class UserStore {
       }
       if (merged.useMa === undefined) {
         merged.useMa = merged.strategies.some((s: string) => s.startsWith('ma_'));
+      }
+      if (merged.useElliott === undefined) {
+        merged.useElliott = merged.strategies.includes('elliott_wave');
       }
     }
 
@@ -1948,6 +1956,11 @@ class UserStore {
         useBreakeven: Boolean(bot.useBreakeven),
         breakevenPercent: num(bot.breakevenPercent, 1.5),
         useBias: Boolean(bot.useBias),
+        useElliott: bot.useElliott !== undefined ? Boolean(bot.useElliott) : strategies.includes('elliott_wave'),
+        elliottZigzagPct: num(bot.elliottZigzagPct, 0.8),
+        elliottPivotBars: num(bot.elliottPivotBars, 3),
+        elliottClusterTolerancePct: num(bot.elliottClusterTolerancePct, 0.45),
+        elliottRequireConfirmation: bot.elliottRequireConfirmation === undefined ? true : Boolean(bot.elliottRequireConfirmation),
       });
       if (botType === 'futures') {
         Object.assign(sigObj, {
@@ -2106,7 +2119,7 @@ class UserStore {
     const beforeNormalized = existingIdx !== -1 ? this.mergeBotConfigPreservingDefined({}, existingBot, botId) : null;
     const mergedBot = this.mergeBotConfigPreservingDefined(existingBot, botConfig, botId);
 
-    const sanitizedBot = {
+    const sanitizedBot: Record<string, any> = {
       ...mergedBot,
       id: botId,
       userId: users[idx].id,
@@ -2124,6 +2137,27 @@ class UserStore {
       createdAt: existingIdx !== -1 && currentBots[existingIdx].createdAt ? currentBots[existingIdx].createdAt : new Date().toISOString(),
       autoRestart: mergedBot.autoRestart !== false
     };
+
+    if (sanitizedBot.botType === 'multik' || sanitizedBot.botType === 'futures') {
+      if (sanitizedBot.useElliott !== undefined) {
+        sanitizedBot.useElliott = Boolean(sanitizedBot.useElliott);
+      }
+      if (sanitizedBot.elliottZigzagPct !== undefined) {
+        const zz = Number(sanitizedBot.elliottZigzagPct);
+        sanitizedBot.elliottZigzagPct = Number.isFinite(zz) ? Math.min(20, Math.max(0.05, zz)) : 0.8;
+      }
+      if (sanitizedBot.elliottPivotBars !== undefined) {
+        const pb = Number(sanitizedBot.elliottPivotBars);
+        sanitizedBot.elliottPivotBars = Number.isFinite(pb) ? Math.min(20, Math.max(1, Math.round(pb))) : 3;
+      }
+      if (sanitizedBot.elliottClusterTolerancePct !== undefined) {
+        const tol = Number(sanitizedBot.elliottClusterTolerancePct);
+        sanitizedBot.elliottClusterTolerancePct = Number.isFinite(tol) ? Math.min(10, Math.max(0.05, tol)) : 0.45;
+      }
+      if (sanitizedBot.elliottRequireConfirmation !== undefined) {
+        sanitizedBot.elliottRequireConfirmation = Boolean(sanitizedBot.elliottRequireConfirmation);
+      }
+    }
 
     let settingsChanged = false;
     if (existingIdx !== -1 && beforeNormalized) {

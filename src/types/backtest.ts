@@ -1,3 +1,5 @@
+import type { ElliottStateSnapshot } from './bot';
+
 export type BacktestModeId = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
 export type BacktestStrategyType = 'antigeil' | 'multik' | 'futures';
 export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
@@ -205,6 +207,12 @@ export interface BacktestSummary {
   exit_reasons?: Record<string, number>;
   rsi_overbought?: number;
   rsi_oversold?: number;
+  use_elliott?: boolean;
+  elliott_zigzag_pct?: number;
+  elliott_pivot_bars?: number;
+  elliott_cluster_tolerance_pct?: number;
+  elliott_require_confirmation?: boolean;
+  elliott?: ElliottStateSnapshot | null;
   // Two-level closed-candle stats
   sub_timeframe?: string;
   sub_tf_descents?: number;
@@ -237,6 +245,7 @@ export interface BacktestReport {
   fills: BacktestFillRecord[];
   equity_curve: BacktestEquityPoint[];
   candles: BacktestCandlePoint[];
+  elliott?: ElliottStateSnapshot | null;
   clearing_events?: Array<{
     ts_ms: number;
     time: string;
@@ -306,6 +315,12 @@ export interface BacktestRunRequest {
   rsiPeriod?: number;
   rsiOverbought?: number;
   rsiOversold?: number;
+  useElliott?: boolean;
+  elliottZigzagPct?: number;
+  elliottPivotBars?: number;
+  elliottClusterTolerancePct?: number;
+  elliottRequireConfirmation?: boolean;
+  warmupBars?: number;
   // Futures (FORTS)
   classCode?: string;
   maxContracts?: number | null;

@@ -53,6 +53,12 @@ def main():
     parser.add_argument("--rsi-period", type=int, default=14)
     parser.add_argument("--rsi-overbought", type=int, default=70)
     parser.add_argument("--rsi-oversold", type=int, default=30)
+    parser.add_argument("--use-elliott", action="store_true", help="Enable Elliott Wave strategy")
+    parser.add_argument("--elliott-zigzag-pct", type=float, default=0.8, help="ZigZag swing threshold (%%) for Elliott Wave pivots")
+    parser.add_argument("--elliott-pivot-bars", type=int, default=3, help="Pivot confirmation bars for Elliott Wave")
+    parser.add_argument("--elliott-cluster-tolerance-pct", type=float, default=0.45, help="Fibonacci cluster tolerance (%%)")
+    parser.add_argument("--elliott-require-confirmation", dest="elliott_require_confirmation", action="store_true", default=True, help="Require MACD divergence or Price Action confirmation inside Fibo cluster")
+    parser.add_argument("--no-elliott-require-confirmation", dest="elliott_require_confirmation", action="store_false", help="Allow Elliott entry without MACD/Price Action confirmation")
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
     parser.add_argument("--adverse-exit-percent", type=float, default=0.7, help="Порог защитного выхода против тренда в процентах")
@@ -198,6 +204,11 @@ def main():
         rsi_period=args.rsi_period,
         rsi_overbought=args.rsi_overbought,
         rsi_oversold=args.rsi_oversold,
+        use_elliott=args.use_elliott or any("elliott" in s.lower() for s in strategy_list),
+        elliott_zigzag_pct=max(0.05, float(args.elliott_zigzag_pct or 0.8)),
+        elliott_pivot_bars=max(1, int(args.elliott_pivot_bars or 3)),
+        elliott_cluster_tolerance_pct=max(0.05, float(args.elliott_cluster_tolerance_pct or 0.45)),
+        elliott_require_confirmation=bool(args.elliott_require_confirmation),
         use_candle_subscription=bool(token and len(token) > 20),
         candle_timeframe=args.timeframe.upper(),
         bot_id=args.bot_id,

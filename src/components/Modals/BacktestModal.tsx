@@ -39,6 +39,7 @@ import { EquityDrawdownChart, PriceCandlesTradesChart } from './BacktestCharts';
 import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { formatExitReason, formatTradeReason } from '../../utils/backtestReason';
+import { formatElliottPatternName, formatStrategyList } from '../../utils/elliottDisplay';
 
 interface BacktestModalProps {
   isOpen: boolean;
@@ -243,6 +244,20 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     return v && v > 0 ? String(v) : '';
   });
 
+  // Stage 5: Elliott Wave simulation overrides (Multik & Futures)
+  const initialHasElliott = Boolean(
+    config.useElliott || config.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+  );
+  const [useElliott, setUseElliott] = useState<boolean>(initialHasElliott);
+  const [elliottZigzagPct, setElliottZigzagPct] = useState<number>(() => config.elliottZigzagPct ?? 1.5);
+  const [elliottPivotBars, setElliottPivotBars] = useState<number>(() => config.elliottPivotBars ?? 3);
+  const [elliottClusterTolerancePct, setElliottClusterTolerancePct] = useState<number>(
+    () => config.elliottClusterTolerancePct ?? 0.6
+  );
+  const [elliottRequireConfirmation, setElliottRequireConfirmation] = useState<boolean>(
+    () => config.elliottRequireConfirmation ?? true
+  );
+
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -334,6 +349,13 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setFallbackStepPrice(fbStep && fbStep > 0 ? String(fbStep) : '');
     const fbIm = config.fallbackInitialMargin ?? config.initialMargin;
     setFallbackInitialMargin(fbIm && fbIm > 0 ? String(fbIm) : '');
+    setUseElliott(
+      Boolean(config.useElliott || config.strategies?.some((s) => String(s).toLowerCase().includes('elliott')))
+    );
+    setElliottZigzagPct(config.elliottZigzagPct ?? 1.5);
+    setElliottPivotBars(config.elliottPivotBars ?? 3);
+    setElliottClusterTolerancePct(config.elliottClusterTolerancePct ?? 0.6);
+    setElliottRequireConfirmation(config.elliottRequireConfirmation ?? true);
   }, [
     isOpen,
     ticker,
@@ -350,6 +372,11 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     config.stepPrice,
     config.fallbackInitialMargin,
     config.initialMargin,
+    config.useElliott,
+    config.elliottZigzagPct,
+    config.elliottPivotBars,
+    config.elliottClusterTolerancePct,
+    config.elliottRequireConfirmation,
   ]);
 
   // Abort in-flight request if modal closes
@@ -520,6 +547,18 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       rsiPeriod: config.rsiPeriod ?? 14,
       rsiOverbought: config.rsiOverbought ?? 70,
       rsiOversold: config.rsiOversold ?? 30,
+      useElliott,
+      elliottZigzagPct,
+      elliottPivotBars,
+      elliottClusterTolerancePct,
+      elliottRequireConfirmation,
+      ...(strategy !== 'antigeil'
+        ? {
+            strategies: useElliott
+              ? Array.from(new Set([...(config.strategies || ['ma_cross']), 'elliott_wave']))
+              : (config.strategies || ['ma_cross']).filter((s) => !String(s).toLowerCase().includes('elliott')),
+          }
+        : {}),
       ...(isFuturesBot
         ? {
             maxContracts: Number.isFinite(parsedMaxC) && parsedMaxC > 0 ? Math.round(parsedMaxC) : null,
@@ -802,7 +841,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 {isFuturesBot
                   ? 'Futures (FORTS / SPBFUT)'
                   : strategy === 'multik'
-                  ? 'Multik (MA / MACD / RSI)'
+                  ? 'Multik (MA / MACD / RSI / Эллиотт)'
                   : 'Antigeil (Мартингейл)'}
               </span>
               {strategy === 'antigeil' ? (
@@ -816,7 +855,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
-                    {(config.tradeMode || 'both').toUpperCase()} · {config.strategies?.join(' + ') || 'ma_cross'}
+                    {(config.tradeMode || 'both').toUpperCase()} · {formatStrategyList(config.strategies)}
                   </span>
                 </>
               )}
@@ -1190,6 +1229,89 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     </label>
                   </div>
                 </div>
+              </div>
+            )}
+            {strategy !== 'antigeil' && (
+              <div className="p-3 rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/50 dark:bg-amber-950/20 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 font-semibold text-amber-950 dark:text-amber-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useElliott}
+                      onChange={(e) => setUseElliott(e.target.checked)}
+                      disabled={isRunning}
+                      className="w-4 h-4 accent-amber-600 rounded"
+                    />
+                    <span>Волны Эллиотта (Фибо-кластеры и разметка)</span>
+                  </label>
+                  {useElliott && (
+                    <span className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                      Прогрев до 600 баров истории для разметки волн
+                    </span>
+                  )}
+                </div>
+
+                {useElliott && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-end pt-1">
+                    <div>
+                      <label className="block text-[11px] text-amber-900/80 dark:text-amber-300/80 mb-1">
+                        Порог ZigZag (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0.05}
+                        max={20}
+                        step={0.1}
+                        value={elliottZigzagPct}
+                        onChange={(e) => setElliottZigzagPct(Math.max(0.05, Math.min(20, Number(e.target.value) || 0.05)))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-amber-900/80 dark:text-amber-300/80 mb-1">
+                        Окно пивота (бары)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        step={1}
+                        value={elliottPivotBars}
+                        onChange={(e) => setElliottPivotBars(Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 1))))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-amber-900/80 dark:text-amber-300/80 mb-1">
+                        Допуск кластера (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={0.05}
+                        max={10}
+                        step={0.05}
+                        value={elliottClusterTolerancePct}
+                        onChange={(e) => setElliottClusterTolerancePct(Math.max(0.05, Math.min(10, Number(e.target.value) || 0.05)))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="pb-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-amber-950 dark:text-amber-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={elliottRequireConfirmation}
+                          onChange={(e) => setElliottRequireConfirmation(e.target.checked)}
+                          disabled={isRunning}
+                          className="w-4 h-4 accent-amber-600 rounded"
+                        />
+                        <span>Фильтр PA + MACD див.</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             {/* 1. Simulation Modes */}
@@ -1945,6 +2067,54 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 )}
               </div>
 
+              {(report.elliott || summary.elliott) && (
+                <div className="px-4 py-2.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-amber-950 dark:text-amber-200 font-mono tabular-nums">
+                    <span className="font-sans font-semibold text-amber-800 dark:text-amber-300">
+                      Эллиотт: {formatElliottPatternName((report.elliott || summary.elliott)?.pattern_type, (report.elliott || summary.elliott)?.sub_type)}
+                      {(report.elliott || summary.elliott)?.pattern_direction === 'up'
+                        ? ' ↑'
+                        : (report.elliott || summary.elliott)?.pattern_direction === 'down'
+                          ? ' ↓'
+                          : ''}
+                    </span>
+                    {(report.elliott || summary.elliott)?.current_wave && (
+                      <span>
+                        Волна: <strong>W{(report.elliott || summary.elliott)?.current_wave}</strong>
+                      </span>
+                    )}
+                    {(report.elliott || summary.elliott)?.invalidation_price != null && (
+                      <span>
+                        Отмена:{' '}
+                        <strong className="text-rose-600 dark:text-rose-400">
+                          {formatMoexPrice((report.elliott || summary.elliott)!.invalidation_price!, priceScale)} {isFuturesReport ? 'пт.' : '₽'}
+                        </strong>
+                      </span>
+                    )}
+                    {(report.elliott || summary.elliott)?.primary_cluster && (
+                      <span>
+                        Кластер:{' '}
+                        <strong>
+                          {formatMoexPrice((report.elliott || summary.elliott)!.primary_cluster!.low_price, priceScale)}–
+                          {formatMoexPrice((report.elliott || summary.elliott)!.primary_cluster!.high_price, priceScale)}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] font-medium">
+                    {(report.elliott || summary.elliott)?.price_action_confirmed && (
+                      <span className="text-emerald-700 dark:text-emerald-400">PA ✓</span>
+                    )}
+                    {(report.elliott || summary.elliott)?.divergence_detected && (
+                      <span className="text-amber-700 dark:text-amber-300">MACD див.</span>
+                    )}
+                    {(report.elliott || summary.elliott)?.wave3_max_macd_confirmed && (
+                      <span className="text-indigo-700 dark:text-indigo-300">W3 MACD</span>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* VIEW TABS */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
@@ -2041,6 +2211,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     priceScale={priceScale}
                     rsiOverbought={summary.rsi_overbought ?? lastRunParams?.rsiOverbought ?? config.rsiOverbought}
                     rsiOversold={summary.rsi_oversold ?? lastRunParams?.rsiOversold ?? config.rsiOversold}
+                    elliott={report.elliott ?? summary.elliott ?? null}
                   />
                 )}
 

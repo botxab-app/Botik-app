@@ -413,6 +413,24 @@ def api_config_to_robot_spec(
         use_macd = bool(cfg.get("useMacd") or cfg.get("use_macd") or any("macd" in s for s in strategy_list))
         use_macd_hist = bool(cfg.get("useMacdHist") or cfg.get("use_macd_hist") or any("macd_hist" in s for s in strategy_list))
         use_rsi = bool(cfg.get("useRsi") or cfg.get("use_rsi") or any("rsi" in s for s in strategy_list))
+        use_elliott = bool(cfg.get("useElliott") or cfg.get("use_elliott") or any("elliott" in s.lower() for s in strategy_list))
+
+        elliott_zigzag_raw = cfg.get("elliottZigzagPct") if cfg.get("elliottZigzagPct") is not None else cfg.get("elliott_zigzag_pct", 0.8)
+        elliott_pivot_raw = cfg.get("elliottPivotBars") if cfg.get("elliottPivotBars") is not None else cfg.get("elliott_pivot_bars", 3)
+        elliott_tol_raw = (
+            cfg.get("elliottClusterTolerancePct")
+            if cfg.get("elliottClusterTolerancePct") is not None
+            else cfg.get("elliott_cluster_tolerance_pct", 0.45)
+        )
+        elliott_conf_raw = (
+            cfg.get("elliottRequireConfirmation")
+            if cfg.get("elliottRequireConfirmation") is not None
+            else cfg.get("elliott_require_confirmation", True)
+        )
+        if isinstance(elliott_conf_raw, str):
+            elliott_require_confirmation = elliott_conf_raw.strip().lower() in ("1", "true", "yes", "on", "да")
+        else:
+            elliott_require_confirmation = bool(True if elliott_conf_raw is None else elliott_conf_raw)
 
         params: Dict[str, Any] = {
             "fast_period": int(cfg.get("fastPeriod") if cfg.get("fastPeriod") is not None else cfg.get("fast_period", 9)),
@@ -446,6 +464,11 @@ def api_config_to_robot_spec(
             "rsi_period": int(cfg.get("rsiPeriod") if cfg.get("rsiPeriod") is not None else cfg.get("rsi_period", 14)),
             "rsi_overbought": int(cfg.get("rsiOverbought") if cfg.get("rsiOverbought") is not None else cfg.get("rsi_overbought", 70)),
             "rsi_oversold": int(cfg.get("rsiOversold") if cfg.get("rsiOversold") is not None else cfg.get("rsi_oversold", 30)),
+            "use_elliott": use_elliott,
+            "elliott_zigzag_pct": max(0.05, float(elliott_zigzag_raw if elliott_zigzag_raw is not None else 0.8)),
+            "elliott_pivot_bars": max(1, int(elliott_pivot_raw if elliott_pivot_raw is not None else 3)),
+            "elliott_cluster_tolerance_pct": max(0.05, float(elliott_tol_raw if elliott_tol_raw is not None else 0.45)),
+            "elliott_require_confirmation": elliott_require_confirmation,
             "use_candle_subscription": bool(token and len(token) > 20),
         }
         daily_loss = float(cfg.get("dailyLossLimit") if cfg.get("dailyLossLimit") is not None else cfg.get("daily_loss_limit_rub", 0.0) or 0.0)

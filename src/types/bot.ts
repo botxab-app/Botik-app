@@ -130,6 +130,11 @@ export interface BotConfig {
   rsiOverbought?: number;
   rsiOversold?: number;
   useBias?: boolean;
+  useElliott?: boolean;
+  elliottZigzagPct?: number;
+  elliottPivotBars?: number;
+  elliottClusterTolerancePct?: number;
+  elliottRequireConfirmation?: boolean;
   // Специфичные настройки для робота "Futures" (FORTS / SPBFUT):
   classCode?: string;
   maxContracts?: number;
@@ -143,6 +148,58 @@ export interface BotConfig {
   initialMargin?: number;
   expirationDate?: string;
   basicAsset?: string;
+}
+
+export interface ElliottClusterZone {
+  center_price: number;
+  low_price: number;
+  high_price: number;
+  target_wave?: string | null;
+  role?: 'entry' | 'exit' | string | null;
+  ratios?: number[];
+  distinct_sources_count?: number;
+  levels_count?: number;
+  total_weight?: number;
+  summary?: string;
+}
+
+export interface ElliottWavePivotInfo {
+  index?: number;
+  idx?: number;
+  bar_key?: string;
+  ts_ms?: number | null;
+  time?: string | null;
+  price?: number;
+  extremum_price?: number;
+  orthodox_price?: number;
+  close_price?: number;
+  kind: 'high' | 'low' | string;
+  wave_label?: string | null;
+  is_orthodox?: boolean;
+  is_truncated?: boolean;
+  is_b_overshoot?: boolean;
+  macd_val?: number | null;
+  macd_hist?: number | null;
+}
+
+export interface ElliottStateSnapshot {
+  pattern_type?: string | null;
+  pattern_direction?: 'up' | 'down' | string | null;
+  current_wave?: string | null;
+  sub_type?: string | null;
+  trend_state?: 'BUY' | 'SELL' | string | null;
+  invalidation_price?: number | null;
+  extended_wave?: string | null;
+  alternation_expected?: string | null;
+  in_cluster?: boolean;
+  primary_cluster?: ElliottClusterZone | null;
+  clusters?: ElliottClusterZone[];
+  pivots?: ElliottWavePivotInfo[];
+  divergence_detected?: boolean;
+  divergence_reason?: string;
+  price_action_confirmed?: boolean;
+  wave3_max_macd_confirmed?: boolean;
+  notes?: string[];
 }
 
 export interface LogMessage {
@@ -278,6 +335,11 @@ export interface PresetConfig {
   rsiOverbought?: number;
   rsiOversold?: number;
   useBias?: boolean;
+  useElliott?: boolean;
+  elliottZigzagPct?: number;
+  elliottPivotBars?: number;
+  elliottClusterTolerancePct?: number;
+  elliottRequireConfirmation?: boolean;
   // Futures FORTS properties
   classCode?: string;
   maxContracts?: number;

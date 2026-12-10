@@ -129,7 +129,7 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
 
 class CandleStore:
     """
-    Потокобезопасное хранилище свечей фиксированного объема (по умолчанию 300 свечей):
+    Потокобезопасное хранилище свечей фиксированного объема (по умолчанию 600 свечей):
       - потокобезопасный доступ через RLock
       - обновление/добавление ровно одной свечи на timestamp за O(1)
       - постоянный размер истории по принципу FIFO (+1 новая свеча -> -1 самая старая свеча)
@@ -137,10 +137,10 @@ class CandleStore:
       - исключение только свечей с нулевым объемом (volume <= 0)
     """
 
-    def __init__(self, max_candles: int = 300):
+    def __init__(self, max_candles: int = 600):
         self._lock = threading.RLock()
         self._by_time: Dict[str, Dict] = {}
-        self._max = max(50, int(max_candles or 300))
+        self._max = max(50, int(max_candles or 600))
         self._sorted_keys: List[str] = []
         self._cached_valid: List[Dict] = []
         self._cache_dirty: bool = False

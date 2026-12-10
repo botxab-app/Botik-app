@@ -157,7 +157,14 @@ const ALLOWED_STRATEGIES_LIST = new Set([
   'macd',
   'macd_hist',
   'rsi',
+  'elliott_wave',
 ]);
+
+function normalizeStrategyToken(raw: unknown): string {
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'elliott' || s === 'elliottwave') return 'elliott_wave';
+  return s;
+}
 
 const ALLOWED_COMBINE_MODES = new Set(['any', 'all', 'majority', 'weighted']);
 const ALLOWED_MA_STRATEGIES = new Set(['cross', 'divergence', 'divergence_v2_price']);
@@ -244,6 +251,11 @@ export interface NormalizedBacktestPayload {
   rsi_period: number;
   rsi_overbought: number;
   rsi_oversold: number;
+  use_elliott: boolean;
+  elliott_zigzag_pct: number;
+  elliott_pivot_bars: number;
+  elliott_cluster_tolerance_pct: number;
+  elliott_require_confirmation: boolean;
   // Futures (FORTS) parameters
   max_contracts?: number;
   close_before_expiration_days?: number;
@@ -452,7 +464,13 @@ export function validateAndNormalizeBacktestRequest(
   if (rawStrategy === undefined || String(rawStrategy).trim() === '') {
     if (FUTURES_CLASS_CODES.has(preClassCode)) {
       strategy = 'futures';
-    } else if (merged.strategies !== undefined || merged.fastPeriod !== undefined || merged.fast_period !== undefined) {
+    } else if (
+      merged.strategies !== undefined ||
+      merged.fastPeriod !== undefined ||
+      merged.fast_period !== undefined ||
+      merged.useElliott !== undefined ||
+      merged.use_elliott !== undefined
+    ) {
       strategy = 'multik';
     } else {
       strategy = 'antigeil';
@@ -661,7 +679,7 @@ export function validateAndNormalizeBacktestRequest(
   let strategies: string[] | undefined;
   if (Array.isArray(merged.strategies)) {
     strategies = merged.strategies
-      .map((item) => String(item).trim().toLowerCase())
+      .map((item) => normalizeStrategyToken(item))
       .filter((s) => ALLOWED_STRATEGIES_LIST.has(s))
       .slice(0, 10);
   }
@@ -671,7 +689,7 @@ export function validateAndNormalizeBacktestRequest(
   if (rawWeights && typeof rawWeights === 'object' && !Array.isArray(rawWeights)) {
     const cleanWeights: Record<string, number> = {};
     for (const [k, v] of Object.entries(rawWeights as Record<string, unknown>)) {
-      const cleanKey = String(k).trim().toLowerCase();
+      const cleanKey = normalizeStrategyToken(k);
       if (ALLOWED_STRATEGIES_LIST.has(cleanKey)) {
         cleanWeights[cleanKey] = toBoundedNumber(v, `strategyWeights.${cleanKey}`, 1, 0, 100, true);
       }
@@ -680,6 +698,10 @@ export function validateAndNormalizeBacktestRequest(
       strategyWeights = cleanWeights;
     }
   }
+
+  const hasElliottInStrategies = Boolean(strategies?.includes('elliott_wave'));
+  const rawUseElliott = pick(merged, 'useElliott', 'use_elliott');
+  const useElliott = rawUseElliott !== undefined ? toBoolean(rawUseElliott, false) || hasElliottInStrategies : hasElliottInStrategies;
 
   const cleanName = typeof merged.name === 'string'
     ? merged.name.trim().slice(0, 80)
@@ -694,7 +716,13 @@ export function validateAndNormalizeBacktestRequest(
     broker,
     start_date: parsedStart.normalizedDateStr,
     end_date: parsedEnd.normalizedDateStr,
-    warmup_bars: toBoundedInt(pick(merged, 'warmupBars', 'warmup_bars'), 'warmupBars', 300, 20, 1000),
+    warmup_bars: toBoundedInt(
+      pick(merged, 'warmupBars', 'warmup_bars'),
+      'warmupBars',
+      useElliott ? 600 : 300,
+      20,
+      1200
+    ),
     use_cache: toBoolean(pick(merged, 'useCache', 'use_cache'), true),
     respect_moex_schedule: toBoolean(pick(merged, 'respectMoexSchedule', 'respect_moex_schedule'), true),
     ...(commissionRate !== undefined ? { commission_rate: commissionRate } : {}),
@@ -827,6 +855,34 @@ export function validateAndNormalizeBacktestRequest(
       30,
       1,
       50,
+      true
+    ),
+    use_elliott: useElliott,
+    elliott_zigzag_pct: toBoundedNumber(
+      pick(merged, 'elliottZigzagPct', 'elliott_zigzag_pct'),
+      'elliottZigzagPct',
+      0.8,
+      0.05,
+      20,
+      true
+    ),
+    elliott_pivot_bars: toBoundedInt(
+      pick(merged, 'elliottPivotBars', 'elliott_pivot_bars'),
+      'elliottPivotBars',
+      3,
+      1,
+      20
+    ),
+    elliott_cluster_tolerance_pct: toBoundedNumber(
+      pick(merged, 'elliottClusterTolerancePct', 'elliott_cluster_tolerance_pct'),
+      'elliottClusterTolerancePct',
+      0.45,
+      0.05,
+      10,
+      true
+    ),
+    elliott_require_confirmation: toBoolean(
+      pick(merged, 'elliottRequireConfirmation', 'elliott_require_confirmation'),
       true
     ),
     ...(strategy === 'futures'

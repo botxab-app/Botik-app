@@ -64,6 +64,7 @@ const formatStrategyNames = (strategies?: string[]) => {
     if (s === 'macd') return 'MACD';
     if (s === 'macd_hist') return 'MACD Hist';
     if (s === 'rsi') return 'RSI';
+    if (s === 'elliott_wave' || s === 'elliott') return 'Волны Эллиотта';
     return s;
   }).join(' + ');
 };
@@ -352,6 +353,13 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         rsiOverbought: effectiveBot.rsiOverbought,
         rsiOversold: effectiveBot.rsiOversold,
         useBias: effectiveBot.useBias,
+        useElliott: Boolean(
+          effectiveBot.useElliott || effectiveBot.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))
+        ),
+        elliottZigzagPct: effectiveBot.elliottZigzagPct,
+        elliottPivotBars: effectiveBot.elliottPivotBars,
+        elliottClusterTolerancePct: effectiveBot.elliottClusterTolerancePct,
+        elliottRequireConfirmation: effectiveBot.elliottRequireConfirmation,
       } : {}),
       ...(isBotFutures ? {
         classCode: effectiveBot.classCode || 'SPBFUT',

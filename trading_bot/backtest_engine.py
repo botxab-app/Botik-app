@@ -246,7 +246,13 @@ def _normalize_strategy(config: Dict[str, Any]) -> str:
         return "antigeil"
     if is_futures_class_code(_pick(config, "class_code", "classCode")):
         return "futures"
-    if "strategies" in config or "fast_period" in config or "fastPeriod" in config:
+    if (
+        "strategies" in config
+        or "fast_period" in config
+        or "fastPeriod" in config
+        or "use_elliott" in config
+        or "useElliott" in config
+    ):
         return "multik"
     return "antigeil"
 
@@ -624,7 +630,9 @@ def _build_mabot_kwargs(
 ) -> Dict[str, Any]:
     strategies = _pick(config, "strategies", default=None)
     if strategies is not None and not isinstance(strategies, list):
-        strategies = [str(strategies)]
+        strategies = [s.strip() for s in str(strategies).split(",") if s.strip()]
+    elif isinstance(strategies, list):
+        strategies = [str(s).strip() for s in strategies if str(s).strip()]
 
     return {
         "refresh_token": "backtest",
@@ -660,6 +668,24 @@ def _build_mabot_kwargs(
         "rsi_period": int(_pick(config, "rsi_period", "rsiPeriod", default=14)),
         "rsi_overbought": float(_pick(config, "rsi_overbought", "rsiOverbought", default=70.0)),
         "rsi_oversold": float(_pick(config, "rsi_oversold", "rsiOversold", default=30.0)),
+        "use_elliott": (
+            _to_bool(_pick(config, "use_elliott", "useElliott", default=False), False)
+            or any("elliott" in str(s).lower() for s in (strategies or []))
+        ),
+        "elliott_zigzag_pct": max(
+            0.05, float(_pick(config, "elliott_zigzag_pct", "elliottZigzagPct", default=0.8) or 0.8)
+        ),
+        "elliott_pivot_bars": max(
+            1, int(_pick(config, "elliott_pivot_bars", "elliottPivotBars", default=3) or 3)
+        ),
+        "elliott_cluster_tolerance_pct": max(
+            0.05,
+            float(_pick(config, "elliott_cluster_tolerance_pct", "elliottClusterTolerancePct", default=0.45) or 0.45),
+        ),
+        "elliott_require_confirmation": _to_bool(
+            _pick(config, "elliott_require_confirmation", "elliottRequireConfirmation", default=True),
+            True,
+        ),
         "use_candle_subscription": False,
         "candle_timeframe": canon_tf,
         "bot_id": str(_pick(config, "bot_id", "botId", "id", default="backtest_multik")),
@@ -894,6 +920,18 @@ def run_backtest(
     if dataset is None:
         if progress_cb:
             progress_cb("Загрузка исторических рыночных данных", 5)
+        raw_strats = _pick(cfg, "strategies", default=None)
+        if isinstance(raw_strats, str):
+            req_strat_list = [s.strip().lower() for s in raw_strats.split(",") if s.strip()]
+        elif isinstance(raw_strats, list):
+            req_strat_list = [str(s).strip().lower() for s in raw_strats if str(s).strip()]
+        else:
+            req_strat_list = []
+        is_elliott_req = (
+            _to_bool(_pick(cfg, "use_elliott", "useElliott", default=False), False)
+            or any("elliott" in s for s in req_strat_list)
+        )
+        default_warmup = 600 if is_elliott_req else 300
         provider = BacktestDataProvider(
             cache_dir=cache_dir,
             alor_jwt_token=_pick(cfg, "alor_jwt_token", "alorJwtToken", default=None),
@@ -904,7 +942,7 @@ def run_backtest(
             start_dt=_pick(cfg, "start_date", "startDate", "from", default=None),
             end_dt=_pick(cfg, "end_date", "endDate", "to", default=None),
             mode=mode,
-            warmup_bars=int(_pick(cfg, "warmup_bars", "warmupBars", default=300)),
+            warmup_bars=int(_pick(cfg, "warmup_bars", "warmupBars", default=default_warmup)),
             class_code=class_code,
             use_cache=_to_bool(_pick(cfg, "use_cache", "useCache", default=True), True),
             progress_cb=progress_cb,
@@ -1658,6 +1696,7 @@ def run_backtest(
         use_ma_flag = bool(getattr(bot_obj, "use_ma", False))
         use_macd_flag = bool(getattr(bot_obj, "use_macd", False) or getattr(bot_obj, "use_macd_hist", False))
         use_rsi_flag = bool(getattr(bot_obj, "use_rsi", False))
+        use_elliott_flag = bool(getattr(bot_obj, "use_elliott", False))
         macd_fast_p = int(getattr(bot_obj, "macd_fast", 12) or 12)
         macd_slow_p = int(getattr(bot_obj, "macd_slow", 26) or 26)
         macd_signal_p = int(getattr(bot_obj, "macd_signal", 9) or 9)
@@ -1665,10 +1704,21 @@ def run_backtest(
         if use_rsi_flag:
             summary["rsi_overbought"] = float(getattr(bot_obj, "rsi_overbought", 70.0) or 70.0)
             summary["rsi_oversold"] = float(getattr(bot_obj, "rsi_oversold", 30.0) or 30.0)
+        if use_elliott_flag:
+            eff_scale = int(getattr(dataset.ticker_info, "price_scale", 4) or 4)
+            summary["use_elliott"] = True
+            summary["elliott_zigzag_pct"] = float(getattr(bot_obj, "elliott_zigzag_pct", 0.8) or 0.8)
+            summary["elliott_pivot_bars"] = int(getattr(bot_obj, "elliott_pivot_bars", 3) or 3)
+            summary["elliott_cluster_tolerance_pct"] = float(getattr(bot_obj, "elliott_cluster_tolerance_pct", 0.45) or 0.45)
+            summary["elliott_require_confirmation"] = bool(getattr(bot_obj, "elliott_require_confirmation", True))
+            ew_snap = bot_obj._build_elliott_state_snapshot(eff_scale=eff_scale)
+            if ew_snap:
+                summary["elliott"] = ew_snap
     else:
         use_ma_flag = False
         use_macd_flag = False
         use_rsi_flag = False
+        use_elliott_flag = False
         macd_fast_p = 12
         macd_slow_p = 26
         macd_signal_p = 9
@@ -1831,6 +1881,12 @@ def run_backtest(
     }
     if strategy == "futures" or adapter.is_futures:
         report["clearing_events"] = list(adapter.clearing_events)
+    if use_elliott_flag and bot_obj is not None:
+        ew_raw = getattr(bot_obj, "_elliott_status", None) or {}
+        ew_report = dict(summary.get("elliott") or {})
+        ew_report["pivots"] = list(ew_raw.get("pivots") or [])
+        ew_report["clusters"] = list(ew_raw.get("clusters") or [])
+        report["elliott"] = ew_report
     return report
 
 

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { ElliottClusterZone, ElliottStateSnapshot, ElliottWavePivotInfo } from '../../types/bot';
 import {
   BacktestCandlePoint,
   BacktestEquityPoint,
@@ -317,6 +318,7 @@ interface PriceCandlesTradesChartProps {
   priceScale?: number;
   rsiOverbought?: number;
   rsiOversold?: number;
+  elliott?: ElliottStateSnapshot | null;
 }
 
 function formatOscValue(val: number): string {
@@ -333,6 +335,7 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
   priceScale = 2,
   rsiOverbought = 70,
   rsiOversold = 30,
+  elliott = null,
 }) => {
   const [windowMode, setWindowMode] = useState<'all' | 'last120' | 'last60'>(() =>
     candles.length > 160 ? 'last120' : 'all'
@@ -494,6 +497,86 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         : padT + plotH;
     const totalHeight = plotBottom + padB;
 
+    // Elliott Wave overlay mapping onto visibleCandles
+    const mappedPivots: Array<{
+      candleIdx: number;
+      price: number;
+      kind: string;
+      label: string;
+      isOrthodox?: boolean;
+      isTruncated?: boolean;
+      isBOvershoot?: boolean;
+    }> = [];
+
+    const rawPivots: ElliottWavePivotInfo[] = Array.isArray(elliott?.pivots) ? elliott!.pivots! : [];
+    if (rawPivots.length > 0 && visibleCandles.length > 0) {
+      const candleTimes = visibleCandles.map((c) => Date.parse(c.time));
+      const firstMs = candleTimes[0];
+      const lastMs = candleTimes[candleTimes.length - 1];
+      const avgStepMs =
+        candleTimes.length > 1
+          ? Math.max(60_000, (lastMs - firstMs) / (candleTimes.length - 1))
+          : 300_000;
+
+      for (const pv of rawPivots) {
+        const pPrice = pv.orthodox_price ?? pv.extremum_price ?? pv.price;
+        if (typeof pPrice !== 'number' || !Number.isFinite(pPrice)) continue;
+
+        let matchedIdx = -1;
+        const rawTimeStr = pv.bar_key || pv.time || '';
+        const exactIdx = rawTimeStr ? visibleCandles.findIndex((c) => c.time === rawTimeStr) : -1;
+        if (exactIdx !== -1) {
+          matchedIdx = exactIdx;
+        } else {
+          const pMs = pv.ts_ms || (rawTimeStr ? Date.parse(rawTimeStr) : NaN);
+          if (!Number.isNaN(pMs) && pMs >= firstMs - avgStepMs && pMs <= lastMs + avgStepMs * 2) {
+            let bestDiff = Infinity;
+            for (let i = 0; i < candleTimes.length; i++) {
+              const diff = Math.abs(candleTimes[i] - pMs);
+              if (diff < bestDiff) {
+                bestDiff = diff;
+                matchedIdx = i;
+              }
+            }
+          }
+        }
+
+        if (matchedIdx >= 0 && matchedIdx < visibleCandles.length) {
+          mappedPivots.push({
+            candleIdx: matchedIdx,
+            price: pPrice,
+            kind: pv.kind || 'high',
+            label: pv.wave_label ? String(pv.wave_label) : '',
+            isOrthodox: Boolean(pv.is_orthodox || (pv.orthodox_price != null && pv.extremum_price != null && pv.orthodox_price !== pv.extremum_price)),
+            isTruncated: pv.is_truncated,
+            isBOvershoot: pv.is_b_overshoot,
+          });
+        }
+      }
+    }
+
+    const elliottZigzagPoints = mappedPivots
+      .map((p) => `${xAt(p.candleIdx).toFixed(1)},${yAt(p.price).toFixed(1)}`)
+      .join(' ');
+
+    const visibleClusters: ElliottClusterZone[] = Array.isArray(elliott?.clusters)
+      ? elliott.clusters.filter(
+          (cl) =>
+            typeof cl.low_price === 'number' &&
+            typeof cl.high_price === 'number' &&
+            cl.high_price >= yMin - span * 0.25 &&
+            cl.low_price <= yMax + span * 0.25
+        )
+      : [];
+
+    const visibleInvalidationPrice =
+      typeof elliott?.invalidation_price === 'number' &&
+      Number.isFinite(elliott.invalidation_price) &&
+      elliott.invalidation_price >= yMin - span * 0.12 &&
+      elliott.invalidation_price <= yMax + span * 0.12
+        ? elliott.invalidation_price
+        : null;
+
     return {
       width,
       totalHeight,
@@ -525,8 +608,12 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
       rsiH,
       yRsiAt,
       rsiPath: hasRsi ? buildLinePath((c) => c.rsi, yRsiAt) : '',
+      mappedPivots,
+      elliottZigzagPoints,
+      visibleClusters,
+      visibleInvalidationPrice,
     };
-  }, [visibleCandles]);
+  }, [visibleCandles, elliott]);
 
   if (!layout || !visibleCandles.length) {
     return (
@@ -674,6 +761,86 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
             );
           })}
 
+          {/* Elliott Fibonacci Clusters (background bands inside price plot) */}
+          {layout.visibleClusters.map((cl, idx) => {
+            const topRaw = layout.yAt(Math.max(cl.low_price, cl.high_price));
+            const botRaw = layout.yAt(Math.min(cl.low_price, cl.high_price));
+            const yTop = Math.max(layout.padT, Math.min(layout.padT + layout.plotH, topRaw));
+            const yBot = Math.max(layout.padT, Math.min(layout.padT + layout.plotH, botRaw));
+            const bandH = Math.max(2, yBot - yTop);
+            const isExit = cl.role === 'exit';
+            const bandColor = isExit ? '#f59e0b' : '#10b981';
+            const ratiosStr = cl.ratios?.length
+              ? cl.ratios.slice(0, 3).map((r) => `${Number(r).toFixed(1)}%`).join('/')
+              : '';
+            const label = `Фибо${cl.target_wave ? ` W${cl.target_wave}` : ''}${ratiosStr ? ` (${ratiosStr})` : ''}`;
+
+            return (
+              <g key={`ew-cl-${idx}`}>
+                <rect
+                  x={layout.padL}
+                  y={yTop}
+                  width={layout.plotW}
+                  height={bandH}
+                  fill={bandColor}
+                  fillOpacity="0.12"
+                />
+                <line
+                  x1={layout.padL}
+                  x2={layout.padL + layout.plotW}
+                  y1={yTop}
+                  y2={yTop}
+                  stroke={bandColor}
+                  strokeOpacity="0.45"
+                  strokeDasharray="3 3"
+                  strokeWidth="0.9"
+                />
+                <line
+                  x1={layout.padL}
+                  x2={layout.padL + layout.plotW}
+                  y1={yBot}
+                  y2={yBot}
+                  stroke={bandColor}
+                  strokeOpacity="0.45"
+                  strokeDasharray="3 3"
+                  strokeWidth="0.9"
+                />
+                <text
+                  x={layout.padL + layout.plotW - 6}
+                  y={Math.max(layout.padT + 10, yTop + 10)}
+                  textAnchor="end"
+                  fill={bandColor}
+                  className="text-[9px] font-mono font-semibold"
+                >
+                  {label}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Elliott Invalidation Line */}
+          {layout.visibleInvalidationPrice !== null && (
+            <g>
+              <line
+                x1={layout.padL}
+                x2={layout.padL + layout.plotW}
+                y1={Math.max(layout.padT, Math.min(layout.padT + layout.plotH, layout.yAt(layout.visibleInvalidationPrice)))}
+                y2={Math.max(layout.padT, Math.min(layout.padT + layout.plotH, layout.yAt(layout.visibleInvalidationPrice)))}
+                stroke="#f43f5e"
+                strokeDasharray="5 3"
+                strokeWidth="1.2"
+                opacity="0.8"
+              />
+              <text
+                x={layout.padL + 6}
+                y={Math.max(layout.padT + 10, Math.min(layout.padT + layout.plotH - 3, layout.yAt(layout.visibleInvalidationPrice) - 3))}
+                className="fill-rose-500 dark:fill-rose-400 text-[9px] font-mono font-semibold"
+              >
+                Отмена волны {formatMoexPrice(layout.visibleInvalidationPrice, priceScale)}
+              </text>
+            </g>
+          )}
+
           {/* Candlesticks */}
           {visibleCandles.map((c, idx) => {
             const cx = layout.xAt(idx);
@@ -719,6 +886,52 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
               opacity="0.95"
             />
           )}
+
+          {/* Elliott Wave ZigZag & Pivot Wave Labels */}
+          {layout.mappedPivots.length >= 2 && (
+            <polyline
+              fill="none"
+              stroke="#f59e0b"
+              strokeWidth="1.75"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+              opacity="0.9"
+              points={layout.elliottZigzagPoints}
+            />
+          )}
+          {layout.mappedPivots.map((pv, idx) => {
+            const px = layout.xAt(pv.candleIdx);
+            const py = Math.max(layout.padT + 4, Math.min(layout.padT + layout.plotH - 4, layout.yAt(pv.price)));
+            const isHigh = pv.kind === 'high';
+            const labelY = isHigh
+              ? Math.max(layout.padT + 10, py - 8)
+              : Math.min(layout.padT + layout.plotH - 4, py + 13);
+            const tag = pv.label
+              ? `${pv.label}${pv.isTruncated ? '*' : ''}`
+              : '';
+            return (
+              <g key={`ew-pv-${idx}`}>
+                <circle
+                  cx={px}
+                  cy={py}
+                  r="3.2"
+                  fill="#f59e0b"
+                  stroke="#ffffff"
+                  strokeWidth="1"
+                />
+                {tag && (
+                  <text
+                    x={px}
+                    y={labelY}
+                    textAnchor="middle"
+                    className="fill-amber-600 dark:fill-amber-300 text-[10px] font-mono font-bold"
+                  >
+                    {tag}
+                  </text>
+                )}
+              </g>
+            );
+          })}
 
           {/* Buy / Sell Trade Markers */}
           {Array.from(mappedFillsByCandle.entries()).map(([idx, list]) => {
@@ -1006,6 +1219,21 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         {layout.hasRsi && (
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-purple-500 inline-block" /> RSI ({rsiOversold}/{rsiOverbought})
+          </span>
+        )}
+        {layout.mappedPivots.length > 0 && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 bg-amber-500 inline-block" /> Волны Эллиотта (ZZ)
+          </span>
+        )}
+        {layout.visibleClusters.length > 0 && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-2 bg-emerald-500/25 border border-emerald-500/60 inline-block rounded-xs" /> Фибо-кластеры
+          </span>
+        )}
+        {layout.visibleInvalidationPrice !== null && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 border-t border-dashed border-rose-500 inline-block" /> Уровень отмены
           </span>
         )}
       </div>

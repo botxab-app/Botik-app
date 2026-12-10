@@ -7,6 +7,7 @@ export const INDICATOR_SOURCE_LABELS: Record<string, string> = {
   macd: 'MACD',
   macd_hist: 'MACD Hist',
   rsi: 'RSI',
+  elliott_wave: 'Волны Эллиотта',
   expiration_guard: 'Защита экспирации',
 };
 
@@ -16,6 +17,8 @@ const BASE_EXIT_REASON_LABELS: Record<string, string> = {
   adverse_exit: 'Защитный стоп',
   trailing_stop: 'Трейлинг-стоп',
   breakdown_cross: 'Слом веера MA',
+  elliott_invalidation: 'Отмена волны Эллиотта',
+  elliott_target: 'Цель кластера Фибоначчи',
   indicator: 'Сигнал индикатора',
   reverse: 'Переворот позиции',
   expiration: 'Автозакрытие к экспирации',

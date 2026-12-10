@@ -14,7 +14,7 @@ import uuid
 try:
     from .common import logger, emit_trading_event
     from .base_bot import BCSBaseBot
-    from .strategies import SignalCombiner, DivergenceTrackerPrice
+    from .strategies import SignalCombiner, DivergenceTrackerPrice, ElliottWaveTracker
     from .utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
     from .candle_store import (
         CandleStore,
@@ -28,7 +28,7 @@ try:
 except ImportError:
     from common import logger, emit_trading_event
     from base_bot import BCSBaseBot
-    from strategies import SignalCombiner, DivergenceTrackerPrice
+    from strategies import SignalCombiner, DivergenceTrackerPrice, ElliottWaveTracker
     from utils import is_empty_candle, check_ticker_exists, suggest_similar_tickers, is_market_open
     from candle_store import (
         CandleStore,
@@ -77,6 +77,11 @@ class MABot(BCSBaseBot):
                  use_rsi: bool = False,
                  rsi_period: int = 14,
                  rsi_overbought: int = 70, rsi_oversold: int = 30,
+                 use_elliott: bool = False,
+                 elliott_zigzag_pct: float = 0.8,
+                 elliott_pivot_bars: int = 3,
+                 elliott_cluster_tolerance_pct: float = 0.45,
+                 elliott_require_confirmation: bool = True,
                  use_candle_subscription: bool = True,
                  candle_timeframe: str = "M5",
                  bot_id: Optional[str] = None,
@@ -157,12 +162,34 @@ class MABot(BCSBaseBot):
         self.macd_signal = macd_signal
         self.hist_bars_threshold = max(1, min(10, hist_bars_threshold))
 
-        self.use_rsi = use_rsi
+        self.use_rsi = use_rsi or any('rsi' in s for s in (strategies or []))
         self.rsi_period = rsi_period
         self.rsi_overbought = rsi_overbought
         self.rsi_oversold = rsi_oversold
 
-        self.store = CandleStore(max_candles=300)
+        self.use_elliott = bool(use_elliott or any('elliott' in str(s).lower() for s in (strategies or [])))
+        self.elliott_zigzag_pct = max(0.05, float(elliott_zigzag_pct if elliott_zigzag_pct is not None else 0.8))
+        self.elliott_pivot_bars = max(1, int(elliott_pivot_bars if elliott_pivot_bars is not None else 3))
+        self.elliott_cluster_tolerance_pct = max(
+            0.05, float(elliott_cluster_tolerance_pct if elliott_cluster_tolerance_pct is not None else 0.45)
+        )
+        self.elliott_require_confirmation = bool(
+            True if elliott_require_confirmation is None else elliott_require_confirmation
+        )
+        self.elliott_tracker = ElliottWaveTracker(
+            zigzag_pct=self.elliott_zigzag_pct,
+            pivot_bars=self.elliott_pivot_bars,
+            cluster_tolerance_pct=self.elliott_cluster_tolerance_pct,
+            require_cluster_confirmation=self.elliott_require_confirmation,
+            macd_fast=self.macd_fast,
+            macd_slow=self.macd_slow,
+            macd_signal=self.macd_signal,
+        )
+        self._elliott_status: Dict[str, Any] = self.elliott_tracker.get_status()
+        self._latched_elliott_signal: Optional[str] = None
+        self._last_elliott_eval_bar_key: Optional[str] = None
+
+        self.store = CandleStore(max_candles=600 if self.use_elliott else 300)
         self.candles: List[Dict] = []
         self.fast_ma: Optional[float] = None
         self.slow_ma: Optional[float] = None
@@ -271,6 +298,7 @@ class MABot(BCSBaseBot):
         self.update_indicators()
         self._latched_macd_signal = None
         self._latched_ma_signal = None
+        self._latched_elliott_signal = None
         init_hist_sig, init_hist_bar_key, _, _ = self._evaluate_macd_hist_closed_pattern()
         if init_hist_bar_key:
             self._last_macd_hist_signal_bar_key = init_hist_bar_key
@@ -307,6 +335,11 @@ class MABot(BCSBaseBot):
             "rsi_period": int(getattr(self, "rsi_period", 14) or 14),
             "rsi_overbought": float(getattr(self, "rsi_overbought", 70) or 70),
             "rsi_oversold": float(getattr(self, "rsi_oversold", 30) or 30),
+            "use_elliott": bool(getattr(self, "use_elliott", False)),
+            "elliott_zigzag_pct": round(float(getattr(self, "elliott_zigzag_pct", 0.8) or 0.8), 4),
+            "elliott_pivot_bars": int(getattr(self, "elliott_pivot_bars", 3) or 3),
+            "elliott_cluster_tolerance_pct": round(float(getattr(self, "elliott_cluster_tolerance_pct", 0.45) or 0.45), 4),
+            "elliott_require_confirmation": bool(getattr(self, "elliott_require_confirmation", True)),
             "max_position_percent": round(float(getattr(self, "max_position_percent", 50.0) or 50.0), 4),
             "adverse_exit_percent": round(float(getattr(self, "adverse_exit_percent", 0.7) or 0.7), 4),
             "use_trailing_stop": bool(getattr(self, "use_trailing_stop", False)),
@@ -542,6 +575,12 @@ class MABot(BCSBaseBot):
                     "rsi_period": self.rsi_period,
                     "rsi_overbought": getattr(self, "rsi_overbought", 70),
                     "rsi_oversold": getattr(self, "rsi_oversold", 30),
+                    "use_elliott": bool(getattr(self, "use_elliott", False)),
+                    "elliott_zigzag_pct": round(float(getattr(self, "elliott_zigzag_pct", 0.8) or 0.8), 4),
+                    "elliott_pivot_bars": int(getattr(self, "elliott_pivot_bars", 3) or 3),
+                    "elliott_cluster_tolerance_pct": round(float(getattr(self, "elliott_cluster_tolerance_pct", 0.45) or 0.45), 4),
+                    "elliott_require_confirmation": bool(getattr(self, "elliott_require_confirmation", True)),
+                    "elliott": self._build_elliott_state_snapshot(eff_scale),
                     "max_position_percent": getattr(self, "max_position_percent", 50.0),
                     "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
                     "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
@@ -622,11 +661,47 @@ class MABot(BCSBaseBot):
         one_step_hist = step * abs(k_f - k_s) * (1.0 - k_sig)
         return max(one_step_hist * 1.5, step * 0.05, 1e-9)
 
+    def _build_elliott_state_snapshot(self, eff_scale: int = 4) -> Optional[Dict[str, Any]]:
+        """Формирует компактный снимок состояния волн Эллиотта для сохранения в state.json и отображения в UI."""
+        if not getattr(self, "use_elliott", False):
+            return None
+        st = getattr(self, "_elliott_status", None) or {}
+        prim_cl = st.get("primary_cluster")
+        prim_compact = None
+        if isinstance(prim_cl, dict):
+            prim_compact = {
+                "center_price": round(float(prim_cl.get("center_price") or 0.0), eff_scale),
+                "low_price": round(float(prim_cl.get("low_price") or 0.0), eff_scale),
+                "high_price": round(float(prim_cl.get("high_price") or 0.0), eff_scale),
+                "target_wave": prim_cl.get("target_wave"),
+                "role": prim_cl.get("role"),
+                "ratios": prim_cl.get("ratios") or [],
+                "distinct_sources_count": int(prim_cl.get("distinct_sources_count") or 0),
+            }
+        inv_p = st.get("invalidation_price")
+        return {
+            "pattern_type": st.get("pattern_type"),
+            "pattern_direction": st.get("pattern_direction"),
+            "current_wave": st.get("current_wave"),
+            "sub_type": st.get("sub_type"),
+            "trend_state": st.get("trend_state"),
+            "invalidation_price": round(float(inv_p), eff_scale) if inv_p is not None else None,
+            "extended_wave": st.get("extended_wave"),
+            "alternation_expected": st.get("alternation_expected"),
+            "in_cluster": bool(st.get("in_cluster", False)),
+            "primary_cluster": prim_compact,
+            "divergence_detected": bool(st.get("divergence_detected", False)),
+            "divergence_reason": st.get("divergence_reason") or "",
+            "price_action_confirmed": bool(st.get("price_action_confirmed", False)),
+            "wave3_max_macd_confirmed": bool(st.get("wave3_max_macd_confirmed", False)),
+            "notes": list(st.get("notes") or [])[:4],
+        }
+
     def _load_historical_candles(self) -> bool:
         # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
-        # запрашиваем оптимальный объем (250-350 свечей), чтобы гарантированно
-        # охватывать актуальную сессию и не упираться в лимиты пагинации API (500)
-        required_candles = 300
+        # запрашиваем оптимальный объем (300 или 600 свечей при включенном Эллиотте),
+        # чтобы гарантированно охватывать полный волновой цикл и актуальную сессию.
+        required_candles = 600 if getattr(self, "use_elliott", False) else 300
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -642,7 +717,7 @@ class MABot(BCSBaseBot):
                 )
                 # Для БКС и Т-Банка не используем среднюю цену стакана (mid_price) для модификации свечи:
                 # опираемся строго на реальные биржевые бары и тики из свечного потока брокера
-                if not self._uses_native_stream_candles():
+                if not getattr(self, 'closed_candles_only', False) and not self._uses_native_stream_candles():
                     try:
                         cur_p = self.get_current_price(force_update=True)
                         if cur_p and cur_p > 0:
@@ -657,7 +732,7 @@ class MABot(BCSBaseBot):
         """
         Периодическая (раз в 15 минут, при открытии сессии и после переподключения потока)
         синхронизация исторических свечей для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper/MOEX ISS).
-        Устраняет накопленное отклонение EMA/MACD/RSI без перезапуска робота и атомарно очищает
+        Устраняет накопное отклонение EMA/MACD/RSI без перезапуска робота и атомарно очищает
         возможные фантомные бары на стыках сессий / клирингах.
         """
         broker_id_val = getattr(self, "broker_id", "bcs")
@@ -666,12 +741,12 @@ class MABot(BCSBaseBot):
             else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else ("Paper (MOEX ISS)" if broker_id_val == "paper" else "БКС")))
         )
         try:
-            required_candles = 300
+            required_candles = 600 if getattr(self, "use_elliott", False) else 300
             candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
             if not candles_data:
                 return False
 
-            temp_store = CandleStore(max_candles=300)
+            temp_store = CandleStore(max_candles=required_candles)
             temp_store.bulk_load(candles_data)
             new_valid = temp_store.valid_candles()
             if not new_valid or len(new_valid) < max(self.slow_period, 10):
@@ -1002,6 +1077,7 @@ class MABot(BCSBaseBot):
             self._post_adverse_bias_pending = True
             self._latched_macd_signal = None
             self._latched_ma_signal = None
+            self._latched_elliott_signal = None
         if now_ts - float(getattr(self, '_last_clearing_exit_defer_log_ts', 0.0) or 0.0) >= 30.0:
             self._last_clearing_exit_defer_log_ts = now_ts
             logger.info(
@@ -1074,6 +1150,7 @@ class MABot(BCSBaseBot):
                     self._post_adverse_bias_pending = True
                     self._latched_macd_signal = None
                     self._latched_ma_signal = None
+                    self._latched_elliott_signal = None
                     self._adverse_exit_block_until['long'] = 0.0
                     self.last_signal = 'SELL'
                     return True
@@ -1109,6 +1186,7 @@ class MABot(BCSBaseBot):
                     self._post_adverse_bias_pending = True
                     self._latched_macd_signal = None
                     self._latched_ma_signal = None
+                    self._latched_elliott_signal = None
                     self._adverse_exit_block_until['long'] = 0.0
                     self.last_signal = 'SELL'
                     return True
@@ -1149,6 +1227,7 @@ class MABot(BCSBaseBot):
                     self._post_adverse_bias_pending = True
                     self._latched_macd_signal = None
                     self._latched_ma_signal = None
+                    self._latched_elliott_signal = None
                     self._adverse_exit_block_until['short'] = 0.0
                     self.last_signal = 'BUY'
                     return True
@@ -1184,6 +1263,7 @@ class MABot(BCSBaseBot):
                     self._post_adverse_bias_pending = True
                     self._latched_macd_signal = None
                     self._latched_ma_signal = None
+                    self._latched_elliott_signal = None
                     self._adverse_exit_block_until['short'] = 0.0
                     self.last_signal = 'BUY'
                     return True
@@ -1374,9 +1454,32 @@ class MABot(BCSBaseBot):
         setattr(self, orig_attr, hyst_origin_side)
         return sig
 
+    def _get_closed_candles_for_elliott(self, valid: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """
+        Возвращает строго закрытые свечи для волновой разметки Эллиотта (без перерисовки на текущей
+        формирующейся живой свече) и ключ последнего закрытого бара.
+        """
+        if not valid:
+            return [], None
+        if getattr(self, 'closed_candles_only', False):
+            return valid, (candle_key(valid[-1]) or None)
+        last_c_key = candle_key(valid[-1])
+        try:
+            bucket_key = self._get_current_bucket_time()
+        except Exception:
+            bucket_key = ""
+        if last_c_key and bucket_key and last_c_key >= bucket_key and len(valid) >= 2:
+            closed_list = valid[:-1]
+            return closed_list, (candle_key(closed_list[-1]) or None)
+        return valid, (last_c_key or None)
+
     def update_indicators(self) -> None:
         valid = self.store.valid_candles() if hasattr(self, 'store') else self.candles
-        if not valid or len(valid) < max(self.slow_period, 2):
+        min_bars = max(
+            self.slow_period if getattr(self, 'use_ma', True) else 2,
+            10 if getattr(self, 'use_elliott', False) else 2,
+        )
+        if not valid or len(valid) < min_bars:
             return
         self.candles = valid
         self.prev_fast_ma = self.fast_ma
@@ -1445,6 +1548,16 @@ class MABot(BCSBaseBot):
                     self.rsi_hist.append(self.rsi_value)
                     if len(self.rsi_hist) > 100:
                         self.rsi_hist.pop(0)
+
+            if getattr(self, 'use_elliott', False) and getattr(self, 'elliott_tracker', None) is not None:
+                closed_candles, closed_key = self._get_closed_candles_for_elliott(valid)
+                if closed_candles and closed_key != getattr(self, '_last_elliott_eval_bar_key', None):
+                    self._last_elliott_eval_bar_key = closed_key
+                    ew_res = self.elliott_tracker.update(closed_candles, closed_only=True)
+                    self._elliott_status = ew_res
+                    ew_sig = ew_res.get('signal') if isinstance(ew_res, dict) else None
+                    if ew_sig in ('BUY', 'SELL'):
+                        self._latched_elliott_signal = ew_sig
         except Exception as e:
             logger.error(f"Indicators update error: {e}")
 
@@ -1722,6 +1835,22 @@ class MABot(BCSBaseBot):
             return 'SELL'
         return None
 
+    def check_signal_elliott_wave(self) -> Optional[str]:
+        if not getattr(self, 'use_elliott', False) or getattr(self, 'elliott_tracker', None) is None:
+            return None
+        if getattr(self, '_latched_elliott_signal', None):
+            sig = self._latched_elliott_signal
+            self._latched_elliott_signal = None
+            return sig
+        valid = self.store.valid_candles() if hasattr(self, 'store') else self.candles
+        closed_candles, closed_key = self._get_closed_candles_for_elliott(valid or [])
+        if closed_candles and closed_key != getattr(self, '_last_elliott_eval_bar_key', None):
+            self._last_elliott_eval_bar_key = closed_key
+            ew_res = self.elliott_tracker.update(closed_candles, closed_only=True)
+            self._elliott_status = ew_res
+            return ew_res.get('signal') if isinstance(ew_res, dict) else None
+        return None
+
     def get_all_signals(self) -> Dict[str, Optional[str]]:
         signals = {}
         for strategy in self.strategies:
@@ -1736,6 +1865,8 @@ class MABot(BCSBaseBot):
                 sig = self.check_signal_macd_hist()
             elif strategy == 'rsi':
                 sig = self.check_signal_rsi()
+            elif strategy == 'elliott_wave':
+                sig = self.check_signal_elliott_wave()
             if sig:
                 signals[strategy] = sig
         self._last_signals = dict(signals)
@@ -1829,6 +1960,11 @@ class MABot(BCSBaseBot):
                         st_sig = 'BUY'
                     elif self.rsi_value >= max(50, self.rsi_overbought - 12):
                         st_sig = 'SELL'
+            elif strategy == 'elliott_wave':
+                ew_st = getattr(self, '_elliott_status', None) or {}
+                ew_trend = ew_st.get('trend_state')
+                if ew_trend in ('BUY', 'SELL'):
+                    st_sig = ew_trend
             if st_sig:
                 state_signals[strategy] = st_sig
         return state_signals
@@ -1849,8 +1985,8 @@ class MABot(BCSBaseBot):
     def _evaluate_bias_trend_signal(self) -> Optional[str]:
         """
         Оценивает фактическое направление тренда по правилу Bias:
-        - Если включены и MA, и MACD вместе: оба должны показывать бычий тренд (BUY) или оба медвежий (SELL).
-        - Если настроен один трендовый параметр (MA или MACD, либо единственный RSI):
+        - Если включены и MA, и MACD (и/или Elliott Wave) вместе: активные трендовые стратегии должны показывать единый тренд (BUY или SELL).
+        - Если настроен один трендовый параметр (MA, MACD, Elliott Wave либо единственный RSI):
           возвращает сигнал по нему (Bullish -> BUY, Bearish -> SELL).
         Используется как для первой сделки (Bias), так и для повторной оценки на следующей свече после ADVERSE-EXIT.
         """
@@ -1862,6 +1998,10 @@ class MABot(BCSBaseBot):
             getattr(self, 'use_macd', False)
             or getattr(self, 'use_macd_hist', False)
             or any('macd' in s for s in (self.strategies or []))
+        )
+        elliott_active = bool(
+            getattr(self, 'use_elliott', False)
+            or any(str(s).lower() == 'elliott_wave' for s in (self.strategies or []))
         )
 
         ma_dir: Optional[str] = None
@@ -1882,6 +2022,13 @@ class MABot(BCSBaseBot):
                 macd_dir = 'BUY'
             elif diff < -1e-12:
                 macd_dir = 'SELL'
+
+        elliott_dir: Optional[str] = None
+        if elliott_active:
+            ew_st = getattr(self, '_elliott_status', None) or {}
+            ew_trend = ew_st.get('trend_state')
+            if ew_trend in ('BUY', 'SELL'):
+                elliott_dir = ew_trend
 
         bias_sig: Optional[str] = None
         bias_reason = ""
@@ -1907,6 +2054,15 @@ class MABot(BCSBaseBot):
                 bias_sig = macd_dir
                 bias_sources = macd_keys
                 bias_reason = f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
+        elif elliott_active:
+            if elliott_dir is not None:
+                ew_st = getattr(self, '_elliott_status', None) or {}
+                bias_sig = elliott_dir
+                bias_sources = ['elliott_wave']
+                bias_reason = (
+                    f"Elliott Wave ({ew_st.get('pattern_type')} W{ew_st.get('current_wave')}) -> "
+                    f"{'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
+                )
         elif getattr(self, 'use_rsi', False) and self.rsi_value is not None:
             if self.rsi_value <= self.rsi_oversold:
                 bias_sig = 'BUY'
@@ -1916,6 +2072,13 @@ class MABot(BCSBaseBot):
                 bias_sig = 'SELL'
                 bias_sources = ['rsi']
                 bias_reason = f"RSI ({self.rsi_value:.1f} >= {self.rsi_overbought}) -> BEARISH"
+
+        if elliott_active and (ma_active or macd_active) and bias_sig is not None:
+            if elliott_dir is None or elliott_dir != bias_sig:
+                return None
+            ew_st = getattr(self, '_elliott_status', None) or {}
+            bias_sources.append('elliott_wave')
+            bias_reason += f" + Elliott ({ew_st.get('pattern_type')} W{ew_st.get('current_wave')})"
 
         if not bias_sig:
             return None
@@ -2413,15 +2576,21 @@ class MABot(BCSBaseBot):
                 # Для БКС и Т-Банка живая свеча формируется строго по существующим тикам/свечам из потока брокера,
                 # средняя цена стакана (mid_price) при отсутствии тиков НЕ используется для модификации свечи.
                 curr_p = self.get_current_price(force_update=False) or self._get_price_safe(max_age=5)
+                no_indicators_yet = (
+                    self.fast_ma is None
+                    and self.macd_line is None
+                    and self.rsi_value is None
+                    and (not getattr(self, 'use_elliott', False) or not (getattr(self, '_elliott_status', None) or {}).get('pattern_type'))
+                )
                 if not getattr(self, 'closed_candles_only', False):
                     if not self._uses_native_stream_candles():
                         if curr_p and self._update_live_candle(curr_p):
                             self.update_indicators()
-                        elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                        elif no_indicators_yet:
                             self.update_indicators()
-                    elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                    elif no_indicators_yet:
                         self.update_indicators()
-                elif self.fast_ma is None and self.macd_line is None and self.rsi_value is None:
+                elif no_indicators_yet:
                     self.update_indicators()
 
                 # Двухфазная сверка статусов активных заявок по REST (защита от потери WS-событий)
@@ -2447,6 +2616,7 @@ class MABot(BCSBaseBot):
                     if getattr(self, '_adverse_exit_bar_key', None) == prev_bar_key:
                         self._latched_ma_signal = None
                         self._latched_macd_signal = None
+                        self._latched_elliott_signal = None
                     # Снимаем побарную блокировку повторного входа в ту же сторону после ADVERSE-EXIT при открытии новой свечи
                     if getattr(self, '_adverse_exit_bar_key', None) and getattr(self, '_adverse_exit_bar_key', None) != curr_bar_key:
                         if getattr(self, '_adverse_exit_locked_side', None):
@@ -2855,6 +3025,7 @@ class MABot(BCSBaseBot):
                 if same_adverse_bar:
                     self._latched_ma_signal = None
                     self._latched_macd_signal = None
+                    self._latched_elliott_signal = None
                     if signal:
                         if time_module.time() - getattr(self, '_last_locked_bar_log_ts', 0.0) >= 60.0:
                             self._last_locked_bar_log_ts = time_module.time()

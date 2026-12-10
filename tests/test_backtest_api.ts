@@ -8,6 +8,7 @@ import express from 'express';
 import { apiRouter } from '../src/server/apiRouter';
 import { signSessionToken } from '../src/server/cryptoService';
 import { userStore } from '../src/server/userStore';
+import { backtestStore } from '../src/server/backtestStore';
 import {
   backtestService,
   BacktestHttpError,
@@ -1164,6 +1165,240 @@ test('validateAndNormalizeBacktestRequest normalizes futures per_contract commis
   assert.equal(normalizedOptIn.allow_min_one_contract, true);
   assert.equal(normalizedOptIn.auto_close_on_expiration, false);
 });
+
+test('validateAndNormalizeBacktestRequest handles Elliott Wave strategy, aliases, warmup default=600, and strict bounds', () => {
+  const fakeUser: any = {
+    id: 'ew-user-1',
+    email: 'ew@example.com',
+    name: 'Elliott Trader',
+    role: 'trader',
+    bots: [
+      {
+        id: 'ew-bot-1',
+        name: 'SBER Elliott Bot',
+        ticker: 'SBER',
+        botType: 'multik',
+        strategies: ['elliott_wave'],
+        useElliott: true,
+        elliottZigzagPct: 1.1,
+        elliottPivotBars: 4,
+        elliottClusterTolerancePct: 0.6,
+        elliottRequireConfirmation: false,
+      },
+    ],
+  };
+
+  // Alias normalization in strategies & strategyWeights + auto multik + 600 warmup bars
+  const normalizedAlias = validateAndNormalizeBacktestRequest(
+    {
+      ticker: 'GAZP',
+      mode: 'm1_fast',
+      startDate: '2026-04-01',
+      endDate: '2026-04-10',
+      strategies: ['elliott', 'macd'],
+      strategyWeights: { elliottwave: 2.5, macd: 1.0 },
+      elliottZigzagPct: 1.25,
+      elliottPivotBars: 5,
+      elliottClusterTolerancePct: 0.5,
+      elliottRequireConfirmation: false,
+    },
+    fakeUser
+  );
+
+  assert.equal(normalizedAlias.strategy, 'multik');
+  assert.equal(normalizedAlias.use_elliott, true);
+  assert.deepEqual(normalizedAlias.strategies, ['elliott_wave', 'macd']);
+  assert.deepEqual(normalizedAlias.strategy_weights, { elliott_wave: 2.5, macd: 1.0 });
+  assert.equal(normalizedAlias.warmup_bars, 600);
+  assert.equal(normalizedAlias.elliott_zigzag_pct, 1.25);
+  assert.equal(normalizedAlias.elliott_pivot_bars, 5);
+  assert.equal(normalizedAlias.elliott_cluster_tolerance_pct, 0.5);
+  assert.equal(normalizedAlias.elliott_require_confirmation, false);
+
+  // Owned bot inheritance
+  const inheritedFromBot = validateAndNormalizeBacktestRequest(
+    {
+      botId: 'ew-bot-1',
+      mode: 'm1_fast',
+      startDate: '2026-04-01',
+      endDate: '2026-04-10',
+    },
+    fakeUser
+  );
+  assert.equal(inheritedFromBot.use_elliott, true);
+  assert.equal(inheritedFromBot.warmup_bars, 600);
+  assert.equal(inheritedFromBot.elliott_zigzag_pct, 1.1);
+  assert.equal(inheritedFromBot.elliott_pivot_bars, 4);
+  assert.equal(inheritedFromBot.elliott_cluster_tolerance_pct, 0.6);
+  assert.equal(inheritedFromBot.elliott_require_confirmation, false);
+
+  // Strict bounds validation
+  for (const invalidPatch of [
+    { elliottZigzagPct: 50 },
+    { elliottZigzagPct: 0.01 },
+    { elliottPivotBars: 0 },
+    { elliottPivotBars: 25 },
+    { elliottClusterTolerancePct: -1 },
+  ]) {
+    assert.throws(
+      () =>
+        validateAndNormalizeBacktestRequest(
+          {
+            ticker: 'SBER',
+            strategy: 'multik',
+            mode: 'm1_fast',
+            startDate: '2026-04-01',
+            endDate: '2026-04-05',
+            useElliott: true,
+            ...invalidPatch,
+          },
+          fakeUser
+        ),
+      (err: any) => err instanceof BacktestHttpError && err.status === 400 && err.code === 'OUT_OF_RANGE'
+    );
+  }
+});
+
+test('backtestStore strips report.elliott and Elliott params when includeConfig is false', () => {
+  const sampleRec: any = {
+    id: 'bt-ew-test',
+    userId: 'user-demo-1',
+    authorName: 'Demo',
+    title: 'SBER Elliott Backtest',
+    isPublic: true,
+    includeConfig: false,
+    shareToken: 'share_ew_token_123',
+    viewsCount: 0,
+    createdAt: '2026-04-01T00:00:00.000Z',
+    updatedAt: '2026-04-01T00:00:00.000Z',
+    params: {
+      strategy: 'multik',
+      mode: 'm1_fast',
+      ticker: 'SBER',
+      timeframe: 'M5',
+      broker: 'bcs',
+      startDate: '2026-04-01',
+      endDate: '2026-04-10',
+      useElliott: true,
+      elliottZigzagPct: 0.9,
+      elliottPivotBars: 3,
+      elliottClusterTolerancePct: 0.45,
+      elliottRequireConfirmation: true,
+    },
+    report: {
+      ok: true,
+      strategy: 'multik',
+      mode: 'm1_fast',
+      broker_profile: 'bcs',
+      dataset: {
+        ticker: 'SBER',
+        timeframe: 'M5',
+        start_utc: '2026-04-01T00:00:00Z',
+        end_utc: '2026-04-10T00:00:00Z',
+        bars_count: 1,
+        warmup_bars_used: 600,
+      },
+      summary: {
+        initial_cash: 100000,
+        final_equity: 105000,
+        net_profit: 5000,
+        return_percent: 5,
+        max_drawdown_percent: 1.2,
+        total_trades: 4,
+        winning_trades: 3,
+        losing_trades: 1,
+        win_rate: 75,
+        total_commission: 20,
+        use_elliott: true,
+      },
+      elliott: {
+        pattern_type: 'impulse',
+        pattern_direction: 'up',
+        current_wave: 'wave_3',
+        trend_state: 'BUY',
+        in_cluster: true,
+        pivots: [{ idx: 10, price: 290, kind: 'low', time: '2026-04-01T07:00:00Z', wave_label: '2' }],
+        clusters: [{ center_price: 295, low_price: 294, high_price: 296, target_wave: '3', role: 'entry', levels_count: 3, ratios: [0.618, 1.618] }],
+      },
+      candles: [
+        {
+          time: '2026-04-01T07:00:00Z',
+          open: 290,
+          high: 292,
+          low: 289,
+          close: 291,
+          volume: 1000,
+          fast_ma: 290.5,
+          rsi: 55,
+        },
+      ],
+      trades: [],
+      equity_curve: [],
+    },
+  };
+
+  const hiddenView = backtestStore.toMarketplaceBacktestView(sampleRec, false, false);
+  assert.equal((hiddenView.params as any).useElliott, undefined);
+  assert.equal((hiddenView.params as any).elliottZigzagPct, undefined);
+  assert.equal(hiddenView.report.elliott, undefined);
+  assert.equal(hiddenView.report.candles[0].fast_ma, undefined);
+  assert.equal(hiddenView.report.candles[0].rsi, undefined);
+
+  const openView = backtestStore.toMarketplaceBacktestView(sampleRec, true, false);
+  assert.equal((openView.params as any).useElliott, true);
+  assert.equal((openView.params as any).elliottZigzagPct, 0.9);
+  assert.ok(openView.report.elliott);
+  assert.equal(openView.report.elliott?.current_wave, 'wave_3');
+});
+
+test('userStore recovers Elliott params from multik_state and tracks changes in config signature', () => {
+  const recovered = userStore.mergeBotConfigPreservingDefined(
+    {},
+    {
+      id: 'nonexistent-ew-bot',
+      botType: 'multik',
+      strategies: ['elliott_wave'],
+      state: {
+        multik_state: {
+          use_elliott: true,
+          elliott_zigzag_pct: 1.4,
+          elliott_pivot_bars: 5,
+          elliott_cluster_tolerance_pct: 0.7,
+          elliott_require_confirmation: false,
+        },
+      },
+    }
+  );
+
+  assert.equal(recovered.useElliott, true);
+  assert.equal(recovered.elliottZigzagPct, 1.4);
+  assert.equal(recovered.elliottPivotBars, 5);
+  assert.equal(recovered.elliottClusterTolerancePct, 0.7);
+  assert.equal(recovered.elliottRequireConfirmation, false);
+
+  const sigA = userStore.computeBotTradingSettingsSignature({
+    botType: 'multik',
+    ticker: 'SBER',
+    strategies: ['elliott_wave'],
+    useElliott: true,
+    elliottZigzagPct: 0.8,
+    elliottPivotBars: 3,
+    elliottClusterTolerancePct: 0.45,
+    elliottRequireConfirmation: true,
+  });
+  const sigB = userStore.computeBotTradingSettingsSignature({
+    botType: 'multik',
+    ticker: 'SBER',
+    strategies: ['elliott_wave'],
+    useElliott: true,
+    elliottZigzagPct: 1.2,
+    elliottPivotBars: 3,
+    elliottClusterTolerancePct: 0.45,
+    elliottRequireConfirmation: true,
+  });
+  assert.notEqual(sigA, sigB);
+});
+
 
 
 
