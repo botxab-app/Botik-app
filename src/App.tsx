@@ -47,7 +47,7 @@ import { LiveBotCounter } from './components/Footer/LiveBotCounter';
 import { Heart } from 'lucide-react';
 
 import { StepWizard } from './components/Wizard/StepWizard';
-import { MartingaleVisualizer } from './components/Calculator/MartingaleVisualizer';
+import { BacktestView, BacktestPageTab } from './components/Backtest/BacktestView';
 import { PresetsView } from './components/Presets/PresetsView';
 import { SavePresetModal } from './components/Presets/SavePresetModal';
 import { KnowledgeView } from './components/KnowledgeBase/KnowledgeView';
@@ -66,13 +66,13 @@ import { StatisticsView } from './components/Statistics/StatisticsView';
 import { SharedBacktestModal } from './components/Modals/SharedBacktestModal';
 import { BannerInternalTarget } from './types/banner';
 
-type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
+type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'backtest' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
 
 const VALID_APP_TABS: Set<AppTab> = new Set([
   'dashboard',
   'statistics',
   'wizard',
-  'calculator',
+  'backtest',
   'presets',
   'knowledge',
   'token',
@@ -80,20 +80,38 @@ const VALID_APP_TABS: Set<AppTab> = new Set([
   'cp',
 ]);
 
+function isLegacyCalculatorEntry(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+  if (pathSeg === 'calculator') return true;
+  if (!pathSeg) {
+    try {
+      return sessionStorage.getItem('botik_active_tab') === 'calculator';
+    } catch (_) {}
+  }
+  return false;
+}
+
 function resolveInitialAppTab(): AppTab {
   if (typeof window === 'undefined') return 'dashboard';
   const searchParams = new URLSearchParams(window.location.search);
   if (searchParams.get('tab') === 'bonuses' || searchParams.get('payment')) {
     return 'profile';
   }
-  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as AppTab;
-  if (pathSeg && VALID_APP_TABS.has(pathSeg)) {
-    return pathSeg;
+  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+  if (pathSeg === 'calculator') {
+    return 'backtest';
+  }
+  if (pathSeg && VALID_APP_TABS.has(pathSeg as AppTab)) {
+    return pathSeg as AppTab;
   }
   try {
-    const savedTab = sessionStorage.getItem('botik_active_tab') as AppTab | null;
-    if (savedTab && VALID_APP_TABS.has(savedTab)) {
-      return savedTab;
+    const savedTab = sessionStorage.getItem('botik_active_tab');
+    if (savedTab === 'calculator') {
+      return 'backtest';
+    }
+    if (savedTab && VALID_APP_TABS.has(savedTab as AppTab)) {
+      return savedTab as AppTab;
     }
   } catch (_) {}
   return 'dashboard';
@@ -103,6 +121,10 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const [activeTab, setActiveTab] = useState<AppTab>(() => resolveInitialAppTab());
   const [statsFocusBotId, setStatsFocusBotId] = useState<string | null>(null);
+  const [backtestFocusConfig, setBacktestFocusConfig] = useState<BotConfig | null>(null);
+  const [backtestInitialSubTab, setBacktestInitialSubTab] = useState<BacktestPageTab | undefined>(() =>
+    isLegacyCalculatorEntry() ? 'calculator' : undefined
+  );
   const [profileSubTab, setProfileSubTab] = useState<'general' | 'bonuses' | 'notifications' | 'security' | 'bcs_api' | 'subscription'>(() => {
     if (typeof window !== 'undefined') {
       const sp = new URLSearchParams(window.location.search);
@@ -334,9 +356,12 @@ export default function App() {
     }
 
     const handlePopState = () => {
-      const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] as AppTab;
-      if (pathSeg && VALID_APP_TABS.has(pathSeg)) {
-        setActiveTab(pathSeg);
+      const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+      if (pathSeg === 'calculator') {
+        setBacktestInitialSubTab('calculator');
+        setActiveTab('backtest');
+      } else if (pathSeg && VALID_APP_TABS.has(pathSeg as AppTab)) {
+        setActiveTab(pathSeg as AppTab);
       } else {
         setActiveTab('dashboard');
       }
@@ -1528,6 +1553,11 @@ export default function App() {
               setStatsFocusBotId(botId);
               setActiveTab('statistics');
             }}
+            onOpenBacktest={(cfg) => {
+              setBacktestFocusConfig(cfg);
+              setBacktestInitialSubTab('runner');
+              setActiveTab('backtest');
+            }}
             onBannerNavigate={handleBannerInternalNavigate}
           />
         )}
@@ -1577,21 +1607,21 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'calculator' && (
-              <MartingaleVisualizer
-                onUseConfig={(calcConfig) => {
-                  setEditingConfig({
-                    id: `bot-${Date.now()}`,
-                    name: calcConfig.name || `Робот ${calcConfig.ticker || 'SBER'}`,
-                    ticker: calcConfig.ticker || 'SBER',
-                    E: calcConfig.E || 50000,
-                    C: calcConfig.C ?? 0.8,
-                    P: calcConfig.P ?? 1.5,
-                    Z: calcConfig.Z ?? 0.8,
-                    orderType: 'market',
-                    createdAt: new Date().toISOString(),
-                    updatedAt: new Date().toISOString(),
-                  });
+            {activeTab === 'backtest' && (
+              <BacktestView
+                configs={configs}
+                customPresets={customPresets}
+                initialBotConfig={backtestFocusConfig}
+                onConsumeInitialBotConfig={() => setBacktestFocusConfig(null)}
+                initialSubTab={backtestInitialSubTab}
+                onConsumeInitialSubTab={() => setBacktestInitialSubTab(undefined)}
+                onCreateBotFromConfig={(partialCfg) => {
+                  setEditingConfig(
+                    buildFullBotConfigFromPartial({
+                      ...partialCfg,
+                      id: `bot-${Date.now()}`,
+                    })
+                  );
                   setActiveTab('wizard');
                 }}
               />

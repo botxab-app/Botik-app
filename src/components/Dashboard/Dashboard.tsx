@@ -38,7 +38,6 @@ import { getTariffByRole } from '../../types/tariff';
 import { StopAllConfirmModal } from '../Modals/StopAllConfirmModal';
 import { EditActiveBotModal } from '../Modals/EditActiveBotModal';
 import { SharePnlModal, ShareBotTarget } from '../Modals/SharePnlModal';
-import { BacktestModal } from '../Modals/BacktestModal';
 import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
 import { BannerInternalTarget } from '../../types/banner';
 
@@ -66,6 +65,7 @@ interface DashboardProps {
   onSyncConfigFile?: () => void;
   onRequireProModal?: (botName: string) => void;
   onOpenStatistics?: (botId: string) => void;
+  onOpenBacktest?: (config: BotConfig) => void;
   onBannerNavigate?: (target: BannerInternalTarget) => void;
 }
 
@@ -93,6 +93,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onSyncConfigFile,
   onRequireProModal,
   onOpenStatistics,
+  onOpenBacktest,
   onBannerNavigate,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -127,7 +128,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [activeBotToEdit, setActiveBotToEdit] = useState<BotConfig | null>(null);
   const [isSharePnlModalOpen, setIsSharePnlOpen] = useState(false);
   const [shareBotTarget, setShareBotTarget] = useState<ShareBotTarget | null>(null);
-  const [backtestTarget, setBacktestTarget] = useState<BotConfig | null>(null);
   const [pnlPercentByBot, setPnlPercentByBot] = useState<Record<string, boolean>>({});
 
   // Close actions dropdown on click outside
@@ -1034,14 +1034,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               <Terminal className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => setBacktestTarget(config)}
-                            className="p-1.5 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 rounded-lg transition-colors cursor-pointer"
-                            title="Бэктест на истории"
-                          >
-                            <FlaskConical className="w-3.5 h-3.5" />
-                          </button>
+                          {onOpenBacktest && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBacktest(config)}
+                              className="p-1.5 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 rounded-lg transition-colors cursor-pointer"
+                              title="Бэктест на истории"
+                            >
+                              <FlaskConical className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {onOpenStatistics && (
                             <button
                               type="button"
@@ -1102,7 +1104,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onRequireProModal={onRequireProModal}
               onShare={(cfg, st, pi) => setShareBotTarget({ config: cfg, state: st, processInfo: pi })}
               onOpenStatistics={onOpenStatistics}
-              onOpenBacktest={(cfg) => setBacktestTarget(cfg)}
+              onOpenBacktest={onOpenBacktest}
             />
           ))}
         </div>
@@ -1149,14 +1151,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
         activeBots={activeBots}
         configs={configs}
         currentUser={currentUser}
-      />
-
-      {/* MODAL: HISTORICAL BACKTEST */}
-      <BacktestModal
-        isOpen={Boolean(backtestTarget)}
-        onClose={() => setBacktestTarget(null)}
-        config={backtestTarget || {}}
-        sourceBotId={backtestTarget?.id}
       />
 
     </div>

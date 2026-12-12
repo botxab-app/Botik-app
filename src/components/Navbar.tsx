@@ -3,7 +3,7 @@ import {
   Bot, 
   PlusCircle, 
   Layers, 
-  Calculator, 
+  FlaskConical, 
   Sliders, 
   BookOpen, 
   KeyRound,
@@ -21,8 +21,8 @@ import { ThemeToggle } from './ThemeToggle';
 import { NotificationBell } from './Notifications/NotificationBell';
 
 interface NavbarProps {
-  activeTab: 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
-  setActiveTab: (tab: 'dashboard' | 'statistics' | 'wizard' | 'calculator' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp') => void;
+  activeTab: 'dashboard' | 'statistics' | 'wizard' | 'backtest' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
+  setActiveTab: (tab: 'dashboard' | 'statistics' | 'wizard' | 'backtest' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp') => void;
   activeBotsCount: number;
   totalBotsCount: number;
   hasValidToken: boolean;
@@ -234,15 +234,15 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
 
               <button
-                onClick={() => setActiveTab('calculator')}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
-                  activeTab === 'calculator'
+                onClick={() => setActiveTab('backtest')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'backtest'
                     ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-semibold shadow-2xs border border-indigo-100 dark:border-indigo-800/60'
                     : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <Calculator className="w-4 h-4" />
-                <span>Калькулятор лесенки</span>
+                <FlaskConical className="w-4 h-4" />
+                <span>Бэктест</span>
               </button>
 
               <button
@@ -463,14 +463,14 @@ export const Navbar: React.FC<NavbarProps> = ({
               Статистика
             </button>
             <button
-              onClick={() => setActiveTab('calculator')}
+              onClick={() => setActiveTab('backtest')}
               className={`px-2.5 py-1 rounded-lg whitespace-nowrap font-medium shrink-0 ${
-                activeTab === 'calculator' 
+                activeTab === 'backtest' 
                   ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-semibold' 
                   : 'text-gray-500 dark:text-slate-400'
               }`}
             >
-              Калькулятор
+              Бэктест
             </button>
             <button
               onClick={() => setActiveTab('knowledge')}

@@ -46,6 +46,13 @@ interface BacktestModalProps {
   onClose: () => void;
   config: Partial<BotConfig>;
   sourceBotId?: string;
+  variant?: 'modal' | 'page';
+  controlledSection?: 'runner' | 'history';
+  onSectionChange?: (section: 'runner' | 'history') => void;
+  onSavedCountChange?: (count: number) => void;
+  topSlot?: React.ReactNode;
+  configResetKey?: string;
+  hideStrategyOverrides?: boolean;
 }
 
 const FALLBACK_CAPABILITIES: BacktestCapabilities = {
@@ -188,7 +195,15 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   onClose,
   config,
   sourceBotId,
+  variant = 'modal',
+  controlledSection,
+  onSectionChange,
+  onSavedCountChange,
+  topSlot,
+  configResetKey,
+  hideStrategyOverrides = false,
 }) => {
+  const isPageMode = variant === 'page';
   const isFuturesBot = config.botType === 'futures';
   const strategy: BacktestStrategyType = isFuturesBot
     ? 'futures'
@@ -278,6 +293,11 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   // Stage 2: Saved backtests history & save UI state
   const [modalSection, setModalSection] = useState<'runner' | 'history'>('runner');
+  const activeSection: 'runner' | 'history' = controlledSection ?? modalSection;
+  const setActiveSection = (next: 'runner' | 'history') => {
+    setModalSection(next);
+    onSectionChange?.(next);
+  };
   const [savedList, setSavedList] = useState<SavedBacktestMeta[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState<boolean>(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -300,6 +320,10 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => {
+    onSavedCountChange?.(savedList.length);
+  }, [savedList.length, onSavedCountChange]);
+
   const loadSavedHistory = async () => {
     setIsHistoryLoading(true);
     setHistoryError(null);
@@ -311,6 +335,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       setHistoryError(res.error);
     }
   };
+
+  useEffect(() => {
+    if (isOpen && controlledSection === 'history') {
+      loadSavedHistory();
+    }
+  }, [isOpen, controlledSection]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -327,7 +357,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     };
   }, [isOpen]);
 
-  // Sync defaults when modal opens with a new bot/config
+  // Sync defaults when modal opens with a new bot/config (in page mode, sync on explicit configResetKey change)
   useEffect(() => {
     if (!isOpen) return;
     setErrorMsg(null);
@@ -339,7 +369,9 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setShareCopied(false);
     setShowPngCardModal(false);
     setSaveError(null);
-    setModalSection('runner');
+    if (!isPageMode) {
+      setModalSection('runner');
+    }
     setConfirmDeleteId(null);
     setTimeframe(config.timeframe || 'M5');
     const b = config.broker || 'bcs';
@@ -373,33 +405,53 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setTemaLongBars(config.temaLongBars ?? 3);
     setTemaShortBars(config.temaShortBars ?? 1);
     setTemaFlatExitBars(config.temaFlatExitBars ?? 0);
-  }, [
-    isOpen,
-    ticker,
-    strategy,
-    config.E,
-    config.timeframe,
-    config.broker,
-    config.maxContracts,
-    config.avoidClearingMinutes,
-    config.closeBeforeExpirationDays,
-    config.autoCloseOnExpiration,
-    config.allowMinOneContract,
-    config.fallbackStepPrice,
-    config.stepPrice,
-    config.fallbackInitialMargin,
-    config.initialMargin,
-    config.useElliott,
-    config.elliottZigzagPct,
-    config.elliottPivotBars,
-    config.elliottClusterTolerancePct,
-    config.elliottRequireConfirmation,
-    config.useTema,
-    config.temaPeriod,
-    config.temaLongBars,
-    config.temaShortBars,
-    config.temaFlatExitBars,
-  ]);
+  }, isPageMode
+    ? [isOpen, configResetKey]
+    : [
+        isOpen,
+        ticker,
+        strategy,
+        config.E,
+        config.timeframe,
+        config.broker,
+        config.maxContracts,
+        config.avoidClearingMinutes,
+        config.closeBeforeExpirationDays,
+        config.autoCloseOnExpiration,
+        config.allowMinOneContract,
+        config.fallbackStepPrice,
+        config.stepPrice,
+        config.fallbackInitialMargin,
+        config.initialMargin,
+        config.useElliott,
+        config.elliottZigzagPct,
+        config.elliottPivotBars,
+        config.elliottClusterTolerancePct,
+        config.elliottRequireConfirmation,
+        config.useTema,
+        config.temaPeriod,
+        config.temaLongBars,
+        config.temaShortBars,
+        config.temaFlatExitBars,
+      ]);
+
+  // In page mode, keep commission defaults synced when strategy type switches between spot and futures
+  useEffect(() => {
+    if (!isPageMode || !isOpen) return;
+    if (isFuturesBot) {
+      const list = capabilities.brokerFuturesTariffs?.[broker] || FALLBACK_CAPABILITIES.brokerFuturesTariffs?.[broker] || [];
+      if (list.length > 0 && !commissionTariff) {
+        applyTariffPreset(list[0].id, broker);
+        return;
+      }
+    } else if (commissionMode === 'per_contract') {
+      setCommissionMode('percent');
+      setCommissionPerContract(0);
+      setExchangeFeePerContract(0);
+      setCommissionTariff('');
+    }
+    setCommissionPct(resolveDefaultCommissionPct(capabilities, broker, isFuturesBot));
+  }, [isPageMode, isOpen, isFuturesBot]);
 
   // Abort in-flight request if modal closes
   useEffect(() => {
@@ -569,26 +621,40 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       rsiPeriod: config.rsiPeriod ?? 14,
       rsiOverbought: config.rsiOverbought ?? 70,
       rsiOversold: config.rsiOversold ?? 30,
-      useElliott,
-      elliottZigzagPct,
-      elliottPivotBars,
-      elliottClusterTolerancePct,
-      elliottRequireConfirmation,
-      useTema,
-      temaPeriod,
-      temaLongBars,
-      temaShortBars,
-      temaFlatExitBars,
+      useElliott: hideStrategyOverrides
+        ? Boolean(config.useElliott || config.strategies?.some((s) => String(s).toLowerCase().includes('elliott')))
+        : useElliott,
+      elliottZigzagPct: hideStrategyOverrides ? (config.elliottZigzagPct ?? 1.5) : elliottZigzagPct,
+      elliottPivotBars: hideStrategyOverrides ? (config.elliottPivotBars ?? 3) : elliottPivotBars,
+      elliottClusterTolerancePct: hideStrategyOverrides
+        ? (config.elliottClusterTolerancePct ?? 0.6)
+        : elliottClusterTolerancePct,
+      elliottRequireConfirmation: hideStrategyOverrides
+        ? (config.elliottRequireConfirmation ?? true)
+        : elliottRequireConfirmation,
+      useTema: hideStrategyOverrides
+        ? Boolean(config.useTema || config.strategies?.some((s) => String(s).toLowerCase() === 'tema'))
+        : useTema,
+      temaPeriod: hideStrategyOverrides ? (config.temaPeriod ?? 9) : temaPeriod,
+      temaLongBars: hideStrategyOverrides ? (config.temaLongBars ?? 3) : temaLongBars,
+      temaShortBars: hideStrategyOverrides ? (config.temaShortBars ?? 1) : temaShortBars,
+      temaFlatExitBars: hideStrategyOverrides ? (config.temaFlatExitBars ?? 0) : temaFlatExitBars,
       ...(strategy !== 'antigeil'
         ? {
             strategies: (() => {
+              const effElliott = hideStrategyOverrides
+                ? Boolean(config.useElliott || config.strategies?.some((s) => String(s).toLowerCase().includes('elliott')))
+                : useElliott;
+              const effTema = hideStrategyOverrides
+                ? Boolean(config.useTema || config.strategies?.some((s) => String(s).toLowerCase() === 'tema'))
+                : useTema;
               let list = [...(config.strategies || ['ma_cross'])];
-              if (useElliott) {
+              if (effElliott) {
                 if (!list.some((s) => String(s).toLowerCase().includes('elliott'))) list.push('elliott_wave');
               } else {
                 list = list.filter((s) => !String(s).toLowerCase().includes('elliott'));
               }
-              if (useTema) {
+              if (effTema) {
                 if (!list.some((s) => String(s).toLowerCase() === 'tema')) list.push('tema');
               } else {
                 list = list.filter((s) => String(s).toLowerCase() !== 'tema');
@@ -759,7 +825,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setSaveError(null);
     setErrorMsg(null);
     setActiveResultTab('equity');
-    setModalSection('runner');
+    setActiveSection('runner');
   };
 
   const handleDeleteSavedItem = async (id: string) => {
@@ -856,95 +922,107 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fadeIn"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="backtest-modal-title"
+      className={
+        isPageMode
+          ? 'w-full'
+          : 'fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fadeIn'
+      }
+      role={isPageMode ? undefined : 'dialog'}
+      aria-modal={isPageMode ? undefined : true}
+      aria-labelledby={isPageMode ? undefined : 'backtest-modal-title'}
     >
-      <div className="w-full max-w-6xl max-h-[94vh] bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-scaleUp">
-        {/* HEADER */}
-        <div className="px-5 py-4 border-b border-gray-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <h2
-              id="backtest-modal-title"
-              className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2 truncate"
-            >
-              <FlaskConical className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <span>Исторический бэктест стратегии</span>
-            </h2>
-            <div className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-gray-800 dark:text-slate-200">{ticker}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {isFuturesBot
-                  ? 'Futures (FORTS / SPBFUT)'
-                  : strategy === 'multik'
-                  ? 'Multik (MA / MACD / RSI / Эллиотт)'
-                  : 'Antigeil (Мартингейл)'}
-              </span>
-              {strategy === 'antigeil' ? (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    −{config.P ?? 1.5}% / {config.C ?? 0.8}x / +{config.Z ?? 0.8}%
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    {(config.tradeMode || 'both').toUpperCase()} · {formatStrategyList(config.strategies)}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
-              <button
-                type="button"
-                onClick={() => setModalSection('runner')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
-                  modalSection === 'runner'
-                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
-                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
+      <div
+        className={
+          isPageMode
+            ? 'w-full bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-xs flex flex-col overflow-hidden'
+            : 'w-full max-w-6xl max-h-[94vh] bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-scaleUp'
+        }
+      >
+        {/* HEADER (modal mode only; page mode renders unified header in BacktestView) */}
+        {!isPageMode && (
+          <div className="px-5 py-4 border-b border-gray-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <h2
+                id="backtest-modal-title"
+                className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2 truncate"
               >
-                <Play className="w-3.5 h-3.5" />
-                <span>Расчёт</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setModalSection('history');
-                  loadSavedHistory();
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
-                  modalSection === 'history'
-                    ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
-                    : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              >
-                <History className="w-3.5 h-3.5" />
-                <span>История ({savedList.length})</span>
-              </button>
+                <FlaskConical className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>Исторический бэктест стратегии</span>
+              </h2>
+              <div className="text-xs text-gray-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-gray-800 dark:text-slate-200">{ticker}</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {isFuturesBot
+                    ? 'Futures (FORTS / SPBFUT)'
+                    : strategy === 'multik'
+                    ? 'Multik (MA / MACD / RSI / Эллиотт / TEMA)'
+                    : 'Antigeil (Мартингейл)'}
+                </span>
+                {strategy === 'antigeil' ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      −{config.P ?? 1.5}% / {config.C ?? 0.8}x / +{config.Z ?? 0.8}%
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {(config.tradeMode || 'both').toUpperCase()} · {formatStrategyList(config.strategies)}
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Закрыть окно бэктеста"
-              className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:text-slate-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200/70 dark:border-slate-700/70">
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('runner')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                    activeSection === 'runner'
+                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
+                      : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Расчёт</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSection('history');
+                    loadSavedHistory();
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
+                    activeSection === 'history'
+                      ? 'bg-white dark:bg-slate-900 text-gray-900 dark:text-white shadow-2xs'
+                      : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>История ({savedList.length})</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Закрыть окно бэктеста"
+                className="p-2 rounded-xl text-gray-500 hover:text-gray-900 dark:text-slate-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* BODY SCROLLABLE */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {modalSection === 'history' ? (
+        <div className={isPageMode ? 'p-4 sm:p-6 space-y-6' : 'flex-1 overflow-y-auto p-5 space-y-5'}>
+          {activeSection === 'history' ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1156,6 +1234,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             </div>
           ) : (
             <>
+          {topSlot}
           {/* CONFIGURATION PANEL */}
           <div className="space-y-4">
             {isFuturesBot && (
@@ -1269,7 +1348,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 </div>
               </div>
             )}
-            {strategy !== 'antigeil' && (
+            {!hideStrategyOverrides && strategy !== 'antigeil' && (
               <div className="p-3 rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/50 dark:bg-amber-950/20 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 font-semibold text-amber-950 dark:text-amber-200 cursor-pointer select-none">
@@ -1352,7 +1431,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 )}
               </div>
             )}
-            {strategy !== 'antigeil' && (
+            {!hideStrategyOverrides && strategy !== 'antigeil' && (
               <div className="p-3 rounded-xl border border-fuchsia-200/80 dark:border-fuchsia-900/50 bg-fuchsia-50/50 dark:bg-fuchsia-950/20 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 font-semibold text-fuchsia-950 dark:text-fuchsia-200 cursor-pointer select-none">
@@ -2471,13 +2550,15 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
           <div className="text-[11px] text-gray-500 dark:text-slate-400">
             Результаты на истории не гарантируют будущую доходность. Расчёт не затрагивает реальные счета и файлы роботов.
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            Закрыть
-          </button>
+          {!isPageMode && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Закрыть
+            </button>
+          )}
         </div>
       </div>
 

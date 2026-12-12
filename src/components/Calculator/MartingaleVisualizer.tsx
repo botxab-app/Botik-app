@@ -22,9 +22,15 @@ import { BacktestModal } from '../Modals/BacktestModal';
 
 interface MartingaleVisualizerProps {
   onUseConfig: (config: Partial<BotConfig>) => void;
+  embedded?: boolean;
+  onBacktestConfig?: (config: Partial<BotConfig>) => void;
 }
 
-export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUseConfig }) => {
+export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
+  onUseConfig,
+  embedded = false,
+  onBacktestConfig,
+}) => {
   const [selectedTicker, setSelectedTicker] = useState('SBER');
   const [currentPrice, setCurrentPrice] = useState(269.52);
   const [lotSize, setLotSize] = useState(1);
@@ -66,16 +72,41 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
     lotSize
   );
 
+  const handleRunHistoryCheck = () => {
+    const calcConfig: Partial<BotConfig> = {
+      ticker: selectedTicker,
+      botType: 'antigeil',
+      name: `Калькулятор ${selectedTicker}`,
+      E,
+      C,
+      P,
+      Z,
+      orderType: 'market',
+    };
+    if (onBacktestConfig) {
+      onBacktestConfig(calcConfig);
+    } else {
+      setShowBacktestModal(true);
+    }
+  };
+
   return (
-    <div className="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6">
+    <div className={embedded ? 'space-y-6' : 'max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8 space-y-6'}>
       
       {/* HEADER */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
-            <Calculator className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-            <span>Калькулятор лесенки Антигейл</span>
-          </h1>
+          {embedded ? (
+            <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+              <Calculator className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+              <span>Калькулятор лесенки Антигейл</span>
+            </h2>
+          ) : (
+            <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2.5">
+              <Calculator className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
+              <span>Калькулятор лесенки Антигейл</span>
+            </h1>
+          )}
           <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
             Наглядный расчет всех шагов усреднения, средней цены и фиксации прибыли на ваш бюджет E
           </p>
@@ -84,7 +115,7 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setShowBacktestModal(true)}
+            onClick={handleRunHistoryCheck}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/70 font-medium text-sm shadow-2xs transition-all whitespace-nowrap cursor-pointer"
           >
             <FlaskConical className="w-4 h-4" />
@@ -346,20 +377,22 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({ onUs
         </div>
       </div>
 
-      <BacktestModal
-        isOpen={showBacktestModal}
-        onClose={() => setShowBacktestModal(false)}
-        config={{
-          ticker: selectedTicker,
-          botType: 'antigeil',
-          name: `Калькулятор ${selectedTicker}`,
-          E,
-          C,
-          P,
-          Z,
-          orderType: 'market',
-        }}
-      />
+      {!onBacktestConfig && (
+        <BacktestModal
+          isOpen={showBacktestModal}
+          onClose={() => setShowBacktestModal(false)}
+          config={{
+            ticker: selectedTicker,
+            botType: 'antigeil',
+            name: `Калькулятор ${selectedTicker}`,
+            E,
+            C,
+            P,
+            Z,
+            orderType: 'market',
+          }}
+        />
+      )}
 
     </div>
   );
