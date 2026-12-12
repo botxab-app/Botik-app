@@ -64,10 +64,14 @@ TIMEFRAME_TO_MINUTES: Dict[str, int] = {
     "D": 1440,
     "1D": 1440,
     "D1": 1440,
+    "W": 10080,
+    "1W": 10080,
+    "W1": 10080,
 }
 
 # Таблица выбора младшего таймфрейма для проверки внутрисвечных событий (Breakeven / Adverse Exit)
 MAIN_TO_SUB_TIMEFRAME: Dict[str, Tuple[str, int]] = {
+    "W": ("D", 1440),
     "D": ("H1", 60),
     "H4": ("H1", 60),
     "H1": ("M10", 10),
@@ -78,7 +82,7 @@ MAIN_TO_SUB_TIMEFRAME: Dict[str, Tuple[str, int]] = {
     "M1": ("M1", 1),
 }
 
-# Нативные интервалы свечей MOEX ISS: 1 (M1), 10 (M10), 60 (H1), 24 (D)
+# Нативные интервалы свечей MOEX ISS: 1 (M1), 10 (M10), 60 (H1), 24 (D), 7 (W)
 TIMEFRAME_TO_MOEX_SOURCE: Dict[str, Tuple[str, int, int]] = {
     # canon_tf -> (source_canon_tf, moex_iss_interval, chunk_calendar_days)
     "M1": ("M1", 1, 14),
@@ -89,6 +93,7 @@ TIMEFRAME_TO_MOEX_SOURCE: Dict[str, Tuple[str, int, int]] = {
     "H1": ("H1", 60, 180),
     "H4": ("H1", 60, 180),
     "D": ("D", 24, 365),
+    "W": ("W", 7, 1825),
 }
 
 DEFAULT_CACHE_DIR = os.path.join("bot_data", "backtest_cache")
@@ -100,12 +105,12 @@ def resolve_timeframe_minutes(timeframe: str | int) -> Tuple[str, int]:
     """Нормализует строковый или числовой таймфрейм к паре (canonical_tf, minutes)."""
     if isinstance(timeframe, int) or (isinstance(timeframe, str) and timeframe.strip().isdigit()):
         mins = max(1, int(timeframe))
-        reverse = {1: "M1", 5: "M5", 10: "M10", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+        reverse = {1: "M1", 5: "M5", 10: "M10", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}
         return reverse.get(mins, f"M{mins}"), mins
     tf = str(timeframe or "M5").strip().upper()
     if tf in TIMEFRAME_TO_MINUTES:
         mins = TIMEFRAME_TO_MINUTES[tf]
-        canon = {1: "M1", 5: "M5", 10: "M10", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}.get(mins, tf)
+        canon = {1: "M1", 5: "M5", 10: "M10", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}.get(mins, tf)
         return canon, mins
     return "M5", 5
 
@@ -187,6 +192,12 @@ def bucket_dt_utc(dt_utc: datetime, interval_minutes: int) -> datetime:
         dt_utc = dt_utc.astimezone(timezone.utc)
 
     mins = max(1, int(interval_minutes or 1))
+    if mins >= 10080:
+        msk_dt = dt_utc.astimezone(MSK_TZ)
+        monday_msk = (msk_dt - timedelta(days=msk_dt.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return monday_msk.astimezone(timezone.utc)
     if mins >= 1440:
         msk_dt = dt_utc.astimezone(MSK_TZ)
         msk_day_start = msk_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1476,9 +1487,13 @@ class BacktestDataProvider:
             bars_per_day = max(1.0, 780.0 / float(tf_mins))
             est_trading_days = max(5, int(req_warmup / bars_per_day) + 3)
             calendar_days = int(est_trading_days * 1.65) + 10
-        else:
+        elif tf_mins < 10080:
             # Для D: 300 торговых дней ~= 460–510 календарных дней
             calendar_days = max(45, int(req_warmup * 1.7) + 25)
+        else:
+            # Для W: потолок до 250 недельных свечей (~5 лет); для молодых бумаг вернутся все доступные
+            req_warmup = min(req_warmup, 250)
+            calendar_days = max(180, min(1860, int(req_warmup * 7) + 30))
 
         warmup_start_utc = warmup_end_utc - timedelta(days=calendar_days)
         raw_wu, wu_stats = self.fetch_timeframe_candles(
@@ -1539,6 +1554,8 @@ class BacktestDataProvider:
 
         warmup_end = start_utc - timedelta(seconds=1)
         req_warmup = max(50, int(warmup_bars or 300))
+        if canon_tf == "W":
+            req_warmup = min(req_warmup, 250)
 
         # ==================== РЕЖИМ 0: УПРОЩЁННЫЙ ПО ЗАКРЫТЫМ СВЕЧАМ (СТАРШИЙ ТФ + МЛАДШИЙ ТФ) ====================
         if norm_mode == "tf_closed":
@@ -1576,6 +1593,16 @@ class BacktestDataProvider:
                 sub_minutes=sub_mins,
             )
 
+            # Для недельного ТФ W жёсткий потолок тестовой выборки — 250 свечей (~5 лет).
+            # Если бумага существует меньше (например, 1 год / ~52 свечи), берутся все доступные свечи.
+            if canon_tf == "W" and len(aligned_main) > 250:
+                aligned_main = aligned_main[-250:]
+                kept_keys = {str(c.get("time") or "") for c in aligned_main}
+                sub_by_main = {k: v for k, v in sub_by_main.items() if k in kept_keys}
+                aligned_sub = []
+                for mc in aligned_main:
+                    aligned_sub.extend(sub_by_main.get(str(mc.get("time") or ""), []))
+
             if progress_cb:
                 progress_cb("Загрузка истории для прогрева индикаторов", 70)
             warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
@@ -1591,9 +1618,11 @@ class BacktestDataProvider:
             # Исключаем возможное пересечение последней прогревочной свечи с первой свечой тестового периода
             if aligned_main and warmup_tf:
                 first_test_key = normalize_candle_time(aligned_main[0].get("time"))
-                first_test_msk_day = (
-                    parse_utc_datetime(aligned_main[0].get("time")).astimezone(MSK_TZ).date()
-                    if parse_utc_datetime(aligned_main[0].get("time"))
+                first_test_dt = parse_utc_datetime(aligned_main[0].get("time"))
+                first_test_msk_day = first_test_dt.astimezone(MSK_TZ).date() if first_test_dt else None
+                first_test_msk_monday = (
+                    (first_test_dt.astimezone(MSK_TZ) - timedelta(days=first_test_dt.astimezone(MSK_TZ).weekday())).date()
+                    if first_test_dt
                     else None
                 )
                 clean_wu: List[Dict[str, Any]] = []
@@ -1605,6 +1634,13 @@ class BacktestDataProvider:
                         w_dt = parse_utc_datetime(wc.get("time"))
                         if w_dt and w_dt.astimezone(MSK_TZ).date() >= first_test_msk_day:
                             continue
+                    elif canon_tf == "W" and first_test_msk_monday is not None:
+                        w_dt = parse_utc_datetime(wc.get("time"))
+                        if w_dt:
+                            w_msk = w_dt.astimezone(MSK_TZ)
+                            w_monday = (w_msk - timedelta(days=w_msk.weekday())).date()
+                            if w_monday >= first_test_msk_monday:
+                                continue
                     clean_wu.append(wc)
                 warmup_tf = clean_wu
 

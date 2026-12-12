@@ -362,6 +362,8 @@ class PaperAdapter(BaseExchangeAdapter):
             return (10, mins) if mins % 10 == 0 else (1, mins)
         if mins < 1440:
             return (60, mins) if mins % 60 == 0 else (10, mins)
+        if mins >= 10080:
+            return 7, 10080
         return 24, 1440
 
     @staticmethod
@@ -391,6 +393,12 @@ class PaperAdapter(BaseExchangeAdapter):
     @staticmethod
     def _bucket_dt_utc(dt_utc: datetime, agg_minutes: int) -> datetime:
         """Округляет UTC-метку к началу свечного интервала (совпадает с MABot._get_current_bucket_time)."""
+        if agg_minutes >= 10080:
+            msk_dt = dt_utc.astimezone(MSK_TZ)
+            monday_msk = (msk_dt - timedelta(days=msk_dt.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            return monday_msk.astimezone(timezone.utc)
         if agg_minutes >= 1440:
             return dt_utc
         if agg_minutes >= 60:
@@ -507,9 +515,13 @@ class PaperAdapter(BaseExchangeAdapter):
         eff_cc = self._resolve_class_code(clean, class_code)
         req_count = max(1, int(count or 100))
         base_interval, agg_minutes = self._resolve_iss_interval(interval_minutes)
+        if agg_minutes >= 10080:
+            req_count = min(req_count, 250)
 
         needed_mins = req_count * agg_minutes
-        if agg_minutes >= 1440:
+        if agg_minutes >= 10080:
+            calendar_days = max(180, min(1860, int(req_count * 7) + 30))
+        elif agg_minutes >= 1440:
             calendar_days = max(20, int(req_count * 1.65) + 14)
         elif base_interval >= 60:
             calendar_days = max(12, int((needed_mins / 600.0 + 1.0) * 1.6) + 7)
@@ -521,7 +533,7 @@ class PaperAdapter(BaseExchangeAdapter):
         try:
             bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days, class_code=eff_cc)
             # Запасная догрузка на случай длинных праздничных выходных на MOEX
-            if len(bars) < min(req_count, 30):
+            if agg_minutes < 10080 and len(bars) < min(req_count, 30):
                 bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days + 12, class_code=eff_cc)
             if bars:
                 return bars[-req_count:] if len(bars) > req_count else bars

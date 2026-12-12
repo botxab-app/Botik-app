@@ -1338,6 +1338,13 @@ def run_backtest(
             sub_map = dataset.sub_candles_by_main_time or {}
             main_mins = max(1, int(dataset.interval_minutes or 5))
             sub_mins = max(1, int(dataset.sub_interval_minutes or 1))
+
+            def _sub_bar_close_dt(sb_open: datetime) -> datetime:
+                if sub_mins >= 1440:
+                    sb_msk = sb_open.astimezone(MSK_TZ)
+                    return sb_msk.replace(hour=23, minute=49, second=59, microsecond=0).astimezone(timezone.utc)
+                return bucket_dt_utc(sb_open, sub_mins) + timedelta(minutes=sub_mins)
+
             for main_bar in dataset.tf_candles:
                 main_time_key = str(main_bar.get("time") or "")
                 sub_bars = sub_map.get(main_time_key) or []
@@ -1348,13 +1355,30 @@ def run_backtest(
                 main_open_dt = parse_utc_datetime(main_time_key)
                 if main_open_dt is None:
                     main_close_dt = clock.now_utc()
+                elif main_mins >= 10080:
+                    msk_open = main_open_dt.astimezone(MSK_TZ)
+                    monday_msk = (msk_open - timedelta(days=msk_open.weekday())).replace(
+                        hour=0, minute=0, second=0, microsecond=0
+                    )
+                    week_end_utc = (monday_msk + timedelta(days=6)).replace(
+                        hour=23, minute=49, second=59, microsecond=0
+                    ).astimezone(timezone.utc)
+                    if sub_bars:
+                        last_sb_open = parse_utc_datetime(sub_bars[-1].get("time"))
+                        if last_sb_open is not None:
+                            sb_close = _sub_bar_close_dt(last_sb_open)
+                            main_close_dt = min(week_end_utc, max(main_open_dt, sb_close))
+                        else:
+                            main_close_dt = max(main_open_dt, week_end_utc)
+                    else:
+                        main_close_dt = max(main_open_dt, week_end_utc)
                 elif main_mins >= 1440:
                     msk_open = main_open_dt.astimezone(MSK_TZ)
                     day_end_utc = msk_open.replace(hour=23, minute=49, second=59, microsecond=0).astimezone(timezone.utc)
                     if sub_bars:
                         last_sb_open = parse_utc_datetime(sub_bars[-1].get("time"))
                         if last_sb_open is not None:
-                            sb_close = bucket_dt_utc(last_sb_open, sub_mins) + timedelta(minutes=sub_mins)
+                            sb_close = _sub_bar_close_dt(last_sb_open)
                             main_close_dt = min(day_end_utc, max(main_open_dt, sb_close))
                         else:
                             main_close_dt = max(main_open_dt, day_end_utc)
@@ -1365,7 +1389,7 @@ def run_backtest(
                     if sub_bars:
                         last_sb_open = parse_utc_datetime(sub_bars[-1].get("time"))
                         if last_sb_open is not None:
-                            last_sb_close = bucket_dt_utc(last_sb_open, sub_mins) + timedelta(minutes=sub_mins)
+                            last_sb_close = _sub_bar_close_dt(last_sb_open)
                             if last_sb_close > main_close_dt:
                                 main_close_dt = last_sb_close
 
@@ -1450,10 +1474,7 @@ def run_backtest(
                                 sub_bars_evaluated += 1
                                 sb_open_dt = parse_utc_datetime(sb.get("time"))
                                 if sb_open_dt is not None:
-                                    sb_dt = min(
-                                        main_close_dt,
-                                        bucket_dt_utc(sb_open_dt, sub_mins) + timedelta(minutes=sub_mins),
-                                    )
+                                    sb_dt = min(main_close_dt, _sub_bar_close_dt(sb_open_dt))
                                 else:
                                     sb_dt = main_close_dt
                                 sb_close = float(sb["close"])
@@ -1494,10 +1515,7 @@ def run_backtest(
                                 sub_bars_evaluated += 1
                                 sb_open_dt = parse_utc_datetime(sb.get("time"))
                                 if sb_open_dt is not None:
-                                    sb_dt = min(
-                                        main_close_dt,
-                                        bucket_dt_utc(sb_open_dt, sub_mins) + timedelta(minutes=sub_mins),
-                                    )
+                                    sb_dt = min(main_close_dt, _sub_bar_close_dt(sb_open_dt))
                                 else:
                                     sb_dt = main_close_dt
                                 sb_close = float(sb["close"])

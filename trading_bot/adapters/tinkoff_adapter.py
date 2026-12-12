@@ -985,15 +985,21 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     60: "CANDLE_INTERVAL_HOUR",
                     240: "CANDLE_INTERVAL_4_HOUR",
                     1440: "CANDLE_INTERVAL_DAY",
+                    10080: "CANDLE_INTERVAL_WEEK",
                 }
                 tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
-                chunk_days = 1 if interval_minutes <= 15 else (7 if interval_minutes <= 60 else 30)
+                if interval_minutes >= 10080:
+                    count = min(max(1, int(count or 250)), 250)
+                    chunk_days = 365
+                    max_iterations = 6
+                else:
+                    chunk_days = 1 if interval_minutes <= 15 else (7 if interval_minutes <= 60 else 30)
+                    max_iterations = 35
 
                 all_candles: List[Dict[str, Any]] = []
                 seen_times = set()
 
                 current_to = datetime.now(timezone.utc)
-                max_iterations = 35
 
                 for _ in range(max_iterations):
                     if len(all_candles) >= count:

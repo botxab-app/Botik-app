@@ -54,7 +54,7 @@ from trading_bot.common import BOT_EVENT_CTX  # noqa: E402
 
 log = logging.getLogger("RobotHost")
 TBANK_BROKERS = {"tbank", "tinkoff"}
-TIMEFRAME_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
+TIMEFRAME_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440, "W": 10080}
 
 MA_RESERVED = {
     "refresh_token",

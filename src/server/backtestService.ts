@@ -7,7 +7,7 @@ import { userStore, StoredUser } from './userStore';
 
 export type BacktestStrategy = 'antigeil' | 'multik' | 'futures';
 export type BacktestMode = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
-export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D' | 'W';
 export type BacktestBroker = 'bcs' | 'tinkoff' | 'tbank' | 'finam' | 'alor' | 'paper';
 
 export interface BacktestModeMeta {
@@ -64,6 +64,7 @@ export const SUPPORTED_BACKTEST_TIMEFRAMES: BacktestTimeframe[] = [
   'H1',
   'H4',
   'D',
+  'W',
 ];
 
 export const BROKER_COMMISSION_DEFAULTS: Record<BacktestBroker, number> = {
@@ -147,6 +148,10 @@ const TIMEFRAME_ALIASES: Record<string, BacktestTimeframe> = {
   '1D': 'D',
   D1: 'D',
   '1440': 'D',
+  W: 'W',
+  '1W': 'W',
+  W1: 'W',
+  '10080': 'W',
 };
 
 const ALLOWED_STRATEGIES_LIST = new Set([
@@ -604,11 +609,13 @@ export function validateAndNormalizeBacktestRequest(
     );
   }
 
+  const effectiveMaxRangeDays =
+    mode === 'tf_closed' && timeframe === 'W' ? 1825 : modeMeta.maxRangeDays;
   const spanDays = (parsedEnd.utcMs - parsedStart.utcMs) / 86400_000;
-  if (spanDays > modeMeta.maxRangeDays) {
+  if (spanDays > effectiveMaxRangeDays) {
     throw new BacktestHttpError(
       400,
-      `Для режима «${modeMeta.label}» максимальный период составляет ${modeMeta.maxRangeDays} дн. (выбрано ${Math.ceil(spanDays)} дн.).`,
+      `Для режима «${modeMeta.label}»${timeframe === 'W' && mode === 'tf_closed' ? ' (таймфрейм W)' : ''} максимальный период составляет ${effectiveMaxRangeDays} дн. (выбрано ${Math.ceil(spanDays)} дн.).`,
       'RANGE_LIMIT_EXCEEDED'
     );
   }

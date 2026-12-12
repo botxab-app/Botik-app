@@ -91,7 +91,7 @@ const FALLBACK_CAPABILITIES: BacktestCapabilities = {
       speedHint: '3–15 сек',
     },
   ],
-  timeframes: ['M1', 'M5', 'M10', 'M15', 'M30', 'H1', 'H4', 'D'],
+  timeframes: ['M1', 'M5', 'M10', 'M15', 'M30', 'H1', 'H4', 'D', 'W'],
   brokerCommissions: {
     bcs: 0.0003,
     tinkoff: 0.0004,
@@ -480,23 +480,40 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     [capabilities, mode]
   );
 
-  const handleModeChange = (nextMode: BacktestModeId) => {
-    setMode(nextMode);
-    setErrorMsg(null);
-    const meta = capabilities.modes.find((m) => m.id === nextMode);
-    if (!meta) return;
+  const effectiveMaxRangeDays = useMemo(
+    () => (mode === 'tf_closed' && timeframe === 'W' ? 1825 : activeModeMeta.maxRangeDays),
+    [mode, timeframe, activeModeMeta.maxRangeDays]
+  );
+
+  const clampDatesToLimit = (maxDays: number, defaultDays: number) => {
     const endMs = Date.parse(`${endDate}T00:00:00Z`);
     const startMs = Date.parse(`${startDate}T00:00:00Z`);
     if (!Number.isNaN(endMs) && !Number.isNaN(startMs)) {
       const spanDays = (endMs - startMs) / 86400_000;
-      if (spanDays > meta.maxRangeDays || spanDays < 0) {
-        const clampedStart = new Date(endMs - meta.defaultDays * 86400 * 1000);
+      if (spanDays > maxDays || spanDays < 0) {
+        const clampedStart = new Date(endMs - defaultDays * 86400 * 1000);
         const y = clampedStart.getUTCFullYear();
         const m = String(clampedStart.getUTCMonth() + 1).padStart(2, '0');
         const d = String(clampedStart.getUTCDate()).padStart(2, '0');
         setStartDate(`${y}-${m}-${d}`);
       }
     }
+  };
+
+  const handleModeChange = (nextMode: BacktestModeId) => {
+    setMode(nextMode);
+    setErrorMsg(null);
+    const meta = capabilities.modes.find((m) => m.id === nextMode);
+    if (!meta) return;
+    const nextMax = nextMode === 'tf_closed' && timeframe === 'W' ? 1825 : meta.maxRangeDays;
+    clampDatesToLimit(nextMax, meta.defaultDays);
+  };
+
+  const handleTimeframeChange = (nextTf: BacktestTimeframe) => {
+    setTimeframe(nextTf);
+    setErrorMsg(null);
+    const nextMax = mode === 'tf_closed' && nextTf === 'W' ? 1825 : activeModeMeta.maxRangeDays;
+    clampDatesToLimit(nextMax, activeModeMeta.defaultDays);
   };
 
   const applyRangePreset = (days: number) => {
@@ -1542,7 +1559,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                           {m.label}
                         </span>
                         <span className="text-[11px] font-mono tabular-nums text-indigo-600 dark:text-indigo-400 shrink-0">
-                          до {m.maxRangeDays} дн.
+                          {m.id === 'tf_closed' && timeframe === 'W' ? 'до 5 лет (250 св.)' : `до ${m.maxRangeDays} дн.`}
                         </span>
                       </div>
                       <p className="text-xs text-gray-500 dark:text-slate-400 mt-1 leading-relaxed">
@@ -1594,7 +1611,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                   </label>
                   <select
                     value={timeframe}
-                    onChange={(e) => setTimeframe(e.target.value as BacktestTimeframe)}
+                    onChange={(e) => handleTimeframeChange(e.target.value as BacktestTimeframe)}
                     disabled={isRunning}
                     className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono text-gray-900 dark:text-white"
                   >
@@ -1652,8 +1669,21 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     <Calendar className="w-3.5 h-3.5" />
                     Быстрый период:
                   </span>
-                  {[2, 7, 14, 30, 90, 180, 365].map((days) => {
-                    const allowed = days <= activeModeMeta.maxRangeDays;
+                  {(effectiveMaxRangeDays >= 1825
+                    ? [30, 90, 180, 365, 730, 1095, 1825]
+                    : [2, 7, 14, 30, 90, 180, 365]
+                  ).map((days) => {
+                    const allowed = days <= effectiveMaxRangeDays;
+                    const label =
+                      days === 365
+                        ? '1 год'
+                        : days === 730
+                          ? '2 года'
+                          : days === 1095
+                            ? '3 года'
+                            : days === 1825
+                              ? '5 лет'
+                              : `${days} дн.`;
                     return (
                       <button
                         key={days}
@@ -1666,7 +1696,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                             : 'bg-gray-100 dark:bg-slate-800/40 text-gray-400 dark:text-slate-600 border border-transparent cursor-not-allowed'
                         }`}
                       >
-                        {days === 365 ? '1 год' : `${days} дн.`}
+                        {label}
                       </button>
                     );
                   })}

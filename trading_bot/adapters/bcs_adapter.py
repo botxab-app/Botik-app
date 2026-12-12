@@ -1087,9 +1087,11 @@ class BcsAdapter(BaseExchangeAdapter):
     ) -> Optional[List[Dict[str, Any]]]:
         clean = ticker.strip().upper()
         eff_cc = self._resolve_class_code(clean, class_code)
-        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
+        if interval_minutes >= 10080:
+            count = min(max(1, int(count or 250)), 250)
         
         # Точный расчет охвата дней под плотность каждого таймфрейма,
         # чтобы запрос забирал нужную историю и гарантированно дотягивался до текущего момента
@@ -1105,8 +1107,10 @@ class BcsAdapter(BaseExchangeAdapter):
             needed_calendar_days = max(10, min(35, int(count * 60 / (14 * 60) * 1.5) + 5))
         elif interval_minutes <= 240:
             needed_calendar_days = max(25, min(90, int(count * 240 / (14 * 60) * 1.5) + 10))
-        else:
+        elif interval_minutes <= 1440:
             needed_calendar_days = max(60, int(count * 1.5) + 20)
+        else:
+            needed_calendar_days = max(180, min(1860, int(count * 7) + 30))
 
         start_date = end_date - timedelta(days=needed_calendar_days)
         result: List[Dict[str, Any]] = []

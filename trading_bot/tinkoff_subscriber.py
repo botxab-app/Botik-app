@@ -224,6 +224,7 @@ class TinkoffStreamSubscriber:
         "H1": "SUBSCRIPTION_INTERVAL_ONE_HOUR",
         "H4": "SUBSCRIPTION_INTERVAL_4_HOUR",
         "D": "SUBSCRIPTION_INTERVAL_ONE_DAY",
+        "W": "SUBSCRIPTION_INTERVAL_WEEK",
     }
 
     TF_TO_MINUTES = {
@@ -234,6 +235,7 @@ class TinkoffStreamSubscriber:
         "H1": 60,
         "H4": 240,
         "D": 1440,
+        "W": 10080,
     }
 
     def __init__(

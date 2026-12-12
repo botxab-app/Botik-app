@@ -37,7 +37,7 @@ log = logging.getLogger("TBankHub")
 # Потоковый контекст: текущий клиент, робот, bot_id, user_id, путь к bot.log и тикер события
 CTX = threading.local()
 
-TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
+TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440, "W": 10080}
 MIN_TF = {v: k for k, v in TF_MINUTES.items()}
 
 _INTERVAL_NAME_MIN = {
@@ -52,8 +52,9 @@ _INTERVAL_NAME_MIN = {
     "SUBSCRIPTION_INTERVAL_2_HOUR": 120,
     "SUBSCRIPTION_INTERVAL_4_HOUR": 240,
     "SUBSCRIPTION_INTERVAL_ONE_DAY": 1440,
+    "SUBSCRIPTION_INTERVAL_WEEK": 10080,
 }
-_INTERVAL_NUM_MIN = {1: 1, 2: 5, 3: 15, 4: 60, 5: 1440, 6: 2, 7: 3, 8: 10, 9: 30, 10: 120, 11: 240}
+_INTERVAL_NUM_MIN = {1: 1, 2: 5, 3: 15, 4: 60, 5: 1440, 6: 2, 7: 3, 8: 10, 9: 30, 10: 120, 11: 240, 12: 10080}
 
 SUBSCRIPTION_STATUS = {
     0: "SUBSCRIPTION_STATUS_UNSPECIFIED",

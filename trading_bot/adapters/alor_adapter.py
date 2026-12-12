@@ -537,11 +537,15 @@ class AlorAdapter(BaseExchangeAdapter):
         # 1. Загрузка через официальный Alor History API (/md/v2/history) с точным таймфреймом
         if self.authenticate():
             try:
-                tf_map = {1: "60", 5: "300", 15: "900", 30: "1800", 60: "3600", 240: "14400", 1440: "D"}
+                tf_map = {1: "60", 5: "300", 15: "900", 30: "1800", 60: "3600", 240: "14400", 1440: "D", 10080: "W"}
                 tf = tf_map.get(interval_minutes, str(interval_minutes * 60))
                 now_ts = int(time_module.time())
                 # Рассчитываем временной интервал с запасом на выходные и клиринг
-                seconds_span = count * interval_minutes * 60 * 3 + 86400 * 4
+                if interval_minutes >= 10080:
+                    count = min(max(1, int(count or 250)), 250)
+                    seconds_span = max(180, min(1860, count * 7 + 30)) * 86400
+                else:
+                    seconds_span = count * interval_minutes * 60 * 3 + 86400 * 4
                 from_ts = now_ts - seconds_span
                 url = f"{self.BASE_URL}/md/v2/history"
                 params: Dict[str, Any] = {

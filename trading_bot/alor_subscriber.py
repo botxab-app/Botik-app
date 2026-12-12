@@ -55,6 +55,7 @@ class AlorStreamSubscriber:
         "H1": 3600,
         "H4": 14400,
         "D": "D",
+        "W": "W",
     }
 
     def __init__(
@@ -194,8 +195,9 @@ class AlorStreamSubscriber:
         """Отправка подписок BarsGetAndSubscribe и QuotesSubscribe для инструментов."""
         tf_val = self.TIMEFRAME_MAP.get(self._timeframe, 300)
         now_ts = int(time.time())
-        # Берем свечи от начала сегодняшнего дня или за последние сутки
-        from_ts = now_ts - 86400
+        # Для W/D берём достаточный запас, чтобы гарантированно получить текущую формирующуюся свечу
+        lookback_sec = 21 * 86400 if self._timeframe == "W" else (7 * 86400 if self._timeframe == "D" else 86400)
+        from_ts = now_ts - lookback_sec
 
         self._subscription_guids.clear()
 
@@ -318,6 +320,10 @@ class AlorStreamSubscriber:
             tf_num = self.TIMEFRAME_MAP.get(self._timeframe, 300)
             if isinstance(tf_num, int):
                 interval_mins = max(1, tf_num // 60)
+            elif tf_num == "D":
+                interval_mins = 1440
+            elif tf_num == "W":
+                interval_mins = 10080
 
             candle = Candle(
                 ticker=ticker,

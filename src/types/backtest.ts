@@ -2,7 +2,7 @@ import type { ElliottStateSnapshot } from './bot';
 
 export type BacktestModeId = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
 export type BacktestStrategyType = 'antigeil' | 'multik' | 'futures';
-export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+export type BacktestTimeframe = 'M1' | 'M5' | 'M10' | 'M15' | 'M30' | 'H1' | 'H4' | 'D' | 'W';
 
 export interface BacktestModeMeta {
   id: BacktestModeId;

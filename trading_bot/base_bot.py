@@ -4065,11 +4065,14 @@ class BCSBaseBot:
             return None
         if not ticker or not self.ensure_valid_token():
             return None
-        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D"}
+        interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
-        trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-        needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+        if interval_minutes >= 10080:
+            needed_calendar_days = max(180, min(1860, int(min(count, 250) * 7) + 30))
+        else:
+            trading_hours_per_day = 9 if interval_minutes >= 60 else 14
+            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
         start_date = end_date - timedelta(days=needed_calendar_days)
         try:
             url = f"{self.base_url}/trade-api-market-data-connector/api/v1/candles-chart"

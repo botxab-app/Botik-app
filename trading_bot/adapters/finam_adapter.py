@@ -1668,8 +1668,12 @@ class FinamAdapter(BaseExchangeAdapter):
         elif interval_minutes <= 240:
             needed_calendar_days = max(45, min(120, int(count * 240 / (14 * 60) * 1.6) + 10))
             max_chunk_days = 60
-        else:
+        elif interval_minutes <= 1440:
             needed_calendar_days = max(90, int(count * 1.6) + 20)
+            max_chunk_days = 365
+        else:
+            count = min(max(1, int(count or 250)), 250)
+            needed_calendar_days = max(180, min(1860, int(count * 7) + 30))
             max_chunk_days = 365
 
         start_date = end_date - timedelta(days=needed_calendar_days)
@@ -1693,6 +1697,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     60: GrpcTimeFrame.TIME_FRAME_H1,
                     240: GrpcTimeFrame.TIME_FRAME_H4,
                     1440: GrpcTimeFrame.TIME_FRAME_D,
+                    10080: getattr(GrpcTimeFrame, "TIME_FRAME_W", GrpcTimeFrame.TIME_FRAME_D),
                 }
                 grpc_tf = tf_map.get(interval_minutes, GrpcTimeFrame.TIME_FRAME_M5)
                 by_time: Dict[str, Dict[str, Any]] = {}
@@ -1739,6 +1744,7 @@ class FinamAdapter(BaseExchangeAdapter):
                     60: "TIME_FRAME_H1",
                     240: "TIME_FRAME_H4",
                     1440: "TIME_FRAME_D",
+                    10080: "TIME_FRAME_W",
                 }
                 rest_tf = rest_tf_map.get(interval_minutes, "TIME_FRAME_M5")
                 by_time_rest: Dict[str, Dict[str, Any]] = {}

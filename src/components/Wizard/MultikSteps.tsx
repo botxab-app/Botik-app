@@ -138,7 +138,9 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' 
     { id: 'M15', label: '15 мин (M15)', desc: 'Умеренная частота, меньше ложных шумов' },
     { id: 'M30', label: '30 мин (M30)', desc: 'Среднесрочные внутридневные тренды' },
     { id: 'H1', label: '1 час (H1)', desc: 'Надежные трендовые сигналы' },
+    { id: 'H4', label: '4 часа (H4)', desc: 'Среднесрочные тренды, минимум шума' },
     { id: 'D', label: '1 день (D)', desc: 'Позиционная торговля (swing)' },
+    { id: 'W', label: '1 неделя (W)', desc: 'Долгосрочная позиционная торговля' },
   ];
 
   return (
@@ -227,7 +229,7 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' 
           <Clock className="w-4 h-4 text-purple-600" />
           Рабочий таймфрейм свечей (Live WebSocket)
         </label>
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           {timeframes.map((tf) => {
             const isSel = timeframe === tf.id;
             return (
@@ -237,7 +239,9 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' 
                 onClick={() => setTimeframe(tf.id)}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                   isSel
-                    ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-950 dark:text-purple-200'
+                    ? isFutures
+                      ? 'bg-cyan-50 dark:bg-cyan-950/60 border-cyan-500 text-cyan-950 dark:text-cyan-200'
+                      : 'bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-950 dark:text-purple-200'
                     : 'bg-white dark:bg-slate-800/50 border-gray-200 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800'
                 }`}
               >
@@ -247,6 +251,14 @@ export const MultikStep2ModeTimeframe: React.FC<Pick<MultikStepProps, 'botType' 
             );
           })}
         </div>
+        {isFutures && timeframe === 'W' && (
+          <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200">
+            <Info className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Квартальные фьючерсы обычно торгуются 3–6 месяцев (12–25 недельных свечей), чего может не хватить для прогрева длинных индикаторов (MACD 26, MA 50, Волны Эллиотта). Недельный таймфрейм <strong>W</strong> оптимален для вечных фьючерсов (<span className="font-mono">CNYRUBF</span>, <span className="font-mono">USDRUBF</span>, <span className="font-mono">IMOEXF</span> и др.).
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -745,11 +745,22 @@ class MABot(BCSBaseBot):
             "notes": list(st.get("notes") or [])[:4],
         }
 
+    def _is_weekly_timeframe(self) -> bool:
+        tf_upper = str(getattr(self, "candle_timeframe", "") or "").strip().upper()
+        return tf_upper == "W" or int(getattr(self, "interval_minutes", 0) or 0) >= 10080
+
+    def _get_required_history_candles(self) -> int:
+        # Для недельного таймфрейма W потолок истории — 250 свечей (~5 лет).
+        # Для молодых бумаг (например, 1 год / ~52 свечи) брокер вернёт фактическую доступную историю.
+        if self._is_weekly_timeframe():
+            return 250
+        return 600 if getattr(self, "use_elliott", False) else 300
+
     def _load_historical_candles(self) -> bool:
         # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
-        # запрашиваем оптимальный объем (300 или 600 свечей при включенном Эллиотте),
+        # запрашиваем оптимальный объем (250 для W; 300 или 600 при включенном Эллиотте для остальных ТФ),
         # чтобы гарантированно охватывать полный волновой цикл и актуальную сессию.
-        required_candles = 600 if getattr(self, "use_elliott", False) else 300
+        required_candles = self._get_required_history_candles()
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:
             self.store.bulk_load(candles_data)
@@ -789,7 +800,7 @@ class MABot(BCSBaseBot):
             else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else ("Paper (MOEX ISS)" if broker_id_val == "paper" else "БКС")))
         )
         try:
-            required_candles = 600 if getattr(self, "use_elliott", False) else 300
+            required_candles = self._get_required_history_candles()
             candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
             if not candles_data:
                 return False
@@ -797,7 +808,8 @@ class MABot(BCSBaseBot):
             temp_store = CandleStore(max_candles=required_candles)
             temp_store.bulk_load(candles_data)
             new_valid = temp_store.valid_candles()
-            if not new_valid or len(new_valid) < max(self.slow_period, 10):
+            min_sync_bars = 3 if self._is_weekly_timeframe() else max(self.slow_period, 10)
+            if not new_valid or len(new_valid) < min_sync_bars:
                 return False
 
             # Сохраняем текущую формирующуюся живую свечу:
@@ -869,6 +881,27 @@ class MABot(BCSBaseBot):
         """Определяет округленное начало текущего интервала таймфрейма в UTC ISO формате."""
         now = datetime.now(timezone.utc)
         mins = max(1, self.interval_minutes)
+        if mins >= 10080:
+            msk_tz = timezone(timedelta(hours=3))
+            now_msk = now.astimezone(msk_tz)
+            monday_msk = (now_msk - timedelta(days=now_msk.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            last_c = self.store.last_candle() if hasattr(self, "store") else None
+            if last_c is not None:
+                last_k = candle_key(last_c)
+                if last_k:
+                    try:
+                        last_dt = datetime.fromisoformat(last_k.replace("Z", "+00:00"))
+                        last_msk = last_dt.astimezone(msk_tz)
+                        last_monday_date = (last_msk - timedelta(days=last_msk.weekday())).date()
+                        if last_monday_date == monday_msk.date():
+                            return last_k
+                        if last_dt.hour == 0 and last_dt.minute == 0:
+                            return monday_msk.strftime("%Y-%m-%dT00:00:00Z")
+                    except Exception:
+                        pass
+            return monday_msk.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if mins >= 1440:
             msk_tz = timezone(timedelta(hours=3))
             now_msk = now.astimezone(msk_tz)
@@ -3188,12 +3221,12 @@ class MABot(BCSBaseBot):
                 )
                 signal_kind: str = "indicator" if signal else ""
 
-                # Побарная защита после ADVERSE-EXIT (для дневного таймфрейма D — блокировка на 1 час вместо целых суток):
+                # Побарная защита после ADVERSE-EXIT (для дневного таймфрейма D — блокировка на 1 час вместо целых суток;
+                # для H4 и W — строгая побарная блокировка до открытия следующей свечи):
                 # новые входы заблокированы до следующей свечи, чтобы исключить бесконечный цикл стоп -> немедленный перезаход.
-                is_daily_tf = (
-                    str(getattr(self, 'candle_timeframe', '') or '').strip().upper() == 'D'
-                    or int(getattr(self, 'interval_minutes', 0) or 0) >= 1440
-                )
+                tf_upper = str(getattr(self, 'candle_timeframe', '') or '').strip().upper()
+                tf_mins = int(getattr(self, 'interval_minutes', 0) or 0)
+                is_daily_tf = (tf_upper == 'D' or tf_mins == 1440) and tf_upper != 'W' and tf_mins < 10080
                 if is_daily_tf:
                     last_adv_ts = float(getattr(self, '_last_adverse_exit_ts', 0.0) or 0.0)
                     same_adverse_bar = bool(last_adv_ts > 0.0 and (now_loop - last_adv_ts) < 3600.0)

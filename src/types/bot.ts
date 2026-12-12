@@ -101,7 +101,7 @@ export interface BotConfig {
   autoRestart?: boolean;
   // Специфичные настройки для робота "Multik":
   tradeMode?: 'long' | 'short' | 'both';
-  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D' | 'W';
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number; // Порог защитного выхода против тренда (% от цены для Multik; % от ГО / ROE для Futures)
@@ -311,7 +311,7 @@ export interface PresetConfig {
   botType?: 'antigeil' | 'multik' | 'futures';
   // Multik & Futures configuration properties
   tradeMode?: 'long' | 'short' | 'both';
-  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D';
+  timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D' | 'W';
   maxPositionPercent?: number;
   dailyLossLimit?: number;
   adverseExitPercent?: number;

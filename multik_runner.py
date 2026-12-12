@@ -30,7 +30,7 @@ def main():
     parser.add_argument("--workdir", default=".", help="Working directory for state and logs")
     parser.add_argument("--trade-mode", default="both", choices=["long", "short", "both"], help="Trade mode")
     parser.add_argument("--order-type", default="market", choices=["market", "limit"], help="Order type")
-    parser.add_argument("--timeframe", default="M5", help="Candle timeframe (M1, M5, M15, M30, H1, D)")
+    parser.add_argument("--timeframe", default="M5", help="Candle timeframe (M1, M5, M15, M30, H1, H4, D, W)")
     parser.add_argument("--strategies", default="ma_cross", help="Comma-separated strategies")
     parser.add_argument("--signal-combine-mode", default="any", choices=["any", "all", "majority", "weighted"])
     parser.add_argument("--strategy-weights", default="", help="JSON string or comma-separated pairs (e.g. '{\"ma_cross\": 1, \"macd\": 2}')")
@@ -155,7 +155,7 @@ def main():
     )
 
     # Map timeframe string to interval minutes
-    interval_map = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
+    interval_map = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440, "W": 10080}
     interval_minutes = interval_map.get(args.timeframe.upper(), 5)
 
     strategy_list = [('ma_divergence_v2_price' if s.strip() == 'ma_divergence' else s.strip()) for s in args.strategies.split(",") if s.strip()]

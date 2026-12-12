@@ -57,6 +57,7 @@ ALOR_TIMEFRAME_MAP: Dict[str, Any] = {
     "H1": 3600,
     "H4": 14400,
     "D": "D",
+    "W": "W",
 }
 ALOR_TF_MINUTES: Dict[str, int] = {
     "M1": 1,
@@ -66,6 +67,7 @@ ALOR_TF_MINUTES: Dict[str, int] = {
     "H1": 60,
     "H4": 240,
     "D": 1440,
+    "W": 10080,
 }
 
 
@@ -325,11 +327,12 @@ class AlorMarketDataHub:
         tf_val = ALOR_TIMEFRAME_MAP.get(tf_str, 300)
         cc = self._resolve_class_code(ticker)
         guid = str(uuid.uuid4())
+        lookback_sec = 21 * 86400 if tf_str == "W" else (7 * 86400 if tf_str == "D" else 86400)
         req: Dict[str, Any] = {
             "opcode": "BarsGetAndSubscribe",
             "code": ticker,
             "tf": tf_val,
-            "from": int(time.time()) - 86400,
+            "from": int(time.time()) - lookback_sec,
             "exchange": "MOEX",
             "format": "Simple",
             "guid": guid,
