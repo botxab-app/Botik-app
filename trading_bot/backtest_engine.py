@@ -46,6 +46,7 @@ try:
         calculate_macd_series,
         calculate_rsi_series,
         calculate_sma_series,
+        calculate_tema_series,
     )
     from .common import logger as _bot_logger
 except ImportError:
@@ -67,6 +68,7 @@ except ImportError:
         calculate_macd_series,
         calculate_rsi_series,
         calculate_sma_series,
+        calculate_tema_series,
     )
     from trading_bot.common import logger as _bot_logger
 
@@ -252,6 +254,8 @@ def _normalize_strategy(config: Dict[str, Any]) -> str:
         or "fastPeriod" in config
         or "use_elliott" in config
         or "useElliott" in config
+        or "use_tema" in config
+        or "useTema" in config
     ):
         return "multik"
     return "antigeil"
@@ -634,6 +638,19 @@ def _build_mabot_kwargs(
     elif isinstance(strategies, list):
         strategies = [str(s).strip() for s in strategies if str(s).strip()]
 
+    use_ma_raw = _pick(config, "use_ma", "useMa", default=None)
+    if use_ma_raw is not None:
+        use_ma_val = _to_bool(use_ma_raw, True)
+    elif strategies is not None:
+        use_ma_val = any(str(s).lower().startswith("ma_") for s in strategies)
+    else:
+        use_ma_val = True
+
+    tema_period_raw = _pick(config, "tema_period", "temaPeriod", default=9)
+    tema_long_raw = _pick(config, "tema_long_bars", "temaLongBars", default=3)
+    tema_short_raw = _pick(config, "tema_short_bars", "temaShortBars", default=1)
+    tema_flat_raw = _pick(config, "tema_flat_exit_bars", "temaFlatExitBars", default=0)
+
     return {
         "refresh_token": "backtest",
         "ticker": str(_pick(config, "ticker", default="SBER")).strip().upper(),
@@ -652,7 +669,7 @@ def _build_mabot_kwargs(
         "divergence_entry_distance": float(_pick(config, "divergence_entry_distance", "divergenceEntryDistance", default=0.01)),
         "ma_hysteresis": max(0.0, float(_pick(config, "ma_hysteresis", "maHysteresis", default=0.0) or 0.0)),
         "macd_hysteresis": max(0.0, float(_pick(config, "macd_hysteresis", "macdHysteresis", default=0.0) or 0.0)),
-        "use_ma": _to_bool(_pick(config, "use_ma", "useMa", default=True), True),
+        "use_ma": use_ma_val,
         "use_macd": _to_bool(_pick(config, "use_macd", "useMacd", default=False), False),
         "use_macd_hist": _to_bool(_pick(config, "use_macd_hist", "useMacdHist", default=False), False),
         "macd_fast": int(_pick(config, "macd_fast", "macdFast", default=12)),
@@ -686,6 +703,14 @@ def _build_mabot_kwargs(
             _pick(config, "elliott_require_confirmation", "elliottRequireConfirmation", default=True),
             True,
         ),
+        "use_tema": (
+            _to_bool(_pick(config, "use_tema", "useTema", default=False), False)
+            or any(str(s).lower() == "tema" for s in (strategies or []))
+        ),
+        "tema_period": max(1, min(50, int(tema_period_raw if tema_period_raw is not None else 9))),
+        "tema_long_bars": max(1, min(10, int(tema_long_raw if tema_long_raw is not None else 3))),
+        "tema_short_bars": max(1, min(10, int(tema_short_raw if tema_short_raw is not None else 1))),
+        "tema_flat_exit_bars": max(0, min(10, int(tema_flat_raw if tema_flat_raw is not None else 0))),
         "use_candle_subscription": False,
         "candle_timeframe": canon_tf,
         "bot_id": str(_pick(config, "bot_id", "botId", "id", default="backtest_multik")),
@@ -796,7 +821,7 @@ def _downsample_chart_candles(
             agg["fast_ma"] = last_c["fast_ma"]
         if "slow_ma" in last_c and last_c["slow_ma"] is not None:
             agg["slow_ma"] = last_c["slow_ma"]
-        for ind_key in ("macd", "macd_signal", "macd_hist", "rsi"):
+        for ind_key in ("tema", "macd", "macd_signal", "macd_hist", "rsi"):
             if ind_key in last_c and last_c[ind_key] is not None:
                 agg[ind_key] = last_c[ind_key]
         compressed_head.append(agg)
@@ -816,8 +841,10 @@ def _enrich_candles_with_indicators(
     macd_signal: int = 9,
     use_rsi: bool = False,
     rsi_period: int = 14,
+    use_tema: bool = False,
+    tema_period: int = 9,
 ) -> List[Dict[str, Any]]:
-    """Добавляет значения индикаторов (MA, MACD, RSI) к свечам тестового периода для отрисовки на графике."""
+    """Добавляет значения индикаторов (MA, TEMA, MACD, RSI) к свечам тестового периода для отрисовки на графике."""
     if not tf_candles:
         return []
     combined = list(warmup_tf or []) + list(tf_candles)
@@ -828,6 +855,11 @@ def _enrich_candles_with_indicators(
     else:
         fast_series = [None] * len(combined)
         slow_series = [None] * len(combined)
+
+    if use_tema and tema_period > 0:
+        tema_series = calculate_tema_series(combined, period=tema_period)
+    else:
+        tema_series = [None] * len(combined)
 
     if use_macd:
         macd_data = calculate_macd_series(
@@ -864,6 +896,8 @@ def _enrich_candles_with_indicators(
             item["fast_ma"] = round(float(fast_series[idx]), 6)
         if idx < len(slow_series) and slow_series[idx] is not None:
             item["slow_ma"] = round(float(slow_series[idx]), 6)
+        if idx < len(tema_series) and tema_series[idx] is not None:
+            item["tema"] = round(float(tema_series[idx]), 6)
         if idx < len(macd_series) and macd_series[idx] is not None:
             item["macd"] = round(float(macd_series[idx]), 6)
         if idx < len(macd_sig_series) and macd_sig_series[idx] is not None:
@@ -1697,10 +1731,12 @@ def run_backtest(
         use_macd_flag = bool(getattr(bot_obj, "use_macd", False) or getattr(bot_obj, "use_macd_hist", False))
         use_rsi_flag = bool(getattr(bot_obj, "use_rsi", False))
         use_elliott_flag = bool(getattr(bot_obj, "use_elliott", False))
+        use_tema_flag = bool(getattr(bot_obj, "use_tema", False))
         macd_fast_p = int(getattr(bot_obj, "macd_fast", 12) or 12)
         macd_slow_p = int(getattr(bot_obj, "macd_slow", 26) or 26)
         macd_signal_p = int(getattr(bot_obj, "macd_signal", 9) or 9)
         rsi_p = int(getattr(bot_obj, "rsi_period", 14) or 14)
+        tema_p = int(getattr(bot_obj, "tema_period", 9) or 9)
         if use_rsi_flag:
             summary["rsi_overbought"] = float(getattr(bot_obj, "rsi_overbought", 70.0) or 70.0)
             summary["rsi_oversold"] = float(getattr(bot_obj, "rsi_oversold", 30.0) or 30.0)
@@ -1714,15 +1750,23 @@ def run_backtest(
             ew_snap = bot_obj._build_elliott_state_snapshot(eff_scale=eff_scale)
             if ew_snap:
                 summary["elliott"] = ew_snap
+        if use_tema_flag:
+            summary["use_tema"] = True
+            summary["tema_period"] = tema_p
+            summary["tema_long_bars"] = int(getattr(bot_obj, "tema_long_bars", 3) or 3)
+            summary["tema_short_bars"] = int(getattr(bot_obj, "tema_short_bars", 1) or 1)
+            summary["tema_flat_exit_bars"] = int(getattr(bot_obj, "tema_flat_exit_bars", 0) or 0)
     else:
         use_ma_flag = False
         use_macd_flag = False
         use_rsi_flag = False
         use_elliott_flag = False
+        use_tema_flag = False
         macd_fast_p = 12
         macd_slow_p = 26
         macd_signal_p = 9
         rsi_p = 14
+        tema_p = 9
 
     chart_candles = _enrich_candles_with_indicators(
         dataset.warmup_tf_candles,
@@ -1736,6 +1780,8 @@ def run_backtest(
         macd_signal=macd_signal_p,
         use_rsi=use_rsi_flag,
         rsi_period=rsi_p,
+        use_tema=use_tema_flag,
+        tema_period=tema_p,
     )
 
     warnings: List[Dict[str, str]] = []

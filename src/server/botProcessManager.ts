@@ -109,6 +109,11 @@ export interface ActiveBotConfig {
   elliottPivotBars?: number;
   elliottClusterTolerancePct?: number;
   elliottRequireConfirmation?: boolean;
+  useTema?: boolean;
+  temaPeriod?: number;
+  temaLongBars?: number;
+  temaShortBars?: number;
+  temaFlatExitBars?: number;
   classCode?: string;
   maxContracts?: number;
   closeBeforeExpirationDays?: number;
@@ -1390,6 +1395,10 @@ class BotProcessManager {
           '--elliott-zigzag-pct', String(config.elliottZigzagPct ?? 0.8),
           '--elliott-pivot-bars', String(config.elliottPivotBars ?? 3),
           '--elliott-cluster-tolerance-pct', String(config.elliottClusterTolerancePct ?? 0.45),
+          '--tema-period', String(config.temaPeriod ?? 9),
+          '--tema-long-bars', String(config.temaLongBars ?? 3),
+          '--tema-short-bars', String(config.temaShortBars ?? 1),
+          '--tema-flat-exit-bars', String(config.temaFlatExitBars ?? 0),
           '--max-pos', String(config.maxPositionPercent ?? 50.0),
           '--daily-loss', String(config.dailyLossLimit ?? 0.0),
           '--adverse-exit-percent', String(config.adverseExitPercent ?? 0.7),
@@ -1450,6 +1459,9 @@ class BotProcessManager {
           args.push('--no-elliott-require-confirmation');
         } else {
           args.push('--elliott-require-confirmation');
+        }
+        if (config.useTema || config.strategies?.includes('tema')) {
+          args.push('--use-tema');
         }
       } else {
         // Antigeil (default)

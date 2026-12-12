@@ -551,3 +551,71 @@ def calculate_rsi_series(candles: List[Dict], period: int = 14) -> List[Optional
     return result
 
 
+def calculate_tema_series(candles: List[Dict], period: int = 9) -> List[Optional[float]]:
+    """
+    Тройное экспоненциальное скользящее среднее (TEMA по Патрику Маллою):
+      EMA1 = EMA(close, period)  (инициализация через SMA первых period свечей, индекс period - 1)
+      EMA2 = EMA(EMA1, period)   (инициализация через SMA первых period значений EMA1, индекс 2*period - 2)
+      EMA3 = EMA(EMA2, period)   (инициализация через SMA первых period значений EMA2, индекс 3*period - 3)
+      TEMA = 3 * EMA1 - 3 * EMA2 + EMA3
+    При period == 1 коэффициент k = 1.0, поэтому TEMA(1) тождественно равна ряду цен закрытия.
+    """
+    closes = [float(c["close"]) for c in candles if c.get("close") is not None]
+    n = len(closes)
+    p = max(1, int(period if period is not None else 9))
+    result: List[Optional[float]] = [None] * n
+    if n == 0:
+        return result
+    if p == 1:
+        return [float(x) for x in closes]
+
+    min_required = 3 * p - 2
+    if n < min_required:
+        return result
+
+    k = 2.0 / (p + 1.0)
+    one_minus_k = 1.0 - k
+
+    # 1. EMA1 по всем ценам начиная с индекса p - 1
+    ema1_list: List[Optional[float]] = [None] * n
+    e1 = sum(closes[:p]) / float(p)
+    ema1_list[p - 1] = e1
+    for i in range(p, n):
+        e1 = closes[i] * k + e1 * one_minus_k
+        ema1_list[i] = e1
+
+    # 2. EMA2 по значениям EMA1 начиная с индекса 2*p - 2
+    ema2_start = 2 * p - 2
+    ema2_list: List[Optional[float]] = [None] * n
+    e2 = sum(float(ema1_list[j]) for j in range(p - 1, ema2_start + 1)) / float(p)
+    ema2_list[ema2_start] = e2
+    for i in range(ema2_start + 1, n):
+        e2 = float(ema1_list[i]) * k + e2 * one_minus_k
+        ema2_list[i] = e2
+
+    # 3. EMA3 по значениям EMA2 начиная с индекса 3*p - 3 и расчёт TEMA
+    ema3_start = 3 * p - 3
+    e3 = sum(float(ema2_list[j]) for j in range(ema2_start, ema3_start + 1)) / float(p)
+    result[ema3_start] = float(3.0 * float(ema1_list[ema3_start]) - 3.0 * float(ema2_list[ema3_start]) + e3)
+    for i in range(ema3_start + 1, n):
+        e3 = float(ema2_list[i]) * k + e3 * one_minus_k
+        result[i] = float(3.0 * float(ema1_list[i]) - 3.0 * float(ema2_list[i]) + e3)
+
+    return result
+
+
+def calculate_tema_indicator(candles: List[Dict], period: int = 9) -> Dict[str, Any]:
+    """Возвращает последнее и предыдущее значения TEMA, а также валидный ряд значений."""
+    series = calculate_tema_series(candles, period=period)
+    valid_vals = [float(v) for v in series if v is not None]
+    if not valid_vals:
+        return {"tema": None, "prev_tema": None, "series": series, "valid_series": []}
+    return {
+        "tema": valid_vals[-1],
+        "prev_tema": valid_vals[-2] if len(valid_vals) >= 2 else None,
+        "series": series,
+        "valid_series": valid_vals,
+    }
+
+
+

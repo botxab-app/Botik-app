@@ -65,6 +65,7 @@ const formatStrategyNames = (strategies?: string[]) => {
     if (s === 'macd_hist') return 'MACD Hist';
     if (s === 'rsi') return 'RSI';
     if (s === 'elliott_wave' || s === 'elliott') return 'Волны Эллиотта';
+    if (s === 'tema') return 'TEMA';
     return s;
   }).join(' + ');
 };
@@ -360,6 +361,13 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
         elliottPivotBars: effectiveBot.elliottPivotBars,
         elliottClusterTolerancePct: effectiveBot.elliottClusterTolerancePct,
         elliottRequireConfirmation: effectiveBot.elliottRequireConfirmation,
+        useTema: Boolean(
+          effectiveBot.useTema || effectiveBot.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+        ),
+        temaPeriod: effectiveBot.temaPeriod,
+        temaLongBars: effectiveBot.temaLongBars,
+        temaShortBars: effectiveBot.temaShortBars,
+        temaFlatExitBars: effectiveBot.temaFlatExitBars,
       } : {}),
       ...(isBotFutures ? {
         classCode: effectiveBot.classCode || 'SPBFUT',

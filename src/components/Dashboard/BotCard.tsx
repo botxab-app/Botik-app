@@ -529,6 +529,17 @@ export const BotCard: React.FC<BotCardProps> = ({
                       </span>
                     </div>
                   )}
+                  {(config.useTema || multikState?.use_tema || config.strategies?.some(s => String(s).toLowerCase() === 'tema')) && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-gray-500 dark:text-slate-400 shrink-0">TEMA ({multikState?.tema_period ?? config.temaPeriod ?? 9}):</span>
+                      <span className="font-mono tabular-nums text-fuchsia-600 dark:text-fuchsia-300 text-right">
+                        L {multikState?.tema_long_bars ?? config.temaLongBars ?? 3} / S {multikState?.tema_short_bars ?? config.temaShortBars ?? 1}
+                        {Number(multikState?.tema_flat_exit_bars ?? config.temaFlatExitBars ?? 0) > 0
+                          ? ` · Флэт ${multikState?.tema_flat_exit_bars ?? config.temaFlatExitBars}`
+                          : ''}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500 dark:text-slate-400">{isFutures ? 'Лимит ГО:' : 'Лимит объема:'}</span>
                     <span className="font-mono text-gray-800 dark:text-slate-200">{config.maxPositionPercent || 50}% {isFutures ? 'депо (ГО)' : 'депо'}</span>

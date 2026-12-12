@@ -23,6 +23,7 @@ try:
         calculate_sma_series as store_calculate_sma_series,
         calculate_macd_indicator,
         calculate_rsi_indicator,
+        calculate_tema_series as store_calculate_tema_series,
         valid_indicator_candles
     )
 except ImportError:
@@ -37,6 +38,7 @@ except ImportError:
         calculate_sma_series as store_calculate_sma_series,
         calculate_macd_indicator,
         calculate_rsi_indicator,
+        calculate_tema_series as store_calculate_tema_series,
         valid_indicator_candles
     )
 
@@ -82,6 +84,11 @@ class MABot(BCSBaseBot):
                  elliott_pivot_bars: int = 3,
                  elliott_cluster_tolerance_pct: float = 0.45,
                  elliott_require_confirmation: bool = True,
+                 use_tema: bool = False,
+                 tema_period: int = 9,
+                 tema_long_bars: int = 3,
+                 tema_short_bars: int = 1,
+                 tema_flat_exit_bars: int = 0,
                  use_candle_subscription: bool = True,
                  candle_timeframe: str = "M5",
                  bot_id: Optional[str] = None,
@@ -188,6 +195,25 @@ class MABot(BCSBaseBot):
         self._elliott_status: Dict[str, Any] = self.elliott_tracker.get_status()
         self._latched_elliott_signal: Optional[str] = None
         self._last_elliott_eval_bar_key: Optional[str] = None
+
+        self.use_tema = bool(use_tema or any(str(s).lower() == 'tema' for s in (strategies or [])))
+        self.tema_period = max(1, min(50, int(tema_period if tema_period is not None else 9)))
+        self.tema_long_bars = max(1, min(10, int(tema_long_bars if tema_long_bars is not None else 3)))
+        self.tema_short_bars = max(1, min(10, int(tema_short_bars if tema_short_bars is not None else 1)))
+        self.tema_flat_exit_bars = max(0, min(10, int(tema_flat_exit_bars if tema_flat_exit_bars is not None else 0)))
+        self.tema_value: Optional[float] = None
+        self.prev_tema_value: Optional[float] = None
+        self._tema_direction: Optional[str] = None
+        self._tema_up_bars: int = 0
+        self._tema_down_bars: int = 0
+        self._tema_flat_bars: int = 0
+        self._tema_confirmed_trend: Optional[str] = None
+        self._tema_active_bar_signal: Optional[str] = None
+        self._tema_last_eval_bar_key: Optional[str] = None
+        self._tema_startup_bar_key: Optional[str] = None
+        self._tema_flat_exit_triggered: bool = False
+        self._tema_flat_exit_bar_key: Optional[str] = None
+        self._tema_flat_exit_consumed_bar_key: Optional[str] = None
 
         self.store = CandleStore(max_candles=600 if self.use_elliott else 300)
         self.candles: List[Dict] = []
@@ -304,6 +330,10 @@ class MABot(BCSBaseBot):
             self._last_macd_hist_signal_bar_key = init_hist_bar_key
             if init_hist_sig:
                 self._last_macd_hist_signal_value = init_hist_sig
+        if self._tema_last_eval_bar_key:
+            self._tema_startup_bar_key = self._tema_last_eval_bar_key
+            if self._tema_flat_exit_triggered:
+                self._tema_flat_exit_consumed_bar_key = self._tema_last_eval_bar_key
         self.save_state()
 
     def _compute_config_signature(self) -> str:
@@ -340,6 +370,11 @@ class MABot(BCSBaseBot):
             "elliott_pivot_bars": int(getattr(self, "elliott_pivot_bars", 3) or 3),
             "elliott_cluster_tolerance_pct": round(float(getattr(self, "elliott_cluster_tolerance_pct", 0.45) or 0.45), 4),
             "elliott_require_confirmation": bool(getattr(self, "elliott_require_confirmation", True)),
+            "use_tema": bool(getattr(self, "use_tema", False)),
+            "tema_period": int(getattr(self, "tema_period", 9) or 9),
+            "tema_long_bars": int(getattr(self, "tema_long_bars", 3) or 3),
+            "tema_short_bars": int(getattr(self, "tema_short_bars", 1) or 1),
+            "tema_flat_exit_bars": int(getattr(self, "tema_flat_exit_bars", 0) or 0),
             "max_position_percent": round(float(getattr(self, "max_position_percent", 50.0) or 50.0), 4),
             "adverse_exit_percent": round(float(getattr(self, "adverse_exit_percent", 0.7) or 0.7), 4),
             "use_trailing_stop": bool(getattr(self, "use_trailing_stop", False)),
@@ -581,6 +616,19 @@ class MABot(BCSBaseBot):
                     "elliott_cluster_tolerance_pct": round(float(getattr(self, "elliott_cluster_tolerance_pct", 0.45) or 0.45), 4),
                     "elliott_require_confirmation": bool(getattr(self, "elliott_require_confirmation", True)),
                     "elliott": self._build_elliott_state_snapshot(eff_scale),
+                    "use_tema": bool(getattr(self, "use_tema", False)),
+                    "tema_period": int(getattr(self, "tema_period", 9) or 9),
+                    "tema_long_bars": int(getattr(self, "tema_long_bars", 3) or 3),
+                    "tema_short_bars": int(getattr(self, "tema_short_bars", 1) or 1),
+                    "tema_flat_exit_bars": int(getattr(self, "tema_flat_exit_bars", 0) or 0),
+                    "tema_value": round(float(self.tema_value), eff_scale) if getattr(self, "tema_value", None) is not None else None,
+                    "tema_prev_value": round(float(self.prev_tema_value), eff_scale) if getattr(self, "prev_tema_value", None) is not None else None,
+                    "tema_direction": getattr(self, "_tema_direction", None),
+                    "tema_up_bars": int(getattr(self, "_tema_up_bars", 0) or 0),
+                    "tema_down_bars": int(getattr(self, "_tema_down_bars", 0) or 0),
+                    "tema_flat_bars": int(getattr(self, "_tema_flat_bars", 0) or 0),
+                    "tema_confirmed_trend": getattr(self, "_tema_confirmed_trend", None),
+                    "tema_bar_key": getattr(self, "_tema_last_eval_bar_key", None),
                     "max_position_percent": getattr(self, "max_position_percent", 50.0),
                     "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
                     "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
@@ -1558,6 +1606,9 @@ class MABot(BCSBaseBot):
                     ew_sig = ew_res.get('signal') if isinstance(ew_res, dict) else None
                     if ew_sig in ('BUY', 'SELL'):
                         self._latched_elliott_signal = ew_sig
+
+            if getattr(self, 'use_tema', False):
+                self._evaluate_tema_closed_state(valid)
         except Exception as e:
             logger.error(f"Indicators update error: {e}")
 
@@ -1851,6 +1902,118 @@ class MABot(BCSBaseBot):
             return ew_res.get('signal') if isinstance(ew_res, dict) else None
         return None
 
+    def _get_tema_flat_deadband(self) -> float:
+        """
+        Микро-допуск горизонтальности TEMA (5% от минимального шага цены инструмента, не менее 1e-8),
+        отделяющий реальный горизонтальный участок от погрешности чисел с плавающей запятой.
+        """
+        step = float(getattr(self, 'price_step', 0.0) or 0.0)
+        if step > 0:
+            return max(step * 0.05, 1e-8)
+        return 1e-8
+
+    def _evaluate_tema_closed_state(self, valid: Optional[List[Dict[str, Any]]] = None) -> None:
+        """
+        Оценивает линию TEMA строго по ЗАКРЫТЫМ барам (без внутрисвечной перерисовки):
+        - рассчитывает серии подряд идущих баров роста (up_streak), падения (down_streak) и флэта (flat_streak);
+        - формирует активный сигнал разворота на ровно N-м баре (up_streak == tema_long_bars -> BUY,
+          down_streak == tema_short_bars -> SELL) и удерживает его на всём протяжении этого бара до закрытия следующего;
+        - определяет подтверждённую фазу тренда (streak >= N) для комбайнера и Bias;
+        - фиксирует срабатывание защитного флэт-выхода при flat_streak >= tema_flat_exit_bars.
+        """
+        if not getattr(self, 'use_tema', False):
+            return
+        candles_src = valid if valid is not None else (self.store.valid_candles() if hasattr(self, 'store') else self.candles)
+        closed_candles, closed_key = self._get_closed_candles_for_elliott(candles_src or [])
+        if not closed_candles:
+            return
+        if closed_key is not None and closed_key == getattr(self, '_tema_last_eval_bar_key', None) and getattr(self, 'tema_value', None) is not None:
+            return
+
+        period = max(1, min(50, int(getattr(self, 'tema_period', 9) or 9)))
+        long_bars = max(1, min(10, int(getattr(self, 'tema_long_bars', 3) or 3)))
+        short_bars = max(1, min(10, int(getattr(self, 'tema_short_bars', 1) or 1)))
+        flat_exit_bars = max(0, min(10, int(getattr(self, 'tema_flat_exit_bars', 0) or 0)))
+
+        series = store_calculate_tema_series(closed_candles, period=period)
+        vals = [float(v) for v in series if v is not None]
+        self._tema_last_eval_bar_key = closed_key
+
+        if len(vals) < 2:
+            self.tema_value = vals[-1] if vals else None
+            self.prev_tema_value = None
+            self._tema_direction = None
+            self._tema_up_bars = 0
+            self._tema_down_bars = 0
+            self._tema_flat_bars = 0
+            self._tema_active_bar_signal = None
+            self._tema_confirmed_trend = None
+            self._tema_flat_exit_triggered = False
+            self._tema_flat_exit_bar_key = None
+            return
+
+        eps = self._get_tema_flat_deadband()
+        up_streak = 0
+        down_streak = 0
+        flat_streak = 0
+        last_dir: Optional[str] = None
+
+        for i in range(1, len(vals)):
+            diff = vals[i] - vals[i - 1]
+            if diff > eps:
+                up_streak += 1
+                down_streak = 0
+                flat_streak = 0
+                last_dir = 'up'
+            elif diff < -eps:
+                down_streak += 1
+                up_streak = 0
+                flat_streak = 0
+                last_dir = 'down'
+            else:
+                flat_streak += 1
+                up_streak = 0
+                down_streak = 0
+                last_dir = 'flat'
+
+        self.tema_value = vals[-1]
+        self.prev_tema_value = vals[-2]
+        self._tema_direction = last_dir
+        self._tema_up_bars = up_streak
+        self._tema_down_bars = down_streak
+        self._tema_flat_bars = flat_streak
+
+        active_sig: Optional[str] = None
+        if up_streak == long_bars:
+            active_sig = 'BUY'
+        elif down_streak == short_bars:
+            active_sig = 'SELL'
+        self._tema_active_bar_signal = active_sig
+
+        confirmed_trend: Optional[str] = None
+        if up_streak >= long_bars:
+            confirmed_trend = 'BUY'
+        elif down_streak >= short_bars:
+            confirmed_trend = 'SELL'
+        self._tema_confirmed_trend = confirmed_trend
+
+        flat_triggered = bool(flat_exit_bars > 0 and flat_streak >= flat_exit_bars)
+        self._tema_flat_exit_triggered = flat_triggered
+        self._tema_flat_exit_bar_key = closed_key if flat_triggered else None
+
+    def check_signal_tema(self) -> Optional[str]:
+        """
+        Возвращает сигнал разворота TEMA ('BUY' на N_long-м баре роста, 'SELL' на N_short-м баре падения).
+        Сигнал удерживается активным на всём протяжении этого закрытого бара до закрытия следующей свечи.
+        """
+        if not getattr(self, 'use_tema', False):
+            return None
+        self._evaluate_tema_closed_state()
+        bar_key = getattr(self, '_tema_last_eval_bar_key', None)
+        if bar_key is not None and bar_key == getattr(self, '_tema_startup_bar_key', None):
+            return None
+        return getattr(self, '_tema_active_bar_signal', None)
+
     def get_all_signals(self) -> Dict[str, Optional[str]]:
         signals = {}
         for strategy in self.strategies:
@@ -1867,6 +2030,8 @@ class MABot(BCSBaseBot):
                 sig = self.check_signal_rsi()
             elif strategy == 'elliott_wave':
                 sig = self.check_signal_elliott_wave()
+            elif strategy == 'tema':
+                sig = self.check_signal_tema()
             if sig:
                 signals[strategy] = sig
         self._last_signals = dict(signals)
@@ -1965,6 +2130,11 @@ class MABot(BCSBaseBot):
                 ew_trend = ew_st.get('trend_state')
                 if ew_trend in ('BUY', 'SELL'):
                     st_sig = ew_trend
+            elif strategy == 'tema':
+                self._evaluate_tema_closed_state()
+                t_trend = getattr(self, '_tema_confirmed_trend', None)
+                if t_trend in ('BUY', 'SELL'):
+                    st_sig = t_trend
             if st_sig:
                 state_signals[strategy] = st_sig
         return state_signals
@@ -1985,9 +2155,10 @@ class MABot(BCSBaseBot):
     def _evaluate_bias_trend_signal(self) -> Optional[str]:
         """
         Оценивает фактическое направление тренда по правилу Bias:
-        - Если включены и MA, и MACD (и/или Elliott Wave) вместе: активные трендовые стратегии должны показывать единый тренд (BUY или SELL).
-        - Если настроен один трендовый параметр (MA, MACD, Elliott Wave либо единственный RSI):
-          возвращает сигнал по нему (Bullish -> BUY, Bearish -> SELL).
+        - Все включенные трендовые стратегии (MA, MACD, Elliott Wave, TEMA) должны показывать единый тренд (BUY или SELL).
+        - Для TEMA проверяются строго последние N закрытых баров: up_streak >= tema_long_bars -> BUY,
+          down_streak >= tema_short_bars -> SELL; если хотя бы один бар из серии не совпадает — Bias не одобряется.
+        - Если из стратегий активен только RSI — используется вход по зонам перепроданности/перекупленности.
         Используется как для первой сделки (Bias), так и для повторной оценки на следующей свече после ADVERSE-EXIT.
         """
         if self.position_open or self.short_position_open or self.has_pending_orders() or getattr(self, 'deferred_order', None):
@@ -2003,66 +2174,79 @@ class MABot(BCSBaseBot):
             getattr(self, 'use_elliott', False)
             or any(str(s).lower() == 'elliott_wave' for s in (self.strategies or []))
         )
+        tema_active = bool(
+            getattr(self, 'use_tema', False)
+            or any(str(s).lower() == 'tema' for s in (self.strategies or []))
+        )
 
-        ma_dir: Optional[str] = None
+        trend_votes: List[Tuple[Optional[str], List[str], str]] = []
+        ma_keys = [s for s in (self.strategies or []) if str(s).startswith('ma_')] or (['ma_cross'] if ma_active else [])
+        macd_keys = [s for s in (self.strategies or []) if 'macd' in str(s)] or (['macd'] if macd_active else [])
+
         if ma_active:
             if self.fast_ma is None or self.slow_ma is None:
                 return None
+            ma_dir: Optional[str] = None
             if self.fast_ma > self.slow_ma:
                 ma_dir = 'BUY'
             elif self.fast_ma < self.slow_ma:
                 ma_dir = 'SELL'
+            trend_votes.append((ma_dir, ma_keys, f"MA ({self.fast_ma:.4f} vs {self.slow_ma:.4f})"))
 
-        macd_dir: Optional[str] = None
         if macd_active:
             if self.macd_line is None or self.signal_line is None:
                 return None
             diff = self.macd_line - self.signal_line
+            macd_dir: Optional[str] = None
             if diff > 1e-12:
                 macd_dir = 'BUY'
             elif diff < -1e-12:
                 macd_dir = 'SELL'
+            trend_votes.append((macd_dir, macd_keys, f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f})"))
 
-        elliott_dir: Optional[str] = None
         if elliott_active:
             ew_st = getattr(self, '_elliott_status', None) or {}
             ew_trend = ew_st.get('trend_state')
-            if ew_trend in ('BUY', 'SELL'):
-                elliott_dir = ew_trend
+            elliott_dir = ew_trend if ew_trend in ('BUY', 'SELL') else None
+            trend_votes.append((
+                elliott_dir,
+                ['elliott_wave'],
+                f"Elliott ({ew_st.get('pattern_type')} W{ew_st.get('current_wave')})",
+            ))
+
+        if tema_active:
+            self._evaluate_tema_closed_state()
+            tema_dir: Optional[str] = None
+            up_n = int(getattr(self, '_tema_up_bars', 0) or 0)
+            down_n = int(getattr(self, '_tema_down_bars', 0) or 0)
+            req_long = int(getattr(self, 'tema_long_bars', 3) or 3)
+            req_short = int(getattr(self, 'tema_short_bars', 1) or 1)
+            if up_n >= req_long:
+                tema_dir = 'BUY'
+                tema_desc = f"TEMA({self.tema_period}) ↑ {up_n}/{req_long} баров"
+            elif down_n >= req_short:
+                tema_dir = 'SELL'
+                tema_desc = f"TEMA({self.tema_period}) ↓ {down_n}/{req_short} баров"
+            else:
+                tema_desc = f"TEMA({self.tema_period}) не подтверждена"
+            trend_votes.append((tema_dir, ['tema'], tema_desc))
 
         bias_sig: Optional[str] = None
         bias_reason = ""
         bias_sources: List[str] = []
-        ma_keys = [s for s in (self.strategies or []) if str(s).startswith('ma_')] or (['ma_cross'] if ma_active else [])
-        macd_keys = [s for s in (self.strategies or []) if 'macd' in str(s)] or (['macd'] if macd_active else [])
 
-        if ma_active and macd_active:
-            if ma_dir is not None and ma_dir == macd_dir:
-                bias_sig = ma_dir
-                bias_sources = ma_keys + macd_keys
-                bias_reason = (
-                    f"MA ({self.fast_ma:.4f} vs {self.slow_ma:.4f}) и "
-                    f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
-                )
-        elif ma_active and not macd_active:
-            if ma_dir is not None:
-                bias_sig = ma_dir
-                bias_sources = ma_keys
-                bias_reason = f"MA ({self.fast_ma:.4f} vs {self.slow_ma:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
-        elif macd_active and not ma_active:
-            if macd_dir is not None:
-                bias_sig = macd_dir
-                bias_sources = macd_keys
-                bias_reason = f"MACD ({self.macd_line:.4f} vs {self.signal_line:.4f}) -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
-        elif elliott_active:
-            if elliott_dir is not None:
-                ew_st = getattr(self, '_elliott_status', None) or {}
-                bias_sig = elliott_dir
-                bias_sources = ['elliott_wave']
-                bias_reason = (
-                    f"Elliott Wave ({ew_st.get('pattern_type')} W{ew_st.get('current_wave')}) -> "
-                    f"{'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
-                )
+        if trend_votes:
+            dirs = [v[0] for v in trend_votes]
+            if any(d is None for d in dirs):
+                return None
+            unique_dirs = set(dirs)
+            if len(unique_dirs) != 1:
+                return None
+            bias_sig = unique_dirs.pop()
+            for _, srcs, _ in trend_votes:
+                bias_sources.extend(srcs)
+            desc_joined = " + ".join(v[2] for v in trend_votes)
+            bias_reason = f"{desc_joined} -> {'BULLISH' if bias_sig == 'BUY' else 'BEARISH'}"
         elif getattr(self, 'use_rsi', False) and self.rsi_value is not None:
             if self.rsi_value <= self.rsi_oversold:
                 bias_sig = 'BUY'
@@ -2072,13 +2256,6 @@ class MABot(BCSBaseBot):
                 bias_sig = 'SELL'
                 bias_sources = ['rsi']
                 bias_reason = f"RSI ({self.rsi_value:.1f} >= {self.rsi_overbought}) -> BEARISH"
-
-        if elliott_active and (ma_active or macd_active) and bias_sig is not None:
-            if elliott_dir is None or elliott_dir != bias_sig:
-                return None
-            ew_st = getattr(self, '_elliott_status', None) or {}
-            bias_sources.append('elliott_wave')
-            bias_reason += f" + Elliott ({ew_st.get('pattern_type')} W{ew_st.get('current_wave')})"
 
         if not bias_sig:
             return None
@@ -2581,6 +2758,7 @@ class MABot(BCSBaseBot):
                     and self.macd_line is None
                     and self.rsi_value is None
                     and (not getattr(self, 'use_elliott', False) or not (getattr(self, '_elliott_status', None) or {}).get('pattern_type'))
+                    and (not getattr(self, 'use_tema', False) or getattr(self, 'tema_value', None) is None)
                 )
                 if not getattr(self, 'closed_candles_only', False):
                     if not self._uses_native_stream_candles():
@@ -3223,6 +3401,106 @@ class MABot(BCSBaseBot):
                             self.clear_deferred_order("Слом тренда вверх")
                             self.cancel_orders_by_side('sell')
 
+                # Защита: Закрытие позиции по горизонтальным барам TEMA (выход в FLAT без разворота в режиме BOTH).
+                if (
+                    getattr(self, 'use_tema', False)
+                    and int(getattr(self, 'tema_flat_exit_bars', 0) or 0) > 0
+                    and getattr(self, '_tema_flat_exit_triggered', False)
+                    and connection_ready
+                    and (market_open or defer_clr_exit)
+                    and not same_adverse_bar
+                ):
+                    flat_bar_key = getattr(self, '_tema_flat_exit_bar_key', None)
+                    if flat_bar_key != getattr(self, '_tema_flat_exit_consumed_bar_key', None):
+                        flat_cnt = int(getattr(self, '_tema_flat_bars', 0) or 0)
+                        flat_thr = int(getattr(self, 'tema_flat_exit_bars', 0) or 0)
+                        if self.position_open:
+                            if defer_clr_exit or not market_open:
+                                self._defer_protective_exit_until_session_open(
+                                    'sell', curr_p or self.cached_price or 0.0, "tema_flat_exit",
+                                    clr_exit_reason or "session_closed", clr_exit_rem,
+                                    bar_key=curr_bar_key, sources=["tema"],
+                                )
+                                self._tema_flat_exit_consumed_bar_key = flat_bar_key
+                                self.save_state()
+                                return 2.0
+                            if self.has_pending_sell_orders():
+                                logger.debug("⏳ [TEMA FLAT-EXIT] Заявка на закрытие LONG уже активна на бирже, ожидаем исполнения...")
+                                self.save_state()
+                                return 2.0
+                            planka_tf = self.get_orderbook_planka_state('sell')
+                            if planka_tf.get('blocked'):
+                                if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                    self._last_planka_defer_log_ts = now_loop
+                                    logger.info(f"⏸️ [Планка] Закрытие TEMA FLAT-EXIT SELL приостановлено: {planka_tf.get('reason')}")
+                            else:
+                                logger.info(
+                                    f"⏸️ [TEMA FLAT-EXIT] Линия TEMA({self.tema_period}) горизонтальна {flat_cnt}/{flat_thr} закрытых баров подряд. "
+                                    f"Закрытие LONG в FLAT без разворота!"
+                                )
+                                self.clear_deferred_order("Флэт TEMA (закрытие LONG)")
+                                self.cancel_orders_by_side('buy')
+                                self._last_close_reason = "tema_flat_exit"
+                                self._last_close_sources = ["tema"]
+                                self._next_order_context = {
+                                    "reason": "tema_flat_exit",
+                                    "sources": ["tema"],
+                                }
+                                try:
+                                    closed_flat_ok = self.close_long()
+                                finally:
+                                    self._next_order_context = None
+                                if closed_flat_ok:
+                                    self._tema_flat_exit_consumed_bar_key = flat_bar_key
+                                    if not self.position_open:
+                                        self._peak_position_price = None
+                                    self.last_signal = 'SELL'
+                                self.save_state()
+                                return 2.0
+                        elif self.short_position_open:
+                            if defer_clr_exit or not market_open:
+                                self._defer_protective_exit_until_session_open(
+                                    'buy', curr_p or self.cached_price or 0.0, "tema_flat_exit",
+                                    clr_exit_reason or "session_closed", clr_exit_rem,
+                                    bar_key=curr_bar_key, sources=["tema"],
+                                )
+                                self._tema_flat_exit_consumed_bar_key = flat_bar_key
+                                self.save_state()
+                                return 2.0
+                            if self.has_pending_buy_orders():
+                                logger.debug("⏳ [TEMA FLAT-EXIT] Заявка на закрытие SHORT уже активна на бирже, ожидаем исполнения...")
+                                self.save_state()
+                                return 2.0
+                            planka_tf = self.get_orderbook_planka_state('buy')
+                            if planka_tf.get('blocked'):
+                                if now_loop - getattr(self, '_last_planka_defer_log_ts', 0.0) >= 60.0:
+                                    self._last_planka_defer_log_ts = now_loop
+                                    logger.info(f"⏸️ [Планка] Закрытие TEMA FLAT-EXIT BUY приостановлено: {planka_tf.get('reason')}")
+                            else:
+                                logger.info(
+                                    f"⏸️ [TEMA FLAT-EXIT] Линия TEMA({self.tema_period}) горизонтальна {flat_cnt}/{flat_thr} закрытых баров подряд. "
+                                    f"Закрытие SHORT в FLAT без разворота!"
+                                )
+                                self.clear_deferred_order("Флэт TEMA (закрытие SHORT)")
+                                self.cancel_orders_by_side('sell')
+                                self._last_close_reason = "tema_flat_exit"
+                                self._last_close_sources = ["tema"]
+                                self._next_order_context = {
+                                    "reason": "tema_flat_exit",
+                                    "sources": ["tema"],
+                                }
+                                try:
+                                    closed_flat_ok = self.close_short()
+                                finally:
+                                    self._next_order_context = None
+                                if closed_flat_ok:
+                                    self._tema_flat_exit_consumed_bar_key = flat_bar_key
+                                    if not self.short_position_open:
+                                        self._peak_position_price = None
+                                    self.last_signal = 'BUY'
+                                self.save_state()
+                                return 2.0
+
                 # Если сигнал появился во внеторговое время (ночью / в клиринг / до старта сессии),
                 # НЕ отправляем заявки в закрытую биржу, а сохраняем отложенную заявку вдогонку до открытия сессии.
                 if signal and curr_p and not market_open:
@@ -3422,12 +3700,12 @@ class MABot(BCSBaseBot):
                                 close_src_keys = list(signal_sources) if signal_sources else [k for k, v in trig_src.items() if v == 'BUY']
                                 close_reason_val = (
                                     signal_kind
-                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross'))
+                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit'))
                                     else 'indicator'
                                 )
                                 logger.info(
                                     f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.) "
-                                    f"[источник={close_src_keys or trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
+                                    f"[источник={close_src_keys or trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}, TEMA={self.tema_value}]"
                                 )
                                 self._last_close_reason = close_reason_val
                                 self._last_close_sources = list(close_src_keys)
@@ -3446,8 +3724,8 @@ class MABot(BCSBaseBot):
                                     self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие SHORT выставлен")
-                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG
-                                    if self.trade_mode in ('long', 'both') and not self.daily_loss_exceeded:
+                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в LONG (кроме защитного флэт-выхода TEMA)
+                                    if self.trade_mode in ('long', 'both') and not self.daily_loss_exceeded and close_reason_val != 'tema_flat_exit':
                                         self._register_deferred_order(
                                             {
                                                 'side': 'buy',
@@ -3574,12 +3852,12 @@ class MABot(BCSBaseBot):
                                 close_src_keys = list(signal_sources) if signal_sources else [k for k, v in trig_src.items() if v == 'SELL']
                                 close_reason_val = (
                                     signal_kind
-                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross'))
+                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit'))
                                     else 'indicator'
                                 )
                                 logger.info(
                                     f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.) "
-                                    f"[источник={close_src_keys or trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}]"
+                                    f"[источник={close_src_keys or trig_src}, MA={self.fast_ma}/{self.slow_ma}, Hist={self.histogram}, RSI={self.rsi_value}, TEMA={self.tema_value}]"
                                 )
                                 self._last_close_reason = close_reason_val
                                 self._last_close_sources = list(close_src_keys)
@@ -3598,8 +3876,8 @@ class MABot(BCSBaseBot):
                                     self._last_signal_trade_ts = time_module.time()
                                     if is_deferred_execution:
                                         self.clear_deferred_order("Ордер на закрытие LONG выставлен")
-                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT
-                                    if self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False) and not self.daily_loss_exceeded:
+                                    # Если включен режим торговли в обе стороны (both) — ставим в очередь разворот в SHORT (кроме защитного флэт-выхода TEMA)
+                                    if self.trade_mode in ('short', 'both') and not getattr(self, '_short_disabled', False) and not self.daily_loss_exceeded and close_reason_val != 'tema_flat_exit':
                                         self._register_deferred_order(
                                             {
                                                 'side': 'sell',

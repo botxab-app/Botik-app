@@ -72,6 +72,7 @@ export interface BacktestCandlePoint {
   volume: number;
   fast_ma?: number;
   slow_ma?: number;
+  tema?: number;
   macd?: number;
   macd_signal?: number;
   macd_hist?: number;
@@ -213,6 +214,11 @@ export interface BacktestSummary {
   elliott_cluster_tolerance_pct?: number;
   elliott_require_confirmation?: boolean;
   elliott?: ElliottStateSnapshot | null;
+  use_tema?: boolean;
+  tema_period?: number;
+  tema_long_bars?: number;
+  tema_short_bars?: number;
+  tema_flat_exit_bars?: number;
   // Two-level closed-candle stats
   sub_timeframe?: string;
   sub_tf_descents?: number;
@@ -320,6 +326,11 @@ export interface BacktestRunRequest {
   elliottPivotBars?: number;
   elliottClusterTolerancePct?: number;
   elliottRequireConfirmation?: boolean;
+  useTema?: boolean;
+  temaPeriod?: number;
+  temaLongBars?: number;
+  temaShortBars?: number;
+  temaFlatExitBars?: number;
   warmupBars?: number;
   // Futures (FORTS)
   classCode?: string;

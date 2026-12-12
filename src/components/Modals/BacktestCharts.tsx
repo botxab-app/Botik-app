@@ -370,6 +370,7 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         volume: chunk.reduce((acc, c) => acc + (c.volume || 0), 0),
         fast_ma: last.fast_ma,
         slow_ma: last.slow_ma,
+        tema: last.tema,
         macd: last.macd,
         macd_signal: last.macd_signal,
         macd_hist: last.macd_hist,
@@ -428,6 +429,7 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
       prices.push(c.low, c.high);
       if (typeof c.fast_ma === 'number') prices.push(c.fast_ma);
       if (typeof c.slow_ma === 'number') prices.push(c.slow_ma);
+      if (typeof c.tema === 'number') prices.push(c.tema);
       if (typeof c.macd === 'number') {
         hasMacd = true;
         macdValues.push(c.macd);
@@ -594,6 +596,7 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
       yAt,
       fastMaPath: buildLinePath((c) => c.fast_ma, yAt),
       slowMaPath: buildLinePath((c) => c.slow_ma, yAt),
+      temaPath: buildLinePath((c) => c.tema, yAt),
       hasMacd,
       macdTop,
       macdH,
@@ -658,6 +661,11 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
           {typeof activeCandle.slow_ma === 'number' && (
             <span className="text-amber-600 dark:text-amber-400">
               MA2 {formatMoexPrice(activeCandle.slow_ma, priceScale)}
+            </span>
+          )}
+          {typeof activeCandle.tema === 'number' && (
+            <span className="text-fuchsia-600 dark:text-fuchsia-400 font-semibold">
+              TEMA {formatMoexPrice(activeCandle.tema, priceScale)}
             </span>
           )}
           {typeof activeCandle.macd === 'number' && (
@@ -883,6 +891,15 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
               fill="none"
               stroke="#6366f1"
               strokeWidth="1.6"
+              opacity="0.95"
+            />
+          )}
+          {layout.temaPath && (
+            <path
+              d={layout.temaPath}
+              fill="none"
+              stroke="#d946ef"
+              strokeWidth="1.9"
               opacity="0.95"
             />
           )}
@@ -1197,6 +1214,11 @@ export const PriceCandlesTradesChart: React.FC<PriceCandlesTradesChartProps> = (
         {layout.slowMaPath && (
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-amber-500 inline-block" /> Медленная MA
+          </span>
+        )}
+        {layout.temaPath && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 bg-fuchsia-500 inline-block" /> TEMA
           </span>
         )}
         {layout.hasMacd && (

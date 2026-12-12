@@ -158,6 +158,7 @@ const ALLOWED_STRATEGIES_LIST = new Set([
   'macd_hist',
   'rsi',
   'elliott_wave',
+  'tema',
 ]);
 
 function normalizeStrategyToken(raw: unknown): string {
@@ -256,6 +257,11 @@ export interface NormalizedBacktestPayload {
   elliott_pivot_bars: number;
   elliott_cluster_tolerance_pct: number;
   elliott_require_confirmation: boolean;
+  use_tema: boolean;
+  tema_period: number;
+  tema_long_bars: number;
+  tema_short_bars: number;
+  tema_flat_exit_bars: number;
   // Futures (FORTS) parameters
   max_contracts?: number;
   close_before_expiration_days?: number;
@@ -469,7 +475,9 @@ export function validateAndNormalizeBacktestRequest(
       merged.fastPeriod !== undefined ||
       merged.fast_period !== undefined ||
       merged.useElliott !== undefined ||
-      merged.use_elliott !== undefined
+      merged.use_elliott !== undefined ||
+      merged.useTema !== undefined ||
+      merged.use_tema !== undefined
     ) {
       strategy = 'multik';
     } else {
@@ -703,6 +711,17 @@ export function validateAndNormalizeBacktestRequest(
   const rawUseElliott = pick(merged, 'useElliott', 'use_elliott');
   const useElliott = rawUseElliott !== undefined ? toBoolean(rawUseElliott, false) || hasElliottInStrategies : hasElliottInStrategies;
 
+  const hasTemaInStrategies = Boolean(strategies?.includes('tema'));
+  const rawUseTema = pick(merged, 'useTema', 'use_tema');
+  const useTema = rawUseTema !== undefined ? toBoolean(rawUseTema, false) || hasTemaInStrategies : hasTemaInStrategies;
+
+  const rawUseMa = pick(merged, 'useMa', 'use_ma');
+  const useMa = rawUseMa !== undefined
+    ? toBoolean(rawUseMa, true)
+    : strategies && strategies.length > 0
+      ? strategies.some((s) => s.startsWith('ma_'))
+      : true;
+
   const cleanName = typeof merged.name === 'string'
     ? merged.name.trim().slice(0, 80)
     : undefined;
@@ -772,7 +791,7 @@ export function validateAndNormalizeBacktestRequest(
     ...(strategies && strategies.length > 0 ? { strategies } : {}),
     signal_combine_mode: rawCombineMode as 'any' | 'all' | 'majority' | 'weighted',
     ...(strategyWeights ? { strategy_weights: strategyWeights } : {}),
-    use_ma: toBoolean(pick(merged, 'useMa', 'use_ma'), true),
+    use_ma: useMa,
     fast_period: toBoundedInt(pick(merged, 'fastPeriod', 'fast_period'), 'fastPeriod', 9, 1, 200),
     slow_period: toBoundedInt(pick(merged, 'slowPeriod', 'slow_period'), 'slowPeriod', 21, 2, 500),
     ma_strategy: rawMaStrategy as 'cross' | 'divergence' | 'divergence_v2_price',
@@ -884,6 +903,17 @@ export function validateAndNormalizeBacktestRequest(
     elliott_require_confirmation: toBoolean(
       pick(merged, 'elliottRequireConfirmation', 'elliott_require_confirmation'),
       true
+    ),
+    use_tema: useTema,
+    tema_period: toBoundedInt(pick(merged, 'temaPeriod', 'tema_period'), 'temaPeriod', 9, 1, 50),
+    tema_long_bars: toBoundedInt(pick(merged, 'temaLongBars', 'tema_long_bars'), 'temaLongBars', 3, 1, 10),
+    tema_short_bars: toBoundedInt(pick(merged, 'temaShortBars', 'tema_short_bars'), 'temaShortBars', 1, 1, 10),
+    tema_flat_exit_bars: toBoundedInt(
+      pick(merged, 'temaFlatExitBars', 'tema_flat_exit_bars'),
+      'temaFlatExitBars',
+      0,
+      0,
+      10
     ),
     ...(strategy === 'futures'
       ? (() => {

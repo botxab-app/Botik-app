@@ -117,6 +117,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       macd: 1,
       macd_hist: 1,
       rsi: 1,
+      elliott_wave: 1,
+      tema: 1,
       ...(rawWeights && typeof rawWeights === 'object' ? rawWeights : {})
     };
     if ((base as any).ma_divergence && !base.ma_divergence_v2_price) {
@@ -227,6 +229,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   );
   const [elliottRequireConfirmation, setElliottRequireConfirmation] = useState<boolean>(
     initialConfig?.elliottRequireConfirmation ?? liveMultikState?.elliott_require_confirmation ?? true
+  );
+  const [useTema, setUseTema] = useState<boolean>(
+    initialConfig?.useTema ??
+      liveMultikState?.use_tema ??
+      Boolean(initialConfig?.strategies?.some((s) => String(s).toLowerCase() === 'tema'))
+  );
+  const [temaPeriod, setTemaPeriod] = useState<number>(
+    initialConfig?.temaPeriod ?? liveMultikState?.tema_period ?? 9
+  );
+  const [temaLongBars, setTemaLongBars] = useState<number>(
+    initialConfig?.temaLongBars ?? liveMultikState?.tema_long_bars ?? 3
+  );
+  const [temaShortBars, setTemaShortBars] = useState<number>(
+    initialConfig?.temaShortBars ?? liveMultikState?.tema_short_bars ?? 1
+  );
+  const [temaFlatExitBars, setTemaFlatExitBars] = useState<number>(
+    initialConfig?.temaFlatExitBars ?? liveMultikState?.tema_flat_exit_bars ?? 0
   );
   // Futures FORTS Specific States
   const [classCode, setClassCode] = useState<string>(
@@ -796,6 +815,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
         elliottPivotBars,
         elliottClusterTolerancePct,
         elliottRequireConfirmation,
+        useTema,
+        temaPeriod,
+        temaLongBars,
+        temaShortBars,
+        temaFlatExitBars,
       } : {}),
       ...(isFutures ? {
         maxContracts: maxContracts && maxContracts > 0 ? maxContracts : undefined,
@@ -867,6 +891,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           elliottPivotBars,
           elliottClusterTolerancePct,
           elliottRequireConfirmation,
+          useTema,
+          temaPeriod,
+          temaLongBars,
+          temaShortBars,
+          temaFlatExitBars,
         }
       : {}),
     ...(isFutures
@@ -887,7 +916,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const stepTitles = isTrendBot ? [
     { num: 1, title: isFutures ? 'Фьючерс' : 'Акция', desc: isFutures ? 'Контракт FORTS' : 'Выбор тикера' },
     { num: 2, title: 'Режим & ТФ', desc: 'Long/Short/Both' },
-    { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI / Эллиотт' },
+    { num: 3, title: 'Индикаторы', desc: 'MA / MACD / RSI / Эллиотт / TEMA' },
     { num: 4, title: 'Сигналы & Риск', desc: isFutures ? 'ГО, лимиты, FORTS' : 'Комбинация и лимиты' },
     { num: 5, title: 'Готово', desc: 'Запуск экземпляра' }
   ] : [
@@ -1723,6 +1752,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             setElliottClusterTolerancePct={setElliottClusterTolerancePct}
             elliottRequireConfirmation={elliottRequireConfirmation}
             setElliottRequireConfirmation={setElliottRequireConfirmation}
+            useTema={useTema}
+            setUseTema={setUseTema}
+            temaPeriod={temaPeriod}
+            setTemaPeriod={setTemaPeriod}
+            temaLongBars={temaLongBars}
+            setTemaLongBars={setTemaLongBars}
+            temaShortBars={temaShortBars}
+            setTemaShortBars={setTemaShortBars}
+            temaFlatExitBars={temaFlatExitBars}
+            setTemaFlatExitBars={setTemaFlatExitBars}
           />
         )}
 
@@ -2478,6 +2517,11 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {useElliott && (
                       <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px] font-mono">
                         Эллиотт: ZZ {elliottZigzagPct}% · Пивот {elliottPivotBars} · Фибо ±{elliottClusterTolerancePct}%
+                      </span>
+                    )}
+                    {useTema && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-fuchsia-100 dark:bg-fuchsia-900/60 text-fuchsia-700 dark:text-fuchsia-300 font-semibold text-[10px] font-mono tabular-nums">
+                        TEMA({temaPeriod}): L {temaLongBars} / S {temaShortBars}{temaFlatExitBars > 0 ? ` · Флэт ${temaFlatExitBars}` : ''}
                       </span>
                     )}
                   </span>

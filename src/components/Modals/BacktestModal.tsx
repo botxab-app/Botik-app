@@ -258,6 +258,16 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     () => config.elliottRequireConfirmation ?? true
   );
 
+  // TEMA simulation overrides (Multik & Futures)
+  const initialHasTema = Boolean(
+    config.useTema || config.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+  );
+  const [useTema, setUseTema] = useState<boolean>(initialHasTema);
+  const [temaPeriod, setTemaPeriod] = useState<number>(() => config.temaPeriod ?? 9);
+  const [temaLongBars, setTemaLongBars] = useState<number>(() => config.temaLongBars ?? 3);
+  const [temaShortBars, setTemaShortBars] = useState<number>(() => config.temaShortBars ?? 1);
+  const [temaFlatExitBars, setTemaFlatExitBars] = useState<number>(() => config.temaFlatExitBars ?? 0);
+
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -356,6 +366,13 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setElliottPivotBars(config.elliottPivotBars ?? 3);
     setElliottClusterTolerancePct(config.elliottClusterTolerancePct ?? 0.6);
     setElliottRequireConfirmation(config.elliottRequireConfirmation ?? true);
+    setUseTema(
+      Boolean(config.useTema || config.strategies?.some((s) => String(s).toLowerCase() === 'tema'))
+    );
+    setTemaPeriod(config.temaPeriod ?? 9);
+    setTemaLongBars(config.temaLongBars ?? 3);
+    setTemaShortBars(config.temaShortBars ?? 1);
+    setTemaFlatExitBars(config.temaFlatExitBars ?? 0);
   }, [
     isOpen,
     ticker,
@@ -377,6 +394,11 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     config.elliottPivotBars,
     config.elliottClusterTolerancePct,
     config.elliottRequireConfirmation,
+    config.useTema,
+    config.temaPeriod,
+    config.temaLongBars,
+    config.temaShortBars,
+    config.temaFlatExitBars,
   ]);
 
   // Abort in-flight request if modal closes
@@ -552,11 +574,27 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       elliottPivotBars,
       elliottClusterTolerancePct,
       elliottRequireConfirmation,
+      useTema,
+      temaPeriod,
+      temaLongBars,
+      temaShortBars,
+      temaFlatExitBars,
       ...(strategy !== 'antigeil'
         ? {
-            strategies: useElliott
-              ? Array.from(new Set([...(config.strategies || ['ma_cross']), 'elliott_wave']))
-              : (config.strategies || ['ma_cross']).filter((s) => !String(s).toLowerCase().includes('elliott')),
+            strategies: (() => {
+              let list = [...(config.strategies || ['ma_cross'])];
+              if (useElliott) {
+                if (!list.some((s) => String(s).toLowerCase().includes('elliott'))) list.push('elliott_wave');
+              } else {
+                list = list.filter((s) => !String(s).toLowerCase().includes('elliott'));
+              }
+              if (useTema) {
+                if (!list.some((s) => String(s).toLowerCase() === 'tema')) list.push('tema');
+              } else {
+                list = list.filter((s) => String(s).toLowerCase() !== 'tema');
+              }
+              return list;
+            })(),
           }
         : {}),
       ...(isFuturesBot
@@ -1309,6 +1347,92 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                         />
                         <span>Фильтр PA + MACD див.</span>
                       </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {strategy !== 'antigeil' && (
+              <div className="p-3 rounded-xl border border-fuchsia-200/80 dark:border-fuchsia-900/50 bg-fuchsia-50/50 dark:bg-fuchsia-950/20 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 font-semibold text-fuchsia-950 dark:text-fuchsia-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useTema}
+                      onChange={(e) => setUseTema(e.target.checked)}
+                      disabled={isRunning}
+                      className="w-4 h-4 accent-fuchsia-600 rounded"
+                    />
+                    <span>TEMA (Тройное экспоненциальное среднее)</span>
+                  </label>
+                  {useTema && (
+                    <span className="text-[11px] text-fuchsia-800/80 dark:text-fuchsia-300/80">
+                      Обработка строго по закрытым барам · линия на графике
+                    </span>
+                  )}
+                </div>
+
+                {useTema && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-end pt-1">
+                    <div>
+                      <label className="block text-[11px] text-fuchsia-900/80 dark:text-fuchsia-300/80 mb-1">
+                        Длина TEMA (1–50)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        step={1}
+                        value={temaPeriod}
+                        onChange={(e) => setTemaPeriod(Math.max(1, Math.min(50, Math.round(Number(e.target.value) || 1))))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-fuchsia-900/80 dark:text-fuchsia-300/80 mb-1">
+                        Бары LONG (1–10)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        step={1}
+                        value={temaLongBars}
+                        onChange={(e) => setTemaLongBars(Math.max(1, Math.min(10, Math.round(Number(e.target.value) || 1))))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-fuchsia-900/80 dark:text-fuchsia-300/80 mb-1">
+                        Бары SHORT (1–10)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        step={1}
+                        value={temaShortBars}
+                        onChange={(e) => setTemaShortBars(Math.max(1, Math.min(10, Math.round(Number(e.target.value) || 1))))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-fuchsia-900/80 dark:text-fuchsia-300/80 mb-1">
+                        Флэт-выход (0–10)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        step={1}
+                        value={temaFlatExitBars}
+                        onChange={(e) => setTemaFlatExitBars(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
+                        disabled={isRunning}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-fuchsia-200 dark:border-fuchsia-800/70 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      />
                     </div>
                   </div>
                 )}

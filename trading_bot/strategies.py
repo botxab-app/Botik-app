@@ -23,6 +23,7 @@ class StrategyType:
     RSI_DIVERGENCE = 'rsi_divergence'
     RSI_MACD = 'rsi_macd'
     ELLIOTT_WAVE = 'elliott_wave'
+    TEMA = 'tema'
 
 
 # ====================== КОМБАЙНЕР СИГНАЛОВ ======================

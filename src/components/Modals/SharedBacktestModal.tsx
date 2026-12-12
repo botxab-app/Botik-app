@@ -125,6 +125,13 @@ export function buildBotConfigFromBacktestParams(
     elliottPivotBars: p.elliottPivotBars ?? 3,
     elliottClusterTolerancePct: p.elliottClusterTolerancePct ?? 0.6,
     elliottRequireConfirmation: p.elliottRequireConfirmation ?? true,
+    useTema: Boolean(
+      p.useTema || p.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+    ),
+    temaPeriod: p.temaPeriod ?? 9,
+    temaLongBars: p.temaLongBars ?? 3,
+    temaShortBars: p.temaShortBars ?? 1,
+    temaFlatExitBars: p.temaFlatExitBars ?? 0,
     ...(isFutures
       ? {
           maxContracts: p.maxContracts,
@@ -389,6 +396,11 @@ export const SharedBacktestModal: React.FC<SharedBacktestModalProps> = ({
                           {(record.params.useElliott || record.params.strategies?.some((s) => String(s).toLowerCase().includes('elliott'))) && (
                             <>
                               {` · Эллиотт ZZ ${record.params.elliottZigzagPct ?? 1.5}% (Pivot ${record.params.elliottPivotBars ?? 3}, ±${record.params.elliottClusterTolerancePct ?? 0.6}%)`}
+                            </>
+                          )}
+                          {(record.params.useTema || record.params.strategies?.some((s) => String(s).toLowerCase() === 'tema')) && (
+                            <>
+                              {` · TEMA(${record.params.temaPeriod ?? 9}) L:${record.params.temaLongBars ?? 3} / S:${record.params.temaShortBars ?? 1}${Number(record.params.temaFlatExitBars) > 0 ? ` / Флэт:${record.params.temaFlatExitBars}` : ''}`}
                             </>
                           )}
                           {(Number(record.params.maHysteresis) > 0 || Number(record.params.macdHysteresis) > 0) && (

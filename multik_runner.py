@@ -59,6 +59,11 @@ def main():
     parser.add_argument("--elliott-cluster-tolerance-pct", type=float, default=0.45, help="Fibonacci cluster tolerance (%%)")
     parser.add_argument("--elliott-require-confirmation", dest="elliott_require_confirmation", action="store_true", default=True, help="Require MACD divergence or Price Action confirmation inside Fibo cluster")
     parser.add_argument("--no-elliott-require-confirmation", dest="elliott_require_confirmation", action="store_false", help="Allow Elliott entry without MACD/Price Action confirmation")
+    parser.add_argument("--use-tema", action="store_true", help="Enable TEMA trend strategy (Triple Exponential Moving Average)")
+    parser.add_argument("--tema-period", type=int, default=9, help="TEMA period (1-50)")
+    parser.add_argument("--tema-long-bars", type=int, default=3, help="TEMA consecutive rising closed bars for LONG (1-10)")
+    parser.add_argument("--tema-short-bars", type=int, default=1, help="TEMA consecutive falling closed bars for SHORT (1-10)")
+    parser.add_argument("--tema-flat-exit-bars", type=int, default=0, help="TEMA consecutive flat closed bars for protective exit (0=off, 1-10)")
     parser.add_argument("--max-pos", type=float, default=50.0)
     parser.add_argument("--daily-loss", type=float, default=0.0)
     parser.add_argument("--adverse-exit-percent", type=float, default=0.7, help="Порог защитного выхода против тренда в процентах")
@@ -209,6 +214,11 @@ def main():
         elliott_pivot_bars=max(1, int(args.elliott_pivot_bars or 3)),
         elliott_cluster_tolerance_pct=max(0.05, float(args.elliott_cluster_tolerance_pct or 0.45)),
         elliott_require_confirmation=bool(args.elliott_require_confirmation),
+        use_tema=args.use_tema or any(s.lower() == "tema" for s in strategy_list),
+        tema_period=max(1, min(50, int(args.tema_period if args.tema_period is not None else 9))),
+        tema_long_bars=max(1, min(10, int(args.tema_long_bars if args.tema_long_bars is not None else 3))),
+        tema_short_bars=max(1, min(10, int(args.tema_short_bars if args.tema_short_bars is not None else 1))),
+        tema_flat_exit_bars=max(0, min(10, int(args.tema_flat_exit_bars if args.tema_flat_exit_bars is not None else 0))),
         use_candle_subscription=bool(token and len(token) > 20),
         candle_timeframe=args.timeframe.upper(),
         bot_id=args.bot_id,

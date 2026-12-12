@@ -292,6 +292,13 @@ export default function App() {
       elliottPivotBars: partial.elliottPivotBars ?? 3,
       elliottClusterTolerancePct: partial.elliottClusterTolerancePct ?? 0.6,
       elliottRequireConfirmation: partial.elliottRequireConfirmation ?? true,
+      useTema: Boolean(
+        partial.useTema || partial.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+      ),
+      temaPeriod: partial.temaPeriod ?? 9,
+      temaLongBars: partial.temaLongBars ?? 3,
+      temaShortBars: partial.temaShortBars ?? 1,
+      temaFlatExitBars: partial.temaFlatExitBars ?? 0,
       ...(isFutures
         ? {
             maxContracts: partial.maxContracts ?? 5,
@@ -1219,6 +1226,13 @@ export default function App() {
       elliottPivotBars: preset.elliottPivotBars ?? 3,
       elliottClusterTolerancePct: preset.elliottClusterTolerancePct ?? 0.6,
       elliottRequireConfirmation: preset.elliottRequireConfirmation ?? true,
+      useTema: Boolean(
+        preset.useTema || preset.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+      ),
+      temaPeriod: preset.temaPeriod ?? 9,
+      temaLongBars: preset.temaLongBars ?? 3,
+      temaShortBars: preset.temaShortBars ?? 1,
+      temaFlatExitBars: preset.temaFlatExitBars ?? 0,
       ...(isFutures
         ? {
             maxContracts: preset.maxContracts ?? 5,

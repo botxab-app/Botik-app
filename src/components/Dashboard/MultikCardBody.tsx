@@ -102,6 +102,28 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     config.strategies?.some(s => String(s).toLowerCase().includes('elliott')) ||
     ew
   );
+  const temaValue = multikState.tema_value !== undefined && multikState.tema_value !== null ? Number(multikState.tema_value) : null;
+  const temaDirection: 'up' | 'down' | 'flat' | null =
+    multikState.tema_direction === 'up' || multikState.tema_direction === 'down' || multikState.tema_direction === 'flat'
+      ? multikState.tema_direction
+      : null;
+  const temaUpBars = Number(multikState.tema_up_bars ?? 0);
+  const temaDownBars = Number(multikState.tema_down_bars ?? 0);
+  const temaFlatBars = Number(multikState.tema_flat_bars ?? 0);
+  const temaConfirmedTrend: 'BUY' | 'SELL' | null =
+    multikState.tema_confirmed_trend === 'BUY' || multikState.tema_confirmed_trend === 'SELL'
+      ? multikState.tema_confirmed_trend
+      : null;
+  const temaPeriod = Number(multikState.tema_period ?? config.temaPeriod ?? 9);
+  const temaLongBars = Number(multikState.tema_long_bars ?? config.temaLongBars ?? 3);
+  const temaShortBars = Number(multikState.tema_short_bars ?? config.temaShortBars ?? 1);
+  const temaFlatExitBars = Number(multikState.tema_flat_exit_bars ?? config.temaFlatExitBars ?? 0);
+  const hasTema = Boolean(
+    config.useTema ||
+    multikState.use_tema ||
+    config.strategies?.some(s => String(s).toLowerCase() === 'tema') ||
+    temaValue !== null
+  );
   const useBias = Boolean(config.useBias ?? multikState.use_bias);
   const useTrailingStop = Boolean(config.useTrailingStop ?? multikState.use_trailing_stop);
   const useBreakeven = Boolean(config.useBreakeven ?? multikState.use_breakeven);
@@ -112,6 +134,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     slowMa !== null ||
     macdLine !== null ||
     rsiValue !== null ||
+    temaValue !== null ||
     Boolean(ew?.pattern_type || ew?.current_wave);
 
   // Theme tokens: cyan for FuturesBot, purple for Multik
@@ -304,6 +327,114 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
     );
   };
 
+  const renderTemaCompactStrip = () => {
+    if (!hasTema) return null;
+    const isUp = temaDirection === 'up';
+    const isDown = temaDirection === 'down';
+    const isFlat = temaDirection === 'flat';
+    const directionClass = isUp
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : isDown
+        ? 'text-rose-600 dark:text-rose-400'
+        : 'text-gray-500 dark:text-slate-400';
+
+    return (
+      <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${chipBorderClass} flex items-center justify-between gap-2 text-[11px]`}>
+        <div className="min-w-0 flex items-center gap-2 flex-wrap">
+          <span className="text-[9px] font-semibold text-fuchsia-600 dark:text-fuchsia-400 uppercase tracking-wider">
+            TEMA({temaPeriod})
+          </span>
+          <span className="font-mono tabular-nums font-bold text-gray-800 dark:text-slate-200">
+            {temaValue !== null ? `${formatMoexPrice(temaValue, scale)} ${quoteUnit}` : 'Прогрев...'}
+          </span>
+          {temaValue !== null && (
+            <span className={`inline-flex items-center gap-1 font-mono tabular-nums text-[10px] font-semibold ${directionClass}`}>
+              {isUp ? (
+                <>
+                  <TrendingUp className="w-3 h-3" />
+                  <span>Рост {temaUpBars}/{temaLongBars}</span>
+                </>
+              ) : isDown ? (
+                <>
+                  <TrendingDown className="w-3 h-3" />
+                  <span>Падение {temaDownBars}/{temaShortBars}</span>
+                </>
+              ) : isFlat ? (
+                <>
+                  <Minus className="w-3 h-3" />
+                  <span>
+                    Флэт {temaFlatBars}{temaFlatExitBars > 0 ? `/${temaFlatExitBars}` : ''}
+                  </span>
+                </>
+              ) : (
+                <span>Ожидание бара</span>
+              )}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
+          {temaConfirmedTrend === 'BUY' ? (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold">
+              BUY
+            </span>
+          ) : temaConfirmedTrend === 'SELL' ? (
+            <span className="px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 font-bold">
+              SELL
+            </span>
+          ) : (
+            <span className="text-gray-400 dark:text-slate-500">Ожидание</span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderTemaDetailsBlock = () => {
+    if (!hasTema) return null;
+    return (
+      <div className={`p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border ${drawerCardBorderClass} space-y-2`}>
+        <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-gray-500 dark:text-slate-400 uppercase tracking-wider">
+          <span>TEMA (Тройное эксп. среднее)</span>
+          <span className="font-mono tabular-nums normal-case font-medium text-fuchsia-600 dark:text-fuchsia-400">
+            Длина {temaPeriod} • L:{temaLongBars} / S:{temaShortBars}{temaFlatExitBars > 0 ? ` • Флэт:${temaFlatExitBars}` : ''}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 text-center">
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Значение TEMA</span>
+            <span className="font-mono tabular-nums font-bold text-gray-800 dark:text-slate-200 text-xs">
+              {temaValue !== null ? formatMoexPrice(temaValue, scale) : '—'}
+            </span>
+          </div>
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Серия наклона</span>
+            <span className={`font-mono tabular-nums font-bold text-xs ${
+              temaDirection === 'up'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : temaDirection === 'down'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-gray-700 dark:text-slate-300'
+            }`}>
+              {temaDirection === 'up'
+                ? `↑ ${temaUpBars}/${temaLongBars}`
+                : temaDirection === 'down'
+                  ? `↓ ${temaDownBars}/${temaShortBars}`
+                  : temaDirection === 'flat'
+                    ? `→ ${temaFlatBars}${temaFlatExitBars > 0 ? `/${temaFlatExitBars}` : ''}`
+                    : '—'}
+            </span>
+          </div>
+          <div className="p-1.5 rounded-lg bg-gray-50 dark:bg-slate-800/60">
+            <span className="text-[9px] text-gray-400 dark:text-slate-400 block">Флэт-выход</span>
+            <span className="font-mono tabular-nums font-bold text-gray-800 dark:text-slate-200 text-xs">
+              {temaFlatExitBars > 0 ? `${temaFlatExitBars} бар.` : 'Откл.'}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderFortsStripAndAlerts = () => {
     if (!isFutures) return null;
     const hasSpecs = effectiveMarginVal > 0 || stepPriceVal > 0 || Boolean(expirationDate) || maxContractsLimit > 0;
@@ -425,6 +556,11 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
                   EW{ew?.current_wave ? ` W${ew.current_wave}` : ''}
                 </span>
               )}
+              {hasTema && (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-mono tabular-nums font-semibold uppercase bg-fuchsia-100 dark:bg-fuchsia-900/60 text-fuchsia-700 dark:text-fuchsia-300" title={`TEMA(${temaPeriod}) L:${temaLongBars} / S:${temaShortBars}`}>
+                  TEMA {temaPeriod}
+                </span>
+              )}
               {useBias && (
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300" title="Вход по текущему тренду (Bias) для первой сделки">
                   BIAS
@@ -492,6 +628,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
           )}
 
           {(hasLiveIndicatorData || isServerProcessRunning) && renderElliottCompactStrip()}
+          {(hasLiveIndicatorData || isServerProcessRunning) && renderTemaCompactStrip()}
 
           <button
             type="button"
@@ -583,6 +720,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
               )}
 
               {renderElliottDetailsBlock()}
+              {renderTemaDetailsBlock()}
             </div>
           )}
         </div>
@@ -665,6 +803,11 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             {hasElliott && (
               <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold uppercase bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300" title="Волны Эллиотта (Фибо-кластеры)">
                 EW{ew?.current_wave ? ` W${ew.current_wave}` : ''}
+              </span>
+            )}
+            {hasTema && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full font-mono tabular-nums font-semibold uppercase bg-fuchsia-100 dark:bg-fuchsia-900/60 text-fuchsia-700 dark:text-fuchsia-300" title={`TEMA(${temaPeriod}) L:${temaLongBars} / S:${temaShortBars}`}>
+                TEMA {temaPeriod}
               </span>
             )}
             {useTrailingStop && (
@@ -753,6 +896,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
         )}
 
         {(hasLiveIndicatorData || isServerProcessRunning) && renderElliottCompactStrip()}
+        {(hasLiveIndicatorData || isServerProcessRunning) && renderTemaCompactStrip()}
 
         {/* ACCORDION TOGGLE BUTTON */}
         <button
@@ -846,6 +990,7 @@ export const MultikCardBody: React.FC<MultikCardBodyProps> = ({
             )}
 
             {renderElliottDetailsBlock()}
+            {renderTemaDetailsBlock()}
 
             {config.signalCombineMode === 'weighted' && config.strategyWeights && Object.keys(config.strategyWeights).length > 0 && (
               <div className={`p-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border ${drawerCardBorderClass} text-[10px] text-gray-600 dark:text-slate-300 flex items-center justify-between`}>

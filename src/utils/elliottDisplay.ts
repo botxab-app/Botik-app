@@ -38,6 +38,7 @@ export function formatStrategyTag(strategy: string): string {
   if (s === 'macd_hist') return 'MACD Hist';
   if (s === 'rsi') return 'RSI';
   if (s === 'elliott_wave' || s === 'elliott') return 'Волны Эллиотта';
+  if (s === 'tema') return 'TEMA';
   return s;
 }
 

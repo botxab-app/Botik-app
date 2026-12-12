@@ -96,6 +96,11 @@ const SNAKE_TO_CAMEL_PARAM_MAP: Record<string, string> = {
   elliott_pivot_bars: 'elliottPivotBars',
   elliott_cluster_tolerance_pct: 'elliottClusterTolerancePct',
   elliott_require_confirmation: 'elliottRequireConfirmation',
+  use_tema: 'useTema',
+  tema_period: 'temaPeriod',
+  tema_long_bars: 'temaLongBars',
+  tema_short_bars: 'temaShortBars',
+  tema_flat_exit_bars: 'temaFlatExitBars',
   max_contracts: 'maxContracts',
   close_before_expiration_days: 'closeBeforeExpirationDays',
   auto_close_on_expiration: 'autoCloseOnExpiration',
@@ -208,6 +213,7 @@ function stripIndicatorsFromReport(report: BacktestReport): BacktestReport {
       const {
         fast_ma: _f,
         slow_ma: _s,
+        tema: _t,
         macd: _m,
         macd_signal: _ms,
         macd_hist: _mh,
@@ -259,6 +265,7 @@ function downsampleChartCandles(
     };
     if (typeof last.fast_ma === 'number') agg.fast_ma = last.fast_ma;
     if (typeof last.slow_ma === 'number') agg.slow_ma = last.slow_ma;
+    if (typeof last.tema === 'number') agg.tema = last.tema;
     if (typeof last.macd === 'number') agg.macd = last.macd;
     if (typeof last.macd_signal === 'number') agg.macd_signal = last.macd_signal;
     if (typeof last.macd_hist === 'number') agg.macd_hist = last.macd_hist;

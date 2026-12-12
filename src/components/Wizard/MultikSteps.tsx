@@ -95,6 +95,16 @@ interface MultikStepProps {
   setElliottClusterTolerancePct?: (v: number) => void;
   elliottRequireConfirmation?: boolean;
   setElliottRequireConfirmation?: (v: boolean) => void;
+  useTema?: boolean;
+  setUseTema?: (v: boolean) => void;
+  temaPeriod?: number;
+  setTemaPeriod?: (v: number) => void;
+  temaLongBars?: number;
+  setTemaLongBars?: (v: number) => void;
+  temaShortBars?: number;
+  setTemaShortBars?: (v: number) => void;
+  temaFlatExitBars?: number;
+  setTemaFlatExitBars?: (v: number) => void;
   // Специфичные настройки для FORTS (Futures)
   maxContracts?: number;
   setMaxContracts?: (v: number | undefined) => void;
@@ -250,7 +260,9 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   'useMacdHist' | 'setUseMacdHist' | 'histBarsThreshold' | 'setHistBarsThreshold' |
   'useRsi' | 'setUseRsi' | 'rsiPeriod' | 'setRsiPeriod' | 'rsiOverbought' | 'setRsiOverbought' | 'rsiOversold' | 'setRsiOversold' |
   'useElliott' | 'setUseElliott' | 'elliottZigzagPct' | 'setElliottZigzagPct' | 'elliottPivotBars' | 'setElliottPivotBars' |
-  'elliottClusterTolerancePct' | 'setElliottClusterTolerancePct' | 'elliottRequireConfirmation' | 'setElliottRequireConfirmation'>> = ({
+  'elliottClusterTolerancePct' | 'setElliottClusterTolerancePct' | 'elliottRequireConfirmation' | 'setElliottRequireConfirmation' |
+  'useTema' | 'setUseTema' | 'temaPeriod' | 'setTemaPeriod' | 'temaLongBars' | 'setTemaLongBars' |
+  'temaShortBars' | 'setTemaShortBars' | 'temaFlatExitBars' | 'setTemaFlatExitBars'>> = ({
   botType = 'multik',
   strategies,
   setStrategies,
@@ -298,6 +310,16 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
   setElliottClusterTolerancePct,
   elliottRequireConfirmation = true,
   setElliottRequireConfirmation,
+  useTema = false,
+  setUseTema,
+  temaPeriod = 9,
+  setTemaPeriod,
+  temaLongBars = 3,
+  setTemaLongBars,
+  temaShortBars = 1,
+  setTemaShortBars,
+  temaFlatExitBars = 0,
+  setTemaFlatExitBars,
 }) => {
   const isFutures = botType === 'futures';
   const toggleStrategy = (name: string) => {
@@ -930,6 +952,161 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
         )}
       </div>
 
+      {/* TEMA Block */}
+      <div className={`p-5 rounded-2xl border transition-all ${useTema ? 'bg-fuchsia-50/50 dark:bg-fuchsia-950/20 border-fuchsia-300 dark:border-fuchsia-800/70' : 'bg-gray-50 dark:bg-slate-800/40 border-gray-200 dark:border-slate-700'}`}>
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-5 h-5 text-fuchsia-600 dark:text-fuchsia-400 shrink-0" />
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="font-bold text-base text-gray-900 dark:text-white">TEMA (Тройное эксп. среднее)</h3>
+                <span className="text-[11px] font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                  Только закрытые бары · Раздельно Long / Short
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Вход и разворот по наклону линии TEMA с раздельным подтверждением баров для лонга/шорта и опциональным выходом при флэте
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !useTema;
+              setUseTema?.(next);
+              if (next) {
+                if (!strategies.includes('tema')) {
+                  setStrategies(prev => [...prev, 'tema']);
+                }
+              } else {
+                setStrategies(prev => prev.filter(s => s !== 'tema'));
+              }
+            }}
+            className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              useTema
+                ? 'bg-fuchsia-600 text-white shadow-xs'
+                : 'bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+            }`}
+          >
+            {useTema ? '✓ Включена' : '+ Включить TEMA'}
+          </button>
+        </div>
+
+        {useTema && (
+          <div className="space-y-4 pt-3 border-t border-gray-200/60 dark:border-slate-700/60">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Длина линии TEMA:
+                  </label>
+                  <span className="text-[10px] text-fuchsia-600 dark:text-fuchsia-400 font-mono tabular-nums">1–50</span>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  step={1}
+                  value={temaPeriod}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) {
+                      setTemaPeriod?.(Math.min(50, Math.max(1, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Период сглаживания (9 по умолчанию)
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Баров для LONG:
+                  </label>
+                  <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono tabular-nums">1–10</span>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  step={1}
+                  value={temaLongBars}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) {
+                      setTemaLongBars?.(Math.min(10, Math.max(1, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Закрытых баров роста подряд для входа в лонг
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Баров для SHORT:
+                  </label>
+                  <span className="text-[10px] text-rose-600 dark:text-rose-400 font-mono tabular-nums">1–10</span>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  step={1}
+                  value={temaShortBars}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) {
+                      setTemaShortBars?.(Math.min(10, Math.max(1, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Закрытых баров падения подряд для входа в шорт
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-gray-500 dark:text-slate-400 font-semibold block">
+                    Выход при флэте:
+                  </label>
+                  <span className="text-[10px] text-gray-500 dark:text-slate-400 font-mono tabular-nums">0–10</span>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  step={1}
+                  value={temaFlatExitBars}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val)) {
+                      setTemaFlatExitBars?.(Math.min(10, Math.max(0, val)));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm font-bold font-mono tabular-nums"
+                />
+                <span className="text-[10px] text-gray-400 dark:text-slate-500 mt-1 block leading-snug">
+                  Горизонтальных баров до выхода в кэш (0 = откл.)
+                </span>
+              </div>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/60 border border-gray-200/80 dark:border-slate-700/70 text-[11px] text-gray-600 dark:text-slate-400 leading-relaxed">
+              Сигнал формируется строго на закрытии N-го подтверждающего бара и действует до открытия следующего бара. В режиме <strong className="text-gray-800 dark:text-slate-200">Both</strong> противоположный сигнал разворачивает позицию, а выход при флэте закрывает её в кэш без разворота. Для <strong className="text-gray-800 dark:text-slate-200">Bias</strong> проверяется полная серия последних N баров наклона.
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Warning when no indicators are active */}
       {strategies.length === 0 && (
         <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-3 shadow-xs">
@@ -939,7 +1116,7 @@ export const MultikStep3Indicators: React.FC<Pick<MultikStepProps,
               Внимание: Все индикаторы отключены
             </span>
             <p className="text-amber-800 dark:text-amber-300">
-              Для генерации торговых сигналов включите хотя бы одну стратегию (Скользящие средние MA, MACD, Гистограмму MACD, RSI или Волны Эллиотта). Без активных стратегий робот не сможет совершать сделки.
+              Для генерации торговых сигналов включите хотя бы одну стратегию (Скользящие средние MA, MACD, Гистограмму MACD, RSI, Волны Эллиотта или TEMA). Без активных стратегий робот не сможет совершать сделки.
             </p>
           </div>
         </div>
@@ -1036,6 +1213,14 @@ export const MultikStep4SignalsRisk: React.FC<Pick<MultikStepProps,
         category: 'Волновой анализ + MACD',
         icon: TrendingUp,
         color: 'text-amber-600 dark:text-amber-400',
+      };
+    }
+    if (strat === 'tema') {
+      return {
+        name: 'TEMA (Тройное эксп. среднее)',
+        category: 'Наклон по закрытым барам',
+        icon: TrendingUp,
+        color: 'text-fuchsia-600 dark:text-fuchsia-400',
       };
     }
     return {

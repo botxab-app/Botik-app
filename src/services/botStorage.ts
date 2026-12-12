@@ -324,6 +324,21 @@ export function createInitialBotState(config: BotConfig, initialPrice: number = 
       elliott_cluster_tolerance_pct: config.elliottClusterTolerancePct ?? 0.6,
       elliott_require_confirmation: config.elliottRequireConfirmation ?? true,
       elliott: null,
+      use_tema: Boolean(
+        config.useTema || config.strategies?.some((s) => String(s).toLowerCase() === 'tema')
+      ),
+      tema_period: config.temaPeriod ?? 9,
+      tema_long_bars: config.temaLongBars ?? 3,
+      tema_short_bars: config.temaShortBars ?? 1,
+      tema_flat_exit_bars: config.temaFlatExitBars ?? 0,
+      tema_value: null,
+      tema_prev_value: null,
+      tema_direction: null,
+      tema_up_bars: 0,
+      tema_down_bars: 0,
+      tema_flat_bars: 0,
+      tema_confirmed_trend: null,
+      tema_bar_key: null,
     } : undefined,
     futuresState: isFutures ? {
       class_code: config.classCode || 'SPBFUT',

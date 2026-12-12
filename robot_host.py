@@ -414,6 +414,7 @@ def api_config_to_robot_spec(
         use_macd_hist = bool(cfg.get("useMacdHist") or cfg.get("use_macd_hist") or any("macd_hist" in s for s in strategy_list))
         use_rsi = bool(cfg.get("useRsi") or cfg.get("use_rsi") or any("rsi" in s for s in strategy_list))
         use_elliott = bool(cfg.get("useElliott") or cfg.get("use_elliott") or any("elliott" in s.lower() for s in strategy_list))
+        use_tema = bool(cfg.get("useTema") or cfg.get("use_tema") or any(s.lower() == "tema" for s in strategy_list))
 
         elliott_zigzag_raw = cfg.get("elliottZigzagPct") if cfg.get("elliottZigzagPct") is not None else cfg.get("elliott_zigzag_pct", 0.8)
         elliott_pivot_raw = cfg.get("elliottPivotBars") if cfg.get("elliottPivotBars") is not None else cfg.get("elliott_pivot_bars", 3)
@@ -431,6 +432,11 @@ def api_config_to_robot_spec(
             elliott_require_confirmation = elliott_conf_raw.strip().lower() in ("1", "true", "yes", "on", "да")
         else:
             elliott_require_confirmation = bool(True if elliott_conf_raw is None else elliott_conf_raw)
+
+        tema_period_raw = cfg.get("temaPeriod") if cfg.get("temaPeriod") is not None else cfg.get("tema_period", 9)
+        tema_long_raw = cfg.get("temaLongBars") if cfg.get("temaLongBars") is not None else cfg.get("tema_long_bars", 3)
+        tema_short_raw = cfg.get("temaShortBars") if cfg.get("temaShortBars") is not None else cfg.get("tema_short_bars", 1)
+        tema_flat_raw = cfg.get("temaFlatExitBars") if cfg.get("temaFlatExitBars") is not None else cfg.get("tema_flat_exit_bars", 0)
 
         params: Dict[str, Any] = {
             "fast_period": int(cfg.get("fastPeriod") if cfg.get("fastPeriod") is not None else cfg.get("fast_period", 9)),
@@ -469,6 +475,11 @@ def api_config_to_robot_spec(
             "elliott_pivot_bars": max(1, int(elliott_pivot_raw if elliott_pivot_raw is not None else 3)),
             "elliott_cluster_tolerance_pct": max(0.05, float(elliott_tol_raw if elliott_tol_raw is not None else 0.45)),
             "elliott_require_confirmation": elliott_require_confirmation,
+            "use_tema": use_tema,
+            "tema_period": max(1, min(50, int(tema_period_raw if tema_period_raw is not None else 9))),
+            "tema_long_bars": max(1, min(10, int(tema_long_raw if tema_long_raw is not None else 3))),
+            "tema_short_bars": max(1, min(10, int(tema_short_raw if tema_short_raw is not None else 1))),
+            "tema_flat_exit_bars": max(0, min(10, int(tema_flat_raw if tema_flat_raw is not None else 0))),
             "use_candle_subscription": bool(token and len(token) > 20),
         }
         daily_loss = float(cfg.get("dailyLossLimit") if cfg.get("dailyLossLimit") is not None else cfg.get("daily_loss_limit_rub", 0.0) or 0.0)

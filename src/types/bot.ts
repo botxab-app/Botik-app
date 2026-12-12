@@ -135,6 +135,11 @@ export interface BotConfig {
   elliottPivotBars?: number;
   elliottClusterTolerancePct?: number;
   elliottRequireConfirmation?: boolean;
+  useTema?: boolean;
+  temaPeriod?: number;
+  temaLongBars?: number;
+  temaShortBars?: number;
+  temaFlatExitBars?: number;
   // Специфичные настройки для робота "Futures" (FORTS / SPBFUT):
   classCode?: string;
   maxContracts?: number;
@@ -340,6 +345,11 @@ export interface PresetConfig {
   elliottPivotBars?: number;
   elliottClusterTolerancePct?: number;
   elliottRequireConfirmation?: boolean;
+  useTema?: boolean;
+  temaPeriod?: number;
+  temaLongBars?: number;
+  temaShortBars?: number;
+  temaFlatExitBars?: number;
   // Futures FORTS properties
   classCode?: string;
   maxContracts?: number;

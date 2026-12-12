@@ -1829,6 +1829,11 @@ class UserStore {
       if (multikStateFallback.elliott_pivot_bars !== undefined) stateRecovered.elliottPivotBars = multikStateFallback.elliott_pivot_bars;
       if (multikStateFallback.elliott_cluster_tolerance_pct !== undefined) stateRecovered.elliottClusterTolerancePct = multikStateFallback.elliott_cluster_tolerance_pct;
       if (multikStateFallback.elliott_require_confirmation !== undefined) stateRecovered.elliottRequireConfirmation = Boolean(multikStateFallback.elliott_require_confirmation);
+      if (multikStateFallback.use_tema !== undefined) stateRecovered.useTema = Boolean(multikStateFallback.use_tema);
+      if (multikStateFallback.tema_period !== undefined) stateRecovered.temaPeriod = multikStateFallback.tema_period;
+      if (multikStateFallback.tema_long_bars !== undefined) stateRecovered.temaLongBars = multikStateFallback.tema_long_bars;
+      if (multikStateFallback.tema_short_bars !== undefined) stateRecovered.temaShortBars = multikStateFallback.tema_short_bars;
+      if (multikStateFallback.tema_flat_exit_bars !== undefined) stateRecovered.temaFlatExitBars = multikStateFallback.tema_flat_exit_bars;
     }
 
     if (futuresStateFallback && Object.keys(futuresStateFallback).length > 0) {
@@ -1885,6 +1890,9 @@ class UserStore {
       }
       if (merged.useElliott === undefined) {
         merged.useElliott = merged.strategies.includes('elliott_wave');
+      }
+      if (merged.useTema === undefined) {
+        merged.useTema = merged.strategies.includes('tema');
       }
     }
 
@@ -1961,6 +1969,11 @@ class UserStore {
         elliottPivotBars: num(bot.elliottPivotBars, 3),
         elliottClusterTolerancePct: num(bot.elliottClusterTolerancePct, 0.45),
         elliottRequireConfirmation: bot.elliottRequireConfirmation === undefined ? true : Boolean(bot.elliottRequireConfirmation),
+        useTema: bot.useTema !== undefined ? Boolean(bot.useTema) : strategies.includes('tema'),
+        temaPeriod: num(bot.temaPeriod, 9),
+        temaLongBars: num(bot.temaLongBars, 3),
+        temaShortBars: num(bot.temaShortBars, 1),
+        temaFlatExitBars: num(bot.temaFlatExitBars, 0),
       });
       if (botType === 'futures') {
         Object.assign(sigObj, {
@@ -2156,6 +2169,25 @@ class UserStore {
       }
       if (sanitizedBot.elliottRequireConfirmation !== undefined) {
         sanitizedBot.elliottRequireConfirmation = Boolean(sanitizedBot.elliottRequireConfirmation);
+      }
+      if (sanitizedBot.useTema !== undefined) {
+        sanitizedBot.useTema = Boolean(sanitizedBot.useTema);
+      }
+      if (sanitizedBot.temaPeriod !== undefined) {
+        const tp = Number(sanitizedBot.temaPeriod);
+        sanitizedBot.temaPeriod = Number.isFinite(tp) ? Math.min(50, Math.max(1, Math.round(tp))) : 9;
+      }
+      if (sanitizedBot.temaLongBars !== undefined) {
+        const tlb = Number(sanitizedBot.temaLongBars);
+        sanitizedBot.temaLongBars = Number.isFinite(tlb) ? Math.min(10, Math.max(1, Math.round(tlb))) : 3;
+      }
+      if (sanitizedBot.temaShortBars !== undefined) {
+        const tsb = Number(sanitizedBot.temaShortBars);
+        sanitizedBot.temaShortBars = Number.isFinite(tsb) ? Math.min(10, Math.max(1, Math.round(tsb))) : 1;
+      }
+      if (sanitizedBot.temaFlatExitBars !== undefined) {
+        const tfb = Number(sanitizedBot.temaFlatExitBars);
+        sanitizedBot.temaFlatExitBars = Number.isFinite(tfb) ? Math.min(10, Math.max(0, Math.round(tfb))) : 0;
       }
     }
 
