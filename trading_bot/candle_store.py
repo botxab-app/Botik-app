@@ -129,47 +129,61 @@ def valid_indicator_candles(candles: List[Dict]) -> List[Dict]:
 
 class CandleStore:
     """
-    Потокобезопасное хранилище свечей фиксированного объема (по умолчанию 600 свечей):
+    Потокобезопасное хранилище свечей фиксированного объема (по умолчанию 600 закрытых свечей):
       - потокобезопасный доступ через RLock
       - обновление/добавление ровно одной свечи на timestamp за O(1)
-      - постоянный размер истории по принципу FIFO (+1 новая свеча -> -1 самая старая свеча)
+      - при allow_live_extra=True поддерживает модель «N закрытых + 1 открытая» (600 + 1 = 601; 400 + 1 для W):
+        самая старая 1-я свеча удаляется только после формирования/закрытия 601-й, а 2-я становится 1-й
       - кэшированный отсортированный список для чтения за O(1) без повторных сортировок
       - исключение только свечей с нулевым объемом (volume <= 0)
     """
 
-    def __init__(self, max_candles: int = 600):
+    def __init__(self, max_candles: int = 600, allow_live_extra: bool = False):
         self._lock = threading.RLock()
         self._by_time: Dict[str, Dict] = {}
         self._max = max(50, int(max_candles or 600))
+        self._allow_live_extra: bool = bool(allow_live_extra)
+        self._open_bar_key: Optional[str] = None
         self._sorted_keys: List[str] = []
         self._cached_valid: List[Dict] = []
         self._cache_dirty: bool = False
 
+    def _effective_cap_locked(self, keys: List[str]) -> int:
+        """Возвращает допустимый размер буфера: max_candles закрытых + 1 открытая (если последняя свеча открыта)."""
+        if self._allow_live_extra and self._open_bar_key and keys and keys[-1] == self._open_bar_key:
+            return self._max + 1
+        if self._open_bar_key and (not keys or keys[-1] != self._open_bar_key):
+            self._open_bar_key = None
+        return self._max
+
     def _rebuild_cache_locked(self) -> None:
-        """Перестраивает кэшированный отсортированный список и применяет FIFO-лимит."""
-        if len(self._by_time) > self._max:
-            keys = sorted(self._by_time.keys())
-            excess = len(keys) - self._max
+        """Перестраивает кэшированный отсортированный список и применяет FIFO-лимит закрытых свечей."""
+        keys = sorted(self._by_time.keys())
+        cap = self._effective_cap_locked(keys)
+        if len(keys) > cap:
+            excess = len(keys) - cap
             for k in keys[:excess]:
                 self._by_time.pop(k, None)
             keys = keys[excess:]
-        else:
-            keys = sorted(self._by_time.keys())
 
         self._sorted_keys = keys
         self._cached_valid = [self._by_time[k] for k in keys]
         self._cache_dirty = False
 
     def _trim_fifo(self) -> None:
-        """Удаляет самые старые свечи, поддерживая строго постоянный объем self._max."""
-        if len(self._by_time) > self._max:
-            self._rebuild_cache_locked()
+        """Удаляет самые старые свечи, поддерживая инвариант закрытых свечей self._max (+1 открытая)."""
+        with self._lock:
+            keys = sorted(self._by_time.keys())
+            cap = self._effective_cap_locked(keys)
+            if len(keys) > cap:
+                self._rebuild_cache_locked()
 
-    def upsert(self, candle_dict: Dict) -> bool:
+    def upsert(self, candle_dict: Dict, is_open: Optional[bool] = None) -> bool:
         """
         Добавляет или обновляет свечу по временному ключу за O(1) для текущего/нового бара.
         Игнорирует пустые свечи с нулевым объемом (volume <= 0).
-        При добавлении новой свечи сверх лимита удаляет самую старую (FIFO).
+        Если is_open=True и allow_live_extra=True, свеча занимает дополнительный (601-й) слот открытого бара,
+        а вытеснение 1-й (самой старой) закрытой свечи происходит строго при закрытии предыдущего открытого бара.
         Возвращает True, если данные свечи изменились или свеча новая.
         """
         key = candle_key(candle_dict)
@@ -185,42 +199,81 @@ class CandleStore:
             return False
 
         with self._lock:
+            prev_open_key = self._open_bar_key
+            open_state_changed = False
+            if self._allow_live_extra and is_open is True:
+                if not self._sorted_keys or key >= self._sorted_keys[-1]:
+                    if self._open_bar_key != key:
+                        self._open_bar_key = key
+                        open_state_changed = True
+            elif is_open is False:
+                if self._open_bar_key and key >= self._open_bar_key:
+                    self._open_bar_key = None
+                    open_state_changed = True
+            elif self._open_bar_key and key > self._open_bar_key:
+                # Пришла более новая свеча без явного флага is_open — прежний открытый бар уже закрылся
+                self._open_bar_key = None
+                open_state_changed = True
+
             old = self._by_time.get(key)
-            if old is not None and (
+            same_ohlcv = old is not None and (
                 old.get("open") == candle_dict.get("open")
                 and old.get("high") == candle_dict.get("high")
                 and old.get("low") == candle_dict.get("low")
                 and old.get("close") == candle_dict.get("close")
                 and old.get("volume") == candle_dict.get("volume")
-            ):
+            )
+            if same_ohlcv:
+                if open_state_changed:
+                    self._rebuild_cache_locked()
                 return False
 
             new_c = dict(candle_dict)
             self._by_time[key] = new_c
 
-            if not self._cache_dirty:
+            if not self._cache_dirty and not open_state_changed:
                 if self._sorted_keys and key == self._sorted_keys[-1]:
                     self._cached_valid[-1] = new_c
                     return True
                 if not self._sorted_keys or key > self._sorted_keys[-1]:
                     self._sorted_keys.append(key)
                     self._cached_valid.append(new_c)
-                    if len(self._sorted_keys) > self._max:
+                    cap = self._effective_cap_locked(self._sorted_keys)
+                    while len(self._sorted_keys) > cap:
                         oldest_key = self._sorted_keys.pop(0)
                         self._cached_valid.pop(0)
                         self._by_time.pop(oldest_key, None)
                     return True
 
+            if prev_open_key != self._open_bar_key or self._cache_dirty or not self._sorted_keys or key != self._sorted_keys[-1]:
+                self._rebuild_cache_locked()
+            else:
+                self._cached_valid[-1] = new_c
+            return True
+
+    def mark_open_bar_closed(self, bar_key: Optional[str] = None) -> bool:
+        """
+        Переводит текущую открытую (601-ю) свечу в статус закрытой и подрезает буфер до self._max
+        (удаляя 1-ю свечу, чтобы 2-я стала 1-й). Возвращает True, если статус изменился.
+        """
+        norm_k = normalize_candle_time(bar_key) if bar_key else None
+        with self._lock:
+            if not self._open_bar_key:
+                return False
+            if norm_k and self._open_bar_key != norm_k:
+                return False
+            self._open_bar_key = None
             self._rebuild_cache_locked()
             return True
 
-    def bulk_load(self, candles: List[Dict]) -> int:
-        """Массовая загрузка исторических свечей с фильтрацией и ограничением объема."""
+    def bulk_load(self, candles: List[Dict], open_bar_key: Optional[str] = None) -> int:
+        """Массовая загрузка исторических свечей с фильтрацией и ограничением объема (max_candles закрытых + 1 открытая)."""
         if not candles:
             return 0
         valid_list = valid_indicator_candles(candles)
         if not valid_list:
             return 0
+        norm_open = normalize_candle_time(open_bar_key) if open_bar_key else None
         loaded = 0
         with self._lock:
             for c in valid_list:
@@ -229,16 +282,26 @@ class CandleStore:
                     self._by_time[k] = dict(c)
                     loaded += 1
 
+            if self._allow_live_extra and norm_open and norm_open in self._by_time:
+                self._open_bar_key = norm_open
+            else:
+                self._open_bar_key = None
+
             self._rebuild_cache_locked()
 
         return loaded
 
-    def replace_with_history(self, candles: List[Dict], preserve_last: Optional[Dict] = None) -> int:
+    def replace_with_history(
+        self,
+        candles: List[Dict],
+        preserve_last: Optional[Dict] = None,
+        open_bar_key: Optional[str] = None,
+    ) -> int:
         """
-        Атомарная синхронизация хранилища с эталонной историей свечей брокера.
-        Сохраняет свечи с объемом > 0 (включая выходные и внебиржевые) и текущую живую свечу,
-        поддерживая строго постоянный объем истории self._max (600 свечей / 400 для W).
-        При аномально коротком ответе брокера сохраняет более ранние свечи из буфера до self._max.
+        Атомарная синхронизация хранилища с эталонной историей свечей брокера (полной или хвоста из 50 свечей).
+        Сохраняет свечи с объемом > 0 (включая выходные и внебиржевые), более ранние свечи буфера (< first_new_k)
+        и текущую живую свечу, поддерживая строго инвариант: self._max закрытых (+1 открытая при allow_live_extra=True).
+        При закрытии 601-й свечи автоматически вытесняет 1-ю (самую старую), чтобы 2-я стала 1-й.
         """
         if not candles:
             return 0
@@ -248,10 +311,12 @@ class CandleStore:
         new_map: Dict[str, Dict] = {}
         msk_tz = timezone(timedelta(hours=3))
         first_new_k = candle_key(valid_list[0])
+        norm_open = normalize_candle_time(open_bar_key) if open_bar_key else None
 
         with self._lock:
             # Сохраняем уже накопленные свечи выходного дня с реальным объемом, чтобы они не терялись,
-            # а также более ранние свечи (< first_new_k), чтобы временный неполный ответ API не сжимал 600-свечное окно.
+            # а также более ранние свечи (< first_new_k), чтобы синхронизация хвоста (например, 50 свечей)
+            # сохраняла всю предыдущую историю до self._max закрытых свечей.
             for existing_k, existing_c in self._by_time.items():
                 try:
                     if safe_float(existing_c.get("volume", 0)) <= 0.0:
@@ -291,8 +356,54 @@ class CandleStore:
                 return 0
 
             self._by_time = new_map
+            if self._allow_live_extra and norm_open and norm_open in self._by_time:
+                self._open_bar_key = norm_open
+            else:
+                self._open_bar_key = None
             self._rebuild_cache_locked()
             return len(self._by_time)
+
+    def open_bar_key(self) -> Optional[str]:
+        """Нормализованный ключ текущей открытой (601-й) свечи, либо None."""
+        with self._lock:
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            return self._open_bar_key
+
+    def get_candle(self, bar_key: str) -> Optional[Dict]:
+        """Возвращает копию свечи по её нормализованному временному ключу (O(1))."""
+        k = normalize_candle_time(bar_key)
+        if not k:
+            return None
+        with self._lock:
+            c = self._by_time.get(k)
+            return dict(c) if c is not None else None
+
+    def has_overlap_with(self, candles: List[Dict]) -> bool:
+        """
+        Проверяет, перекрывается ли новый хвост свечей (например, 50 свечей) с уже накопленным хранилищем
+        без временной «дыры» (т.е. самая старая свеча хвоста <= последней известной свечи в хранилище).
+        """
+        if not candles:
+            return False
+        first_k = ""
+        for c in candles:
+            k = candle_key(c)
+            if k and (not first_k or k < first_k):
+                first_k = k
+        if not first_k:
+            return False
+        with self._lock:
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            if not self._sorted_keys:
+                return False
+            # Берём последнюю закрытую свечу (или последнюю в буфере, если закрытых нет)
+            if self._open_bar_key and len(self._sorted_keys) >= 2 and self._sorted_keys[-1] == self._open_bar_key:
+                ref_k = self._sorted_keys[-2]
+            else:
+                ref_k = self._sorted_keys[-1]
+            return first_k <= ref_k
 
     def all_candles(self) -> List[Dict]:
         """Все свечи в хранилище, отсортированные по времени."""
@@ -302,10 +413,19 @@ class CandleStore:
             return list(self._cached_valid)
 
     def valid_candles(self) -> List[Dict]:
-        """Только валидные свечи с объемом торгов > 0 (не более self._max), упорядоченные ASC."""
+        """Все валидные свечи с объемом торгов > 0 (до self._max закрытых + до 1 открытой), упорядоченные ASC."""
         with self._lock:
             if self._cache_dirty:
                 self._rebuild_cache_locked()
+            return list(self._cached_valid)
+
+    def closed_candles(self) -> List[Dict]:
+        """Только сформированные (закрытые) свечи (строго до self._max), без текущей открытой 601-й свечи."""
+        with self._lock:
+            if self._cache_dirty:
+                self._rebuild_cache_locked()
+            if self._open_bar_key and self._sorted_keys and self._sorted_keys[-1] == self._open_bar_key:
+                return list(self._cached_valid[:-1])
             return list(self._cached_valid)
 
     def last_candle(self) -> Optional[Dict]:
@@ -316,15 +436,19 @@ class CandleStore:
             return self._cached_valid[-1] if self._cached_valid else None
 
     def stats(self) -> Dict[str, int]:
-        """Статистика хранилища (всего, валидных, отфильтровано)."""
+        """Статистика хранилища (всего, валидных, закрытых, открытая, отфильтровано)."""
         with self._lock:
             if self._cache_dirty:
                 self._rebuild_cache_locked()
             total = len(self._by_time)
             valid = len(self._cached_valid)
+            has_open = 1 if (self._open_bar_key and self._sorted_keys and self._sorted_keys[-1] == self._open_bar_key) else 0
+            closed = max(0, valid - has_open)
             return {
                 "total": total,
                 "valid": valid,
+                "closed": closed,
+                "has_open": has_open,
                 "filtered_out": max(0, total - valid),
             }
 

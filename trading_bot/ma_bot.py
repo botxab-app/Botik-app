@@ -215,7 +215,10 @@ class MABot(BCSBaseBot):
         self._tema_flat_exit_bar_key: Optional[str] = None
         self._tema_flat_exit_consumed_bar_key: Optional[str] = None
 
-        self.store = CandleStore(max_candles=self._get_required_history_candles())
+        self.store = CandleStore(
+            max_candles=self._get_required_history_candles(),
+            allow_live_extra=(not self.backtest_mode and not self.closed_candles_only),
+        )
         self.candles: List[Dict] = []
         self.fast_ma: Optional[float] = None
         self.slow_ma: Optional[float] = None
@@ -256,7 +259,20 @@ class MABot(BCSBaseBot):
         self._latched_macd_signal: Optional[str] = None
         self._latched_ma_signal: Optional[str] = None
         self._last_bcs_candles_sync_ts: float = time_module.time()
+        self._last_bcs_candles_sync_attempt_ts: float = 0.0
         self._last_seen_ws_reconnect_ts: float = 0.0
+        self._tail_sync_candles: int = 50
+        self._pending_bar_close_sync_key: Optional[str] = None
+        self._pending_bar_close_detected_ts: float = 0.0
+        self._pending_bar_close_retries: int = 0
+        self._last_synced_closed_bar_key: Optional[str] = None
+        self._last_sync_confirmed_expected_key: bool = False
+        self._tracked_open_bar_key: Optional[str] = None
+        self._bar_close_sync_delay_sec: float = (
+            2.0 + (sum(ord(ch) for ch in str(bot_id or ticker or "bot")) % 41) * 0.1
+            if int(interval_minutes or 5) <= 1
+            else 4.0
+        )
         self._last_macd_hist_signal_bar_key: Optional[str] = None
         self._last_macd_hist_signal_value: Optional[str] = None
         self._last_adverse_exit_ts: float = 0.0
@@ -757,20 +773,59 @@ class MABot(BCSBaseBot):
             return 400
         return 600
 
+    def _is_bar_key_open(self, bar_key: Optional[str], assume_market_open: bool = False) -> bool:
+        """
+        Определяет, является ли свеча с ключом bar_key текущей ещё не сформированной (601-й открытой) свечой.
+        В режиме бэктеста или closed_candles_only открытые свечи не выделяются.
+        """
+        if not bar_key or getattr(self, "closed_candles_only", False) or getattr(self, "backtest_mode", False):
+            return False
+        try:
+            cur_bucket_key = candle_key({"time": self._get_current_bucket_time()})
+        except Exception:
+            cur_bucket_key = ""
+        if not cur_bucket_key or bar_key < cur_bucket_key:
+            return False
+        if assume_market_open:
+            return True
+        try:
+            return bool(self.is_market_open())
+        except Exception:
+            return False
+
+    def _schedule_bar_close_sync(self, closed_bar_key: Optional[str]) -> None:
+        """Ставит в очередь синхронизацию последних 50 свечей после формирования 601-й свечи."""
+        if not closed_bar_key or getattr(self, "backtest_mode", False):
+            return
+        if closed_bar_key == getattr(self, "_last_synced_closed_bar_key", None):
+            return
+        if getattr(self, "_pending_bar_close_sync_key", None) != closed_bar_key:
+            self._pending_bar_close_sync_key = closed_bar_key
+            self._pending_bar_close_detected_ts = time_module.time()
+            self._pending_bar_close_retries = 0
+
     def _load_historical_candles(self) -> bool:
-        # Для прогрева EMA/MACD/TEMA и волновой разметки Эллиотта запрашиваем полный диапазон
-        # (400 для W; 600 для остальных ТФ), чтобы охватывать длинные волновые циклы и актуальную сессию.
-        required_candles = self._get_required_history_candles()
-        candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
+        # Для прогрева EMA/MACD/TEMA и волновой разметки Эллиотта запрашиваем 600 закрытых свечей
+        # (+1 возможную открытую 601-ю свечу при старте в ходе торгов; для W потолок — 400).
+        required_closed = self._get_required_history_candles()
+        fetch_count = required_closed if self._is_weekly_timeframe() else (required_closed + 1)
+        self._last_bcs_candles_sync_attempt_ts = time_module.time()
+        candles_data = self.get_candles(self.ticker, self.interval_minutes, fetch_count)
         if candles_data:
-            self.store.bulk_load(candles_data)
+            last_k = candle_key(candles_data[-1])
+            open_key = last_k if self._is_bar_key_open(last_k) else None
+            self.store.bulk_load(candles_data, open_bar_key=open_key)
             self.candles = self.store.valid_candles()
+            self._tracked_open_bar_key = self.store.open_bar_key()
+            closed_list = self.store.closed_candles()
+            self._last_synced_closed_bar_key = candle_key(closed_list[-1]) if closed_list else None
             stats = self.store.stats()
             if self.candles:
                 self.cached_price = float(self.candles[-1].get('close', 0.0))
                 logger.info(
-                    f"[Multik] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
-                    f"всего={stats['total']}, отфильтровано={stats['filtered_out']}): "
+                    f"[{self._get_bot_label()}] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
+                    f"закрыто={stats['closed']}, открытая={stats['has_open']}, всего={stats['total']}, "
+                    f"отфильтровано={stats['filtered_out']}): "
                     f"{self.candles[0].get('time')} -> {self.candles[-1].get('time')}, "
                     f"стартовая цена C={self.cached_price}"
                 )
@@ -785,54 +840,132 @@ class MABot(BCSBaseBot):
                         pass
                 self._last_bcs_candles_sync_ts = time_module.time()
             return bool(self.candles)
+
+        self._last_bcs_candles_sync_ts = 0.0
+        logger.warning(
+            f"⚠️ [{self._get_bot_label()}] Не удалось загрузить исторические свечи для {self.ticker} "
+            f"({self.candle_timeframe}): адаптер вернул пустой ответ. Индикаторы будут в ожидании до повторной синхронизации."
+        )
         return False
 
-    def _sync_bcs_historical_candles(self, reason: str = "periodic_15m") -> bool:
+    def _sync_bcs_historical_candles(
+        self,
+        reason: str = "bar_close",
+        tail_count: Optional[int] = None,
+        expected_closed_key: Optional[str] = None,
+    ) -> bool:
         """
-        Периодическая (раз в 15 минут, при открытии сессии и после переподключения потока)
-        синхронизация исторических свечей для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper/MOEX ISS).
-        Устраняет накопное отклонение EMA/MACD/RSI без перезапуска робота и атомарно очищает
-        возможные фантомные бары на стыках сессий / клирингах.
+        Синхронизация исторических свечей для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper/MOEX ISS):
+          - Штатный режим (по закрытию 601-й свечи, session_open, ws_reconnect): загружаем лёгкий хвост
+            из последних 50 свечей (включая только что сформированную 601-ю), объединяем с буфером
+            и удаляем 1-ю (самую старую) свечу, поддерживая ровно 600 закрытых (+1 открытую).
+          - Если буфер пуст/неполный или после долгого обрыва обнаружен разрыв > 50 баров (нет перекрытия),
+            автоматически выполняется полный добор до 600 закрытых свечей (400 для W).
         """
         broker_id_val = getattr(self, "broker_id", "bcs")
         broker_label = getattr(self, "broker_name", None) or (
             "Т-Банк" if broker_id_val in ("tinkoff", "tbank")
             else ("Финам" if broker_id_val == "finam" else ("Алор" if broker_id_val == "alor" else ("Paper (MOEX ISS)" if broker_id_val == "paper" else "БКС")))
         )
+        self._last_bcs_candles_sync_attempt_ts = time_module.time()
+        self._last_sync_confirmed_expected_key = False
         try:
-            required_candles = self._get_required_history_candles()
-            candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
+            required_closed = self._get_required_history_candles()
+            min_sync_bars = 3 if self._is_weekly_timeframe() else max(self.slow_period, 10)
+            existing_closed_cnt = len(self.store.closed_candles())
+            full_fetch_count = required_closed if self._is_weekly_timeframe() else (required_closed + 1)
+
+            use_full = existing_closed_cnt < min_sync_bars
+            if use_full:
+                fetch_count = full_fetch_count
+            else:
+                eff_tail = max(10, int(tail_count if tail_count is not None else getattr(self, "_tail_sync_candles", 50)))
+                # +1 чтобы даже при уже открывшемся новом баре в хвосте гарантированно было >= eff_tail закрытых свечей
+                fetch_count = min(full_fetch_count, eff_tail + 1)
+
+            candles_data = self.get_candles(self.ticker, self.interval_minutes, fetch_count)
             if not candles_data:
+                logger.warning(
+                    f"⚠️ [{self._get_bot_label()} {broker_label}] Синхронизация свечей ({reason}, {self.candle_timeframe}, "
+                    f"запрошено={fetch_count}) вернула пустой ответ."
+                )
                 return False
 
-            temp_store = CandleStore(max_candles=required_candles)
+            temp_store = CandleStore(max_candles=max(fetch_count, required_closed), allow_live_extra=True)
             temp_store.bulk_load(candles_data)
             new_valid = temp_store.valid_candles()
-            min_sync_bars = 3 if self._is_weekly_timeframe() else max(self.slow_period, 10)
-            if not new_valid or len(new_valid) < min_sync_bars:
+            if not new_valid:
                 return False
 
-            # Сохраняем текущую формирующуюся живую свечу:
-            # 1) если её ключ новее последней закрытой свечи из истории (например, идет час 07:00Z, а история до 06:00Z);
-            # 2) если ключ совпадает с последней свечой истории — сливаем актуальный live close/high/low/volume.
+            # Если при доборе хвоста (50 свечей) нет временного перекрытия с текущим хранилищем (пропущено > 50 баров),
+            # автоматически переключаемся на полную загрузку 600 свечей, чтобы исключить разрыв в истории.
+            if not use_full and not self.store.has_overlap_with(new_valid):
+                use_full = True
+                full_data = self.get_candles(self.ticker, self.interval_minutes, full_fetch_count)
+                if full_data:
+                    temp_full = CandleStore(max_candles=max(full_fetch_count, required_closed), allow_live_extra=True)
+                    temp_full.bulk_load(full_data)
+                    full_valid = temp_full.valid_candles()
+                    if full_valid:
+                        new_valid = full_valid
+
+            if use_full and len(new_valid) < min_sync_bars:
+                return False
+
+            # Запоминаем OHLCV проверяемого закрытого бара ДО синхронизации, чтобы пересчитать Elliott/TEMA,
+            # если REST уточнил финальные значения закрывшейся 601-й свечи по сравнению с WS-снимком.
+            before_closed_bar = self.store.get_candle(expected_closed_key) if expected_closed_key else None
+            new_keys_set = {candle_key(c) for c in new_valid}
+            if expected_closed_key:
+                self._last_sync_confirmed_expected_key = expected_closed_key in new_keys_set
+
+            # Сохраняем текущую формирующуюся живую свечу (например, новую 602-ю), если она новее REST
+            # или совпадает с последним открытым баром REST — сливаем актуальный live close/high/low/volume.
             prev_last = self.store.last_candle()
             rest_last = new_valid[-1]
+            prev_k = candle_key(prev_last) if prev_last is not None else ""
+            rest_k = candle_key(rest_last) if rest_last is not None else ""
             preserve_live = False
-            if prev_last is not None and rest_last is not None:
-                prev_k = candle_key(prev_last)
-                rest_k = candle_key(rest_last)
-                if prev_k and rest_k and prev_k >= rest_k:
+            if prev_last is not None and rest_last is not None and prev_k and rest_k:
+                if prev_k > rest_k:
+                    preserve_live = True
+                elif prev_k == rest_k and prev_k != expected_closed_key and self._is_bar_key_open(prev_k):
                     preserve_live = True
 
-            # Атомарная синхронизация истории с сохранением свечей выходного дня и текущего живого бара
+            eff_last_k = prev_k if (preserve_live and prev_k and (not rest_k or prev_k >= rest_k)) else rest_k
+            if expected_closed_key and eff_last_k == expected_closed_key:
+                next_open_key = None
+            elif eff_last_k and self._is_bar_key_open(eff_last_k):
+                next_open_key = eff_last_k
+            else:
+                next_open_key = None
+
+            # Атомарная синхронизация истории: объединяем хвост 50 свечей со старыми барами и вытесняем 1-ю свечу
+            # при превышении 600 закрытых (400 для W), чтобы 2-я стала 1-й.
             self.store.replace_with_history(
                 new_valid,
-                preserve_last=(prev_last if preserve_live else None)
+                preserve_last=(prev_last if preserve_live else None),
+                open_bar_key=next_open_key,
             )
 
             self.candles = self.store.valid_candles()
             if not self.candles:
                 return False
+
+            self._tracked_open_bar_key = self.store.open_bar_key()
+            closed_after = self.store.closed_candles()
+            last_closed_k = candle_key(closed_after[-1]) if closed_after else None
+            if last_closed_k:
+                self._last_synced_closed_bar_key = last_closed_k
+
+            # Если REST уточнил OHLCV только что закрывшейся свечи — разрешаем повторный расчёт Elliott/TEMA
+            if expected_closed_key:
+                after_closed_bar = self.store.get_candle(expected_closed_key)
+                if after_closed_bar is not None and after_closed_bar != before_closed_bar:
+                    if getattr(self, "_last_elliott_eval_bar_key", None) == expected_closed_key:
+                        self._last_elliott_eval_bar_key = None
+                    if getattr(self, "_tema_last_eval_bar_key", None) == expected_closed_key:
+                        self._tema_last_eval_bar_key = None
 
             self.cached_price = float(self.candles[-1].get('close', 0.0) or self.cached_price or 0.0)
             self._last_bcs_candles_sync_ts = time_module.time()
@@ -862,9 +995,12 @@ class MABot(BCSBaseBot):
             if was_ma_confirmed is None or now_ma_confirmed is None or was_ma_confirmed == now_ma_confirmed:
                 self._latched_ma_signal = prev_latched_ma
 
+            stats = self.store.stats()
+            mode_tag = "полная" if use_full else f"хвост {len(new_valid)}"
             logger.info(
-                f"🔄 [Multik {broker_label}] Фоновая синхронизация свечей ({reason}, {self.candle_timeframe}): "
-                f"обновлено {len(self.candles)} баров до {self.candles[-1].get('time')}, C={self.cached_price}"
+                f"🔄 [{self._get_bot_label()} {broker_label}] Синхронизация свечей ({reason}, {mode_tag}, {self.candle_timeframe}): "
+                f"закрыто {stats['closed']}" + (f" (+{stats['has_open']} открытая)" if stats['has_open'] else "")
+                + f" до {self.candles[-1].get('time')}, C={self.cached_price}"
                 + (
                     f" | MACD={self.macd_line:.4f}, Signal={self.signal_line:.4f}, Hist={self.histogram:+.4f}"
                     if (self.macd_line is not None and self.signal_line is not None and self.histogram is not None)
@@ -874,7 +1010,7 @@ class MABot(BCSBaseBot):
             self.save_state()
             return True
         except Exception as e:
-            logger.debug(f"[Multik {broker_label}] Ошибка фоновой синхронизации исторических свечей: {e}")
+            logger.debug(f"[{self._get_bot_label()} {broker_label}] Ошибка фоновой синхронизации исторических свечей: {e}")
             return False
 
     def _get_current_bucket_time(self) -> str:
@@ -991,6 +1127,7 @@ class MABot(BCSBaseBot):
         bucket_time = self._get_current_bucket_time()
         bucket_key = candle_key({'time': bucket_time})
         changed = False
+        prev_open = getattr(self, "_tracked_open_bar_key", None)
 
         if last_c is not None:
             last_key = candle_key(last_c)
@@ -1001,10 +1138,12 @@ class MABot(BCSBaseBot):
                 c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
                 vol = int(c_dict.get('volume', 0) or 0)
                 c_dict['volume'] = max(1, vol)
-                changed = self.store.upsert(c_dict)
+                changed = self.store.upsert(c_dict, is_open=True)
             elif last_key < bucket_key:
-                # Наступил новый период и пришла реальная сделка — открываем новый бар
-                # (без генерации искусственных промежуточных баров с фиктивным объемом).
+                # Предыдущая открытая (601-я) свеча закрылась — ставим в очередь синхронизацию последних 50 свечей
+                if prev_open and bucket_key > prev_open:
+                    self._schedule_bar_close_sync(prev_open)
+                # Наступил новый период и пришла реальная сделка — открываем новый 601-й бар
                 new_c = {
                     'time': bucket_time,
                     'open': curr_p,
@@ -1013,7 +1152,7 @@ class MABot(BCSBaseBot):
                     'close': curr_p,
                     'volume': 1
                 }
-                changed = self.store.upsert(new_c)
+                changed = self.store.upsert(new_c, is_open=True)
             else:
                 c_dict = dict(last_c)
                 c_dict['close'] = curr_p
@@ -1021,7 +1160,7 @@ class MABot(BCSBaseBot):
                 c_dict['low'] = min(float(c_dict.get('low', curr_p)), curr_p)
                 vol = int(c_dict.get('volume', 0) or 0)
                 c_dict['volume'] = max(1, vol)
-                changed = self.store.upsert(c_dict)
+                changed = self.store.upsert(c_dict, is_open=True)
         else:
             new_c = {
                 'time': bucket_time,
@@ -1031,8 +1170,9 @@ class MABot(BCSBaseBot):
                 'close': curr_p,
                 'volume': 1
             }
-            changed = self.store.upsert(new_c)
+            changed = self.store.upsert(new_c, is_open=True)
 
+        self._tracked_open_bar_key = self.store.open_bar_key() or bucket_key
         if changed or not self.candles:
             self.candles = self.store.valid_candles()
         return changed
@@ -1379,15 +1519,30 @@ class MABot(BCSBaseBot):
                     )
                     return
 
-            # Потокобезопасный upsert с дедупликацией по ключу времени
-            changed = self.store.upsert({
-                'time': c_time_str,
-                'open': c_open,
-                'high': c_high,
-                'low': c_low,
-                'close': c_close,
-                'volume': c_vol
-            })
+            # Потокобезопасный upsert с моделью «600 закрытых + 1 открытая (601-я)»
+            c_key = candle_key({'time': c_time_str})
+            is_open_bar = self._is_bar_key_open(c_key, assume_market_open=is_native_broker)
+            prev_open_key = getattr(self, "_tracked_open_bar_key", None)
+            if prev_open_key and c_key and c_key > prev_open_key:
+                # 601-я свеча сформировалась (открылась следующая свеча) -> ставим в очередь синхронизацию хвоста 50 свечей
+                self._schedule_bar_close_sync(prev_open_key)
+
+            changed = self.store.upsert(
+                {
+                    'time': c_time_str,
+                    'open': c_open,
+                    'high': c_high,
+                    'low': c_low,
+                    'close': c_close,
+                    'volume': c_vol,
+                },
+                is_open=is_open_bar,
+            )
+
+            if is_open_bar:
+                self._tracked_open_bar_key = self.store.open_bar_key() or c_key
+            elif prev_open_key and c_key and c_key > prev_open_key:
+                self._tracked_open_bar_key = self.store.open_bar_key()
 
             # Если данные не изменились, пропускаем повторный расчёт
             if not changed:
@@ -1545,6 +1700,10 @@ class MABot(BCSBaseBot):
         if getattr(self, 'closed_candles_only', False):
             return valid, (candle_key(valid[-1]) or None)
         last_c_key = candle_key(valid[-1])
+        store_open_key = self.store.open_bar_key() if hasattr(self, "store") and self.store is not None else None
+        if store_open_key and last_c_key == store_open_key and len(valid) >= 2:
+            closed_list = valid[:-1]
+            return closed_list, (candle_key(closed_list[-1]) or None)
         try:
             bucket_key = self._get_current_bucket_time()
         except Exception:
@@ -2843,9 +3002,52 @@ class MABot(BCSBaseBot):
                 if curr_bar_key:
                     self._prev_loop_bar_key = curr_bar_key
 
-                # Для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper): повторная синхронизация исторических свечей
-                # раз в 15 минут (900 сек), при открытии торговой сессии и после переподключения потока рыночных данных
+                # Таймерное обнаружение закрытия 601-й свечи (даже если по новому бару ещё не было сделок в WS):
+                # переводим сформированную 601-ю в закрытые (вытесняя 1-ю -> 2-я становится 1-й) и планируем добор 50 свечей.
+                if not getattr(self, 'backtest_mode', False) and not getattr(self, 'closed_candles_only', False):
+                    tracked_open_k = getattr(self, "_tracked_open_bar_key", None) or self.store.open_bar_key()
+                    if tracked_open_k and curr_bar_key and curr_bar_key > tracked_open_k:
+                        self.store.mark_open_bar_closed(tracked_open_k)
+                        self.candles = self.store.valid_candles()
+                        self._tracked_open_bar_key = None
+                        self._schedule_bar_close_sync(tracked_open_k)
+
+                # Синхронизация исторических свечей для всех адаптеров (БКС, Т-Банк, Алор, Финам, Paper):
+                #   1) по факту закрытия 601-й свечи (с буфером финализации 2-6с) — лёгкий добор хвоста 50 свечей;
+                #   2) при пустом/неполном хранилище (если старт не смог загрузить историю) — повтор с backoff 60с;
+                #   3) при ws_reconnect / session_open — добор 50 свечей (с авто-переходом на полную при разрыве > 50 баров);
+                #   4) страховочный редкий добор хвоста 50 свечей раз в час для длинных ТФ (H4/D/W).
                 if connection_ready and not getattr(self, 'backtest_mode', False):
+                    min_sync_bars = 3 if self._is_weekly_timeframe() else max(self.slow_period, 10)
+                    last_attempt_ts = float(getattr(self, '_last_bcs_candles_sync_attempt_ts', 0.0) or 0.0)
+                    synced_this_tick = False
+
+                    pending_close_k = getattr(self, "_pending_bar_close_sync_key", None)
+                    if pending_close_k:
+                        retries = int(getattr(self, "_pending_bar_close_retries", 0) or 0)
+                        wait_sec = 8.0 if retries > 0 else float(getattr(self, "_bar_close_sync_delay_sec", 4.0) or 4.0)
+                        ref_ts = last_attempt_ts if retries > 0 else float(getattr(self, "_pending_bar_close_detected_ts", 0.0) or 0.0)
+                        if (now_loop - ref_ts) >= wait_sec:
+                            ok_close = self._sync_bcs_historical_candles(
+                                reason="bar_close",
+                                tail_count=self._tail_sync_candles,
+                                expected_closed_key=pending_close_k,
+                            )
+                            synced_this_tick = True
+                            if ok_close and getattr(self, "_last_sync_confirmed_expected_key", False):
+                                self._pending_bar_close_sync_key = None
+                                self._pending_bar_close_retries = 0
+                            else:
+                                self._pending_bar_close_retries = retries + 1
+                                if self._pending_bar_close_retries >= 2:
+                                    self._pending_bar_close_sync_key = None
+                                    self._pending_bar_close_retries = 0
+
+                    if not synced_this_tick and len(self.store.closed_candles()) < min_sync_bars:
+                        if (now_loop - last_attempt_ts) >= 60.0:
+                            self._sync_bcs_historical_candles(reason="startup_retry")
+                            synced_this_tick = True
+
                     sub_obj = getattr(self, 'candle_subscriber', None) or getattr(getattr(self, 'adapter', None), 'stream_subscriber', None)
                     ws_recon_ts = float(getattr(sub_obj, 'last_reconnect_ts', 0.0) or 0.0)
                     if ws_recon_ts > 0.0:
@@ -2853,13 +3055,22 @@ class MABot(BCSBaseBot):
                             self._last_seen_ws_reconnect_ts = ws_recon_ts
                         elif ws_recon_ts > self._last_seen_ws_reconnect_ts:
                             self._last_seen_ws_reconnect_ts = ws_recon_ts
-                            if (market_open or not self.candles) and (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
-                                self._sync_bcs_historical_candles(reason="ws_reconnect")
-                    if was_market_open is False and market_open is True:
-                        if (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 30.0:
-                            self._sync_bcs_historical_candles(reason="session_open")
-                    if market_open and (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 900.0:
-                        self._sync_bcs_historical_candles(reason="periodic_15m")
+                            if not synced_this_tick and (market_open or not self.candles) and (now_loop - last_attempt_ts) >= 30.0:
+                                self._sync_bcs_historical_candles(reason="ws_reconnect", tail_count=self._tail_sync_candles)
+                                synced_this_tick = True
+
+                    if not synced_this_tick and was_market_open is False and market_open is True:
+                        if (now_loop - last_attempt_ts) >= 30.0:
+                            self._sync_bcs_historical_candles(reason="session_open", tail_count=self._tail_sync_candles)
+                            synced_this_tick = True
+
+                    if (
+                        not synced_this_tick
+                        and market_open
+                        and (now_loop - getattr(self, '_last_bcs_candles_sync_ts', 0.0)) >= 3600.0
+                        and (now_loop - last_attempt_ts) >= 120.0
+                    ):
+                        self._sync_bcs_historical_candles(reason="periodic_tail_50", tail_count=self._tail_sync_candles)
 
                 # Периодическая сверка открытой позиции и баланса с портфелем брокера (раз в 30 сек),
                 # чтобы робот всегда видел фактическую позицию (T365) даже при тихом режиме WS или ручных сделках

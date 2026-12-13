@@ -4066,62 +4066,98 @@ class BCSBaseBot:
         if not ticker or not self.ensure_valid_token():
             return None
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}
-        tf = interval_map.get(interval_minutes, "M5")
+        eff_interval = max(1, int(interval_minutes or 5))
+        tf = interval_map.get(eff_interval, "M5")
         end_date = datetime.now(timezone.utc)
-        if interval_minutes >= 10080:
+        if eff_interval >= 10080:
             count = min(max(1, int(count or 400)), 400)
             needed_calendar_days = max(180, min(2950, int(count * 7) + 45))
-        elif interval_minutes >= 1440:
+            max_chunk_span = timedelta(days=min(3000, needed_calendar_days))
+        elif eff_interval >= 1440:
+            count = max(1, int(count or 100))
             needed_calendar_days = max(90, int(count * 1.75) + 30)
+            max_chunk_span = timedelta(minutes=eff_interval * 1200)
         else:
-            trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.9) + 10)
-        start_date = end_date - timedelta(days=needed_calendar_days)
+            count = max(1, int(count or 100))
+            trading_hours_per_day = 9 if eff_interval >= 60 else 14
+            needed_calendar_days = max(10, int((count * eff_interval) / (trading_hours_per_day * 60) * 1.9) + 10)
+            max_chunk_span = timedelta(minutes=eff_interval * 1200)
+        first_chunk_span = min(max_chunk_span, timedelta(days=needed_calendar_days))
         try:
             url = f"{self.base_url}/trade-api-market-data-connector/api/v1/candles-chart"
-            all_bars: List[Dict[str, Any]] = []
-            cur_start = start_date
-            for _ in range(12):
-                params = {
-                    'classCode': self.class_code, 'ticker': ticker,
-                    'startDate': cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    'endDate': end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    'timeFrame': tf
-                }
-                resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
-                if resp.status_code != 200:
-                    break
-                bars = resp.json().get('bars', [])
-                if not bars:
-                    break
-                all_bars.extend(bars)
-                if len(bars) < 500:
-                    break
-                last_time = bars[-1].get('time')
-                if not last_time:
-                    break
-                try:
-                    dt_last = datetime.fromisoformat(str(last_time).replace("Z", "+00:00"))
-                    if dt_last.tzinfo is None:
-                        dt_last = dt_last.replace(tzinfo=timezone.utc)
-                    else:
-                        dt_last = dt_last.astimezone(timezone.utc)
-                    if dt_last >= end_date - timedelta(minutes=interval_minutes):
-                        break
-                    cur_start = dt_last + timedelta(minutes=max(1, interval_minutes))
-                except Exception:
-                    break
-
             by_time: Dict[str, Dict[str, Any]] = {}
-            for b in all_bars:
-                t_val = b.get('time')
-                if not t_val or is_empty_candle(b) or int(b.get('volume', 0) or 0) <= 0:
-                    continue
-                by_time[str(t_val)] = {
-                    'time': t_val, 'open': float(b.get('open', 0)),
-                    'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
-                    'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
-                }
+            cur_end = end_date
+            max_chunks = 14 if eff_interval < 10080 else 2
+            empty_streak = 0
+            for chunk_idx in range(max_chunks):
+                span = first_chunk_span if chunk_idx == 0 else max_chunk_span
+                win_start = cur_end - span
+                cur_start = win_start
+                had_err = False
+                added = 0
+                for _ in range(4):
+                    start_iso = cur_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    end_iso = cur_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    params = {
+                        'classCode': self.class_code, 'ticker': ticker,
+                        'startDate': start_iso,
+                        'endDate': end_iso,
+                        'timeFrame': tf
+                    }
+                    resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
+                    if resp.status_code != 200:
+                        had_err = True
+                        logger.warning(
+                            f"⚠️ [BCSBaseBot] HTTP {resp.status_code} при загрузке свечей {ticker} "
+                            f"({self.class_code}, {tf}, {start_iso}..{end_iso})"
+                        )
+                        break
+                    bars = resp.json().get('bars', [])
+                    if not bars:
+                        break
+                    for b in bars:
+                        t_val = b.get('time')
+                        if not t_val or is_empty_candle(b) or int(b.get('volume', 0) or 0) <= 0:
+                            continue
+                        k = str(t_val)
+                        if k not in by_time:
+                            added += 1
+                        by_time[k] = {
+                            'time': t_val, 'open': float(b.get('open', 0)),
+                            'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
+                            'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
+                        }
+                    if len(bars) < 500:
+                        break
+                    last_time = bars[-1].get('time')
+                    if not last_time:
+                        break
+                    try:
+                        dt_last = datetime.fromisoformat(str(last_time).replace("Z", "+00:00"))
+                        if dt_last.tzinfo is None:
+                            dt_last = dt_last.replace(tzinfo=timezone.utc)
+                        else:
+                            dt_last = dt_last.astimezone(timezone.utc)
+                        if dt_last >= cur_end - timedelta(minutes=eff_interval):
+                            break
+                        next_start = dt_last + timedelta(minutes=eff_interval)
+                        if next_start <= cur_start:
+                            break
+                        cur_start = next_start
+                    except Exception:
+                        break
+                if len(by_time) >= count:
+                    break
+                if had_err and added == 0:
+                    break
+                if added == 0:
+                    empty_streak += 1
+                    if empty_streak >= 3:
+                        break
+                else:
+                    empty_streak = 0
+                cur_end = win_start
+
             if by_time:
                 res = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
                 return res[-count:] if len(res) > count else res

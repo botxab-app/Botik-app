@@ -1078,6 +1078,10 @@ class BcsAdapter(BaseExchangeAdapter):
         res.sort(key=lambda x: str(x.get("time") or ""))
         return res
 
+    # Безопасный предел ширины одного запроса к БКС /candles-chart (жёсткий лимит БКС — 1440 баров;
+    # при превышении БКС возвращает HTTP 400 Bad Request без пагинации).
+    MAX_CANDLE_BARS_PER_REQUEST = 1200
+
     def get_candles(
         self,
         ticker: str,
@@ -1089,50 +1093,105 @@ class BcsAdapter(BaseExchangeAdapter):
         eff_cc = self._resolve_class_code(clean, class_code)
         interval_map = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4", 1440: "D", 10080: "W"}
         tf = interval_map.get(interval_minutes, "M5")
+        eff_interval = max(1, int(interval_minutes or 5))
         end_date = datetime.now(timezone.utc)
-        if interval_minutes >= 10080:
+        if eff_interval >= 10080:
             count = min(max(1, int(count or 400)), 400)
+        else:
+            count = max(1, int(count or 100))
 
-        # Точный расчет охвата дней под плотность каждого таймфрейма (включая акции без вечерней сессии ~480-510 мин/день),
-        # чтобы запрос забирал 600+ валидных свечей (400 для W) с учетом выходных и праздников
-        if interval_minutes <= 1:
-            needed_calendar_days = max(2, min(10, int(count / 480.0 * 1.7) + 2))
-        elif interval_minutes <= 5:
-            needed_calendar_days = max(3, min(20, int(count * 5 / 480.0 * 1.7) + 3))
-        elif interval_minutes <= 15:
-            needed_calendar_days = max(5, min(38, int(count * 15 / 480.0 * 1.7) + 4))
-        elif interval_minutes <= 30:
-            needed_calendar_days = max(7, min(70, int(count * 30 / 480.0 * 1.7) + 5))
-        elif interval_minutes <= 60:
-            needed_calendar_days = max(12, min(135, int(count * 60 / 480.0 * 1.7) + 7))
-        elif interval_minutes <= 240:
-            needed_calendar_days = max(30, min(480, int(count * 240 / 480.0 * 1.7) + 14))
-        elif interval_minutes <= 1440:
+        # Оценка суммарного охвата дней под плотность таймфрейма (учитывая акции без вечерней сессии, выходные и праздники)
+        if eff_interval <= 1:
+            needed_calendar_days = max(2, min(14, int(count / 480.0 * 1.7) + 2))
+        elif eff_interval <= 5:
+            needed_calendar_days = max(3, min(25, int(count * 5 / 480.0 * 1.7) + 3))
+        elif eff_interval <= 15:
+            needed_calendar_days = max(5, min(45, int(count * 15 / 480.0 * 1.7) + 4))
+        elif eff_interval <= 30:
+            needed_calendar_days = max(7, min(80, int(count * 30 / 480.0 * 1.7) + 5))
+        elif eff_interval <= 60:
+            needed_calendar_days = max(12, min(160, int(count * 60 / 480.0 * 1.7) + 7))
+        elif eff_interval <= 240:
+            needed_calendar_days = max(30, min(540, int(count * 240 / 480.0 * 1.7) + 14))
+        elif eff_interval <= 1440:
             needed_calendar_days = max(90, int(count * 1.75) + 30)
         else:
             needed_calendar_days = max(180, min(2950, int(count * 7) + 45))
 
-        start_date = end_date - timedelta(days=needed_calendar_days)
+        # Ширина одного чанка гарантированно <= 1200 баров (< лимита БКС 1440 баров на запрос)
+        if eff_interval >= 10080:
+            max_chunk_span = timedelta(days=min(3000, max(180, needed_calendar_days)))
+        else:
+            max_chunk_span = timedelta(minutes=eff_interval * self.MAX_CANDLE_BARS_PER_REQUEST)
+
+        # Для малых доборов (например, 50 свечей) первый чанк сразу ограничиваем нужным охватом
+        # (и <= 450 баров на внутридневных ТФ, чтобы не упираться в 500-барный лимит страницы),
+        # чтобы укладываться ровно в 1 лёгкий HTTP-запрос.
+        target_span = timedelta(days=needed_calendar_days)
+        first_chunk_span = min(max_chunk_span, target_span) if target_span > timedelta(0) else max_chunk_span
+        if eff_interval < 1440 and count <= 100:
+            small_tail_cap = timedelta(minutes=eff_interval * 450)
+            first_chunk_span = min(first_chunk_span, small_tail_cap)
+
         result: List[Dict[str, Any]] = []
 
         if self.authenticate():
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
+                by_time: Dict[str, Dict[str, Any]] = {}
 
-                def _fetch_window(win_start: datetime, win_end: datetime) -> List[Dict[str, Any]]:
+                def _ingest(raw_list: List[Dict[str, Any]]) -> int:
+                    added = 0
+                    for b in raw_list:
+                        t = b.get("time")
+                        if t and b.get("open") is not None:
+                            o_val = float(b.get("open", 0) or 0)
+                            h_val = float(b.get("high", 0) or 0)
+                            l_val = float(b.get("low", 0) or 0)
+                            c_val = float(b.get("close", 0) or 0)
+                            v_val = int(b.get("volume", 0) or 0)
+                            if min(o_val, h_val, l_val, c_val) > 0 and v_val > 0:
+                                key = str(t)
+                                if key not in by_time:
+                                    added += 1
+                                by_time[key] = {
+                                    "time": t,
+                                    "open": o_val,
+                                    "high": h_val,
+                                    "low": l_val,
+                                    "close": c_val,
+                                    "volume": v_val,
+                                }
+                    return added
+
+                def _fetch_chunk(win_start: datetime, win_end: datetime) -> Tuple[List[Dict[str, Any]], bool]:
                     collected: List[Dict[str, Any]] = []
                     cur_start = win_start
-                    # Пагинация до 12 страниц по 500 свечей (до 6000 баров), чтобы гарантированно доходить до win_end
-                    for _ in range(12):
+                    http_error = False
+                    # Внутри чанка <= 1200 баров: при постраничной выдаче (например, по 500 баров) доходим до win_end
+                    for _ in range(4):
+                        start_iso = cur_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        end_iso = win_end.strftime("%Y-%m-%dT%H:%M:%SZ")
                         params = {
                             "classCode": eff_cc,
                             "ticker": clean,
-                            "startDate": cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "endDate": win_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "startDate": start_iso,
+                            "endDate": end_iso,
                             "timeFrame": tf,
                         }
                         resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
                         if resp.status_code != 200:
+                            http_error = True
+                            body_snip = ""
+                            try:
+                                body_snip = str(getattr(resp, "text", "") or "")[:200]
+                            except Exception:
+                                pass
+                            logger.warning(
+                                f"⚠️ [BCS Adapter] HTTP {resp.status_code} при загрузке свечей {clean} "
+                                f"({eff_cc}, {tf}, {start_iso}..{end_iso})"
+                                + (f": {body_snip}" if body_snip else "")
+                            )
                             break
                         bars = resp.json().get("bars", [])
                         if not bars:
@@ -1150,44 +1209,41 @@ class BcsAdapter(BaseExchangeAdapter):
                                 dt_last = dt_last.replace(tzinfo=timezone.utc)
                             else:
                                 dt_last = dt_last.astimezone(timezone.utc)
-                            if dt_last >= win_end - timedelta(minutes=interval_minutes):
+                            if dt_last >= win_end - timedelta(minutes=eff_interval):
                                 break
-                            cur_start = dt_last + timedelta(minutes=max(1, interval_minutes))
+                            next_start = dt_last + timedelta(minutes=eff_interval)
+                            if next_start <= cur_start:
+                                break
+                            cur_start = next_start
                         except Exception as e:
                             logger.debug(f"[BCS Adapter] Ошибка пагинации свечей БКС: {e}")
                             break
-                    return collected
+                    return collected, http_error
 
-                all_bars = _fetch_window(start_date, end_date)
-                by_time: Dict[str, Dict[str, Any]] = {}
+                # Обратный чанкинг от end_date в прошлое: каждый запрос строго <= 1200 баров.
+                # Останавливаемся, как только набрали count валидных свечей или упёрлись в начало истории бумаги.
+                cur_end = end_date
+                max_chunks = 14 if eff_interval < 10080 else 2
+                empty_streak = 0
+                for chunk_idx in range(max_chunks):
+                    span = first_chunk_span if chunk_idx == 0 else max_chunk_span
+                    cur_start = cur_end - span
+                    chunk_bars, had_err = _fetch_chunk(cur_start, cur_end)
+                    added = _ingest(chunk_bars)
 
-                def _ingest(raw_list: List[Dict[str, Any]]) -> None:
-                    for b in raw_list:
-                        t = b.get("time")
-                        if t and b.get("open") is not None:
-                            o_val = float(b.get("open", 0) or 0)
-                            h_val = float(b.get("high", 0) or 0)
-                            l_val = float(b.get("low", 0) or 0)
-                            c_val = float(b.get("close", 0) or 0)
-                            v_val = int(b.get("volume", 0) or 0)
-                            if min(o_val, h_val, l_val, c_val) > 0 and v_val > 0:
-                                by_time[str(t)] = {
-                                    "time": t,
-                                    "open": o_val,
-                                    "high": h_val,
-                                    "low": l_val,
-                                    "close": c_val,
-                                    "volume": v_val,
-                                }
+                    if len(by_time) >= count:
+                        break
+                    if had_err and not chunk_bars:
+                        # При HTTP-ошибке (например, 401/429/5xx) не спамим лишними чанками
+                        break
+                    if added == 0:
+                        empty_streak += 1
+                        if empty_streak >= 3:
+                            break
+                    else:
+                        empty_streak = 0
 
-                _ingest(all_bars)
-                # Если из-за длинных праздников или низкой ликвидности получено меньше count валидных свечей —
-                # выполняем один добор назад в прошлое
-                if len(by_time) < count and interval_minutes < 10080:
-                    extra_days = max(7, int(needed_calendar_days * 0.6))
-                    extra_start = start_date - timedelta(days=extra_days)
-                    extra_bars = _fetch_window(extra_start, start_date)
-                    _ingest(extra_bars)
+                    cur_end = cur_start
 
                 if by_time:
                     result = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
@@ -1918,8 +1974,13 @@ class BcsAdapter(BaseExchangeAdapter):
                 if matched_session["status"] == "CLOSED":
                     if lim_win:
                         diag_key = (clean, s_type, matched_session.get("raw_start"), matched_session.get("raw_end"))
-                        if getattr(self, "_last_closed_diag_key", None) != diag_key:
-                            self._last_closed_diag_key = diag_key
+                        diag_map = getattr(self, "_last_closed_diag_keys", None)
+                        if not isinstance(diag_map, dict):
+                            diag_map = {}
+                            self._last_closed_diag_keys = diag_map
+                        inst_key = (clean, eff_cc)
+                        if diag_map.get(inst_key) != diag_key:
+                            diag_map[inst_key] = diag_key
                             logger.info(
                                 f"ℹ️ [BCS Schedule] {clean}: фаза '{s_type}' ({s_status or 'CLOSED'}) "
                                 f"[{matched_session['start'].strftime('%H:%M:%S')}..{matched_session['end'].strftime('%H:%M:%S')} UTC | "
