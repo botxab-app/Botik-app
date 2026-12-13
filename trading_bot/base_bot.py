@@ -4069,30 +4069,62 @@ class BCSBaseBot:
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
         if interval_minutes >= 10080:
-            needed_calendar_days = max(180, min(1860, int(min(count, 250) * 7) + 30))
+            count = min(max(1, int(count or 400)), 400)
+            needed_calendar_days = max(180, min(2950, int(count * 7) + 45))
+        elif interval_minutes >= 1440:
+            needed_calendar_days = max(90, int(count * 1.75) + 30)
         else:
             trading_hours_per_day = 9 if interval_minutes >= 60 else 14
-            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.8) + 7)
+            needed_calendar_days = max(10, int((count * interval_minutes) / (trading_hours_per_day * 60) * 1.9) + 10)
         start_date = end_date - timedelta(days=needed_calendar_days)
         try:
             url = f"{self.base_url}/trade-api-market-data-connector/api/v1/candles-chart"
-            params = {
-                'classCode': self.class_code, 'ticker': ticker,
-                'startDate': start_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                'endDate': end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                'timeFrame': tf
-            }
-            resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
-            if resp.status_code == 200:
+            all_bars: List[Dict[str, Any]] = []
+            cur_start = start_date
+            for _ in range(12):
+                params = {
+                    'classCode': self.class_code, 'ticker': ticker,
+                    'startDate': cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    'endDate': end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    'timeFrame': tf
+                }
+                resp = self.session.get(url, headers={'Authorization': f'Bearer {self.access_token}'}, params=params, timeout=15)
+                if resp.status_code != 200:
+                    break
                 bars = resp.json().get('bars', [])
-                res = [{
-                    'time': b.get('time'), 'open': float(b.get('open', 0)),
+                if not bars:
+                    break
+                all_bars.extend(bars)
+                if len(bars) < 500:
+                    break
+                last_time = bars[-1].get('time')
+                if not last_time:
+                    break
+                try:
+                    dt_last = datetime.fromisoformat(str(last_time).replace("Z", "+00:00"))
+                    if dt_last.tzinfo is None:
+                        dt_last = dt_last.replace(tzinfo=timezone.utc)
+                    else:
+                        dt_last = dt_last.astimezone(timezone.utc)
+                    if dt_last >= end_date - timedelta(minutes=interval_minutes):
+                        break
+                    cur_start = dt_last + timedelta(minutes=max(1, interval_minutes))
+                except Exception:
+                    break
+
+            by_time: Dict[str, Dict[str, Any]] = {}
+            for b in all_bars:
+                t_val = b.get('time')
+                if not t_val or is_empty_candle(b) or int(b.get('volume', 0) or 0) <= 0:
+                    continue
+                by_time[str(t_val)] = {
+                    'time': t_val, 'open': float(b.get('open', 0)),
                     'high': float(b.get('high', 0)), 'low': float(b.get('low', 0)),
                     'close': float(b.get('close', 0)), 'volume': int(b.get('volume', 0))
-                } for b in bars if not is_empty_candle(b) and int(b.get('volume', 0) or 0) > 0]
-                if res:
-                    res.sort(key=lambda x: str(x.get("time") or ""))
-                    return res[-count:] if len(res) > count else res
+                }
+            if by_time:
+                res = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
+                return res[-count:] if len(res) > count else res
         except Exception as e:
             logger.error(f"Candles error: {e}")
         return None

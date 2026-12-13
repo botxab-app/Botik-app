@@ -215,7 +215,7 @@ class MABot(BCSBaseBot):
         self._tema_flat_exit_bar_key: Optional[str] = None
         self._tema_flat_exit_consumed_bar_key: Optional[str] = None
 
-        self.store = CandleStore(max_candles=600 if self.use_elliott else 300)
+        self.store = CandleStore(max_candles=self._get_required_history_candles())
         self.candles: List[Dict] = []
         self.fast_ma: Optional[float] = None
         self.slow_ma: Optional[float] = None
@@ -750,16 +750,16 @@ class MABot(BCSBaseBot):
         return tf_upper == "W" or int(getattr(self, "interval_minutes", 0) or 0) >= 10080
 
     def _get_required_history_candles(self) -> int:
-        # Для недельного таймфрейма W потолок истории — 250 свечей (~5 лет).
-        # Для молодых бумаг (например, 1 год / ~52 свечи) брокер вернёт фактическую доступную историю.
+        # Для недельного таймфрейма W потолок истории — 400 свечей (~7.7-8 лет).
+        # Для всех остальных таймфреймов единый диапазон — 600 свечей для прогрева индикаторов и волн Эллиотта.
+        # Для молодых бумаг брокер вернёт фактическую доступную историю.
         if self._is_weekly_timeframe():
-            return 250
-        return 600 if getattr(self, "use_elliott", False) else 300
+            return 400
+        return 600
 
     def _load_historical_candles(self) -> bool:
-        # Для прогрева EMA (MACD) и точного совпадения с графиком брокера
-        # запрашиваем оптимальный объем (250 для W; 300 или 600 при включенном Эллиотте для остальных ТФ),
-        # чтобы гарантированно охватывать полный волновой цикл и актуальную сессию.
+        # Для прогрева EMA/MACD/TEMA и волновой разметки Эллиотта запрашиваем полный диапазон
+        # (400 для W; 600 для остальных ТФ), чтобы охватывать длинные волновые циклы и актуальную сессию.
         required_candles = self._get_required_history_candles()
         candles_data = self.get_candles(self.ticker, self.interval_minutes, required_candles)
         if candles_data:

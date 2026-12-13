@@ -1399,6 +1399,64 @@ test('userStore recovers Elliott params from multik_state and tracks changes in 
   assert.notEqual(sigA, sigB);
 });
 
+test('validateAndNormalizeBacktestRequest defaults warmup_bars=600 for all non-Elliott strategies and allows 2920 days for weekly tf_closed', () => {
+  const fakeUser: any = {
+    id: 'warmup-600-user',
+    email: 'warmup600@example.com',
+    name: 'Warmup User',
+    role: 'trader',
+    bots: [],
+  };
 
+  for (const params of [
+    { strategy: 'multik', strategies: ['ma_cross'] },
+    { strategy: 'multik', strategies: ['tema'] },
+    { strategy: 'antigeil' },
+    { strategy: 'futures', classCode: 'SPBFUT', strategies: ['macd'] },
+  ]) {
+    const normalized = validateAndNormalizeBacktestRequest(
+      {
+        ticker: 'SBER',
+        mode: 'tf_closed',
+        timeframe: 'D',
+        startDate: '2025-01-01',
+        endDate: '2026-01-01',
+        ...params,
+      },
+      fakeUser
+    );
+    assert.equal(normalized.warmup_bars, 600);
+  }
 
+  // Weekly timeframe (W) in tf_closed allows ~8 years (2920 days)
+  const weeklyOk = validateAndNormalizeBacktestRequest(
+    {
+      ticker: 'SBER',
+      strategy: 'multik',
+      mode: 'tf_closed',
+      timeframe: 'W',
+      startDate: '2018-06-01',
+      endDate: '2026-05-01',
+    },
+    fakeUser
+  );
+  assert.equal(weeklyOk.timeframe, 'W');
+  assert.equal(weeklyOk.warmup_bars, 600);
 
+  // Exceeding 2920 days for W in tf_closed is rejected
+  assert.throws(
+    () =>
+      validateAndNormalizeBacktestRequest(
+        {
+          ticker: 'SBER',
+          strategy: 'multik',
+          mode: 'tf_closed',
+          timeframe: 'W',
+          startDate: '2016-01-01',
+          endDate: '2026-05-01',
+        },
+        fakeUser
+      ),
+    (err: any) => err instanceof BacktestHttpError && err.status === 400 && err.code === 'RANGE_LIMIT_EXCEEDED'
+  );
+});

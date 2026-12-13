@@ -237,7 +237,8 @@ class CandleStore:
         """
         Атомарная синхронизация хранилища с эталонной историей свечей брокера.
         Сохраняет свечи с объемом > 0 (включая выходные и внебиржевые) и текущую живую свечу,
-        поддерживая строго постоянный объем истории self._max (300 свечей).
+        поддерживая строго постоянный объем истории self._max (600 свечей / 400 для W).
+        При аномально коротком ответе брокера сохраняет более ранние свечи из буфера до self._max.
         """
         if not candles:
             return 0
@@ -246,12 +247,17 @@ class CandleStore:
             return 0
         new_map: Dict[str, Dict] = {}
         msk_tz = timezone(timedelta(hours=3))
+        first_new_k = candle_key(valid_list[0])
 
         with self._lock:
-            # Сохраняем уже накопленные свечи выходного дня с реальным объемом, чтобы они не терялись
+            # Сохраняем уже накопленные свечи выходного дня с реальным объемом, чтобы они не терялись,
+            # а также более ранние свечи (< first_new_k), чтобы временный неполный ответ API не сжимал 600-свечное окно.
             for existing_k, existing_c in self._by_time.items():
                 try:
                     if safe_float(existing_c.get("volume", 0)) <= 0.0:
+                        continue
+                    if first_new_k and existing_k < first_new_k:
+                        new_map[existing_k] = dict(existing_c)
                         continue
                     dt_msk = datetime.fromisoformat(existing_k.replace("Z", "+00:00")).astimezone(msk_tz)
                     if dt_msk.weekday() >= 5:

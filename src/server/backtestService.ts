@@ -610,7 +610,7 @@ export function validateAndNormalizeBacktestRequest(
   }
 
   const effectiveMaxRangeDays =
-    mode === 'tf_closed' && timeframe === 'W' ? 1825 : modeMeta.maxRangeDays;
+    mode === 'tf_closed' && timeframe === 'W' ? 2920 : modeMeta.maxRangeDays;
   const spanDays = (parsedEnd.utcMs - parsedStart.utcMs) / 86400_000;
   if (spanDays > effectiveMaxRangeDays) {
     throw new BacktestHttpError(
@@ -745,7 +745,7 @@ export function validateAndNormalizeBacktestRequest(
     warmup_bars: toBoundedInt(
       pick(merged, 'warmupBars', 'warmup_bars'),
       'warmupBars',
-      useElliott ? 600 : 300,
+      600,
       20,
       1200
     ),

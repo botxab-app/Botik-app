@@ -954,18 +954,7 @@ def run_backtest(
     if dataset is None:
         if progress_cb:
             progress_cb("Загрузка исторических рыночных данных", 5)
-        raw_strats = _pick(cfg, "strategies", default=None)
-        if isinstance(raw_strats, str):
-            req_strat_list = [s.strip().lower() for s in raw_strats.split(",") if s.strip()]
-        elif isinstance(raw_strats, list):
-            req_strat_list = [str(s).strip().lower() for s in raw_strats if str(s).strip()]
-        else:
-            req_strat_list = []
-        is_elliott_req = (
-            _to_bool(_pick(cfg, "use_elliott", "useElliott", default=False), False)
-            or any("elliott" in s for s in req_strat_list)
-        )
-        default_warmup = 600 if is_elliott_req else 300
+        default_warmup = 600
         provider = BacktestDataProvider(
             cache_dir=cache_dir,
             alor_jwt_token=_pick(cfg, "alor_jwt_token", "alorJwtToken", default=None),

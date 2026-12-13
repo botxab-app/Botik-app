@@ -1651,40 +1651,41 @@ class FinamAdapter(BaseExchangeAdapter):
 
         end_date = datetime.now(timezone.utc)
         if interval_minutes <= 1:
-            needed_calendar_days = max(2, min(7, int(count / (14 * 60) * 1.6) + 2))
-            max_chunk_days = 7
+            needed_calendar_days = max(2, min(12, int(count / 480.0 * 1.75) + 2))
+            max_chunk_days = 3
         elif interval_minutes <= 5:
-            needed_calendar_days = max(4, min(14, int(count * 5 / (14 * 60) * 1.6) + 3))
-            max_chunk_days = 14
+            needed_calendar_days = max(4, min(22, int(count * 5 / 480.0 * 1.75) + 3))
+            max_chunk_days = 7
         elif interval_minutes <= 15:
-            needed_calendar_days = max(7, min(25, int(count * 15 / (14 * 60) * 1.6) + 4))
-            max_chunk_days = 25
+            needed_calendar_days = max(7, min(42, int(count * 15 / 480.0 * 1.75) + 4))
+            max_chunk_days = 14
         elif interval_minutes <= 30:
-            needed_calendar_days = max(12, min(30, int(count * 30 / (14 * 60) * 1.6) + 5))
-            max_chunk_days = 30
+            needed_calendar_days = max(12, min(75, int(count * 30 / 480.0 * 1.75) + 5))
+            max_chunk_days = 25
         elif interval_minutes <= 60:
-            needed_calendar_days = max(20, min(45, int(count * 60 / (14 * 60) * 1.6) + 7))
+            needed_calendar_days = max(20, min(145, int(count * 60 / 480.0 * 1.75) + 7))
             max_chunk_days = 30
         elif interval_minutes <= 240:
-            needed_calendar_days = max(45, min(120, int(count * 240 / (14 * 60) * 1.6) + 10))
+            needed_calendar_days = max(45, min(500, int(count * 240 / 480.0 * 1.75) + 14))
             max_chunk_days = 60
         elif interval_minutes <= 1440:
-            needed_calendar_days = max(90, int(count * 1.6) + 20)
+            needed_calendar_days = max(90, int(count * 1.85) + 30)
             max_chunk_days = 365
         else:
-            count = min(max(1, int(count or 250)), 250)
-            needed_calendar_days = max(180, min(1860, int(count * 7) + 30))
+            count = min(max(1, int(count or 400)), 400)
+            needed_calendar_days = max(180, min(2950, int(count * 7) + 45))
             max_chunk_days = 365
 
         start_date = end_date - timedelta(days=needed_calendar_days)
 
-        # Формируем список временных окон (чанков), чтобы не превышать лимиты глубины одного запроса Finam API
+        # Формируем список временных окон (чанков), обходя от самых свежих к более ранним,
+        # чтобы остановиться сразу после набора нужного числа валидных свечей
         windows: List[Tuple[datetime, datetime]] = []
-        cur_s = start_date
-        while cur_s < end_date:
-            cur_e = min(end_date, cur_s + timedelta(days=max_chunk_days))
+        cur_e = end_date
+        while cur_e > start_date:
+            cur_s = max(start_date, cur_e - timedelta(days=max_chunk_days))
             windows.append((cur_s, cur_e))
-            cur_s = cur_e
+            cur_e = cur_s
 
         # 1. Основной источник: gRPC MarketDataService.Bars (с обязательным interval: start_time / end_time)
         if self._use_grpc and self._grpc_client and GRPC_AVAILABLE:
@@ -1701,13 +1702,17 @@ class FinamAdapter(BaseExchangeAdapter):
                 }
                 grpc_tf = tf_map.get(interval_minutes, GrpcTimeFrame.TIME_FRAME_M5)
                 by_time: Dict[str, Dict[str, Any]] = {}
+                empty_streak = 0
 
                 for w_start, w_end in windows:
+                    if len(by_time) >= count:
+                        break
                     req = BarsRequest(symbol=symbol, timeframe=grpc_tf)
                     if hasattr(req, "interval"):
                         req.interval.start_time.FromDatetime(w_start)
                         req.interval.end_time.FromDatetime(w_end)
                     bars_resp = self._grpc_client.market_data.Bars(req)
+                    added_in_chunk = 0
                     if bars_resp and bars_resp.bars:
                         for b in bars_resp.bars:
                             dt = b.timestamp.ToDatetime().replace(tzinfo=timezone.utc)
@@ -1726,6 +1731,13 @@ class FinamAdapter(BaseExchangeAdapter):
                                     "close": c_g,
                                     "volume": v_g
                                 }
+                                added_in_chunk += 1
+                    if added_in_chunk == 0 and by_time:
+                        empty_streak += 1
+                        if empty_streak >= 3:
+                            break
+                    elif added_in_chunk > 0:
+                        empty_streak = 0
 
                 if by_time:
                     result_bars = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
@@ -1748,14 +1760,18 @@ class FinamAdapter(BaseExchangeAdapter):
                 }
                 rest_tf = rest_tf_map.get(interval_minutes, "TIME_FRAME_M5")
                 by_time_rest: Dict[str, Dict[str, Any]] = {}
+                empty_streak_rest = 0
 
                 for w_start, w_end in windows:
+                    if len(by_time_rest) >= count:
+                        break
                     params = {
                         "timeframe": rest_tf,
                         "interval.start_time": w_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "interval.end_time": w_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     }
                     resp = self._request_api("GET", f"instruments/{symbol}/bars", params=params, timeout=10)
+                    added_in_chunk = 0
                     if resp and resp.status_code == 200:
                         data = resp.json()
                         bars_list = data.get("bars", []) if isinstance(data, dict) else []
@@ -1784,6 +1800,13 @@ class FinamAdapter(BaseExchangeAdapter):
                                     "close": c_val,
                                     "volume": v_val,
                                 }
+                                added_in_chunk += 1
+                    if added_in_chunk == 0 and by_time_rest:
+                        empty_streak_rest += 1
+                        if empty_streak_rest >= 3:
+                            break
+                    elif added_in_chunk > 0:
+                        empty_streak_rest = 0
 
                 if by_time_rest:
                     result_bars = sorted(by_time_rest.values(), key=lambda x: str(x.get("time") or ""))

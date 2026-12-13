@@ -93,7 +93,7 @@ TIMEFRAME_TO_MOEX_SOURCE: Dict[str, Tuple[str, int, int]] = {
     "H1": ("H1", 60, 180),
     "H4": ("H1", 60, 180),
     "D": ("D", 24, 365),
-    "W": ("W", 7, 1825),
+    "W": ("W", 7, 2920),
 }
 
 DEFAULT_CACHE_DIR = os.path.join("bot_data", "backtest_cache")
@@ -1478,34 +1478,62 @@ class BacktestDataProvider:
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
         """
         Загружает прогревочные свечи (warm-up) до start_utc через общую БД свечей.
+        При нехватке свечей из-за праздников или низкой ликвидности автоматически расширяет окно назад.
         Возвращает (warmup_m1, warmup_tf, stats).
         """
         if tf_mins < 60:
             est_trading_days = max(2, int((req_warmup * tf_mins) / 480.0) + 2)
-            calendar_days = int(est_trading_days * 1.65) + 4
+            calendar_days = int(est_trading_days * 1.7) + 5
         elif tf_mins < 1440:
-            bars_per_day = max(1.0, 780.0 / float(tf_mins))
+            bars_per_day = max(1.0, 480.0 / float(tf_mins))
             est_trading_days = max(5, int(req_warmup / bars_per_day) + 3)
-            calendar_days = int(est_trading_days * 1.65) + 10
+            calendar_days = int(est_trading_days * 1.7) + 12
         elif tf_mins < 10080:
-            # Для D: 300 торговых дней ~= 460–510 календарных дней
-            calendar_days = max(45, int(req_warmup * 1.7) + 25)
+            # Для D: 600 торговых дней ~= 920-1050 календарных дней с учётом праздников
+            calendar_days = max(60, int(req_warmup * 1.8) + 30)
         else:
-            # Для W: потолок до 250 недельных свечей (~5 лет); для молодых бумаг вернутся все доступные
-            req_warmup = min(req_warmup, 250)
-            calendar_days = max(180, min(1860, int(req_warmup * 7) + 30))
+            # Для W: потолок до 400 недельных свечей (~7.7-8 лет); для молодых бумаг вернутся все доступные
+            req_warmup = min(req_warmup, 400)
+            calendar_days = max(180, min(2950, int(req_warmup * 7) + 45))
 
-        warmup_start_utc = warmup_end_utc - timedelta(days=calendar_days)
-        raw_wu, wu_stats = self.fetch_timeframe_candles(
-            ticker=ticker,
-            timeframe=canon_tf,
-            start_dt_utc=warmup_start_utc,
-            end_dt_utc=warmup_end_utc,
-            class_code=class_code,
-            use_cache=use_cache,
-        )
-        warmup_tf = raw_wu[-req_warmup:]
-        warmup_m1 = raw_wu if canon_tf == "M1" else []
+        # Загружаем с небольшим запасом (+6 баров) на случай отсечения пограничной свечи на стыке с start_utc
+        target_fetch = req_warmup + 6
+        raw_wu: List[Dict[str, Any]] = []
+        wu_stats: Dict[str, int] = {"db_days_hit": 0, "db_days_miss": 0}
+        cur_days = calendar_days
+        max_attempts = 3 if canon_tf != "W" else 2
+
+        for attempt in range(max_attempts):
+            warmup_start_utc = warmup_end_utc - timedelta(days=cur_days)
+            try:
+                fetched, st = self.fetch_timeframe_candles(
+                    ticker=ticker,
+                    timeframe=canon_tf,
+                    start_dt_utc=warmup_start_utc,
+                    end_dt_utc=warmup_end_utc,
+                    class_code=class_code,
+                    use_cache=use_cache,
+                )
+            except Exception as e:
+                if attempt > 0:
+                    logger.debug(f"[BacktestData] Остановка расширения прогрева {ticker} ({canon_tf}): {e}")
+                    break
+                raise
+            wu_stats["db_days_hit"] += int(st.get("db_days_hit", 0) or 0)
+            wu_stats["db_days_miss"] += int(st.get("db_days_miss", 0) or 0)
+            if attempt > 0 and len(fetched) <= len(raw_wu):
+                raw_wu = fetched if len(fetched) > len(raw_wu) else raw_wu
+                break
+            raw_wu = fetched
+            if len(raw_wu) >= target_fetch:
+                break
+            if canon_tf == "W" and cur_days >= 2950:
+                break
+            extra = max(10, int(cur_days * 0.6))
+            cur_days = min(2950, cur_days + extra) if canon_tf == "W" else (cur_days + extra)
+
+        warmup_tf = raw_wu[-target_fetch:]
+        warmup_m1 = raw_wu[-req_warmup:] if canon_tf == "M1" else []
         return warmup_m1, warmup_tf, wu_stats
 
     def load_dataset(
@@ -1515,7 +1543,7 @@ class BacktestDataProvider:
         start_dt: Any = None,
         end_dt: Any = None,
         mode: str = "m1_fast",  # tf_closed | m1_fast | m1_liquidity | ticks_real
-        warmup_bars: int = 300,
+        warmup_bars: int = 600,
         class_code: str = "TQBR",
         use_cache: bool = True,
         progress_cb: Optional[Callable[[str, int], None]] = None,
@@ -1523,7 +1551,7 @@ class BacktestDataProvider:
         """
         Формирует полный датасет для бэктеста с использованием общей БД свечей:
           - загружает спецификацию тикера (лот, шаг цены, точность);
-          - загружает прогревочные свечи (warm-up) до start_dt;
+          - загружает прогревочные свечи (warm-up, по умолчанию 600 / до 400 для W) до start_dt;
           - в режиме 'tf_closed' (упрощённый по закрытым свечам) загружает только свечи старшего ТФ
             и младшего ТФ (например, D + H1) со строгим выравниванием начальной и конечной свечи;
           - в режимах 'm1_fast', 'm1_liquidity', 'ticks_real' загружает M1 и агрегирует в target timeframe.
@@ -1553,9 +1581,9 @@ class BacktestDataProvider:
         info = self.get_ticker_info(clean, class_code=board)
 
         warmup_end = start_utc - timedelta(seconds=1)
-        req_warmup = max(50, int(warmup_bars or 300))
+        req_warmup = max(20, int(warmup_bars if (warmup_bars is not None and int(warmup_bars) > 0) else 600))
         if canon_tf == "W":
-            req_warmup = min(req_warmup, 250)
+            req_warmup = min(req_warmup, 400)
 
         # ==================== РЕЖИМ 0: УПРОЩЁННЫЙ ПО ЗАКРЫТЫМ СВЕЧАМ (СТАРШИЙ ТФ + МЛАДШИЙ ТФ) ====================
         if norm_mode == "tf_closed":
@@ -1593,10 +1621,10 @@ class BacktestDataProvider:
                 sub_minutes=sub_mins,
             )
 
-            # Для недельного ТФ W жёсткий потолок тестовой выборки — 250 свечей (~5 лет).
+            # Для недельного ТФ W потолок тестовой выборки — 400 свечей (~7.7-8 лет).
             # Если бумага существует меньше (например, 1 год / ~52 свечи), берутся все доступные свечи.
-            if canon_tf == "W" and len(aligned_main) > 250:
-                aligned_main = aligned_main[-250:]
+            if canon_tf == "W" and len(aligned_main) > 400:
+                aligned_main = aligned_main[-400:]
                 kept_keys = {str(c.get("time") or "") for c in aligned_main}
                 sub_by_main = {k: v for k, v in sub_by_main.items() if k in kept_keys}
                 aligned_sub = []
@@ -1642,7 +1670,9 @@ class BacktestDataProvider:
                             if w_monday >= first_test_msk_monday:
                                 continue
                     clean_wu.append(wc)
-                warmup_tf = clean_wu
+                warmup_tf = clean_wu[-req_warmup:]
+            else:
+                warmup_tf = warmup_tf[-req_warmup:]
 
             if info.is_futures:
                 self._infer_futures_precision_from_candles(info, aligned_main or raw_main or aligned_sub or warmup_tf)
@@ -1703,6 +1733,7 @@ class BacktestDataProvider:
             class_code=board,
             use_cache=use_cache,
         )
+        warmup_tf = warmup_tf[-req_warmup:]
 
         raw_tf_candles = aggregate_candles(m1_candles, tf_mins)
         raw_sub_candles = m1_candles if sub_mins == 1 else aggregate_candles(m1_candles, sub_mins)

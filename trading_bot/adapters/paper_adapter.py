@@ -414,7 +414,7 @@ class PaperAdapter(BaseExchangeAdapter):
         base_interval: int,
         agg_minutes: int,
         calendar_days: int,
-        max_pages: int = 30,
+        max_pages: int = 60,
         class_code: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if is_futures_class_code(class_code):
@@ -516,25 +516,30 @@ class PaperAdapter(BaseExchangeAdapter):
         req_count = max(1, int(count or 100))
         base_interval, agg_minutes = self._resolve_iss_interval(interval_minutes)
         if agg_minutes >= 10080:
-            req_count = min(req_count, 250)
+            req_count = min(req_count, 400)
 
         needed_mins = req_count * agg_minutes
         if agg_minutes >= 10080:
-            calendar_days = max(180, min(1860, int(req_count * 7) + 30))
+            calendar_days = max(180, min(2950, int(req_count * 7) + 45))
         elif agg_minutes >= 1440:
-            calendar_days = max(20, int(req_count * 1.65) + 14)
+            calendar_days = max(30, int(req_count * 1.75) + 25)
         elif base_interval >= 60:
-            calendar_days = max(12, int((needed_mins / 600.0 + 1.0) * 1.6) + 7)
+            calendar_days = max(14, int((needed_mins / 480.0 + 1.0) * 1.7) + 10)
         elif base_interval >= 10:
-            calendar_days = max(10, int((needed_mins / 600.0 + 1.0) * 1.6) + 5)
+            calendar_days = max(10, int((needed_mins / 480.0 + 1.0) * 1.7) + 7)
         else:
-            calendar_days = max(4, int((needed_mins / 720.0 + 1.0) * 1.55) + 3)
+            calendar_days = max(4, int((needed_mins / 480.0 + 1.0) * 1.7) + 4)
 
         try:
             bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days, class_code=eff_cc)
-            # Запасная догрузка на случай длинных праздничных выходных на MOEX
-            if agg_minutes < 10080 and len(bars) < min(req_count, 30):
-                bars = self._fetch_iss_candles_window(clean, base_interval, agg_minutes, calendar_days + 12, class_code=eff_cc)
+            # Запасная догрузка на случай длинных праздничных выходных на MOEX или нехватки до req_count
+            if agg_minutes < 10080 and len(bars) < req_count:
+                extra_days = max(14, int(calendar_days * 0.45))
+                bars_retry = self._fetch_iss_candles_window(
+                    clean, base_interval, agg_minutes, calendar_days + extra_days, class_code=eff_cc
+                )
+                if len(bars_retry) > len(bars):
+                    bars = bars_retry
             if bars:
                 return bars[-req_count:] if len(bars) > req_count else bars
         except Exception:

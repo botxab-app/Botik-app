@@ -540,54 +540,87 @@ class AlorAdapter(BaseExchangeAdapter):
                 tf_map = {1: "60", 5: "300", 15: "900", 30: "1800", 60: "3600", 240: "14400", 1440: "D", 10080: "W"}
                 tf = tf_map.get(interval_minutes, str(interval_minutes * 60))
                 now_ts = int(time_module.time())
-                # Рассчитываем временной интервал с запасом на выходные и клиринг
+                # Рассчитываем временной интервал с запасом на выходные, праздники и акции без вечерней сессии
                 if interval_minutes >= 10080:
-                    count = min(max(1, int(count or 250)), 250)
-                    seconds_span = max(180, min(1860, count * 7 + 30)) * 86400
+                    count = min(max(1, int(count or 400)), 400)
+                    seconds_span = max(180, min(2950, count * 7 + 45)) * 86400
+                elif interval_minutes >= 1440:
+                    seconds_span = max(90, int(count * 1.8) + 30) * 86400
                 else:
-                    seconds_span = count * interval_minutes * 60 * 3 + 86400 * 4
-                from_ts = now_ts - seconds_span
+                    seconds_span = max(3, int(count * interval_minutes / 480.0 * 1.75) + 6) * 86400
+
                 url = f"{self.BASE_URL}/md/v2/history"
-                params: Dict[str, Any] = {
-                    "symbol": clean,
-                    "exchange": "MOEX",
-                    "tf": tf,
-                    "from": from_ts,
-                    "to": now_ts,
-                    "format": "Simple"
-                }
-                if is_fut:
-                    params["instrumentGroup"] = "RFUD"
-                resp = self.session.get(url, params=params, headers=self._headers(), timeout=10)
-                if resp.status_code == 200:
+                by_time: Dict[str, Dict[str, Any]] = {}
+                cur_to = now_ts
+                cur_span = seconds_span
+
+                for _ in range(4):
+                    if len(by_time) >= count:
+                        break
+                    cur_from = cur_to - cur_span
+                    params: Dict[str, Any] = {
+                        "symbol": clean,
+                        "exchange": "MOEX",
+                        "tf": tf,
+                        "from": cur_from,
+                        "to": cur_to,
+                        "format": "Simple"
+                    }
+                    if is_fut:
+                        params["instrumentGroup"] = "RFUD"
+                    resp = self.session.get(url, params=params, headers=self._headers(), timeout=10)
+                    if resp.status_code != 200:
+                        break
                     data = resp.json()
                     history = data.get("history") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                    if history and isinstance(history, list):
-                        candles = []
-                        for item in history:
-                            t = item.get("time")
-                            if not t:
-                                continue
-                            if isinstance(t, (int, float)):
-                                dt_str = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                            else:
-                                dt_str = str(t)
-                            c = float(item.get("close") or item.get("c") or 0.0)
-                            v_val = int(item.get("volume") or item.get("v") or 0)
-                            if c <= 0 or v_val <= 0:
-                                continue
-                            candles.append({
-                                "time": dt_str,
-                                "open": float(item.get("open") or item.get("o") or c),
-                                "high": float(item.get("high") or item.get("h") or c),
-                                "low": float(item.get("low") or item.get("l") or c),
-                                "close": c,
-                                "volume": v_val
-                            })
-                        if candles:
-                            candles.sort(key=lambda b: str(b.get("time") or ""))
-                            logger.info(f"📊 [Алор Adapter] Успешно загружено {len(candles)} свечей из Alor History API (tf={tf})")
-                            return candles[-count:] if len(candles) > count else candles
+                    if not history or not isinstance(history, list):
+                        break
+
+                    earliest_ts: Optional[int] = None
+                    added = 0
+                    for item in history:
+                        t = item.get("time")
+                        if not t:
+                            continue
+                        if isinstance(t, (int, float)):
+                            t_sec = int(t / 1000) if t > 1e11 else int(t)
+                            dt_str = datetime.fromtimestamp(t_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        else:
+                            dt_str = str(t)
+                            try:
+                                t_sec = int(datetime.fromisoformat(dt_str.replace("Z", "+00:00")).timestamp())
+                            except Exception:
+                                t_sec = cur_from
+                        if earliest_ts is None or t_sec < earliest_ts:
+                            earliest_ts = t_sec
+                        c = float(item.get("close") or item.get("c") or 0.0)
+                        v_val = int(item.get("volume") or item.get("v") or 0)
+                        if c <= 0 or v_val <= 0:
+                            continue
+                        if dt_str not in by_time:
+                            added += 1
+                        by_time[dt_str] = {
+                            "time": dt_str,
+                            "open": float(item.get("open") or item.get("o") or c),
+                            "high": float(item.get("high") or item.get("h") or c),
+                            "low": float(item.get("low") or item.get("l") or c),
+                            "close": c,
+                            "volume": v_val
+                        }
+                    if len(by_time) >= count or added == 0:
+                        break
+                    prev_hint = data.get("prev") if isinstance(data, dict) else None
+                    next_to = int(prev_hint) if isinstance(prev_hint, (int, float)) and prev_hint < cur_to else (
+                        earliest_ts - 1 if earliest_ts is not None and earliest_ts <= cur_to else cur_from - 1
+                    )
+                    if next_to >= cur_to:
+                        break
+                    cur_to = next_to
+
+                if by_time:
+                    candles = sorted(by_time.values(), key=lambda b: str(b.get("time") or ""))
+                    logger.info(f"📊 [Алор Adapter] Успешно загружено {len(candles)} свечей из Alor History API (tf={tf})")
+                    return candles[-count:] if len(candles) > count else candles
             except Exception as e:
                 logger.debug(f"[Алор Adapter] Ошибка загрузки из Alor History API: {e}")
 

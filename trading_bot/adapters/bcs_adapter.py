@@ -1091,26 +1091,26 @@ class BcsAdapter(BaseExchangeAdapter):
         tf = interval_map.get(interval_minutes, "M5")
         end_date = datetime.now(timezone.utc)
         if interval_minutes >= 10080:
-            count = min(max(1, int(count or 250)), 250)
-        
-        # Точный расчет охвата дней под плотность каждого таймфрейма,
-        # чтобы запрос забирал нужную историю и гарантированно дотягивался до текущего момента
+            count = min(max(1, int(count or 400)), 400)
+
+        # Точный расчет охвата дней под плотность каждого таймфрейма (включая акции без вечерней сессии ~480-510 мин/день),
+        # чтобы запрос забирал 600+ валидных свечей (400 для W) с учетом выходных и праздников
         if interval_minutes <= 1:
-            needed_calendar_days = max(1, min(3, int(count / (14 * 60) * 1.5) + 1))
+            needed_calendar_days = max(2, min(10, int(count / 480.0 * 1.7) + 2))
         elif interval_minutes <= 5:
-            needed_calendar_days = max(2, min(6, int(count * 5 / (14 * 60) * 1.5) + 1))
+            needed_calendar_days = max(3, min(20, int(count * 5 / 480.0 * 1.7) + 3))
         elif interval_minutes <= 15:
-            needed_calendar_days = max(3, min(10, int(count * 15 / (14 * 60) * 1.5) + 2))
+            needed_calendar_days = max(5, min(38, int(count * 15 / 480.0 * 1.7) + 4))
         elif interval_minutes <= 30:
-            needed_calendar_days = max(5, min(16, int(count * 30 / (14 * 60) * 1.5) + 3))
+            needed_calendar_days = max(7, min(70, int(count * 30 / 480.0 * 1.7) + 5))
         elif interval_minutes <= 60:
-            needed_calendar_days = max(10, min(35, int(count * 60 / (14 * 60) * 1.5) + 5))
+            needed_calendar_days = max(12, min(135, int(count * 60 / 480.0 * 1.7) + 7))
         elif interval_minutes <= 240:
-            needed_calendar_days = max(25, min(90, int(count * 240 / (14 * 60) * 1.5) + 10))
+            needed_calendar_days = max(30, min(480, int(count * 240 / 480.0 * 1.7) + 14))
         elif interval_minutes <= 1440:
-            needed_calendar_days = max(60, int(count * 1.5) + 20)
+            needed_calendar_days = max(90, int(count * 1.75) + 30)
         else:
-            needed_calendar_days = max(180, min(1860, int(count * 7) + 30))
+            needed_calendar_days = max(180, min(2950, int(count * 7) + 45))
 
         start_date = end_date - timedelta(days=needed_calendar_days)
         result: List[Dict[str, Any]] = []
@@ -1118,50 +1118,51 @@ class BcsAdapter(BaseExchangeAdapter):
         if self.authenticate():
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
-                all_bars = []
-                cur_start = start_date
 
-                # Выполняем пагинацию (до 4 страниц по 500 свечей), если выборка уперлась в лимит 500,
-                # чтобы гарантированно дойти до текущего момента (now)
-                for _ in range(4):
-                    params = {
-                        "classCode": eff_cc,
-                        "ticker": clean,
-                        "startDate": cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "endDate": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "timeFrame": tf
-                    }
-                    resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
-                    if resp.status_code != 200:
-                        break
-                    bars = resp.json().get("bars", [])
-                    if not bars:
-                        break
-                    all_bars.extend(bars)
-                    if len(bars) < 500:
-                        break
-                    last_time = bars[-1].get("time")
-                    if not last_time:
-                        break
-                    try:
-                        clean_time = str(last_time).replace("Z", "+00:00")
-                        dt_last = datetime.fromisoformat(clean_time)
-                        if dt_last.tzinfo is None:
-                            dt_last = dt_last.replace(tzinfo=timezone.utc)
-                        else:
-                            dt_last = dt_last.astimezone(timezone.utc)
-                        if dt_last >= end_date - timedelta(minutes=interval_minutes):
+                def _fetch_window(win_start: datetime, win_end: datetime) -> List[Dict[str, Any]]:
+                    collected: List[Dict[str, Any]] = []
+                    cur_start = win_start
+                    # Пагинация до 12 страниц по 500 свечей (до 6000 баров), чтобы гарантированно доходить до win_end
+                    for _ in range(12):
+                        params = {
+                            "classCode": eff_cc,
+                            "ticker": clean,
+                            "startDate": cur_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "endDate": win_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "timeFrame": tf,
+                        }
+                        resp = self.session.get(self.CANDLES_URL, headers=headers, params=params, timeout=15)
+                        if resp.status_code != 200:
                             break
-                        # Сдвигаем на 1 таймфрейм вперед, чтобы точно попадать в сетку следующей свечи
-                        step = max(1, interval_minutes)
-                        cur_start = dt_last + timedelta(minutes=step)
-                    except Exception as e:
-                        logger.debug(f"[BCS Adapter] Ошибка пагинации свечей БКС: {e}")
-                        break
+                        bars = resp.json().get("bars", [])
+                        if not bars:
+                            break
+                        collected.extend(bars)
+                        if len(bars) < 500:
+                            break
+                        last_time = bars[-1].get("time")
+                        if not last_time:
+                            break
+                        try:
+                            clean_time = str(last_time).replace("Z", "+00:00")
+                            dt_last = datetime.fromisoformat(clean_time)
+                            if dt_last.tzinfo is None:
+                                dt_last = dt_last.replace(tzinfo=timezone.utc)
+                            else:
+                                dt_last = dt_last.astimezone(timezone.utc)
+                            if dt_last >= win_end - timedelta(minutes=interval_minutes):
+                                break
+                            cur_start = dt_last + timedelta(minutes=max(1, interval_minutes))
+                        except Exception as e:
+                            logger.debug(f"[BCS Adapter] Ошибка пагинации свечей БКС: {e}")
+                            break
+                    return collected
 
-                if all_bars:
-                    by_time = {}
-                    for b in all_bars:
+                all_bars = _fetch_window(start_date, end_date)
+                by_time: Dict[str, Dict[str, Any]] = {}
+
+                def _ingest(raw_list: List[Dict[str, Any]]) -> None:
+                    for b in raw_list:
                         t = b.get("time")
                         if t and b.get("open") is not None:
                             o_val = float(b.get("open", 0) or 0)
@@ -1170,14 +1171,25 @@ class BcsAdapter(BaseExchangeAdapter):
                             c_val = float(b.get("close", 0) or 0)
                             v_val = int(b.get("volume", 0) or 0)
                             if min(o_val, h_val, l_val, c_val) > 0 and v_val > 0:
-                                by_time[t] = {
+                                by_time[str(t)] = {
                                     "time": t,
                                     "open": o_val,
                                     "high": h_val,
                                     "low": l_val,
                                     "close": c_val,
-                                    "volume": v_val
+                                    "volume": v_val,
                                 }
+
+                _ingest(all_bars)
+                # Если из-за длинных праздников или низкой ликвидности получено меньше count валидных свечей —
+                # выполняем один добор назад в прошлое
+                if len(by_time) < count and interval_minutes < 10080:
+                    extra_days = max(7, int(needed_calendar_days * 0.6))
+                    extra_start = start_date - timedelta(days=extra_days)
+                    extra_bars = _fetch_window(extra_start, start_date)
+                    _ingest(extra_bars)
+
+                if by_time:
                     result = sorted(by_time.values(), key=lambda x: str(x.get("time") or ""))
             except Exception as e:
                 logger.error(f"[BCS Adapter] Ошибка свечей БКС: {e}")

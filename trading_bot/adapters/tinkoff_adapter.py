@@ -989,15 +989,30 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 }
                 tf = interval_map.get(interval_minutes, "CANDLE_INTERVAL_5_MIN")
                 if interval_minutes >= 10080:
-                    count = min(max(1, int(count or 250)), 250)
+                    count = min(max(1, int(count or 400)), 400)
                     chunk_days = 365
-                    max_iterations = 6
+                    max_iterations = 10
+                    max_empty_streak = 3
+                elif interval_minutes >= 1440:
+                    chunk_days = 365
+                    max_iterations = 5
+                    max_empty_streak = 2
+                elif interval_minutes >= 240:
+                    chunk_days = 30
+                    max_iterations = 24
+                    max_empty_streak = 4
+                elif interval_minutes > 15:
+                    chunk_days = 7
+                    max_iterations = 25
+                    max_empty_streak = 4
                 else:
-                    chunk_days = 1 if interval_minutes <= 15 else (7 if interval_minutes <= 60 else 30)
-                    max_iterations = 35
+                    chunk_days = 1
+                    max_iterations = 60
+                    max_empty_streak = 16
 
                 all_candles: List[Dict[str, Any]] = []
                 seen_times = set()
+                empty_streak = 0
 
                 current_to = datetime.now(timezone.utc)
 
@@ -1008,6 +1023,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     from_iso = current_from.isoformat().replace("+00:00", "Z")
                     to_iso = current_to.isoformat().replace("+00:00", "Z")
 
+                    added_in_chunk = 0
                     try:
                         if self._use_grpc and self._grpc_client:
                             data = self._grpc_client.get_candles(
@@ -1053,8 +1069,15 @@ class TinkoffAdapter(BaseExchangeAdapter):
                                     "volume": v_val,
                                 }
                             )
+                            added_in_chunk += 1
                     except Exception as chunk_err:
                         logger.debug(f"[Т-Банк Adapter] Ошибка чанка свечей: {chunk_err}")
+                    if added_in_chunk == 0 and all_candles:
+                        empty_streak += 1
+                        if empty_streak >= max_empty_streak:
+                            break
+                    elif added_in_chunk > 0:
+                        empty_streak = 0
                     current_to = current_from
 
                 if all_candles:
