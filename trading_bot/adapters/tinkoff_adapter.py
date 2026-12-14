@@ -1229,6 +1229,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     order_type=t_order_type,
                     order_id=cid,
                     price=adj_price if order_type == OrderType.LIMIT else None,
+                    confirm_margin_trade=True,
                     timeout=10.0,
                 )
                 oid = str(res.get("orderId") or cid)
@@ -1279,6 +1280,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             "accountId": self.account_id,
             "orderType": t_order_type,
             "orderId": cid,
+            "confirmMarginTrade": True,
         }
         if figi:
             payload["figi"] = figi

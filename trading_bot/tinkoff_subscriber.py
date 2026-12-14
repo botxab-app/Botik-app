@@ -454,9 +454,14 @@ class TinkoffStreamSubscriber:
                     pass
 
         proto_label = "gRPC HTTP/2" if self._use_grpc else "WebSocket"
-        logger.info(
-            f"⚡ [T-Bank Stream] Фоновый двунаправленный поток ({proto_label}) запущен для {instruments} (ТФ: {self._timeframe})"
-        )
+        if instruments:
+            logger.info(
+                f"⚡ [T-Bank Stream] Фоновый двунаправленный поток ({proto_label}) запущен для {instruments} (ТФ: {self._timeframe})"
+            )
+        else:
+            logger.debug(
+                f"⚡ [T-Bank Stream] Фоновый поток ({proto_label}) инициализирован (без начальных подписок)"
+            )
 
     def stop(self):
         """Остановка фонового стрима."""

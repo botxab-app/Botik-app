@@ -997,10 +997,13 @@ class MABot(BCSBaseBot):
 
             stats = self.store.stats()
             mode_tag = "полная" if use_full else f"хвост {len(new_valid)}"
+            raw_scale = getattr(self, "price_scale", None)
+            c_scale = max(0, int(raw_scale)) if raw_scale is not None else 4
+            price_str = f"{float(self.cached_price):.{c_scale}f}" if self.cached_price is not None else "None"
             logger.info(
                 f"🔄 [{self._get_bot_label()} {broker_label}] Синхронизация свечей ({reason}, {mode_tag}, {self.candle_timeframe}): "
                 f"закрыто {stats['closed']}" + (f" (+{stats['has_open']} открытая)" if stats['has_open'] else "")
-                + f" до {self.candles[-1].get('time')}, C={self.cached_price}"
+                + f" до {self.candles[-1].get('time')}, C={price_str}"
                 + (
                     f" | MACD={self.macd_line:.4f}, Signal={self.signal_line:.4f}, Hist={self.histogram:+.4f}"
                     if (self.macd_line is not None and self.signal_line is not None and self.histogram is not None)
@@ -4162,12 +4165,18 @@ class MABot(BCSBaseBot):
                                             f"(осталось {rem_sec:.0f} с из 120 с после защитного выхода)."
                                         )
                                 elif getattr(self, '_short_disabled', False):
-                                    if time_module.time() - getattr(self, '_last_short_disabled_warn', 0) > 60:
+                                    now_cb_warn = time_module.time()
+                                    warn_bar = curr_bar_key or str(int(now_cb_warn // 1800))
+                                    if (
+                                        getattr(self, '_last_short_disabled_warn_bar_key', None) != warn_bar
+                                        and (now_cb_warn - getattr(self, '_last_short_disabled_warn', 0.0)) >= 1800.0
+                                    ):
                                         logger.warning(
                                             f"⛔ [Circuit Breaker] Открытие шорта по {self.ticker} заблокировано (получено 3 REJECTED ранее). "
                                             f"Сигнал SELL пропущен (разрешено только закрытие позиций)."
                                         )
-                                        self._last_short_disabled_warn = time_module.time()
+                                        self._last_short_disabled_warn = now_cb_warn
+                                        self._last_short_disabled_warn_bar_key = warn_bar
                                 elif self.daily_loss_exceeded:
                                     warn_key = f"{self.daily_loss_date}_{self.daily_loss_limit}_short"
                                     if getattr(self, '_loss_limit_warned_key', None) != warn_key:

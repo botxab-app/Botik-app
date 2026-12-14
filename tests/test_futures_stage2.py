@@ -22,10 +22,13 @@ from trading_bot.tinkoff_grpc import (
     decode_future_resp,
     decode_portfolio_resp,
     decode_positions_resp,
+    encode_post_order_req,
     encode_quotation,
     _encode_bytes_field,
     _encode_string_field,
     _encode_varint_field,
+    _get_bool,
+    _parse_proto_fields,
 )
 from trading_bot.bcs_hub import BcsMarketDataHub, BcsMdRegistration
 from trading_bot.finam_subscriber import FinamStreamSubscriber, _format_finam_symbol
@@ -238,6 +241,84 @@ class TestFuturesStage2Adapters(unittest.TestCase):
             st = adapter.get_order_status("fut_fallback_1")
         self.assertIsNotNone(st)
         self.assertAlmostEqual(st.avg_price, 2772.0, places=4)
+
+    def test_tinkoff_post_order_confirm_margin_trade(self):
+        # 1. Protobuf encoding: field 11 (confirm_margin_trade) is True by default and False when disabled
+        buf_default = encode_post_order_req(
+            instrument_id="FUT-UID-NRZ6",
+            quantity=1,
+            direction="ORDER_DIRECTION_SELL",
+            account_id="2035662321",
+            order_type="ORDER_TYPE_MARKET",
+            order_id="cid-1234",
+        )
+        fields_default = _parse_proto_fields(buf_default)
+        self.assertTrue(_get_bool(fields_default, 11, False))
+
+        buf_disabled = encode_post_order_req(
+            instrument_id="FUT-UID-NRZ6",
+            quantity=1,
+            direction="ORDER_DIRECTION_SELL",
+            account_id="2035662321",
+            order_type="ORDER_TYPE_MARKET",
+            order_id="cid-1234",
+            confirm_margin_trade=False,
+        )
+        fields_disabled = _parse_proto_fields(buf_disabled)
+        self.assertNotIn(11, fields_disabled)
+
+        # 2. Adapter gRPC path passes confirm_margin_trade=True
+        nrz6_info = TickerInfo(
+            ticker="NRZ6",
+            lot_size=1,
+            price_step=0.001,
+            price_scale=3,
+            can_short=True,
+            class_code="SPBFUT",
+            settle_code="T1",
+            step_price=0.08,
+            initial_margin_buy=79.0,
+            initial_margin_sell=79.0,
+        )
+        adapter = TinkoffAdapter(api_token="t.test", account_id="2035662321")
+        adapter._auth_verified = True
+        fake_grpc = MagicMock()
+        fake_grpc.last_tracking_id = "trk-1"
+        fake_grpc.post_order.return_value = {
+            "orderId": "ord-grpc-1",
+            "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
+            "lotsExecuted": 1,
+            "executedOrderPrice": {"units": "3", "nano": 966000000},
+        }
+        adapter._use_grpc = True
+        adapter._grpc_client = fake_grpc
+
+        with patch.object(adapter, "resolve_instrument_id", return_value="FUT-UID-NRZ6"), \
+             patch.object(adapter, "get_ticker_info", return_value=nrz6_info):
+            res_grpc = adapter.place_market_order("NRZ6", OrderSide.SELL, 1, client_order_id="cid-grpc-1")
+
+        self.assertTrue(res_grpc.success)
+        self.assertTrue(fake_grpc.post_order.called)
+        self.assertTrue(fake_grpc.post_order.call_args.kwargs.get("confirm_margin_trade"))
+
+        # 3. Adapter REST fallback passes confirmMarginTrade=True
+        adapter._use_grpc = False
+        adapter._grpc_client = None
+        rest_resp = {
+            "orderId": "ord-rest-1",
+            "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
+            "lotsExecuted": 1,
+            "executedOrderPrice": {"units": "3", "nano": 966000000},
+        }
+        with patch.object(adapter, "resolve_instrument_id", return_value="FUT-UID-NRZ6"), \
+             patch.object(adapter, "get_ticker_info", return_value=nrz6_info), \
+             patch.object(adapter, "_rest_post", return_value=(200, rest_resp, "")) as mock_rest:
+            res_rest = adapter.place_market_order("NRZ6", OrderSide.SELL, 1, client_order_id="cid-rest-1")
+
+        self.assertTrue(res_rest.success)
+        self.assertTrue(mock_rest.called)
+        payload = mock_rest.call_args[0][2]
+        self.assertTrue(payload.get("confirmMarginTrade"))
 
     # ------------------------------------------------------------------
     # 2. BCS

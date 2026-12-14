@@ -876,7 +876,20 @@ def encode_post_order_req(
     order_type: Any,
     order_id: str,
     price: Optional[float] = None,
+    confirm_margin_trade: bool = True,
 ) -> bytes:
+    """
+    PostOrderRequest (orders.proto):
+    1: string figi (deprecated, fallback)
+    2: int64 quantity
+    3: optional Quotation price
+    4: OrderDirection direction
+    5: string account_id
+    6: OrderType order_type
+    7: string order_id
+    8: string instrument_id
+    11: bool confirm_margin_trade
+    """
     dir_val = ORDER_DIRECTION_MAP.get(direction, 1) if isinstance(direction, str) else int(direction)
     type_val = ORDER_TYPE_MAP.get(order_type, 2) if isinstance(order_type, str) else int(order_type)
     out = (
@@ -891,6 +904,7 @@ def encode_post_order_req(
         + _encode_varint_field(6, type_val)
         + _encode_string_field(7, order_id)
         + _encode_string_field(8, instrument_id)
+        + _encode_bool_field(11, bool(confirm_margin_trade))
     )
     return out
 
@@ -1736,6 +1750,7 @@ class TinkoffGrpcClient:
         order_type: Any,
         order_id: str,
         price: Optional[float] = None,
+        confirm_margin_trade: bool = True,
         timeout: float = 10.0,
     ) -> Dict[str, Any]:
         service = "SandboxService" if self.sandbox else "OrdersService"
@@ -1748,6 +1763,7 @@ class TinkoffGrpcClient:
             order_type=order_type,
             order_id=order_id,
             price=price,
+            confirm_margin_trade=confirm_margin_trade,
         )
         return self._unary_call(service, method, req, decode_post_order_resp, timeout=timeout)
 
