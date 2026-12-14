@@ -2778,7 +2778,8 @@ class BCSBaseBot:
                     self._zero_pos_confirm_count = 0
                     self._zero_pos_first_ts = 0.0
                     # Не увеличиваем позицию бота от ручных докупок извне; уменьшаем только если часть продана извне
-                    if qty < self.current_quantity:
+                    # и нет активных ордеров (в Finam GetAccount.positions включает теоретические позиции по активным лимиткам)
+                    if qty < self.current_quantity and not self.has_pending_orders():
                         self.current_quantity = qty
                         self._own_position_qty = qty
                     # НИКОГДА не затираем известную цену входа бота (self.average_price > 0) нулем или cached_price!
@@ -2845,7 +2846,7 @@ class BCSBaseBot:
                     self._zero_pos_confirm_count = 0
                     self._zero_pos_first_ts = 0.0
                     abs_q = abs(qty)
-                    if abs_q < self.short_quantity:
+                    if abs_q < self.short_quantity and not self.has_pending_orders():
                         self.short_quantity = abs_q
                         self._own_position_qty = abs_q
                     if self.short_average_price <= 0 and avg > 0:
@@ -5042,6 +5043,23 @@ class BCSBaseBot:
         )
         return any(m in lower for m in qual_markers)
 
+    @staticmethod
+    def _is_knur_uncovered_666_error(err_text: Optional[str]) -> bool:
+        """
+        Определяет отказ шлюза Финам/Transaq с кодом [666] (КНУР — требование подтверждения
+        непокрытой позиции через <insist>, которое отсутствует в Finam Trade API gRPC/REST).
+        """
+        if not err_text:
+            return False
+        lower = str(err_text).lower()
+        return (
+            '[666]' in lower
+            or 'код 666' in lower
+            or 'code 666' in lower
+            or 'может возникнуть/увеличиться непокрытая позиция' in lower
+            or ('кнур' in lower and 'непокрыт' in lower)
+        )
+
     def effective_order_type(self) -> str:
         if getattr(self, '_configured_order_type', 'market') == 'limit' or getattr(self, '_session_limit_override', False):
             return 'limit'
@@ -5087,7 +5105,7 @@ class BCSBaseBot:
     def _is_market_order_mode_reject(err_text: Optional[str]) -> bool:
         """
         Определяет отказ, вызванный именно запретом рыночных заявок / режимом торгов.
-        Исключает нехватку средств, квалификацию/тестирование, ошибки лотности/шага цены, клиринг и сетевые сбои.
+        Исключает нехватку средств, квалификацию/тестирование, КНУР [666], ошибки лотности/шага цены, клиринг и сетевые сбои.
         """
         if not err_text:
             return False
@@ -5095,6 +5113,7 @@ class BCSBaseBot:
         excluded = (
             'недостаточно средств', 'insufficient', 'превышен лимит', 'limit exceeded', '[12]', '{12}', 'код 12', 'code 12',
             'квалификац', 'qualification', 'тестирован', '30079', '30081', '[257]', 'нет прав', 'код 10', 'code 10',
+            '[666]', 'код 666', 'code 666', 'кнур', 'непокрытая позиция',
             'лот', 'lot', 'шаг цены', 'price step', 'минимальн', 'кратн',
             'timeout', 'deadline', 'unavailable', 'connection', 'сетевая ошибка', 'network',
             'биржа закрыта', 'рынок закрыт', 'сессия закрыта', 'выходной', 'market closed', 'trading session closed',
@@ -5149,9 +5168,10 @@ class BCSBaseBot:
                 'code 12',
             )
         )
+        is_knur_666_err = self._is_knur_uncovered_666_error(clean_err)
         is_qual_err = self._is_qualification_or_testing_error(clean_err)
         is_session_err = self._is_session_or_clearing_error(clean_err)
-        is_mode_reject = (not is_limit) and self._is_market_order_mode_reject(clean_err)
+        is_mode_reject = (not is_limit) and (not is_knur_666_err) and self._is_market_order_mode_reject(clean_err)
 
         switched_to_limit_now = False
         if (
@@ -5187,10 +5207,15 @@ class BCSBaseBot:
                     details={"rejectCount": self._market_reject_count, "errorCode": clean_err[:200]},
                 )
 
-        # Для ошибки квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с),
+        # Для ошибки КНУР [666] или квалификации/тестирования ставим защитный кулдаун 30 минут (1800 с) сразу,
+        # не тратя повторные попытки и не сжигая лимит реджектов;
         # для клиринга/закрытой сессии FORTS — до окончания клирингового окна (14:05:05 / 19:05:05 МСК)
         session_cd = self.get_clearing_cooldown_seconds() if is_session_err else 30.0
-        cooldown_sec = 1800.0 if is_qual_err else (1.0 if switched_to_limit_now else (session_cd if is_session_err else 15.0))
+        cooldown_sec = (
+            1800.0
+            if (is_knur_666_err or is_qual_err)
+            else (1.0 if switched_to_limit_now else (session_cd if is_session_err else 15.0))
+        )
         if is_session_err:
             self._clearing_cooldown_until_ts = max(
                 float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0),
@@ -5227,6 +5252,31 @@ class BCSBaseBot:
                 },
                 reason="MODE_LIMIT_SWITCH" if switched_to_limit_now else ("CLEARING_DEFERRED_EXIT" if is_closing else "SESSION_CLOSED")
             )
+        elif is_knur_666_err:
+            logger.error(
+                f"⛔ [КНУР / Код 666] Заявка ({side.upper()} {qty} шт. {self.ticker}) отклонена без повторных попыток: "
+                f"{clean_err}. Для торговли через Finam Trade API переведите счёт с КНУР на КСУР в Личном кабинете Финам. "
+                f"Новые попытки входа приостановлены на 30 минут."
+            )
+            if now_ts - getattr(self, '_last_order_knur666_notif', 0.0) > 1800.0:
+                self._last_order_knur666_notif = now_ts
+                emit_trading_event(
+                    bot_id=bot_id_val,
+                    user_id=getattr(self, 'user_id', None),
+                    category="risk_alerts",
+                    severity="error",
+                    title=f"⛔ {bot_name_val}: Ограничение КНУР (код 666)",
+                    message=(
+                        f"Брокер {broker_val} отклонил {order_kind} заявку ({side.upper()} {qty} шт. {self.ticker}) с кодом [666]: "
+                        f"счёт находится в категории КНУР (начальный уровень риска), шлюз Transaq требует подтверждение <insist>, "
+                        f"которое не поддерживается в Finam Trade API gRPC/REST. Переведите счёт в категорию КСУР в Личном кабинете Финам. "
+                        f"Повторные попытки приостановлены на 30 мин."
+                    ),
+                    ticker=self.ticker,
+                    bot_name=bot_name_val,
+                    broker=broker_val,
+                    details={"errorCode": "666", "reason": "KNUR_INSIST_UNSUPPORTED", "rawError": clean_err[:300], "quantity": qty, "price": price}
+                )
         elif is_qual_err:
             logger.warning(
                 f"⛔ [Order Gate] Брокер {broker_val} отклонил заявку ({self.ticker}) из-за ограничений квалификации/тестирования: "

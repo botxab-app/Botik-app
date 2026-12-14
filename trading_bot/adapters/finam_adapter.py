@@ -54,6 +54,10 @@ try:
         ScheduleRequest,
         GetAssetRequest,
     )
+    try:
+        from finam_trade_api.assets import GetAssetParamsRequest
+    except ImportError:
+        GetAssetParamsRequest = None
     from finam_trade_api.auth_messages import TokenDetailsRequest
     from google.type.decimal_pb2 import Decimal as ProtoDecimal
     GRPC_AVAILABLE = True
@@ -62,6 +66,7 @@ except ImportError:
     FinamClient = None
     grpc = None
     ProtoDecimal = None
+    GetAssetParamsRequest = None
 
 from .base import (
     BaseExchangeAdapter,
@@ -325,6 +330,305 @@ def _extract_clean_grpc_error(err: Any) -> str:
     return raw
 
 
+_KNUR_666_CHECKSUM_RE = re.compile(r"(?:^|[\s.])([0-9a-f]{8})\s*$", re.IGNORECASE)
+
+
+def _is_finam_knur_666_error(err_text: Optional[str]) -> bool:
+    """
+    Определяет отказ шлюза Финам/Transaq с кодом [666] (КНУР — требование подтверждения
+    непокрытой позиции через <insist>, которое отсутствует в протоколе Finam Trade API gRPC/REST).
+    """
+    if not err_text:
+        return False
+    s = str(err_text)
+    lower = s.lower()
+    if "[666]" in lower or "код 666" in lower or "code 666" in lower:
+        return True
+    if "может возникнуть/увеличиться непокрытая позиция" in lower:
+        return True
+    if "непокрытая позиция" in lower and ("внимание" in lower or _KNUR_666_CHECKSUM_RE.search(s)):
+        return True
+    return False
+
+
+def _extract_knur_666_checksum(err_text: Optional[str]) -> str:
+    """Извлекает 8-символьную контрольную сумму <insist> из конца сообщения Transaq [666]."""
+    if not err_text:
+        return ""
+    m = _KNUR_666_CHECKSUM_RE.search(str(err_text).strip())
+    return m.group(1) if m else ""
+
+
+def _format_finam_order_error(err_text: Optional[str]) -> str:
+    """
+    Добавляет понятную диагностику для отказа [666] (КНУР / <insist>),
+    сохраняя исходный код [666] и контрольную сумму.
+    """
+    raw = str(err_text or "").strip()
+    if not raw or not _is_finam_knur_666_error(raw):
+        return raw
+    if "КНУР" in raw and "КСУР" in raw:
+        return raw
+    checksum = _extract_knur_666_checksum(raw)
+    cs_note = f" (контрольная сумма <insist>: {checksum})" if checksum else ""
+    return (
+        f"[666] Счёт в статусе КНУР (начальный уровень риска): шлюз Финам/Transaq требует "
+        f"подтверждение непокрытой позиции{cs_note}, которое не поддерживается в Finam Trade API gRPC/REST. "
+        f"Переведите счёт в категорию КСУР в Личном кабинете Финам (исходный ответ: {raw})"
+    )
+
+
+def _extract_finam_asset_obj(resp: Any) -> Any:
+    """
+    Возвращает объект спецификации инструмента из GetAssetResponse.
+    В актуальном gRPC v1 (assets_service.proto) поля лежат в корне GetAssetResponse,
+    но сохраняем совместимость с обёртками/моками, где данные лежат в resp.asset.
+    """
+    if resp is None:
+        return None
+    nested = getattr(resp, "asset", None)
+    return nested if nested is not None else resp
+
+
+def _parse_finam_asset_min_step(asset_obj: Any) -> Tuple[float, int]:
+    """
+    Извлекает (price_step, price_scale) из GetAssetResponse строго по assets_service.proto:
+    - decimals: int32 (кол-во десятичных знаков в цене)
+    - min_step: int64 -> шаг = min_step / (10 ** decimals) через Decimal без float-артефактов
+    - price_step: PriceStep (используется, когда min_step == 0)
+    Также поддерживает legacy/mock ProtoDecimal в min_step.
+    """
+    if asset_obj is None:
+        return 0.0, -1
+
+    from decimal import Decimal as _PyDecimal
+
+    raw_dec = getattr(asset_obj, "decimals", None)
+    if isinstance(asset_obj, dict):
+        raw_dec = asset_obj.get("decimals", raw_dec)
+    decimals = -1
+    if raw_dec is not None and not isinstance(raw_dec, bool):
+        try:
+            decimals = max(0, int(raw_dec))
+        except (ValueError, TypeError):
+            decimals = -1
+
+    raw_ms = asset_obj.get("min_step") if isinstance(asset_obj, dict) else getattr(asset_obj, "min_step", None)
+    step_val = 0.0
+    if raw_ms is not None:
+        if hasattr(raw_ms, "value") or isinstance(raw_ms, dict):
+            # ProtoDecimal / dict {"value": "..."}
+            step_val = _proto_decimal_to_float(raw_ms, 0.0)
+        elif isinstance(raw_ms, int) and not isinstance(raw_ms, bool):
+            if raw_ms > 0:
+                if decimals >= 0:
+                    step_val = float(_PyDecimal(raw_ms) / (_PyDecimal(10) ** decimals))
+                else:
+                    step_val = float(raw_ms)
+        elif isinstance(raw_ms, str):
+            s_ms = raw_ms.strip()
+            if s_ms:
+                try:
+                    if "." in s_ms or "," in s_ms:
+                        step_val = float(s_ms.replace(",", "."))
+                    else:
+                        int_ms = int(s_ms)
+                        if int_ms > 0:
+                            step_val = float(_PyDecimal(int_ms) / (_PyDecimal(10) ** max(0, decimals))) if decimals >= 0 else float(int_ms)
+                except (ValueError, TypeError):
+                    step_val = 0.0
+        else:
+            try:
+                f_ms = float(raw_ms)
+                if f_ms > 0:
+                    step_val = f_ms
+            except (ValueError, TypeError):
+                step_val = 0.0
+
+    # Если min_step == 0, смотрим объект price_step (assets_service.proto: PriceStep)
+    if step_val <= 0:
+        ps_obj = asset_obj.get("price_step") if isinstance(asset_obj, dict) else getattr(asset_obj, "price_step", None)
+        if ps_obj is not None:
+            ps_step = ps_obj.get("step") if isinstance(ps_obj, dict) else getattr(ps_obj, "step", None)
+            step_val = _proto_decimal_to_float(ps_step, 0.0)
+
+    return step_val, decimals
+
+
+def _parse_finam_asset_expiration(asset_obj: Any) -> Optional[str]:
+    """Извлекает дату экспирации фьючерса (YYYY-MM-DD) из future_details.expiration_date или expiration_date."""
+    if asset_obj is None:
+        return None
+    fut_det = asset_obj.get("future_details") if isinstance(asset_obj, dict) else getattr(asset_obj, "future_details", None)
+    if fut_det is not None:
+        exp_ts = fut_det.get("expiration_date") if isinstance(fut_det, dict) else getattr(fut_det, "expiration_date", None)
+        if exp_ts is not None:
+            if isinstance(exp_ts, str) and exp_ts.strip():
+                return exp_ts.strip()[:10]
+            secs = exp_ts.get("seconds") if isinstance(exp_ts, dict) else getattr(exp_ts, "seconds", None)
+            if secs is not None and int(secs or 0) > 0:
+                try:
+                    return datetime.fromtimestamp(int(secs), tz=timezone.utc).strftime("%Y-%m-%d")
+                except Exception:
+                    pass
+    exp_d = asset_obj.get("expiration_date") if isinstance(asset_obj, dict) else getattr(asset_obj, "expiration_date", None)
+    if exp_d is not None:
+        if isinstance(exp_d, str) and exp_d.strip():
+            return exp_d.strip()[:10]
+        y = exp_d.get("year") if isinstance(exp_d, dict) else getattr(exp_d, "year", 0)
+        m = exp_d.get("month") if isinstance(exp_d, dict) else getattr(exp_d, "month", 0)
+        d = exp_d.get("day") if isinstance(exp_d, dict) else getattr(exp_d, "day", 0)
+        if y and m and d:
+            return f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    return None
+
+
+def _parse_finam_status_flag(obj: Any) -> str:
+    """Нормализует enum Longable.Status / Shortable.Status в верхний регистр (AVAILABLE, NOT_AVAILABLE, ACCOUNT_NOT_APPROVED, ...)."""
+    if obj is None:
+        return ""
+    val = obj.get("value") if isinstance(obj, dict) else getattr(obj, "value", obj)
+    if val is None:
+        return ""
+    if isinstance(val, int):
+        # В assets_service.proto: Longable/Shortable 0=NOT_AVAILABLE, 1=AVAILABLE;
+        # Longable 2=ACCOUNT_NOT_APPROVED; Shortable 2=HTB, 3=ACCOUNT_NOT_APPROVED, 4=AVAILABLE_STRATEGY
+        # Если доступно имя enum через DESCRIPTOR — берем его точно
+        desc = getattr(type(obj), "DESCRIPTOR", None)
+        if desc is not None:
+            try:
+                val_field = desc.fields_by_name.get("value")
+                if val_field and val_field.enum_type:
+                    return str(val_field.enum_type.values_by_number[val].name).upper()
+            except Exception:
+                pass
+        return str(val)
+    if hasattr(val, "name"):
+        return str(val.name).upper()
+    return str(val).strip().upper()
+
+
+def _extract_finam_account_balance(acc_obj: Any) -> Tuple[float, float, float]:
+    """
+    Унифицированный разбор GetAccountResponse (gRPC protobuf или REST dict) по accounts_service.proto.
+    Возвращает (available_rub, equity_rub, blocked_rub):
+    - cash[RUB] — собственные свободные средства без маржи.
+    - portfolio_forts — приоритет для FORTS-счетов (available_cash, money_reserved).
+    - portfolio_mc — для единых счетов Мосбиржи (ЕДП): учитывает initial_margin/available_cash,
+      не завышая доступные собственные средства за счёт плеча, когда cash > 0.
+    """
+    if acc_obj is None:
+        return 0.0, 0.0, 0.0
+
+    is_dict = isinstance(acc_obj, dict)
+    get_f = (lambda obj, k, alt=None: obj.get(k, obj.get(alt)) if isinstance(obj, dict) else getattr(obj, k, None))
+    to_f = (lambda v: _to_decimal(v, 0.0) if is_dict else _proto_decimal_to_float(v, 0.0))
+
+    equity = to_f(get_f(acc_obj, "equity"))
+    rub_val = 0.0
+    blocked_margin = 0.0
+    has_margin_blocked = False
+
+    cash_list = get_f(acc_obj, "cash")
+    if cash_list:
+        for c in cash_list:
+            cur = str(get_f(c, "currency_code", "currency") or "").upper()
+            if cur == "RUB" or not cur:
+                rub_val = to_f(c)
+                break
+
+    pforts = get_f(acc_obj, "portfolio_forts", "portfolioForts")
+    if pforts is not None:
+        forts_avail = to_f(get_f(pforts, "available_cash", "availableCash"))
+        forts_res = to_f(get_f(pforts, "money_reserved", "moneyReserved"))
+        if forts_res > 0:
+            has_margin_blocked = True
+            blocked_margin = max(blocked_margin, forts_res)
+        if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
+            rub_val = forts_avail
+
+    pmc = get_f(acc_obj, "portfolio_mc", "portfolioMc")
+    if pmc is not None:
+        mc_avail = to_f(get_f(pmc, "available_cash", "availableCash"))
+        mc_im = to_f(get_f(pmc, "initial_margin", "initialMargin"))
+        if mc_im > 0:
+            has_margin_blocked = True
+            blocked_margin = max(blocked_margin, mc_im)
+        if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
+            rub_val = mc_avail
+        elif rub_val > 0.0 and mc_im > 0 and 0.0 < mc_avail < rub_val:
+            # На ЕДП с открытой FORTS/маржинальной позицией available_cash отражает свободное ГО
+            rub_val = mc_avail
+
+    if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
+        rub_val = equity
+    if equity == 0.0 and rub_val > 0:
+        equity = rub_val
+
+    blocked = max(blocked_margin, max(0.0, equity - rub_val))
+    return rub_val, equity, blocked
+
+
+def _extract_finam_position_entry(pos: Any, resolve_cc_fn, record_hint_fn) -> Optional[Tuple[Position, Dict[str, Any]]]:
+    """
+    Разбирает Position из GetAccountResponse (gRPC protobuf или REST dict) с учётом специфики FORTS:
+    - Поле symbol с @RTSX -> class_code='SPBFUT', term='T0'.
+    - По accounts_service.proto для FORTS average_price и daily_pnl не заполняются (остаются 0.0;
+      не подставляем туда current_price, чтобы не затереть реальную цену входа из сделок).
+    - Считывает maintenance_margin (заполняется только для FORTS).
+    """
+    if pos is None:
+        return None
+    is_dict = isinstance(pos, dict)
+    raw_sym = str((pos.get("symbol") or pos.get("securityCode") if is_dict else getattr(pos, "symbol", "")) or "").strip().upper()
+    if raw_sym and record_hint_fn:
+        record_hint_fn(raw_sym)
+    ticker = raw_sym.split("@")[0]
+    if not ticker:
+        return None
+
+    to_f = (lambda v: _to_decimal(v, 0.0) if is_dict else _proto_decimal_to_float(v, 0.0))
+    qty = to_f(pos.get("quantity") if is_dict else getattr(pos, "quantity", 0))
+    avg_p = to_f(pos.get("average_price") if is_dict else getattr(pos, "average_price", 0))
+    cur_p = to_f(pos.get("current_price") if is_dict else getattr(pos, "current_price", 0)) or avg_p
+    pnl = to_f(pos.get("unrealized_pnl") if is_dict else getattr(pos, "unrealized_pnl", 0))
+    daily_pnl = to_f(pos.get("daily_pnl") if is_dict else getattr(pos, "daily_pnl", 0))
+    maint_margin = to_f(pos.get("maintenance_margin") if is_dict else getattr(pos, "maintenance_margin", 0))
+
+    is_forts_pos = ("@RTSX" in raw_sym) or (maint_margin > 0)
+    pos_cc = "SPBFUT" if is_forts_pos else (resolve_cc_fn(ticker) if resolve_cc_fn else "TQBR")
+    if is_futures_class_code(pos_cc):
+        is_forts_pos = True
+    term = "T0" if is_forts_pos else "T1"
+
+    pos_obj = Position(
+        ticker=ticker,
+        quantity=qty,
+        average_price=avg_p,
+        current_price=cur_p,
+        unrealized_pnl=pnl,
+        daily_pnl=daily_pnl,
+        currency="RUB",
+        broker="finam",
+        term=term,
+        class_code=pos_cc,
+    )
+    pos_dict = {
+        "ticker": ticker,
+        "symbol": raw_sym,
+        "quantity": qty,
+        "average_price": avg_p,
+        "current_price": cur_p,
+        "unrealized_pnl": pnl,
+        "daily_pnl": daily_pnl,
+        "maintenance_margin": maint_margin,
+        "class_code": pos_cc,
+        "term": term,
+    }
+    return pos_obj, pos_dict
+
+
+
 
 class FinamAdapter(BaseExchangeAdapter):
     """
@@ -487,7 +791,11 @@ class FinamAdapter(BaseExchangeAdapter):
                     ticker = str(p.get("ticker") or "").split("@")[0].strip().upper()
                     if not ticker:
                         continue
-                    pos_cc = "SPBFUT" if "@RTSX" in raw_sym else self._resolve_class_code(ticker)
+                    pos_cc = str(p.get("class_code") or "").strip().upper() or (
+                        "SPBFUT" if ("@RTSX" in raw_sym or float(p.get("maintenance_margin") or 0.0) > 0)
+                        else self._resolve_class_code(ticker)
+                    )
+                    pos_term = str(p.get("term") or "").strip().upper() or ("T0" if is_futures_class_code(pos_cc) else "T1")
                     pos_list.append(
                         Position(
                             ticker=ticker,
@@ -495,8 +803,10 @@ class FinamAdapter(BaseExchangeAdapter):
                             average_price=float(p.get("average_price") or 0.0),
                             current_price=float(p.get("current_price") or 0.0),
                             unrealized_pnl=float(p.get("unrealized_pnl") or 0.0),
+                            daily_pnl=float(p.get("daily_pnl") or 0.0),
                             currency="RUB",
                             broker=self._broker_id,
+                            term=pos_term,
                             class_code=pos_cc,
                         )
                     )
@@ -1090,44 +1400,12 @@ class FinamAdapter(BaseExchangeAdapter):
             for retry in range(2):
                 try:
                     acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
-                    equity = _proto_decimal_to_float(acc_resp.equity)
-                    rub_val = 0.0
-                    has_margin_blocked = False
-
-                    if acc_resp.cash:
-                        for c in acc_resp.cash:
-                            cur = str(getattr(c, "currency_code", "") or "").upper()
-                            if cur == "RUB" or not cur:
-                                rub_val = _proto_decimal_to_float(c)
-                                break
-
-                    pforts = getattr(acc_resp, "portfolio_forts", None)
-                    if pforts is not None:
-                        forts_avail = _proto_decimal_to_float(getattr(pforts, "available_cash", 0))
-                        forts_res = _proto_decimal_to_float(getattr(pforts, "money_reserved", 0))
-                        if forts_res > 0:
-                            has_margin_blocked = True
-                        if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
-                            rub_val = forts_avail
-
-                    pmc = getattr(acc_resp, "portfolio_mc", None)
-                    if pmc is not None:
-                        mc_avail = _proto_decimal_to_float(getattr(pmc, "available_cash", 0))
-                        mc_im = _proto_decimal_to_float(getattr(pmc, "initial_margin", 0))
-                        if mc_im > 0:
-                            has_margin_blocked = True
-                        if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
-                            rub_val = mc_avail
-
-                    if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
-                        rub_val = equity
-                    if equity == 0.0 and rub_val > 0:
-                        equity = rub_val
+                    rub_val, equity, blocked = _extract_finam_account_balance(acc_resp)
 
                     bal = AccountBalance(
                         currency="RUB",
                         available=rub_val,
-                        blocked=max(0.0, equity - rub_val),
+                        blocked=blocked,
                         total=equity,
                         settle_terms={"T0": rub_val, "T1": rub_val, "T365": rub_val},
                         broker=self._broker_id
@@ -1135,22 +1413,9 @@ class FinamAdapter(BaseExchangeAdapter):
                     # Одновременно обновляем кэш позиций и баланса из успешного ответа GetAccount
                     parsed_pos: List[Dict[str, Any]] = []
                     for pos in getattr(acc_resp, "positions", []) or []:
-                        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
-                        self._record_symbol_hint(sym)
-                        tkr = sym.split("@")[0]
-                        if tkr:
-                            q_val = _proto_decimal_to_float(getattr(pos, "quantity", 0))
-                            ap_val = _proto_decimal_to_float(getattr(pos, "average_price", 0))
-                            cp_val = _proto_decimal_to_float(getattr(pos, "current_price", 0)) or ap_val
-                            pnl_val = _proto_decimal_to_float(getattr(pos, "unrealized_pnl", 0))
-                            parsed_pos.append({
-                                "ticker": tkr,
-                                "symbol": sym,
-                                "quantity": q_val,
-                                "average_price": ap_val,
-                                "current_price": cp_val,
-                                "unrealized_pnl": pnl_val,
-                            })
+                        extracted = _extract_finam_position_entry(pos, self._resolve_class_code, self._record_symbol_hint)
+                        if extracted:
+                            parsed_pos.append(extracted[1])
                     self.update_account_from_stream(
                         available_rub=rub_val,
                         equity_rub=equity,
@@ -1179,45 +1444,12 @@ class FinamAdapter(BaseExchangeAdapter):
                 resp = self._request_api("GET", f"accounts/{self.client_id}", timeout=10)
                 if resp and resp.status_code == 200 and resp.text.strip():
                     data = resp.json()
-                    rub_val = 0.0
-                    has_margin_blocked = False
-                    cash_items = data.get("cash", [])
-                    if isinstance(cash_items, list):
-                        for c in cash_items:
-                            if isinstance(c, dict):
-                                cur = str(c.get("currency_code") or c.get("currency") or "").upper()
-                                if cur == "RUB":
-                                    rub_val = _to_decimal(c)
-                                    break
-
-                    pforts = data.get("portfolio_forts") or data.get("portfolioForts")
-                    if isinstance(pforts, dict):
-                        forts_avail = _to_decimal(pforts.get("available_cash") if "available_cash" in pforts else pforts.get("availableCash"))
-                        forts_res = _to_decimal(pforts.get("money_reserved") if "money_reserved" in pforts else pforts.get("moneyReserved"))
-                        if forts_res > 0:
-                            has_margin_blocked = True
-                        if forts_avail > 0 or (rub_val == 0.0 and forts_res > 0):
-                            rub_val = forts_avail
-
-                    mc = data.get("portfolio_mc") or data.get("portfolioMc")
-                    if isinstance(mc, dict):
-                        mc_avail = _to_decimal(mc.get("available_cash") if "available_cash" in mc else mc.get("availableCash"))
-                        mc_im = _to_decimal(mc.get("initial_margin") if "initial_margin" in mc else mc.get("initialMargin"))
-                        if mc_im > 0:
-                            has_margin_blocked = True
-                        if rub_val == 0.0 and (mc_avail > 0 or mc_im > 0):
-                            rub_val = mc_avail
-
-                    equity = _to_decimal(data.get("equity"))
-                    if rub_val == 0.0 and equity > 0 and not has_margin_blocked:
-                        rub_val = equity
-                    if equity == 0.0 and rub_val > 0:
-                        equity = rub_val
+                    rub_val, equity, blocked = _extract_finam_account_balance(data)
 
                     return AccountBalance(
                         currency="RUB",
                         available=rub_val,
-                        blocked=max(0.0, equity - rub_val),
+                        blocked=blocked,
                         total=equity,
                         settle_terms={"T0": rub_val, "T1": rub_val, "T365": rub_val},
                         broker=self._broker_id
@@ -1274,43 +1506,15 @@ class FinamAdapter(BaseExchangeAdapter):
                     acc_resp = self._grpc_client.accounts.GetAccount(GetAccountRequest(account_id=self.client_id))
                     positions = []
                     parsed_pos: List[Dict[str, Any]] = []
-                    for pos in acc_resp.positions:
-                        sym = str(pos.symbol or "").strip().upper()
-                        self._record_symbol_hint(sym)
-                        ticker = sym.split("@")[0]
-                        if not ticker:
+                    for pos in getattr(acc_resp, "positions", []) or []:
+                        extracted = _extract_finam_position_entry(pos, self._resolve_class_code, self._record_symbol_hint)
+                        if not extracted:
                             continue
-                        qty = _proto_decimal_to_float(pos.quantity)
-                        avg_p = _proto_decimal_to_float(pos.average_price)
-                        cur_p = _proto_decimal_to_float(pos.current_price) or avg_p
-                        pnl = _proto_decimal_to_float(pos.unrealized_pnl)
-                        positions.append(Position(
-                            ticker=ticker,
-                            quantity=qty,
-                            average_price=avg_p,
-                            current_price=cur_p,
-                            unrealized_pnl=pnl,
-                            currency="RUB",
-                            broker=self._broker_id
-                        ))
-                        parsed_pos.append({
-                            "ticker": ticker,
-                            "symbol": sym,
-                            "quantity": qty,
-                            "average_price": avg_p,
-                            "current_price": cur_p,
-                            "unrealized_pnl": pnl,
-                        })
-                    equity = _proto_decimal_to_float(getattr(acc_resp, "equity", 0))
-                    rub_val = 0.0
-                    if getattr(acc_resp, "cash", None):
-                        for c in acc_resp.cash:
-                            cur = str(getattr(c, "currency_code", "") or "").upper()
-                            if cur == "RUB" or not cur:
-                                rub_val = _proto_decimal_to_float(c)
-                                break
-                    if rub_val == 0.0 and getattr(acc_resp, "portfolio_mc", None):
-                        rub_val = _proto_decimal_to_float(getattr(acc_resp.portfolio_mc, "available_cash", 0))
+                        pos_obj, pos_dict = extracted
+                        pos_obj.broker = self._broker_id
+                        positions.append(pos_obj)
+                        parsed_pos.append(pos_dict)
+                    rub_val, equity, _ = _extract_finam_account_balance(acc_resp)
                     self.update_account_from_stream(
                         available_rub=rub_val,
                         equity_rub=equity,
@@ -1354,24 +1558,12 @@ class FinamAdapter(BaseExchangeAdapter):
                     for pos in positions_raw:
                         if not isinstance(pos, dict):
                             continue
-                        raw_sym = str(pos.get("symbol") or pos.get("securityCode") or "").strip().upper()
-                        self._record_symbol_hint(raw_sym)
-                        ticker = raw_sym.split("@")[0]
-                        if not ticker:
+                        extracted = _extract_finam_position_entry(pos, self._resolve_class_code, self._record_symbol_hint)
+                        if not extracted:
                             continue
-                        qty = _to_decimal(pos.get("quantity"))
-                        avg_p = _to_decimal(pos.get("average_price"))
-                        cur_p = _to_decimal(pos.get("current_price")) or avg_p
-                        pnl = _to_decimal(pos.get("unrealized_pnl"))
-                        positions.append(Position(
-                            ticker=ticker,
-                            quantity=qty,
-                            average_price=avg_p,
-                            current_price=cur_p,
-                            unrealized_pnl=pnl,
-                            currency="RUB",
-                            broker=self._broker_id
-                        ))
+                        pos_obj = extracted[0]
+                        pos_obj.broker = self._broker_id
+                        positions.append(pos_obj)
                     return positions
                 elif resp and resp.status_code == 404 and retry == 0:
                     if self._handle_account_not_found(self.client_id):
@@ -1396,6 +1588,105 @@ class FinamAdapter(BaseExchangeAdapter):
         except Exception as e:
             logger.debug(f"[Финам Adapter] Ошибка запроса MOEX ISS FORTS {ticker}: {e}")
             return None
+
+    def get_asset_params(
+        self,
+        ticker: str,
+        class_code: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Запрашивает торговые параметры инструмента для текущего счёта через
+        AssetsService.GetAssetParams (gRPC с REST fallback GET /v1/assets/{symbol}/params).
+        Для FORTS long_initial_margin / short_initial_margin равны биржевому ГО.
+        """
+        if not self.client_id:
+            return None
+        symbol = self.resolve_symbol(ticker, class_code)
+        cache_key = (self.client_id, symbol)
+        if not hasattr(self, "_asset_params_cache"):
+            self._asset_params_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+
+        now = time_module.time()
+        if not force_refresh and cache_key in self._asset_params_cache:
+            ts, cached_val = self._asset_params_cache[cache_key]
+            if (now - ts) <= 300.0:
+                return dict(cached_val)
+
+        raw_obj: Any = None
+        if self._use_grpc and self._grpc_client and GetAssetParamsRequest is not None:
+            try:
+                req = GetAssetParamsRequest(symbol=symbol, account_id=self.client_id)
+                raw_obj = self._grpc_client.assets.GetAssetParams(req)
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] GetAssetParams({symbol}, {self.client_id}): {e}")
+
+        if raw_obj is None:
+            try:
+                resp = self._request_api(
+                    "GET",
+                    f"assets/{symbol}/params",
+                    params={"account_id": self.client_id},
+                    timeout=8,
+                )
+                if resp and resp.status_code == 200 and resp.text.strip():
+                    raw_obj = resp.json()
+            except Exception as e:
+                logger.debug(f"[Финам REST] GetAssetParams({symbol}, {self.client_id}): {e}")
+
+        if raw_obj is None:
+            return None
+
+        is_dict = isinstance(raw_obj, dict)
+        to_f = (lambda v: _to_decimal(v, 0.0) if is_dict else _proto_decimal_to_float(v, 0.0))
+
+        # is_tradable (google.protobuf.BoolValue или bool; при отсутствии не приравниваем к запрету по FAQ Финам)
+        raw_trad = raw_obj.get("is_tradable") if is_dict else getattr(raw_obj, "is_tradable", None)
+        is_tradable: Optional[bool] = None
+        if isinstance(raw_trad, bool):
+            is_tradable = raw_trad
+        elif raw_trad is not None and hasattr(raw_trad, "value"):
+            try:
+                if hasattr(raw_obj, "HasField") and raw_obj.HasField("is_tradable"):
+                    is_tradable = bool(raw_trad.value)
+                elif not hasattr(raw_obj, "HasField"):
+                    is_tradable = bool(raw_trad.value)
+            except Exception:
+                is_tradable = bool(raw_trad.value)
+        elif is_dict and "tradeable" in raw_obj:
+            is_tradable = bool(raw_obj.get("tradeable"))
+
+        long_obj = raw_obj.get("longable") if is_dict else getattr(raw_obj, "longable", None)
+        short_obj = raw_obj.get("shortable") if is_dict else getattr(raw_obj, "shortable", None)
+        long_status = _parse_finam_status_flag(long_obj)
+        short_status = _parse_finam_status_flag(short_obj)
+
+        long_im = to_f(raw_obj.get("long_initial_margin") if is_dict else getattr(raw_obj, "long_initial_margin", None))
+        short_im = to_f(raw_obj.get("short_initial_margin") if is_dict else getattr(raw_obj, "short_initial_margin", None))
+        raw_lot = raw_obj.get("trade_lot_size") if is_dict else getattr(raw_obj, "trade_lot_size", 0)
+        try:
+            trade_lot = max(0, int(raw_lot or 0))
+        except (ValueError, TypeError):
+            trade_lot = 0
+
+        can_short: Optional[bool] = None
+        if short_status in ("NOT_AVAILABLE", "ACCOUNT_NOT_APPROVED", "0", "3"):
+            can_short = False
+        elif short_status in ("AVAILABLE", "HTB", "AVAILABLE_STRATEGY", "1", "2", "4"):
+            can_short = True
+
+        parsed = {
+            "symbol": symbol,
+            "is_tradable": is_tradable,
+            "longable": long_status,
+            "shortable": short_status,
+            "can_short": can_short,
+            "long_initial_margin": long_im,
+            "short_initial_margin": short_im,
+            "trade_lot_size": trade_lot,
+        }
+        self._asset_params_cache[cache_key] = (now, parsed)
+        return dict(parsed)
 
     def get_ticker_info(
         self,
@@ -1426,7 +1717,7 @@ class FinamAdapter(BaseExchangeAdapter):
             self._ticker_symbol_cache[clean] = f"{clean}@{'RTSX' if ti.is_futures else 'MISX'}"
             return ti
 
-        # 0. Если явно указан фьючерс FORTS — сначала MOEX ISS FORTS + gRPC GetAsset(symbol@RTSX)
+        # 0. Если явно указан фьючерс FORTS — MOEX ISS FORTS + gRPC GetAsset(symbol@RTSX) + GetAssetParams
         if hint_cc and is_futures_class_code(hint_cc):
             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             grpc_asset = None
@@ -1434,45 +1725,68 @@ class FinamAdapter(BaseExchangeAdapter):
                 try:
                     req = GetAssetRequest(symbol=f"{clean}@RTSX", account_id=self.client_id or "")
                     ast = self._grpc_client.assets.GetAsset(req)
-                    if ast and getattr(ast, "asset", None):
-                        grpc_asset = ast.asset
-                except Exception:
-                    pass
+                    grpc_asset = _extract_finam_asset_obj(ast)
+                except Exception as e:
+                    logger.debug(f"[Финам gRPC] GetAsset({clean}@RTSX): {e}")
 
-            if moex_fut or grpc_asset:
-                lot_val = 1
-                step_val = (
-                    _proto_decimal_to_float(getattr(grpc_asset, "min_step", None), 0.0)
-                    if grpc_asset is not None
-                    else 0.0
-                )
-                if step_val <= 0 and moex_fut:
-                    step_val = float(moex_fut.get("price_step") or 0.0)
+            asset_params = self.get_asset_params(clean, class_code="SPBFUT", force_refresh=force_refresh)
+
+            if moex_fut or grpc_asset or asset_params:
+                raw_lot = _proto_decimal_to_float(getattr(grpc_asset, "lot_size", None), 0.0) if grpc_asset is not None else 0.0
+                lot_val = int(asset_params.get("trade_lot_size") or 0) if asset_params else 0
+                if lot_val <= 0 and raw_lot >= 1:
+                    lot_val = int(raw_lot)
+                if lot_val <= 0 and moex_fut:
+                    lot_val = int(moex_fut.get("lot_size") or 1)
+                lot_val = max(1, lot_val or 1)
+
+                grpc_step, grpc_dec = _parse_finam_asset_min_step(grpc_asset)
+                step_val = grpc_step if grpc_step > 0 else (float(moex_fut.get("price_step") or 0.0) if moex_fut else 0.0)
                 if step_val <= 0:
                     step_val = 1.0
-                scale_val = (
-                    int(getattr(grpc_asset, "decimals", -1))
-                    if grpc_asset is not None and getattr(grpc_asset, "decimals", None) is not None
-                    else (int(moex_fut.get("price_scale", 2)) if moex_fut else 0)
-                )
+                scale_val = grpc_dec if grpc_dec >= 0 else (int(moex_fut.get("price_scale", 2)) if moex_fut else 0)
                 name_val = (
                     str(getattr(grpc_asset, "name", "") or "")
                     or (str(moex_fut.get("name") or "") if moex_fut else "")
                     or clean
                 )
+                # Стоимость шага цены: из MOEX ISS, либо из GetAsset.price_cost * step_val (спецификация v2.26.0)
+                step_price_val = float(moex_fut.get("step_price") or 0.0) if moex_fut else 0.0
+                if step_price_val <= 0 and grpc_asset is not None:
+                    p_cost = _to_decimal(getattr(grpc_asset, "price_cost", 0.0), 0.0)
+                    if p_cost > 0 and step_val > 0:
+                        step_price_val = round(p_cost * step_val, 6)
+
+                # ГО (начальная маржа): приоритет Finam GetAssetParams (биржевое ГО для конкретного счёта), резерв MOEX ISS
+                im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0)
+                im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0)
+                if im_buy <= 0 and moex_fut:
+                    im_buy = float(moex_fut.get("initial_margin_buy") or 0.0)
+                if im_sell <= 0 and moex_fut:
+                    im_sell = float(moex_fut.get("initial_margin_sell") or 0.0)
+
+                can_short_val = True
+                if asset_params and asset_params.get("can_short") is False:
+                    can_short_val = False
+                    logger.warning(
+                        f"⚠️ [Финам GetAssetParams] Короткие позиции (SHORT) по {clean}@RTSX отмечены как недоступные "
+                        f"для счёта {self.client_id} (shortable={asset_params.get('shortable')})."
+                    )
+
+                exp_val = (moex_fut.get("expiration_date") if moex_fut else None) or _parse_finam_asset_expiration(grpc_asset)
                 return _cache_and_return(TickerInfo(
                     ticker=clean,
                     lot_size=lot_val,
                     price_step=step_val,
                     price_scale=max(0, scale_val),
-                    can_short=True,
+                    can_short=can_short_val,
                     class_code="SPBFUT",
                     settle_code="T0",
                     name=name_val,
-                    step_price=float(moex_fut.get("step_price") or 0.0) if moex_fut else 0.0,
-                    initial_margin_buy=float(moex_fut.get("initial_margin_buy") or 0.0) if moex_fut else 0.0,
-                    initial_margin_sell=float(moex_fut.get("initial_margin_sell") or 0.0) if moex_fut else 0.0,
-                    expiration_date=moex_fut.get("expiration_date") if moex_fut else None,
+                    step_price=step_price_val,
+                    initial_margin_buy=im_buy,
+                    initial_margin_sell=im_sell,
+                    expiration_date=exp_val,
                     basic_asset=moex_fut.get("basic_asset") if moex_fut else None,
                 ))
 
@@ -1518,23 +1832,27 @@ class FinamAdapter(BaseExchangeAdapter):
         if not hint_cc:
             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if moex_fut and float(moex_fut.get("price_step") or 0) > 0:
+                asset_params = self.get_asset_params(clean, class_code="SPBFUT", force_refresh=force_refresh)
+                im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0) or float(moex_fut.get("initial_margin_buy") or 0.0)
+                im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0) or float(moex_fut.get("initial_margin_sell") or 0.0)
+                can_short_val = False if (asset_params and asset_params.get("can_short") is False) else True
                 return _cache_and_return(TickerInfo(
                     ticker=clean,
-                    lot_size=max(1, int(moex_fut.get("lot_size") or 1)),
+                    lot_size=max(1, int((asset_params or {}).get("trade_lot_size") or moex_fut.get("lot_size") or 1)),
                     price_step=float(moex_fut["price_step"]),
                     price_scale=int(moex_fut.get("price_scale", 2)),
-                    can_short=True,
+                    can_short=can_short_val,
                     class_code="SPBFUT",
                     settle_code="T0",
                     name=str(moex_fut.get("name") or clean),
                     step_price=float(moex_fut.get("step_price") or 0.0),
-                    initial_margin_buy=float(moex_fut.get("initial_margin_buy") or 0.0),
-                    initial_margin_sell=float(moex_fut.get("initial_margin_sell") or 0.0),
+                    initial_margin_buy=im_buy,
+                    initial_margin_sell=im_sell,
                     expiration_date=moex_fut.get("expiration_date"),
                     basic_asset=moex_fut.get("basic_asset"),
                 ))
 
-        # 2. Попытка через gRPC AssetsService.GetAsset
+        # 2. Попытка через gRPC AssetsService.GetAsset (поля в корне GetAssetResponse)
         if self._use_grpc and self._grpc_client:
             for suffix, cc_label in (("@MISX", "TQBR"), ("@RTSX", "SPBFUT")):
                 if hint_cc and ((hint_cc == "TQBR" and suffix == "@RTSX") or (is_futures_class_code(hint_cc) and suffix == "@MISX")):
@@ -1543,17 +1861,30 @@ class FinamAdapter(BaseExchangeAdapter):
                     symbol = f"{clean}{suffix}"
                     req = GetAssetRequest(symbol=symbol, account_id=self.client_id or "")
                     ast = self._grpc_client.assets.GetAsset(req)
-                    if ast and ast.asset:
-                        lot_val = int(ast.asset.lot_size) if ast.asset.lot_size > 0 else (1 if suffix == "@RTSX" else (known_lot or 1))
+                    asset_obj = _extract_finam_asset_obj(ast)
+                    if asset_obj is not None:
+                        raw_lot = _proto_decimal_to_float(getattr(asset_obj, "lot_size", None), 0.0)
+                        lot_val = int(raw_lot) if raw_lot >= 1 else (1 if suffix == "@RTSX" else (known_lot or 1))
+                        step_val, dec_val = _parse_finam_asset_min_step(asset_obj)
+                        if step_val <= 0:
+                            step_val = 1.0 if suffix == "@RTSX" else 0.01
+                        scale_val = dec_val if dec_val >= 0 else (0 if suffix == "@RTSX" else 2)
+                        p_cost = _to_decimal(getattr(asset_obj, "price_cost", 0.0), 0.0)
+                        step_price_val = round(p_cost * step_val, 6) if (p_cost > 0 and step_val > 0) else None
+                        asset_params = self.get_asset_params(clean, class_code=cc_label, force_refresh=force_refresh) if suffix == "@RTSX" else None
                         return _cache_and_return(TickerInfo(
                             ticker=clean,
-                            lot_size=lot_val,
-                            price_step=_proto_decimal_to_float(ast.asset.min_step, 0.01),
-                            price_scale=int(ast.asset.decimals or 2),
-                            can_short=True,
+                            lot_size=max(1, int((asset_params or {}).get("trade_lot_size") or lot_val)),
+                            price_step=step_val,
+                            price_scale=scale_val,
+                            can_short=False if (asset_params and asset_params.get("can_short") is False) else True,
                             class_code=cc_label,
                             settle_code="T0" if cc_label == "SPBFUT" else "T1",
-                            name=str(ast.asset.name or clean)
+                            name=str(getattr(asset_obj, "name", "") or clean),
+                            step_price=step_price_val,
+                            initial_margin_buy=float((asset_params or {}).get("long_initial_margin") or 0.0) or None,
+                            initial_margin_sell=float((asset_params or {}).get("short_initial_margin") or 0.0) or None,
+                            expiration_date=_parse_finam_asset_expiration(asset_obj),
                         ))
                 except Exception:
                     pass
@@ -1915,9 +2246,10 @@ class FinamAdapter(BaseExchangeAdapter):
                 err_desc = _extract_order_state_error(state)
 
                 if mapped_status == OrderStatus.REJECTED:
+                    diag_err = _format_finam_order_error(err_desc) if err_desc else ""
                     logger.error(
                         f"❌ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отклонена биржей/шлюзом "
-                        f"[ID: {oid}]: {err_desc or state.status}"
+                        f"[ID: {oid}]: {diag_err or state.status}"
                     )
                     return OrderResult(
                         success=False,
@@ -1926,9 +2258,15 @@ class FinamAdapter(BaseExchangeAdapter):
                         status=OrderStatus.REJECTED,
                         executed_qty=exec_qty,
                         avg_price=0.0,
-                        error_message=err_desc or f"Заявка отклонена ({state.status})",
+                        error_message=diag_err or f"Заявка отклонена ({state.status})",
                         broker=self._broker_id,
-                        raw_data={"order_id": oid, "client_order_id": cid, "status": state.status, "status_description": err_desc},
+                        raw_data={
+                            "order_id": oid,
+                            "client_order_id": cid,
+                            "status": state.status,
+                            "status_description": err_desc,
+                            "knur_666": _is_finam_knur_666_error(err_desc),
+                        },
                     )
 
                 # Для рыночных заявок (MARKET) шлюз Финам в PlaceOrder возвращает статус NEW и executed_quantity=0.
@@ -1980,7 +2318,8 @@ class FinamAdapter(BaseExchangeAdapter):
             except Exception as e:
                 raw_err_msg = str(e)
                 clean_err = _extract_clean_grpc_error(e)
-                logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {clean_err}")
+                diag_err = _format_finam_order_error(clean_err)
+                logger.error(f"❌ [Финам gRPC] Ошибка PlaceOrder: {diag_err}")
                 if ("NOT_FOUND" in raw_err_msg or "not found" in raw_err_msg.lower()) and self._handle_account_not_found(self.client_id):
                     logger.warning(f"🔄 [Финам gRPC] Повтор отправки заявки со скорректированным счетом {self.client_id}...")
                     order_kwargs["account_id"] = self.client_id
@@ -1997,15 +2336,21 @@ class FinamAdapter(BaseExchangeAdapter):
                         exec_qty = _proto_decimal_to_float(getattr(state, "executed_quantity", None), 0.0)
                         err_desc = _extract_order_state_error(state)
                         if mapped_status == OrderStatus.REJECTED:
+                            diag_desc = _format_finam_order_error(err_desc) if err_desc else ""
                             return OrderResult(
                                 success=False,
                                 order_id=oid,
                                 client_order_id=cid,
                                 status=OrderStatus.REJECTED,
                                 executed_qty=exec_qty,
-                                error_message=err_desc or f"Заявка отклонена ({state.status})",
+                                error_message=diag_desc or f"Заявка отклонена ({state.status})",
                                 broker=self._broker_id,
-                                raw_data={"order_id": oid, "client_order_id": cid, "status": state.status},
+                                raw_data={
+                                    "order_id": oid,
+                                    "client_order_id": cid,
+                                    "status": state.status,
+                                    "knur_666": _is_finam_knur_666_error(err_desc),
+                                },
                             )
                         logger.info(f"⚡ [Финам gRPC] Заявка {side.value} {adj_quantity} {clean} отправлена! [ID: {oid}]")
                         return OrderResult(
@@ -2021,7 +2366,8 @@ class FinamAdapter(BaseExchangeAdapter):
                     except Exception as retry_err:
                         raw_err_msg = str(retry_err)
                         clean_err = _extract_clean_grpc_error(retry_err)
-                        logger.error(f"❌ [Финам gRPC] Повторная ошибка PlaceOrder: {clean_err}")
+                        diag_err = _format_finam_order_error(clean_err)
+                        logger.error(f"❌ [Финам gRPC] Повторная ошибка PlaceOrder: {diag_err}")
 
                 # Если ошибка сетевая/gRPC недоступен — пробуем REST fallback
                 if "UNAVAILABLE" in raw_err_msg or "DeadlineExceeded" in raw_err_msg or "DEADLINE_EXCEEDED" in raw_err_msg:
@@ -2032,8 +2378,9 @@ class FinamAdapter(BaseExchangeAdapter):
                         order_id="",
                         client_order_id=cid,
                         status=OrderStatus.REJECTED,
-                        error_message=f"Ошибка Финам gRPC: {clean_err}",
-                        broker=self._broker_id
+                        error_message=diag_err if _is_finam_knur_666_error(clean_err) else f"Ошибка Финам gRPC: {diag_err}",
+                        broker=self._broker_id,
+                        raw_data={"knur_666": _is_finam_knur_666_error(clean_err)} if _is_finam_knur_666_error(clean_err) else None,
                     )
 
         # 2. Резервный путь: отправка через REST POST /v1/accounts/{id}/orders
@@ -2087,12 +2434,13 @@ class FinamAdapter(BaseExchangeAdapter):
                         mapped_st = OrderStatus.NEW
                     err_desc = str(res.get("status_description") or res.get("message") or "").strip()
                     if mapped_st == OrderStatus.REJECTED:
+                        diag_desc = _format_finam_order_error(err_desc) if err_desc else ""
                         return OrderResult(
                             success=False,
                             order_id=oid,
                             client_order_id=cid,
                             status=OrderStatus.REJECTED,
-                            error_message=err_desc or "Заявка отклонена (REST)",
+                            error_message=diag_desc or "Заявка отклонена (REST)",
                             broker=self._broker_id,
                             raw_data=res,
                         )
@@ -2118,13 +2466,15 @@ class FinamAdapter(BaseExchangeAdapter):
                         err_msg = str(msg) if msg else resp.text[:200]
                     except Exception:
                         err_msg = resp.text[:200]
+                    diag_rest = _format_finam_order_error(err_msg)
                     return OrderResult(
                         success=False,
                         order_id="",
                         client_order_id=cid,
                         status=OrderStatus.REJECTED,
-                        error_message=f"Ошибка Финам REST ({resp.status_code}): {err_msg}",
-                        broker=self._broker_id
+                        error_message=diag_rest if _is_finam_knur_666_error(err_msg) else f"Ошибка Финам REST ({resp.status_code}): {diag_rest}",
+                        broker=self._broker_id,
+                        raw_data={"knur_666": True} if _is_finam_knur_666_error(err_msg) else None,
                     )
             except Exception as e:
                 return OrderResult(
