@@ -202,6 +202,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._id_to_ticker: Dict[str, str] = {}
         self._ticker_info_cache: Dict[str, TickerInfo] = {}
         self._ticker_class_cache: Dict[str, str] = {}
+        self._order_id_to_ticker: Dict[str, str] = {}
 
         # Кэш потоковой цены из TinkoffStreamSubscriber (изолирован по тикерам для общего адаптера)
         self._price_cache_lock = threading.Lock()
@@ -778,17 +779,40 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.error(f"[Т-Банк Adapter] Ошибка получения баланса: {e}")
         return None
 
-    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[float, float]:
+    def _remember_order_ticker(
+        self,
+        order_id: Optional[str],
+        client_order_id: Optional[str],
+        ticker: str,
+    ) -> None:
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return
+        if len(self._order_id_to_ticker) > 2000:
+            # Сбрасываем старую половину кэша, чтобы не накапливать память
+            keys_to_drop = list(self._order_id_to_ticker.keys())[:1000]
+            for k in keys_to_drop:
+                self._order_id_to_ticker.pop(k, None)
+        if order_id:
+            self._order_id_to_ticker[str(order_id).strip()] = clean
+        if client_order_id:
+            self._order_id_to_ticker[str(client_order_id).strip()] = clean
+
+    def get_position(self, ticker: str, force_refresh: bool = False) -> Tuple[Optional[float], Optional[float]]:
         clean = (ticker or "").strip().upper()
         # Предварительно резолвим тикер, чтобы сопоставить figi/uid в портфеле с тикером
         self.resolve_instrument_id(clean)
         positions = self.get_positions(force_refresh=force_refresh)
+        # КРИТИЧЕСКАЯ ЗАЩИТА: при ошибке API (gRPC INTERNAL 70001 / DEADLINE_EXCEEDED / REST != 200)
+        # возвращаем (None, None), а НЕ (0.0, 0.0), чтобы Position Guard не сбрасывал открытую позицию!
+        if positions is None:
+            return None, None
         for p in positions:
             if p.ticker.upper() == clean:
                 return p.quantity, p.average_price
         return 0.0, 0.0
 
-    def get_positions(self, force_refresh: bool = False) -> List[Position]:
+    def get_positions(self, force_refresh: bool = False) -> Optional[List[Position]]:
         if not force_refresh:
             with self._portfolio_cache_lock:
                 if (
@@ -798,7 +822,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     return list(self._positions_cache)
 
         if not self.authenticate() or not self.account_id:
-            return []
+            return None
         try:
             if self._use_grpc and self._grpc_client:
                 data = self._grpc_client.get_portfolio(self.account_id, timeout=10.0)
@@ -806,14 +830,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 service = "SandboxService" if self.sandbox else "OperationsService"
                 method = "GetSandboxPortfolio" if self.sandbox else "GetPortfolio"
                 sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
-                if sc != 200:
-                    return []
+                if sc != 200 or not isinstance(data, dict):
+                    return None
 
             positions: List[Position] = []
             for pos in data.get("positions", []):
                 qty = quotation_to_float(pos.get("quantity"))
-                avg_p = quotation_to_float(pos.get("averagePositionPrice"))
-                cur_p = quotation_to_float(pos.get("currentPrice"))
+                avg_raw = pos.get("averagePositionPrice")
+                cur_raw = pos.get("currentPrice")
+                avg_p = quotation_to_float(avg_raw)
+                cur_p = quotation_to_float(cur_raw)
                 exp_yield = quotation_to_float(pos.get("expectedYield"))
                 if exp_yield == 0.0 and pos.get("varMargin"):
                     exp_yield = quotation_to_float(pos.get("varMargin"))
@@ -837,6 +863,21 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     )
                 if ticker_name and is_fut:
                     self._ticker_class_cache[ticker_name] = "SPBFUT"
+                    # Для фьючерсов в GetPortfolio averagePositionPrice приходит в валюте (рублях),
+                    # а цена в пунктах котировки — в averagePositionPricePt (поле 7).
+                    avg_pt = quotation_to_float(pos.get("averagePositionPricePt"))
+                    cached_info = self._ticker_info_cache.get(ticker_name)
+                    mult = self._get_futures_point_multiplier(cached_info)
+                    if avg_pt > 0:
+                        avg_p = avg_pt
+                    elif avg_p > 0 and abs(mult - 1.0) > 1e-6:
+                        avg_curr = str(avg_raw.get("currency") or "").strip().lower() if isinstance(avg_raw, dict) else ""
+                        if avg_curr and avg_curr not in ("pt", "pts", "point", "points"):
+                            avg_p = avg_p / mult
+                    if cur_p > 0 and abs(mult - 1.0) > 1e-6:
+                        cur_curr = str(cur_raw.get("currency") or "").strip().lower() if isinstance(cur_raw, dict) else ""
+                        if cur_curr and cur_curr not in ("pt", "pts", "point", "points"):
+                            cur_p = cur_p / mult
 
                 positions.append(
                     Position(
@@ -856,7 +897,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             return positions
         except Exception as e:
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
-        return []
+        return None
 
     def get_ticker_info(
         self,
@@ -1127,26 +1168,76 @@ class TinkoffAdapter(BaseExchangeAdapter):
         """
         Извлекает фактическую цену исполнения ЗА 1 БУМАГУ/КОНТРАКТ из ответа PostOrder / GetOrderState.
         В T-Invest API:
-        - initialSecurityPrice — цена за 1 бумагу (акцию/пункты контракта).
-        - executedOrderPrice — исполненная цена (для 1 бумаги/лота, либо сумма при специфических режимах).
-        - totalOrderAmount — общая сумма всей заявки в валюте расчётов.
-        Для фьючерсов totalOrderAmount переводится в пункты котировки через point_multiplier = step_price / price_step.
+        - Для фьючерсов MoneyValue-поля (initialSecurityPrice, executedOrderPrice, averagePositionPrice,
+          stages[].price, totalOrderAmount) при price_type=UNSPECIFIED/CURRENCY возвращаются в ВАЛЮТЕ (currency="rub"),
+          а при price_type=PRICE_TYPE_POINT — в пунктах котировки (currency="pt" / "").
+        - Перевод рублёвых MoneyValue в пункты фьючерса выполняется через point_multiplier = step_price / price_step.
         """
-        sec_p = quotation_to_float(res.get("initialSecurityPrice"))
-        exec_ord_p = quotation_to_float(res.get("executedOrderPrice"))
+        mult = float(point_multiplier or 1.0) if (point_multiplier and float(point_multiplier) > 0) else 1.0
+        has_fut_mult = abs(mult - 1.0) > 1e-6
+        fb = float(fallback_price) if (fallback_price and float(fallback_price) > 0) else 0.0
+
+        def _money_to_price(mv: Any, hint: float = 0.0) -> float:
+            val = quotation_to_float(mv)
+            if val <= 0:
+                return 0.0
+            if not has_fut_mult:
+                return val
+            curr = str(mv.get("currency") or "").strip().lower() if isinstance(mv, dict) else ""
+            if curr in ("pt", "pts", "point", "points"):
+                return val
+            converted = val / mult
+            if curr:
+                # Явно указана валюта расчётов (например "rub"): значение в деньгах, делим на point_multiplier.
+                # Защита: если hint задан и raw уже совпадает с hint (в пунктах), а converted — нет, оставляем raw.
+                if hint > 0 and abs(val - hint) / hint <= 0.15 and abs(converted - hint) / hint > 0.15:
+                    return val
+                return converted
+            # Валюта не указана: сверяемся с ориентиром (hint), если он известен
+            if hint > 0:
+                if abs(val - hint) / hint <= 0.15:
+                    return val
+                if abs(converted - hint) / hint <= 0.15:
+                    return converted
+            return val
+
+        # 0. Приоритет: фактические сделки внутри OrderState.stages (взвешенное среднее)
+        stages = res.get("stages")
+        if isinstance(stages, list) and stages:
+            st_val = 0.0
+            st_qty = 0.0
+            for st_item in stages:
+                if not isinstance(st_item, dict):
+                    continue
+                sp = _money_to_price(st_item.get("price"), fb)
+                sq = float(st_item.get("quantity") or 0)
+                if sp > 0 and sq > 0:
+                    st_val += sp * sq
+                    st_qty += sq
+            if st_qty > 0:
+                stages_avg = st_val / st_qty
+                if fb <= 0 or abs(stages_avg - fb) / fb <= 0.25:
+                    return stages_avg
+
+        sec_p = _money_to_price(res.get("initialSecurityPrice"), fb)
+        exec_ord_p = _money_to_price(res.get("executedOrderPrice"), fb)
         total_amt = quotation_to_float(res.get("totalOrderAmount"))
-        avg_pos_p = quotation_to_float(res.get("averagePositionPrice"))
+        avg_pos_p = _money_to_price(res.get("averagePositionPrice"), fb)
 
-        ref = sec_p or (fallback_price if (fallback_price and fallback_price > 0) else 0.0)
+        # Референсная цена: предпочитаем явный ориентир (цену заявки), иначе initialSecurityPrice
+        if fb > 0:
+            ref = fb
+        else:
+            ref = sec_p
 
-        # 1. Если есть averagePositionPrice и она близка к референсной цене 1 бумаги
+        # 1. Если есть averagePositionPrice и она близка к референсной цене 1 бумаги/контракта
         if avg_pos_p > 0:
             if ref <= 0 or abs(avg_pos_p - ref) / ref <= 0.15:
                 return avg_pos_p
 
-        # 2. Проверяем executedOrderPrice относительно референсной цены 1 акции (initialSecurityPrice)
+        # 2. Проверяем executedOrderPrice относительно референсной цены 1 бумаги/контракта
         if exec_ord_p > 0 and ref > 0:
-            # Уже является ценой за 1 акцию
+            # Уже является ценой за 1 бумагу/контракт
             if abs(exec_ord_p - ref) / ref <= 0.15:
                 return exec_ord_p
             # Если лот > 1 и executedOrderPrice равен стоимости 1 лота
@@ -1156,21 +1247,20 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if exec_qty > 1 and abs((exec_ord_p / exec_qty) - ref) / ref <= 0.15:
                 return exec_ord_p / exec_qty
 
-        # 3. Если есть точная цена 1 бумаги initialSecurityPrice
-        if sec_p > 0:
+        # 3. Если есть точная цена 1 бумаги/контракта initialSecurityPrice
+        if sec_p > 0 and (fb <= 0 or abs(sec_p - fb) / fb <= 0.25):
             return sec_p
 
         # 4. Если есть общая сумма заявки totalOrderAmount и количество бумаг/контрактов exec_qty
         if total_amt > 0 and exec_qty > 0:
-            mult = float(point_multiplier or 1.0) if (point_multiplier and float(point_multiplier) > 0) else 1.0
             per_share = (total_amt / exec_qty) / mult
             if ref <= 0 or abs(per_share - ref) / ref <= 0.15:
                 return per_share
 
-        if exec_ord_p > 0:
+        if exec_ord_p > 0 and (fb <= 0 or abs(exec_ord_p - fb) / fb <= 0.25):
             return exec_ord_p
 
-        return float(fallback_price or 0.0)
+        return fb
 
     def _post_order(
         self,
@@ -1218,6 +1308,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
             scale = int(getattr(info, "price_scale", 2) or 2) if info else 2
             adj_price = adjust_price_to_step_decimal(price, step, scale)
 
+        self._remember_order_ticker(None, cid, clean)
+
         # 1. Нативный gRPC вызов OrdersService/PostOrder
         if self._use_grpc and self._grpc_client:
             try:
@@ -1233,6 +1325,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     timeout=10.0,
                 )
                 oid = str(res.get("orderId") or cid)
+                self._remember_order_ticker(oid, cid, clean)
                 raw_st = str(res.get("executionReportStatus") or "")
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
@@ -1293,6 +1386,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             sc, res, err_msg = self._rest_post(service, method, payload, timeout=10.0)
             if sc == 200:
                 oid = str(res.get("orderId") or cid)
+                self._remember_order_ticker(oid, cid, clean)
                 raw_st = str(res.get("executionReportStatus") or "")
                 st = self.STATUS_MAP.get(raw_st, OrderStatus.NEW)
                 lots_exec = int(res.get("lotsExecuted", 0) or 0)
@@ -1561,7 +1655,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 broker=self._broker_id,
             )
 
-    def get_order_status(self, order_id: str, client_order_id: Optional[str] = None) -> Optional[OrderResult]:
+    def get_order_status(
+        self,
+        order_id: str,
+        client_order_id: Optional[str] = None,
+        ticker: Optional[str] = None,
+        expected_price: Optional[float] = None,
+    ) -> Optional[OrderResult]:
         if not self.authenticate() or not self.account_id or (not order_id and not client_order_id):
             return None
 
@@ -1575,6 +1675,19 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 candidates.append((s_id, id_type))
         candidates.sort(key=lambda item: 0 if item[1] == ORDER_ID_TYPE_EXCHANGE else 1)
 
+        # Определяем, относится ли заявка к фьючерсу, чтобы запросить цены в пунктах (PRICE_TYPE_POINT)
+        hint_ticker = (
+            str(ticker or "").strip().upper()
+            or self._order_id_to_ticker.get(str(order_id or "").strip(), "")
+            or self._order_id_to_ticker.get(str(client_order_id or "").strip(), "")
+        )
+        hint_info = self._ticker_info_cache.get(hint_ticker) if hint_ticker else None
+        is_fut_hint = bool(
+            (hint_info and getattr(hint_info, "is_futures", False))
+            or (hint_ticker and is_futures_class_code(self._ticker_class_cache.get(hint_ticker, "")))
+        )
+        req_price_type_grpc = PRICE_TYPE_POINT if is_fut_hint else 0
+
         res: Optional[Dict[str, Any]] = None
         for cand_id, cand_type in candidates:
             cand_type_str = (
@@ -1587,6 +1700,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     res = self._grpc_client.get_order_state(
                         self.account_id,
                         cand_id,
+                        price_type=req_price_type_grpc,
                         order_id_type=cand_type,
                         timeout=5.0,
                     )
@@ -1595,14 +1709,17 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 else:
                     service = "SandboxService" if self.sandbox else "OrdersService"
                     method = "GetSandboxOrderState" if self.sandbox else "GetOrderState"
+                    rest_payload: Dict[str, Any] = {
+                        "accountId": self.account_id,
+                        "orderId": cand_id,
+                        "orderIdType": cand_type_str,
+                    }
+                    if is_fut_hint:
+                        rest_payload["priceType"] = "PRICE_TYPE_POINT"
                     sc, data, _ = self._rest_post(
                         service,
                         method,
-                        {
-                            "accountId": self.account_id,
-                            "orderId": cand_id,
-                            "orderIdType": cand_type_str,
-                        },
+                        rest_payload,
                         timeout=5.0,
                     )
                     if sc == 200 and data:
@@ -1623,7 +1740,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if not ticker_name:
                 uid = str(res.get("instrumentUid") or "")
                 figi = str(res.get("figi") or "")
-                ticker_name = self._id_to_ticker.get(uid) or self._id_to_ticker.get(figi) or ""
+                ticker_name = self._id_to_ticker.get(uid) or self._id_to_ticker.get(figi) or hint_ticker or ""
             lot_size = 1
             t_info = None
             if ticker_name:
@@ -1637,6 +1754,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 res,
                 exec_qty,
                 lot_size,
+                fallback_price=expected_price,
                 point_multiplier=self._get_futures_point_multiplier(t_info),
             )
             exec_comm = quotation_to_float(res.get("executedCommission")) or quotation_to_float(res.get("initialCommission"))

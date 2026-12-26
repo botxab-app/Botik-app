@@ -719,6 +719,7 @@ def decode_portfolio_resp(buf: bytes) -> Dict[str, Any]:
             "averagePositionPrice": decode_money_value(_get_bytes(pf, 4)),
             "expectedYield": decode_quotation(_get_bytes(pf, 5)),
             "currentNkd": decode_money_value(_get_bytes(pf, 6)),
+            "averagePositionPricePt": decode_quotation(_get_bytes(pf, 7)),
             "currentPrice": decode_money_value(_get_bytes(pf, 8)),
             "averagePositionPriceFifo": decode_money_value(_get_bytes(pf, 9)),
             "blocked": _get_bool(pf, 21, False),
@@ -999,12 +1000,29 @@ def decode_order_trade(buf: bytes) -> Dict[str, Any]:
     }
 
 
+def decode_order_stage(buf: bytes) -> Dict[str, Any]:
+    """
+    OrderStage (orders.proto — поле 14 в OrderState):
+    1: MoneyValue price (цена за 1 инструмент в валюте или пунктах согласно price_type)
+    2: int64 quantity (количество лотов)
+    3: string trade_id
+    5: google.protobuf.Timestamp execution_time
+    """
+    sf = _parse_proto_fields(buf)
+    return {
+        "price": decode_money_value(_get_bytes(sf, 1)),
+        "quantity": _get_int64(sf, 2, 0),
+        "tradeId": _get_str(sf, 3),
+        "executionTime": decode_timestamp_iso(_get_bytes(sf, 5)),
+    }
+
+
 def decode_order_state(buf: bytes) -> Dict[str, Any]:
     f = _parse_proto_fields(buf)
     st_enum = _get_int32(f, 2, 0)
     dir_enum = _get_int32(f, 12, 0)
     type_enum = _get_int32(f, 17, 0)
-    stages = [decode_order_trade(b) for b in _get_bytes_list(f, 14)]
+    stages = [decode_order_stage(b) for b in _get_bytes_list(f, 14)]
     return {
         "orderId": _get_str(f, 1),
         "executionReportStatus": EXECUTION_REPORT_STATUS_MAP.get(st_enum, "EXECUTION_REPORT_STATUS_UNSPECIFIED"),

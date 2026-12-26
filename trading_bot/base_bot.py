@@ -1074,6 +1074,7 @@ class BCSBaseBot:
                     avg_price = total_t_val / total_t_qty
             if avg_price <= 0 and meta:
                 avg_price = float(meta.get("price") or self.cached_price or 0.0)
+            avg_price = self._sanitize_execution_price(avg_price, meta=meta, source="T-Bank OrdersStream")
 
             side_code = (
                 "1"
@@ -4498,6 +4499,64 @@ class BCSBaseBot:
                 self.active_orders.remove(meta['order_id'])
             self._order_creation_time.pop(client_order_id, None)
 
+    def _sanitize_execution_price(
+        self,
+        reported_price: Any,
+        meta: Optional[Dict] = None,
+        source: str = "REST",
+    ) -> float:
+        """
+        Защита от аномальных цен исполнения (например, когда брокерский REST/gRPC вернул
+        стоимость фьючерса в рублях вместо пунктов котировки).
+        """
+        try:
+            rep = float(reported_price or 0.0)
+        except Exception:
+            rep = 0.0
+        ref = 0.0
+        if isinstance(meta, dict):
+            try:
+                ref = float(meta.get('price') or 0.0)
+            except Exception:
+                ref = 0.0
+        if ref <= 0.0:
+            try:
+                ref = float(getattr(self, 'cached_price', 0.0) or 0.0)
+            except Exception:
+                ref = 0.0
+        if rep <= 0.0:
+            return ref
+        if ref <= 0.0:
+            return rep
+
+        ratio = rep / ref
+        if 0.5 <= ratio <= 1.5:
+            return rep
+
+        is_fut = (
+            is_futures_class_code(getattr(self, 'class_code', None))
+            or str(getattr(self, 'bot_type', '') or '').lower() == 'futures'
+        )
+        if is_fut:
+            ps = float(getattr(self, 'price_step', None) or getattr(self, 'minimum_step', None) or 0.0)
+            sp = float(getattr(self, 'step_price', None) or 0.0)
+            if ps > 0 and sp > 0:
+                mult = sp / ps
+                if abs(mult - 1.0) > 1e-6:
+                    converted = rep / mult
+                    if abs(converted - ref) / ref <= 0.15:
+                        logger.warning(
+                            f"⚠️ [Price Guard] Аномальная цена исполнения {rep:.4f} ({source}) для фьючерса {self.ticker} "
+                            f"при ориентире {ref:.4f} пт. — пересчитана из валюты в пункты (/{mult:.4f} -> {converted:.4f} пт.)."
+                        )
+                        return converted
+
+        logger.warning(
+            f"⚠️ [Price Guard] Отклонена аномальная цена исполнения {rep:.4f} ({source}) для {self.ticker} "
+            f"при ориентире {ref:.4f} (отклонение {ratio:.2f}x) — используем ориентир {ref:.4f}."
+        )
+        return ref
+
     def reconcile_active_orders(self, force: bool = False) -> None:
         """
         Фоновая двухфазная сверка (Reconciliation) активных ордеров по REST:
@@ -4557,7 +4616,7 @@ class BCSBaseBot:
                             self.clear_deferred_order()
                         else:
                             pending_rev = None
-                        exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
+                        exec_price = self._sanitize_execution_price(res.avg_price, meta=meta, source="REST Reconciliation")
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
                         pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
                         already_applied = max(
@@ -4688,7 +4747,7 @@ class BCSBaseBot:
                         )
                         delta_qty = max(0.0, total_exec - already_applied)
                         if delta_qty > 0:
-                            exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
+                            exec_price = self._sanitize_execution_price(res.avg_price, meta=meta, source="REST Partial Fill")
                             side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                             self._update_realized_pl_from_execution(
                                 {
@@ -4742,7 +4801,7 @@ class BCSBaseBot:
                                     orig_order_qty = max(orig_order_qty, float(res.executed_qty or 0.0))
                                 self._mark_order_cancelled_by_bot(oid, res.order_id or meta.get('order_id'), meta=meta)
                                 if float(res.executed_qty or 0.0) > 0:
-                                    exec_price = float(res.avg_price or meta.get('price') or self.cached_price or 0.0)
+                                    exec_price = self._sanitize_execution_price(res.avg_price, meta=meta, source="REST Partial Timeout")
                                     self._update_realized_pl_from_execution(
                                         {
                                             'orderId': res.order_id or meta.get('order_id') or oid,
@@ -4859,7 +4918,7 @@ class BCSBaseBot:
                                                 logger.info(
                                                     f"✅ [Order Chasing] Заявка {oid} успела полностью исполниться перед отменой (FILLED)!"
                                                 )
-                                                exec_price = float(post_st.avg_price or meta.get('price') or self.cached_price or 0.0)
+                                                exec_price = self._sanitize_execution_price(post_st.avg_price, meta=meta, source="REST Order Chasing")
                                                 exec_qty = float(post_st.executed_qty or meta.get('quantity') or 0.0)
                                                 already_applied = float(meta.get('applied_qty', 0.0) or 0.0)
                                                 delta_qty = max(0.0, exec_qty - already_applied)
@@ -5616,7 +5675,7 @@ class BCSBaseBot:
                         float(pos_tracker.get(str(st.order_id or ''), 0.0) or 0.0),
                     )
                     delta_qty = max(0.0, total_exec - already_applied)
-                    exec_price = float(st.avg_price or meta.get('price') or self.cached_price or 0.0)
+                    exec_price = self._sanitize_execution_price(st.avg_price, meta=meta, source="REST Cancel Sync")
                     side_code = '1' if str(meta.get('side', '')).lower() in ('buy', 'long', '1') else '2'
                     if total_exec > 0:
                         self._update_realized_pl_from_execution(
