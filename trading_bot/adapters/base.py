@@ -458,6 +458,10 @@ class BaseExchangeAdapter(ABC):
         """Возвращает актуальную рыночную цену инструмента (last price / mid-spread)."""
         pass
 
+    def get_best_bid_ask(self, ticker: str, class_code: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Возвращает актуальные лучшие цены стакана (best_bid, best_ask) для выставления/перестановки лимитных заявок."""
+        return None
+
     @abstractmethod
     def get_ticker_info(self, ticker: str) -> Optional[TickerInfo]:
         """Возвращает спецификацию инструмента: шаг цены, лотность, режим торгов."""

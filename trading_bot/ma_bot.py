@@ -214,6 +214,9 @@ class MABot(BCSBaseBot):
         self._tema_flat_exit_triggered: bool = False
         self._tema_flat_exit_bar_key: Optional[str] = None
         self._tema_flat_exit_consumed_bar_key: Optional[str] = None
+        self._saved_tema_bar_key: Optional[str] = None
+        self._saved_tema_startup_bar_key: Optional[str] = None
+        self._saved_tema_has_startup_key: bool = False
 
         self.store = CandleStore(
             max_candles=self._get_required_history_candles(),
@@ -267,6 +270,7 @@ class MABot(BCSBaseBot):
         self._pending_bar_close_retries: int = 0
         self._last_synced_closed_bar_key: Optional[str] = None
         self._last_sync_confirmed_expected_key: bool = False
+        self._bar_close_sync_exhausted_key: Optional[str] = None
         self._tracked_open_bar_key: Optional[str] = None
         self._bar_close_sync_delay_sec: float = (
             2.0 + (sum(ord(ch) for ch in str(bot_id or ticker or "bot")) % 41) * 0.1
@@ -292,6 +296,8 @@ class MABot(BCSBaseBot):
         self._last_locked_bar_log_ts: float = 0.0
         self._last_planka_defer_log_ts: float = 0.0
         self._last_closed_defer_bar_key: Optional[str] = None
+        self._last_closed_market_warn: float = 0.0
+        self._last_closed_market_warn_key: Optional[Tuple[Any, ...]] = None
         self._state_lock = threading.Lock()
 
         if self.ticker:
@@ -314,7 +320,7 @@ class MABot(BCSBaseBot):
             self.sync_positions(force_rest=True)
             if self.available_cash is not None:
                 logger.info(
-                    f"💰 [Multik] Баланс счета ({getattr(self, 'account_id', '') or 'основной'}): "
+                    f"💰 [{self._get_bot_label()}] Баланс счета ({getattr(self, 'account_id', '') or 'основной'}): "
                     f"доступно {self.available_cash:,.2f} ₽"
                 )
             scale = getattr(self, 'price_scale', 4) or 4
@@ -330,7 +336,7 @@ class MABot(BCSBaseBot):
                     f"-{self.short_quantity:.0f} шт. (средняя: {self.short_average_price:.{scale}f} {p_unit})"
                 )
         except Exception as e:
-            logger.debug(f"[Multik] Ошибка первичной синхронизации портфеля: {e}")
+            logger.debug(f"[{self._get_bot_label()}] Ошибка первичной синхронизации портфеля: {e}")
 
         if self.position_open or self.short_position_open:
             self.bias_entry_used = True
@@ -347,9 +353,43 @@ class MABot(BCSBaseBot):
             if init_hist_sig:
                 self._last_macd_hist_signal_value = init_hist_sig
         if self._tema_last_eval_bar_key:
-            self._tema_startup_bar_key = self._tema_last_eval_bar_key
-            if self._tema_flat_exit_triggered:
-                self._tema_flat_exit_consumed_bar_key = self._tema_last_eval_bar_key
+            cur_tema_key = self._tema_last_eval_bar_key
+            saved_tema_key = None if self.backtest_mode else getattr(self, "_saved_tema_bar_key", None)
+            if saved_tema_key:
+                if cur_tema_key > saved_tema_key:
+                    # Во время перезапуска закрылся новый бар — не подавляем сигнал нового бара.
+                    self._tema_startup_bar_key = (
+                        self._saved_tema_startup_bar_key
+                        if getattr(self, "_saved_tema_has_startup_key", False)
+                        else saved_tema_key
+                    )
+                    if self._tema_active_bar_signal or self._tema_flat_exit_triggered:
+                        logger.info(
+                            f"🔄 [{self._get_bot_label()}] TEMA после перезапуска: обнаружен новый закрытый бар "
+                            f"{cur_tema_key} (было {saved_tema_key}), сигнал={self._tema_active_bar_signal or 'FLAT_EXIT'} сохранён."
+                        )
+                elif cur_tema_key == saved_tema_key:
+                    if getattr(self, "_saved_tema_has_startup_key", False):
+                        self._tema_startup_bar_key = self._saved_tema_startup_bar_key
+                        if (
+                            self._tema_flat_exit_triggered
+                            and self._tema_startup_bar_key == cur_tema_key
+                            and not self._tema_flat_exit_consumed_bar_key
+                        ):
+                            self._tema_flat_exit_consumed_bar_key = cur_tema_key
+                    else:
+                        # Одноразовая миграция со старого state.json без поля tema_startup_bar_key
+                        self._tema_startup_bar_key = cur_tema_key
+                        if self._tema_flat_exit_triggered:
+                            self._tema_flat_exit_consumed_bar_key = cur_tema_key
+                else:
+                    self._tema_startup_bar_key = cur_tema_key
+                    if self._tema_flat_exit_triggered:
+                        self._tema_flat_exit_consumed_bar_key = cur_tema_key
+            else:
+                self._tema_startup_bar_key = cur_tema_key
+                if self._tema_flat_exit_triggered:
+                    self._tema_flat_exit_consumed_bar_key = cur_tema_key
         self.save_state()
 
     def _compute_config_signature(self) -> str:
@@ -448,6 +488,10 @@ class MABot(BCSBaseBot):
                 self._macd_confirmed_side = None
                 self._macd_hyst_active = False
                 self._macd_hyst_origin_side = None
+                self._saved_tema_bar_key = None
+                self._saved_tema_startup_bar_key = None
+                self._saved_tema_has_startup_key = False
+                self._tema_flat_exit_consumed_bar_key = None
                 self.deferred_order = None
                 return
 
@@ -456,7 +500,7 @@ class MABot(BCSBaseBot):
             cur_sig = self._compute_config_signature()
             if saved_sig and str(saved_sig) != cur_sig:
                 logger.info(
-                    f"🧹 [Multik] Обнаружено изменение настроек бота ({saved_sig} -> {cur_sig}). "
+                    f"🧹 [{self._get_bot_label()}] Обнаружено изменение настроек бота ({saved_sig} -> {cur_sig}). "
                     f"Устаревшие сигнальные флаги и отложенная заявка сброшены."
                 )
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
@@ -471,6 +515,10 @@ class MABot(BCSBaseBot):
                 self._macd_confirmed_side = None
                 self._macd_hyst_active = False
                 self._macd_hyst_origin_side = None
+                self._saved_tema_bar_key = None
+                self._saved_tema_startup_bar_key = None
+                self._saved_tema_has_startup_key = False
+                self._tema_flat_exit_consumed_bar_key = None
                 self.deferred_order = None
                 return
 
@@ -507,6 +555,14 @@ class MABot(BCSBaseBot):
             self._macd_hyst_active = bool(m_state.get("macd_hyst_active", False))
             if m_state.get("macd_hyst_origin_side") in ("BUY", "SELL"):
                 self._macd_hyst_origin_side = str(m_state.get("macd_hyst_origin_side"))
+            if m_state.get("tema_bar_key"):
+                self._saved_tema_bar_key = str(m_state.get("tema_bar_key"))
+            if "tema_startup_bar_key" in m_state:
+                self._saved_tema_has_startup_key = True
+                raw_tema_startup = m_state.get("tema_startup_bar_key")
+                self._saved_tema_startup_bar_key = str(raw_tema_startup) if raw_tema_startup else None
+            if m_state.get("tema_flat_exit_consumed_bar_key"):
+                self._tema_flat_exit_consumed_bar_key = str(m_state.get("tema_flat_exit_consumed_bar_key"))
             saved_def = m_state.get("deferred_order")
             if isinstance(saved_def, dict) and saved_def.get("side"):
                 created_at = float(saved_def.get("created_at") or 0.0)
@@ -516,12 +572,12 @@ class MABot(BCSBaseBot):
                     self.deferred_order = saved_def
                     self._last_chase_count = int(saved_def.get("chases_count") or 0)
                     logger.info(
-                        f"📌 [Multik] Восстановлена отложенная заявка вдогонку из state.json: "
+                        f"📌 [{self._get_bot_label()}] Восстановлена отложенная заявка вдогонку из state.json: "
                         f"{saved_def.get('side', '').upper()} (причина: {saved_def.get('reason')}, "
                         f"цена сигнала: {saved_def.get('signal_price')})"
                     )
         except Exception as e:
-            logger.debug(f"[Multik] Ошибка чтения deferred_order из state.json: {e}")
+            logger.debug(f"[{self._get_bot_label()}] Ошибка чтения deferred_order из state.json: {e}")
 
     def save_state(self):
         workdir_state = os.path.join(self.workdir, "state.json")
@@ -585,13 +641,19 @@ class MABot(BCSBaseBot):
                 "cycles_completed": trades_cnt,
                 "trades_count": trades_cnt,
                 "last_price": round(self.cached_price or 0.0, eff_scale),
-                "price_source": "alor_ws" if (getattr(self, "broker_id", "bcs") == "alor" and getattr(self.candle_subscriber, "is_connected", False)) else ("tbank_ws" if (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and getattr(self.candle_subscriber, "is_connected", False)) else ("bcs_ws" if getattr(self, "broker_id", "bcs") == "bcs" else "unified_adapter")),
+                "price_source": (
+                    "alor_ws" if (getattr(self, "broker_id", "bcs") == "alor" and getattr(self.candle_subscriber, "is_connected", False))
+                    else ("tbank_ws" if (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and getattr(self.candle_subscriber, "is_connected", False))
+                    else ("finam_stream" if (getattr(self, "broker_id", "bcs") == "finam" and getattr(self.candle_subscriber, "is_connected", False))
+                    else ("bcs_ws" if getattr(self, "broker_id", "bcs") == "bcs" else "unified_adapter")))
+                ),
                 "broker": getattr(self, "broker_id", "bcs"),
                 "broker_name": getattr(self, "broker_name", "БКС Мир Инвестиций"),
                 "bcs_ws_connected": bool(
                     (getattr(self, "broker_id", "bcs") == "bcs" and self.ws_connected) or
                     (getattr(self, "broker_id", "bcs") == "alor" and hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, 'is_connected', False)) or
                     (getattr(self, "broker_id", "bcs") in ("tinkoff", "tbank") and hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, 'is_connected', False)) or
+                    (getattr(self, "broker_id", "bcs") == "finam" and hasattr(self, 'candle_subscriber') and self.candle_subscriber and getattr(self.candle_subscriber, 'is_connected', False)) or
                     getattr(self, 'orderbook_ws_connected', False)
                 ),
                 "scale": eff_scale,
@@ -645,6 +707,8 @@ class MABot(BCSBaseBot):
                     "tema_flat_bars": int(getattr(self, "_tema_flat_bars", 0) or 0),
                     "tema_confirmed_trend": getattr(self, "_tema_confirmed_trend", None),
                     "tema_bar_key": getattr(self, "_tema_last_eval_bar_key", None),
+                    "tema_startup_bar_key": getattr(self, "_tema_startup_bar_key", None),
+                    "tema_flat_exit_consumed_bar_key": getattr(self, "_tema_flat_exit_consumed_bar_key", None),
                     "max_position_percent": getattr(self, "max_position_percent", 50.0),
                     "fast_ma": round(self.fast_ma, eff_scale) if self.fast_ma is not None else None,
                     "slow_ma": round(self.slow_ma, eff_scale) if self.slow_ma is not None else None,
@@ -777,6 +841,12 @@ class MABot(BCSBaseBot):
         """
         Определяет, является ли свеча с ключом bar_key текущей ещё не сформированной (601-й открытой) свечой.
         В режиме бэктеста или closed_candles_only открытые свечи не выделяются.
+
+        Свеча считается открытой, пока текущее время находится внутри её временного бакета
+        (bar_key >= cur_bucket_key), независимо от кратковременного закрытия сессии (клиринг, ночь,
+        выходной до смены недельного/дневного бакета). Это сохраняет единую семантику с
+        _get_closed_candles_for_elliott / _get_closed_macd_hist_series и гарантирует
+        корректное таймерное закрытие свечи при переходе бакета.
         """
         if not bar_key or getattr(self, "closed_candles_only", False) or getattr(self, "backtest_mode", False):
             return False
@@ -786,23 +856,64 @@ class MABot(BCSBaseBot):
             cur_bucket_key = ""
         if not cur_bucket_key or bar_key < cur_bucket_key:
             return False
-        if assume_market_open:
-            return True
-        try:
-            return bool(self.is_market_open())
-        except Exception:
-            return False
+        return True
 
     def _schedule_bar_close_sync(self, closed_bar_key: Optional[str]) -> None:
         """Ставит в очередь синхронизацию последних 50 свечей после формирования 601-й свечи."""
-        if not closed_bar_key or getattr(self, "backtest_mode", False):
+        if not closed_bar_key or getattr(self, "backtest_mode", False) or getattr(self, "closed_candles_only", False):
             return
-        if closed_bar_key == getattr(self, "_last_synced_closed_bar_key", None):
+        last_synced = getattr(self, "_last_synced_closed_bar_key", None)
+        if last_synced and closed_bar_key <= last_synced:
             return
-        if getattr(self, "_pending_bar_close_sync_key", None) != closed_bar_key:
+        if closed_bar_key == getattr(self, "_bar_close_sync_exhausted_key", None):
+            return
+        pending_k = getattr(self, "_pending_bar_close_sync_key", None)
+        if pending_k and closed_bar_key < pending_k:
+            return
+        if pending_k != closed_bar_key:
             self._pending_bar_close_sync_key = closed_bar_key
             self._pending_bar_close_detected_ts = time_module.time()
             self._pending_bar_close_retries = 0
+
+    def _is_closed_bar_awaiting_rest_sync(self, closed_key: Optional[str]) -> bool:
+        """
+        Возвращает True, если только что закрывшийся бар `closed_key` ещё ожидает
+        подтверждающей REST-синхронизации `bar_close`, чтобы не рассчитывать закрытые
+        сигналы (TEMA / Elliott) по неподтверждённой WS-свече.
+        """
+        if not closed_key or getattr(self, "backtest_mode", False) or getattr(self, "closed_candles_only", False):
+            return False
+        exhausted_k = getattr(self, "_bar_close_sync_exhausted_key", None)
+        if exhausted_k and closed_key == exhausted_k:
+            return False
+        last_synced = getattr(self, "_last_synced_closed_bar_key", None)
+        if last_synced and closed_key <= last_synced:
+            return False
+        pending_k = getattr(self, "_pending_bar_close_sync_key", None)
+        if pending_k != closed_key:
+            # Страховка: если закрывшийся бар строго новее последнего подтверждённого REST-бара,
+            # автоматически ставим его в очередь bar_close-синхронизации и блокируем преждевременный сигнал.
+            if last_synced and closed_key > last_synced:
+                self._schedule_bar_close_sync(closed_key)
+                return getattr(self, "_pending_bar_close_sync_key", None) == closed_key
+            return False
+        detected_ts = float(getattr(self, "_pending_bar_close_detected_ts", 0.0) or 0.0)
+        if detected_ts > 0.0 and (time_module.time() - detected_ts) > 30.0:
+            self._bar_close_sync_exhausted_key = closed_key
+            self._pending_bar_close_sync_key = None
+            self._pending_bar_close_retries = 0
+            return False
+        return True
+
+    def _has_pending_closed_bar_rest_sync(self) -> bool:
+        """Быстрая проверка, ожидает ли текущий последний закрытый бар REST-синхронизации `bar_close`."""
+        if getattr(self, "backtest_mode", False) or getattr(self, "closed_candles_only", False):
+            return False
+        if not getattr(self, "_pending_bar_close_sync_key", None) and not getattr(self, "_last_synced_closed_bar_key", None):
+            return False
+        candles_src = self.store.valid_candles() if hasattr(self, "store") else self.candles
+        _, closed_key = self._get_closed_candles_for_elliott(candles_src or [])
+        return self._is_closed_bar_awaiting_rest_sync(closed_key)
 
     def _load_historical_candles(self) -> bool:
         # Для прогрева EMA/MACD/TEMA и волновой разметки Эллиотта запрашиваем 600 закрытых свечей
@@ -819,9 +930,14 @@ class MABot(BCSBaseBot):
             self._tracked_open_bar_key = self.store.open_bar_key()
             closed_list = self.store.closed_candles()
             self._last_synced_closed_bar_key = candle_key(closed_list[-1]) if closed_list else None
+            self._pending_bar_close_sync_key = None
+            self._pending_bar_close_retries = 0
+            self._bar_close_sync_exhausted_key = None
             stats = self.store.stats()
             if self.candles:
                 self.cached_price = float(self.candles[-1].get('close', 0.0))
+                if self.cached_price > 0:
+                    self.last_price_fetch = time_module.time()
                 logger.info(
                     f"[{self._get_bot_label()}] Загружено {stats['valid']} валидных свечей ({self.candle_timeframe}, "
                     f"закрыто={stats['closed']}, открытая={stats['has_open']}, всего={stats['total']}, "
@@ -954,9 +1070,16 @@ class MABot(BCSBaseBot):
 
             self._tracked_open_bar_key = self.store.open_bar_key()
             closed_after = self.store.closed_candles()
-            last_closed_k = candle_key(closed_after[-1]) if closed_after else None
-            if last_closed_k:
-                self._last_synced_closed_bar_key = last_closed_k
+            # Продвигаем _last_synced_closed_bar_key ТОЛЬКО до закрытых баров, реально подтверждённых REST-ответом
+            synced_closed_keys = [candle_key(c) for c in closed_after if candle_key(c) in new_keys_set]
+            if synced_closed_keys:
+                confirmed_last_closed_k = synced_closed_keys[-1]
+                prev_synced_k = getattr(self, "_last_synced_closed_bar_key", None)
+                if not prev_synced_k or confirmed_last_closed_k >= prev_synced_k:
+                    self._last_synced_closed_bar_key = confirmed_last_closed_k
+                exhausted_k = getattr(self, "_bar_close_sync_exhausted_key", None)
+                if exhausted_k and exhausted_k <= confirmed_last_closed_k:
+                    self._bar_close_sync_exhausted_key = None
 
             # Если REST уточнил OHLCV только что закрывшейся свечи — разрешаем повторный расчёт Elliott/TEMA
             if expected_closed_key:
@@ -966,6 +1089,14 @@ class MABot(BCSBaseBot):
                         self._last_elliott_eval_bar_key = None
                     if getattr(self, "_tema_last_eval_bar_key", None) == expected_closed_key:
                         self._tema_last_eval_bar_key = None
+                if (
+                    getattr(self, "_last_sync_confirmed_expected_key", False)
+                    and getattr(self, "_pending_bar_close_sync_key", None) == expected_closed_key
+                ):
+                    self._pending_bar_close_sync_key = None
+                    self._pending_bar_close_retries = 0
+                    if getattr(self, "_bar_close_sync_exhausted_key", None) == expected_closed_key:
+                        self._bar_close_sync_exhausted_key = None
 
             self.cached_price = float(self.candles[-1].get('close', 0.0) or self.cached_price or 0.0)
             self._last_bcs_candles_sync_ts = time_module.time()
@@ -1114,7 +1245,7 @@ class MABot(BCSBaseBot):
             ref_close = float(last_c.get('close', 0.0) or 0.0)
             if ref_close > 0 and abs(curr_p - ref_close) / ref_close > 0.15:
                 logger.debug(
-                    f"⚠️ [Multik] Отфильтрован аномальный тик {curr_p:.4f} ₽ по {self.ticker} "
+                    f"⚠️ [{self._get_bot_label()}] Отфильтрован аномальный тик {curr_p:.4f} ₽ по {self.ticker} "
                     f"(отклонение >15% от последней свечи {ref_close:.4f} ₽)"
                 )
                 return False
@@ -1130,7 +1261,8 @@ class MABot(BCSBaseBot):
         bucket_time = self._get_current_bucket_time()
         bucket_key = candle_key({'time': bucket_time})
         changed = False
-        prev_open = getattr(self, "_tracked_open_bar_key", None)
+        prev_open = getattr(self, "_tracked_open_bar_key", None) or self.store.open_bar_key()
+        eff_open_key = bucket_key
 
         if last_c is not None:
             last_key = candle_key(last_c)
@@ -1143,9 +1275,16 @@ class MABot(BCSBaseBot):
                 c_dict['volume'] = max(1, vol)
                 changed = self.store.upsert(c_dict, is_open=True)
             elif last_key < bucket_key:
-                # Предыдущая открытая (601-я) свеча закрылась — ставим в очередь синхронизацию последних 50 свечей
-                if prev_open and bucket_key > prev_open:
-                    self._schedule_bar_close_sync(prev_open)
+                # Предыдущая открытая (601-я) свеча закрылась — ставим в очередь синхронизацию последних 50 свечей.
+                # Даже если _tracked_open_bar_key был None или отстал от last_key, синхронизируем фактический закрывшийся бар.
+                last_synced = getattr(self, "_last_synced_closed_bar_key", None) or ""
+                closed_to_sync: Optional[str] = None
+                if last_key and (not last_synced or last_key > last_synced):
+                    closed_to_sync = last_key
+                elif prev_open and bucket_key > prev_open:
+                    closed_to_sync = prev_open
+                if closed_to_sync:
+                    self._schedule_bar_close_sync(closed_to_sync)
                 # Наступил новый период и пришла реальная сделка — открываем новый 601-й бар
                 new_c = {
                     'time': bucket_time,
@@ -1157,6 +1296,7 @@ class MABot(BCSBaseBot):
                 }
                 changed = self.store.upsert(new_c, is_open=True)
             else:
+                eff_open_key = last_key
                 c_dict = dict(last_c)
                 c_dict['close'] = curr_p
                 c_dict['high'] = max(float(c_dict.get('high', curr_p)), curr_p)
@@ -1175,7 +1315,7 @@ class MABot(BCSBaseBot):
             }
             changed = self.store.upsert(new_c, is_open=True)
 
-        self._tracked_open_bar_key = self.store.open_bar_key() or bucket_key
+        self._tracked_open_bar_key = self.store.open_bar_key() or eff_open_key
         if changed or not self.candles:
             self.candles = self.store.valid_candles()
         return changed
@@ -1279,6 +1419,8 @@ class MABot(BCSBaseBot):
             and str(existing_def.get('side', '')).lower() == side_norm
         )
         if not already_queued:
+            is_fut_maker = self._is_futures_maker_policy_active()
+            is_emerg_stop = self._is_emergency_protective_exit_reason(stop_reason)
             self._register_deferred_order(
                 {
                     'side': side_norm,
@@ -1287,6 +1429,8 @@ class MABot(BCSBaseBot):
                     'signal_price': curr_p,
                     'is_short': False,
                     'is_closing': True,
+                    'passive_entry': bool(is_fut_maker and not is_emerg_stop),
+                    'aggressive_exit': bool(is_fut_maker and is_emerg_stop),
                     'signal_reason': stop_reason,
                     'signal_kind': stop_reason,
                     'signal_sources': list(sources or []),
@@ -1518,17 +1662,29 @@ class MABot(BCSBaseBot):
             if not is_native_broker:
                 if not self.is_market_open():
                     logger.debug(
-                        f"[Multik] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
+                        f"[{self._get_bot_label()}] Пропуск внебиржевой свечи во внеторговое время ({c_time_str}, C={c_close})"
                     )
                     return
 
             # Потокобезопасный upsert с моделью «600 закрытых + 1 открытая (601-я)»
             c_key = candle_key({'time': c_time_str})
             is_open_bar = self._is_bar_key_open(c_key, assume_market_open=is_native_broker)
-            prev_open_key = getattr(self, "_tracked_open_bar_key", None)
-            if prev_open_key and c_key and c_key > prev_open_key:
-                # 601-я свеча сформировалась (открылась следующая свеча) -> ставим в очередь синхронизацию хвоста 50 свечей
-                self._schedule_bar_close_sync(prev_open_key)
+            prev_last = self.store.last_candle()
+            prev_last_key = candle_key(prev_last) if prev_last is not None else None
+            prev_open_key = getattr(self, "_tracked_open_bar_key", None) or self.store.open_bar_key()
+            last_synced = getattr(self, "_last_synced_closed_bar_key", None) or ""
+            closed_to_sync: Optional[str] = None
+            if c_key:
+                if not is_open_bar and (not last_synced or c_key > last_synced):
+                    # Из потока пришла только что закрывшаяся свеча — ждём подтверждения по REST
+                    closed_to_sync = c_key
+                elif prev_last_key and c_key > prev_last_key and (not last_synced or prev_last_key > last_synced):
+                    # Открылась новая свеча поверх неподтверждённой предыдущей (даже если _tracked_open_bar_key был None/устарел)
+                    closed_to_sync = prev_last_key
+                elif prev_open_key and c_key > prev_open_key:
+                    closed_to_sync = prev_open_key
+            if closed_to_sync:
+                self._schedule_bar_close_sync(closed_to_sync)
 
             changed = self.store.upsert(
                 {
@@ -1544,7 +1700,7 @@ class MABot(BCSBaseBot):
 
             if is_open_bar:
                 self._tracked_open_bar_key = self.store.open_bar_key() or c_key
-            elif prev_open_key and c_key and c_key > prev_open_key:
+            else:
                 self._tracked_open_bar_key = self.store.open_bar_key()
 
             # Если данные не изменились, пропускаем повторный расчёт
@@ -1556,14 +1712,16 @@ class MABot(BCSBaseBot):
             self.update_indicators()
             self.save_state()
         except Exception as e:
-            logger.debug(f"[Multik] Ошибка обработки live-свечи: {e}")
+            logger.debug(f"[{self._get_bot_label()}] Ошибка обработки live-свечи: {e}")
 
     def _on_price_update(self, price: float) -> None:
         """Callback для обновления последней котировки сделки."""
         try:
-            super()._on_price_update(price)
+            old_p = self.cached_price
+            accepted = super()._on_price_update(price)
+            if not accepted:
+                return
             if price and price > 0:
-                old_p = self.cached_price
                 self.cached_price = price
                 # Для старших таймфреймов (M5..D) и брокеров без нативного свечного стрима
                 # синхронизируем текущую формирующуюся свечу по реальным сделкам без ожидания закрытия бара
@@ -1573,7 +1731,7 @@ class MABot(BCSBaseBot):
                 if old_p != price:
                     self.save_state()
         except Exception as e:
-            logger.debug(f"[Multik] Ошибка обработки цены: {e}")
+            logger.debug(f"[{self._get_bot_label()}] Ошибка обработки цены: {e}")
 
     def calculate_sma(self, candles: List[Dict], period: int) -> Optional[float]:
         return store_calculate_sma(candles, period)
@@ -1794,7 +1952,11 @@ class MABot(BCSBaseBot):
 
             if getattr(self, 'use_elliott', False) and getattr(self, 'elliott_tracker', None) is not None:
                 closed_candles, closed_key = self._get_closed_candles_for_elliott(valid)
-                if closed_candles and closed_key != getattr(self, '_last_elliott_eval_bar_key', None):
+                if (
+                    closed_candles
+                    and closed_key != getattr(self, '_last_elliott_eval_bar_key', None)
+                    and not self._is_closed_bar_awaiting_rest_sync(closed_key)
+                ):
                     self._last_elliott_eval_bar_key = closed_key
                     ew_res = self.elliott_tracker.update(closed_candles, closed_only=True)
                     self._elliott_status = ew_res
@@ -2084,12 +2246,14 @@ class MABot(BCSBaseBot):
     def check_signal_elliott_wave(self) -> Optional[str]:
         if not getattr(self, 'use_elliott', False) or getattr(self, 'elliott_tracker', None) is None:
             return None
+        valid = self.store.valid_candles() if hasattr(self, 'store') else self.candles
+        closed_candles, closed_key = self._get_closed_candles_for_elliott(valid or [])
+        if self._is_closed_bar_awaiting_rest_sync(closed_key):
+            return None
         if getattr(self, '_latched_elliott_signal', None):
             sig = self._latched_elliott_signal
             self._latched_elliott_signal = None
             return sig
-        valid = self.store.valid_candles() if hasattr(self, 'store') else self.candles
-        closed_candles, closed_key = self._get_closed_candles_for_elliott(valid or [])
         if closed_candles and closed_key != getattr(self, '_last_elliott_eval_bar_key', None):
             self._last_elliott_eval_bar_key = closed_key
             ew_res = self.elliott_tracker.update(closed_candles, closed_only=True)
@@ -2121,6 +2285,8 @@ class MABot(BCSBaseBot):
         candles_src = valid if valid is not None else (self.store.valid_candles() if hasattr(self, 'store') else self.candles)
         closed_candles, closed_key = self._get_closed_candles_for_elliott(candles_src or [])
         if not closed_candles:
+            return
+        if self._is_closed_bar_awaiting_rest_sync(closed_key):
             return
         if closed_key is not None and closed_key == getattr(self, '_tema_last_eval_bar_key', None) and getattr(self, 'tema_value', None) is not None:
             return
@@ -2203,7 +2369,11 @@ class MABot(BCSBaseBot):
         """
         if not getattr(self, 'use_tema', False):
             return None
-        self._evaluate_tema_closed_state()
+        candles_src = self.store.valid_candles() if hasattr(self, 'store') else self.candles
+        _, closed_key = self._get_closed_candles_for_elliott(candles_src or [])
+        if self._is_closed_bar_awaiting_rest_sync(closed_key):
+            return None
+        self._evaluate_tema_closed_state(candles_src)
         bar_key = getattr(self, '_tema_last_eval_bar_key', None)
         if bar_key is not None and bar_key == getattr(self, '_tema_startup_bar_key', None):
             return None
@@ -2464,9 +2634,61 @@ class MABot(BCSBaseBot):
         self._last_bias_sources = list(dict.fromkeys(bias_sources))
         return bias_sig
 
+    def _is_bias_market_data_ready(self, now_ts: Optional[float] = None) -> Tuple[bool, str]:
+        """
+        Проверяет, что перед запуском первой сделки по Bias (1-я сделка) получены живые рыночные данные
+        (валидный тик стрима или свежий двухсторонний стакан), чтобы не входить по «холодной»
+        исторической свече или стартовой аномальной REST-котировке.
+        Имеет ограниченный таймаут прогрева (25с на открытом рынке) для малоликвидных контрактов.
+        """
+        if getattr(self, "backtest_mode", False):
+            return True, "backtest"
+        broker_id = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
+        if broker_id in ("paper", "backtest", ""):
+            return True, "paper"
+        if not getattr(self, "use_candle_subscription", True):
+            return True, "no_stream"
+
+        now = float(now_ts) if now_ts is not None else time_module.time()
+        if getattr(self, "_live_price_confirmed", False):
+            return True, "live_stream"
+
+        ob_ts = float(getattr(self, "order_book_update_time", 0.0) or 0.0)
+        c_bid = float(getattr(self, "cached_bid", 0.0) or 0.0)
+        c_ask = float(getattr(self, "cached_ask", 0.0) or 0.0)
+        if ob_ts > 0 and (now - ob_ts) <= 30.0 and c_bid > 0 and c_ask >= c_bid and ((c_ask - c_bid) / c_bid) <= 0.02:
+            self._live_price_confirmed = True
+            return True, "live_orderbook"
+
+        wait_started = float(getattr(self, "_bias_wait_started_ts", 0.0) or 0.0)
+        if wait_started <= 0.0:
+            self._bias_wait_started_ts = now
+            wait_started = now
+
+        warmup_timeout = float(getattr(self, "_bias_warmup_timeout_sec", 25.0) or 25.0)
+        elapsed = max(0.0, now - wait_started)
+        if elapsed < warmup_timeout:
+            if now - float(getattr(self, "_last_bias_warmup_log_ts", 0.0) or 0.0) >= 15.0:
+                self._last_bias_warmup_log_ts = now
+                logger.info(
+                    f"⏳ [Bias Warmup] {self.ticker}: ожидаем первый валидный тик/стакан "
+                    f"перед Bias (1-я сделка) ({elapsed:.0f}/{warmup_timeout:.0f}с)..."
+                )
+            return False, f"waiting_live_data_{elapsed:.0f}s"
+
+        # Таймаут прогрева истёк (малоликвидный инструмент без сделок 25с):
+        # делаем одну валидированную проверку цены через get_current_price (с Price Guard)
+        validated_p = self.get_current_price(force_update=True)
+        if validated_p and float(validated_p) > 0:
+            return True, "warmup_timeout_validated"
+        return False, "no_valid_price_after_warmup"
+
     def check_initial_bias_signal(self) -> Optional[str]:
         """Формирует сигнал входа по текущему направлению тренда (Bias) для первой сделки."""
         if not getattr(self, 'use_bias', False) or getattr(self, 'bias_entry_used', False):
+            return None
+        ready, _ = self._is_bias_market_data_ready()
+        if not ready:
             return None
         return self._evaluate_bias_trend_signal()
 
@@ -2622,7 +2844,8 @@ class MABot(BCSBaseBot):
         threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
         ref_pos_p = float(self.average_price or self.cached_price or 0.0)
         current_invested_rub = self._get_position_invested_rub('buy', ref_pos_p)
-        use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
+        is_fut_maker = self._is_futures_maker_policy_active()
+        use_passive = bool(is_fut_maker or passive_entry or current_invested_rub >= threshold_rub)
 
         if self.order_type != "limit" and not use_passive:
             spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
@@ -2708,10 +2931,16 @@ class MABot(BCSBaseBot):
 
         scale = getattr(self, 'price_scale', 2) or 2
         if use_passive:
-            logger.info(
-                f"🔺 [{self._get_bot_label()}] Пассивный добор LONG по цене спроса (Bid): {qty} шт. по цене {p:.{scale}f} "
-                f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
-            )
+            if is_fut_maker and not passive_entry and current_invested_rub < threshold_rub:
+                logger.info(
+                    f"🔺 [{self._get_bot_label()}] Пассивная (Maker) заявка LONG по цене спроса (Bid): "
+                    f"{qty} шт. по цене {p:.{scale}f} ({percent}%)"
+                )
+            else:
+                logger.info(
+                    f"🔺 [{self._get_bot_label()}] Пассивный добор LONG по цене спроса (Bid): {qty} шт. по цене {p:.{scale}f} "
+                    f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
+                )
             success = self.execute_trade('buy', qty, is_short=False, limit_price=p, passive_entry=True, force_limit=True)
         else:
             logger.info(f"🔺 [{self._get_bot_label()}] Выставление заявки LONG: {qty} шт. по цене {p:.{scale}f} ({percent}%)")
@@ -2757,7 +2986,8 @@ class MABot(BCSBaseBot):
         threshold_rub = float(getattr(self, 'PASSIVE_ACCUMULATION_THRESHOLD_RUB', 100000.0))
         ref_pos_p = float(self.short_average_price or self.cached_price or 0.0)
         current_invested_rub = self._get_position_invested_rub('sell', ref_pos_p)
-        use_passive = bool(passive_entry or current_invested_rub >= threshold_rub)
+        is_fut_maker = self._is_futures_maker_policy_active()
+        use_passive = bool(is_fut_maker or passive_entry or current_invested_rub >= threshold_rub)
 
         if self.order_type != "limit" and not use_passive:
             spread_ok, spread_pct = self._is_orderbook_spread_sane(max_spread_pct=1.5)
@@ -2843,10 +3073,16 @@ class MABot(BCSBaseBot):
 
         scale = getattr(self, 'price_scale', 2) or 2
         if use_passive:
-            logger.info(
-                f"🔻 [{self._get_bot_label()}] Пассивный добор SHORT по цене предложения (Ask): {qty} шт. по цене {p:.{scale}f} "
-                f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
-            )
+            if is_fut_maker and not passive_entry and current_invested_rub < threshold_rub:
+                logger.info(
+                    f"🔻 [{self._get_bot_label()}] Пассивная (Maker) заявка SHORT по цене предложения (Ask): "
+                    f"{qty} шт. по цене {p:.{scale}f} ({percent}%)"
+                )
+            else:
+                logger.info(
+                    f"🔻 [{self._get_bot_label()}] Пассивный добор SHORT по цене предложения (Ask): {qty} шт. по цене {p:.{scale}f} "
+                    f"(уже набрано {current_invested_rub:,.0f} ₽ >= {threshold_rub:,.0f} ₽)"
+                )
             success = self.execute_trade('sell', qty, is_short=True, limit_price=p, passive_entry=True, force_limit=True)
         else:
             logger.info(f"🔻 [{self._get_bot_label()}] Выставление заявки SHORT: {qty} шт. по цене {p:.{scale}f} ({percent}%)")
@@ -2878,30 +3114,81 @@ class MABot(BCSBaseBot):
             return True
         return False
 
+    def _sync_broker_stream_flags(self) -> None:
+        """Синхронизирует флаги состояния стримов с фактическим состоянием подписчика."""
+        broker_id = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
+        if broker_id not in ("finam", "tinkoff", "tbank", "alor"):
+            return
+        sub = getattr(self, "candle_subscriber", None)
+        if sub is None:
+            return
+        self.ws_connected = bool(getattr(sub, "is_connected", False))
+        if hasattr(sub, "orders_stream_connected"):
+            self.orders_stream_connected = bool(getattr(sub, "orders_stream_connected", False))
+        if hasattr(sub, "trades_stream_connected"):
+            self.execution_stream_connected = bool(getattr(sub, "trades_stream_connected", False))
+
     def _check_and_handle_connection(self) -> bool:
         """
-        Проверка доступности торговых сервисов для робота Multik.
-        Multik использует поток рыночных данных (Market Data WS/REST) и REST-эндпоинты БКС.
-        Не блокирует работу робота при отсутствии неиспользуемых WebSocket-потоков портфеля.
+        Универсальная проверка готовности торгового шлюза для всех реальных брокеров
+        (БКС, Финам, Т-Банк, Алор). Переводит робота в recovery_mode при недоступности
+        авторизации/шлюза и инициирует немедленную ресинхронизацию после восстановления.
         """
-        if not self.ensure_valid_token():
-            if not self._connection_state.get('recovery_mode', False):
-                self._enter_recovery_mode("Ошибка авторизации токена БКС")
-                emit_trading_event(
-                    bot_id=getattr(self, 'bot_id', self.ticker),
-                    user_id=getattr(self, 'user_id', None),
-                    category="broker",
-                    severity="error",
-                    title=f"⚠️ {getattr(self, 'name', self.ticker)}: Ошибка токена БКС",
-                    message="Не удалось подтвердить авторизацию токена брокера. Проверьте актуальность токена в профиле.",
-                    ticker=self.ticker,
-                    bot_name=getattr(self, 'name', self.ticker),
-                    broker=getattr(self, 'broker_name', 'БКС')
-                )
+        if getattr(self, "backtest_mode", False):
+            return True
+
+        broker_id = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
+        if broker_id in ("paper", "backtest", ""):
+            return True
+
+        self._sync_broker_stream_flags()
+
+        if broker_id == "bcs":
+            auth_ok = bool(self.ensure_valid_token())
+        elif broker_id in ("finam", "tinkoff", "tbank", "alor"):
+            adapter = getattr(self, "adapter", None)
+            if adapter is not None and hasattr(adapter, "authenticate"):
+                try:
+                    auth_ok = bool(adapter.authenticate())
+                except Exception as auth_err:
+                    logger.debug(f"[{broker_id}] Ошибка проверки авторизации шлюза: {auth_err}")
+                    auth_ok = False
+            else:
+                auth_ok = True
+        else:
+            return True
+
+        broker_label = getattr(self, "broker_name", None) or broker_id.upper()
+
+        if not auth_ok:
+            was_recovery = bool(self._connection_state.get('recovery_mode', False))
+            if not was_recovery:
+                self._enter_recovery_mode(f"Ошибка авторизации / недоступность шлюза {broker_label}")
+                if self._connection_state.get('recovery_mode', False):
+                    emit_trading_event(
+                        bot_id=getattr(self, 'bot_id', self.ticker),
+                        user_id=getattr(self, 'user_id', None),
+                        category="broker",
+                        severity="error",
+                        title=f"⚠️ {getattr(self, 'name', self.ticker)}: Сбой шлюза {broker_label}",
+                        message=(
+                            f"Не удалось подтвердить авторизацию или подключиться к шлюзу брокера ({broker_label}). "
+                            "Торговый цикл переведён в режим ожидания восстановления."
+                        ),
+                        ticker=self.ticker,
+                        bot_name=getattr(self, 'name', self.ticker),
+                        broker=broker_label,
+                    )
             return False
 
         if self._connection_state.get('recovery_mode', False):
-            self._exit_recovery_mode()
+            exited = self._exit_recovery_mode()
+            if exited:
+                # Сбрасываем таймеры периодической синхронизации, чтобы на этом же тике
+                # подтянуть актуальные позиции, баланс и недостающие свечи
+                self._last_periodic_portfolio_sync = 0.0
+                if not getattr(self, "candles", None) or len(self.candles) < 10:
+                    self._last_bcs_candles_sync_attempt_ts = 0.0
 
         return True
 
@@ -2939,10 +3226,23 @@ class MABot(BCSBaseBot):
         """Выполняет одну итерацию стратегии Multik и возвращает рекомендуемый интервал сна в секундах."""
         if True:
             if True:
-                # Проверка готовности торгового шлюза брокера
-                connection_ready = True
-                if getattr(self, "broker_id", "bcs") == "bcs":
-                    connection_ready = self._check_and_handle_connection()
+                # Универсальная проверка готовности торгового шлюза для всех реальных брокеров
+                connection_ready = self._check_and_handle_connection()
+                if not connection_ready:
+                    # При недоступности шлюза / ошибке авторизации не гоняем REST-запросы
+                    # (котировки, сверку заявок, портфель, баланс) — ждём восстановления в спокойном цикле.
+                    self.check_daily_loss_limit()
+                    self.save_state()
+                    backoff_rem = 0.0
+                    adapter = getattr(self, "adapter", None)
+                    if adapter is not None and hasattr(adapter, "get_auth_backoff_remaining"):
+                        try:
+                            backoff_rem = float(adapter.get_auth_backoff_remaining() or 0.0)
+                        except Exception:
+                            backoff_rem = 0.0
+                    if backoff_rem > 0.0:
+                        return max(5.0, min(15.0, backoff_rem))
+                    return 10.0
 
                 # Котировка, формирование live-бара и индикаторы:
                 # Для БКС и Т-Банка живая свеча формируется строго по существующим тикам/свечам из потока брокера,
@@ -2976,6 +3276,8 @@ class MABot(BCSBaseBot):
                 market_open = self.is_market_open()
                 was_market_open = getattr(self, '_prev_loop_market_open', None)
                 self._prev_loop_market_open = market_open
+                if market_open:
+                    self._last_closed_market_warn_key = None
 
                 guard_sleep = self._pre_tick_guard(now_loop, curr_p, market_open)
                 if guard_sleep is not None:
@@ -3020,6 +3322,7 @@ class MABot(BCSBaseBot):
                 #   2) при пустом/неполном хранилище (если старт не смог загрузить историю) — повтор с backoff 60с;
                 #   3) при ws_reconnect / session_open — добор 50 свечей (с авто-переходом на полную при разрыве > 50 баров);
                 #   4) страховочный редкий добор хвоста 50 свечей раз в час для длинных ТФ (H4/D/W).
+                pending_bar_close_sleep: Optional[float] = None
                 if connection_ready and not getattr(self, 'backtest_mode', False):
                     min_sync_bars = 3 if self._is_weekly_timeframe() else max(self.slow_period, 10)
                     last_attempt_ts = float(getattr(self, '_last_bcs_candles_sync_attempt_ts', 0.0) or 0.0)
@@ -3030,7 +3333,8 @@ class MABot(BCSBaseBot):
                         retries = int(getattr(self, "_pending_bar_close_retries", 0) or 0)
                         wait_sec = 8.0 if retries > 0 else float(getattr(self, "_bar_close_sync_delay_sec", 4.0) or 4.0)
                         ref_ts = last_attempt_ts if retries > 0 else float(getattr(self, "_pending_bar_close_detected_ts", 0.0) or 0.0)
-                        if (now_loop - ref_ts) >= wait_sec:
+                        elapsed_wait = now_loop - ref_ts
+                        if elapsed_wait >= wait_sec:
                             ok_close = self._sync_bcs_historical_candles(
                                 reason="bar_close",
                                 tail_count=self._tail_sync_candles,
@@ -3043,8 +3347,13 @@ class MABot(BCSBaseBot):
                             else:
                                 self._pending_bar_close_retries = retries + 1
                                 if self._pending_bar_close_retries >= 2:
+                                    self._bar_close_sync_exhausted_key = pending_close_k
                                     self._pending_bar_close_sync_key = None
                                     self._pending_bar_close_retries = 0
+                                    self.update_indicators()
+                        else:
+                            remaining_wait = max(0.5, wait_sec - elapsed_wait + 0.1)
+                            pending_bar_close_sleep = min(5.0, remaining_wait)
 
                     if not synced_this_tick and len(self.store.closed_candles()) < min_sync_bars:
                         if (now_loop - last_attempt_ts) >= 60.0:
@@ -3083,7 +3392,7 @@ class MABot(BCSBaseBot):
                         self.sync_positions(force_rest=True)
                         self.update_balance()
                     except Exception as sync_err:
-                        logger.debug(f"[Multik] Ошибка периодической сверки портфеля: {sync_err}")
+                        logger.debug(f"[{self._get_bot_label()}] Ошибка периодической сверки портфеля: {sync_err}")
 
                 # Сброс пика цены при отсутствии открытой позиции
                 if not self.position_open and not self.short_position_open:
@@ -3653,6 +3962,7 @@ class MABot(BCSBaseBot):
                     getattr(self, 'use_tema', False)
                     and int(getattr(self, 'tema_flat_exit_bars', 0) or 0) > 0
                     and getattr(self, '_tema_flat_exit_triggered', False)
+                    and not self._has_pending_closed_bar_rest_sync()
                     and connection_ready
                     and (market_open or defer_clr_exit)
                     and not same_adverse_bar
@@ -3796,11 +4106,21 @@ class MABot(BCSBaseBot):
                                 },
                                 reason="SIGNAL_OUTSIDE_SESSION"
                             )
-                        if time_module.time() - getattr(self, '_last_closed_market_warn', 0.0) > 300.0:
+                        last_c_warn = self.store.last_candle() if hasattr(self, "store") else (self.candles[-1] if getattr(self, "candles", None) else None)
+                        signal_bar_key = (
+                            (candle_key(last_c_warn) if last_c_warn is not None else None)
+                            or getattr(self, '_tema_last_eval_bar_key', None)
+                            or getattr(self, '_last_elliott_eval_bar_key', None)
+                            or curr_bar_key
+                            or ''
+                        )
+                        closed_warn_key = (signal, signal_bar_key, bool(is_closing_intent), bool(is_short_intent))
+                        if can_write_def or getattr(self, '_last_closed_market_warn_key', None) != closed_warn_key:
                             logger.info(
-                                f"⏸️ [Multik] Торговая сессия закрыта. Сигнал {signal} по {self.ticker} сохранен в очередь "
+                                f"⏸️ [{self._get_bot_label()}] Торговая сессия закрыта. Сигнал {signal} по {self.ticker} сохранен в очередь "
                                 f"и будет автоматически подан при открытии торгов."
                             )
+                            self._last_closed_market_warn_key = closed_warn_key
                             self._last_closed_market_warn = time_module.time()
                     signal = None
                     signal_sources = []
@@ -3850,11 +4170,14 @@ class MABot(BCSBaseBot):
                                             self.update_balance()
                                             self.sync_positions(force_rest=True)
                                     except Exception as lo_err:
-                                        logger.debug(f"[Multik] Ошибка проверки GetOrders перед заявкой вдогонку: {lo_err}")
+                                        logger.debug(f"[{self._get_bot_label()}] Ошибка проверки GetOrders перед заявкой вдогонку: {lo_err}")
 
                                 signal = 'BUY' if def_side_chk == 'buy' else 'SELL'
                                 is_deferred_execution = True
                                 deferred_reason = def_reason_chk
+                                if def_reason_chk in ('REVERSE_TO_LONG', 'REVERSE_TO_SHORT'):
+                                    # Изолируем счетчик перестановок для новой входной ноги после закрытия позиции
+                                    self._last_chase_count = 0
                                 signal_sources = list(self.deferred_order.get('signal_sources') or [])
                                 signal_kind = str(
                                     self.deferred_order.get('signal_kind')
@@ -3947,8 +4270,13 @@ class MABot(BCSBaseBot):
                                 close_src_keys = list(signal_sources) if signal_sources else [k for k, v in trig_src.items() if v == 'BUY']
                                 close_reason_val = (
                                     signal_kind
-                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit'))
+                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit', 'expiration'))
                                     else 'indicator'
+                                )
+                                def_aggr_short = (
+                                    bool(self.deferred_order.get('aggressive_exit'))
+                                    if (is_deferred_execution and isinstance(getattr(self, 'deferred_order', None), dict) and 'aggressive_exit' in self.deferred_order)
+                                    else None
                                 )
                                 logger.info(
                                     f"🔺 Сигнал BUY: закрытие позиции SHORT ({self.short_quantity} шт.) "
@@ -3961,7 +4289,7 @@ class MABot(BCSBaseBot):
                                     'sources': list(close_src_keys),
                                 }
                                 try:
-                                    closed_short_ok = self.close_short()
+                                    closed_short_ok = self.close_short(aggressive_exit=def_aggr_short)
                                 finally:
                                     self._next_order_context = None
                                 if closed_short_ok:
@@ -3980,6 +4308,7 @@ class MABot(BCSBaseBot):
                                                 'signal_price': curr_p,
                                                 'is_short': False,
                                                 'is_closing': False,
+                                                'chases_count': 0,
                                                 'signal_reason': 'reverse',
                                                 'signal_kind': 'reverse',
                                                 'signal_sources': list(close_src_keys),
@@ -4099,8 +4428,13 @@ class MABot(BCSBaseBot):
                                 close_src_keys = list(signal_sources) if signal_sources else [k for k, v in trig_src.items() if v == 'SELL']
                                 close_reason_val = (
                                     signal_kind
-                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit'))
+                                    if (is_deferred_execution and signal_kind in ('breakeven', 'adverse_exit', 'trailing_stop', 'breakdown_cross', 'tema_flat_exit', 'expiration'))
                                     else 'indicator'
+                                )
+                                def_aggr_long = (
+                                    bool(self.deferred_order.get('aggressive_exit'))
+                                    if (is_deferred_execution and isinstance(getattr(self, 'deferred_order', None), dict) and 'aggressive_exit' in self.deferred_order)
+                                    else None
                                 )
                                 logger.info(
                                     f"🔻 Сигнал SELL: закрытие позиции LONG ({self.current_quantity} шт.) "
@@ -4113,7 +4447,7 @@ class MABot(BCSBaseBot):
                                     'sources': list(close_src_keys),
                                 }
                                 try:
-                                    closed_long_ok = self.close_long()
+                                    closed_long_ok = self.close_long(aggressive_exit=def_aggr_long)
                                 finally:
                                     self._next_order_context = None
                                 if closed_long_ok:
@@ -4132,6 +4466,7 @@ class MABot(BCSBaseBot):
                                                 'signal_price': curr_p,
                                                 'is_short': True,
                                                 'is_closing': False,
+                                                'chases_count': 0,
                                                 'signal_reason': 'reverse',
                                                 'signal_kind': 'reverse',
                                                 'signal_sources': list(close_src_keys),
@@ -4247,5 +4582,5 @@ class MABot(BCSBaseBot):
                                                 self._last_chase_count = 0
 
                 self.save_state()
-                return 5.0
+                return pending_bar_close_sleep if pending_bar_close_sleep is not None else 5.0
         return 5.0

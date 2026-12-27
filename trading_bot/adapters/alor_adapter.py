@@ -67,12 +67,18 @@ class AlorAdapter(BaseExchangeAdapter):
 
         self._portfolio_cache_lock = threading.Lock()
         self._auth_lock = threading.Lock()
+        self._auth_fail_count: int = 0
+        self._auth_backoff_until: float = 0.0
+        self._last_auth_error_log_ts: float = 0.0
+        self._suppressed_auth_errors: int = 0
         self._balance_cache: Optional[AccountBalance] = None
         self._balance_cache_time: float = 0.0
         self._positions_cache: Optional[List[Position]] = None
         self._positions_cache_time: float = 0.0
 
     PORTFOLIO_CACHE_TTL = 2.5
+    AUTH_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+    AUTH_ERROR_LOG_INTERVAL = 300.0
 
     @staticmethod
     def _to_alor_board(class_code: Optional[str]) -> str:
@@ -120,6 +126,43 @@ class AlorAdapter(BaseExchangeAdapter):
     def broker_name(self) -> str:
         return self._broker_name
 
+    def _reset_auth_backoff(self) -> None:
+        if self._auth_fail_count > 0:
+            suppressed = self._suppressed_auth_errors
+            extra = f" (после {self._auth_fail_count} неудач, подавлено {suppressed} повторных сообщений)" if suppressed > 0 else ""
+            logger.info(f"🟢 [Алор Adapter] Связь с API авторизации восстановлена{extra}.")
+        self._auth_fail_count = 0
+        self._auth_backoff_until = 0.0
+        self._last_auth_error_log_ts = 0.0
+        self._suppressed_auth_errors = 0
+
+    def _record_auth_failure(self, err_detail: str) -> None:
+        now = time_module.time()
+        self._auth_fail_count += 1
+        step_idx = min(self._auth_fail_count - 1, len(self.AUTH_BACKOFF_STEPS) - 1)
+        backoff_sec = self.AUTH_BACKOFF_STEPS[step_idx]
+        self._auth_backoff_until = now + backoff_sec
+
+        should_log = (
+            self._auth_fail_count == 1
+            or (now - self._last_auth_error_log_ts) >= self.AUTH_ERROR_LOG_INTERVAL
+        )
+        if should_log:
+            suppressed = self._suppressed_auth_errors
+            self._suppressed_auth_errors = 0
+            self._last_auth_error_log_ts = now
+            supp_txt = f" (подавлено {suppressed} повторных ошибок)" if suppressed > 0 else ""
+            logger.error(f"[Алор Adapter] {err_detail}{supp_txt}. Повтор через {int(backoff_sec)}с...")
+        else:
+            self._suppressed_auth_errors += 1
+            logger.debug(
+                f"[Алор Adapter] Повторная ошибка авторизации (#{self._auth_fail_count}, пауза {int(backoff_sec)}с): {err_detail}"
+            )
+
+    def get_auth_backoff_remaining(self) -> float:
+        rem = float(self._auth_backoff_until) - time_module.time()
+        return max(0.0, rem)
+
     def authenticate(self) -> bool:
         if not self.refresh_token:
             return False
@@ -130,19 +173,25 @@ class AlorAdapter(BaseExchangeAdapter):
             now = time_module.time()
             if self.jwt_token and now < self.jwt_expiry - 60:
                 return True
+            if self._auth_fail_count > 0 and now < self._auth_backoff_until:
+                return False
             try:
                 url = f"{self.OAUTH_URL}?token={self.refresh_token}"
                 resp = requests.post(url, timeout=10)
                 if resp.status_code == 200:
                     data = resp.json()
-                    self.jwt_token = data.get("AccessToken")
-                    self.jwt_expiry = now + 1800  # 30 min JWT lifetime
-                    logger.info(f"🔑 [Алор Adapter] Авторизация успешна (JWT получен)")
-                    return True
+                    tok = data.get("AccessToken")
+                    if tok:
+                        self.jwt_token = tok
+                        self.jwt_expiry = now + 1800  # 30 min JWT lifetime
+                        self._reset_auth_backoff()
+                        logger.info(f"🔑 [Алор Adapter] Авторизация успешна (JWT получен)")
+                        return True
+                    self._record_auth_failure("Ошибка обновления JWT: пустой AccessToken")
                 else:
-                    logger.error(f"[Алор Adapter] Ошибка обновления JWT: {resp.text[:200]}")
+                    self._record_auth_failure(f"Ошибка обновления JWT (HTTP {resp.status_code}): {resp.text[:200]}")
             except Exception as e:
-                logger.error(f"[Алор Adapter] Сетевая ошибка авторизации: {e}")
+                self._record_auth_failure(f"Сетевая ошибка авторизации: {e}")
             return False
 
     def get_jwt_token(self) -> Optional[str]:
@@ -427,14 +476,11 @@ class AlorAdapter(BaseExchangeAdapter):
         if is_futures_class_code(resolved_class):
             spec = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if spec:
+                # Из MOEX ISS добираем только биржевые константы контракта; ГО (initial_margin) — строго от брокера
                 if price_step <= 0 or price_step == 0.01:
                     price_step = float(spec.get("price_step") or price_step)
                 if step_price is None or step_price <= 0:
                     step_price = spec.get("step_price")
-                if initial_margin_buy is None:
-                    initial_margin_buy = spec.get("initial_margin_buy")
-                if initial_margin_sell is None:
-                    initial_margin_sell = spec.get("initial_margin_sell")
                 if not expiration_date:
                     expiration_date = spec.get("expiration_date")
                 if not basic_asset:
@@ -461,6 +507,32 @@ class AlorAdapter(BaseExchangeAdapter):
         )
         self._ticker_info_cache[clean] = info
         return info
+
+    def get_best_bid_ask(self, ticker: str, class_code: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Запрашивает свежие лучшие цены стакана (best_bid, best_ask) через Alor REST API."""
+        clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        is_fut = is_futures_class_code(eff_cc)
+        if self.authenticate():
+            try:
+                url = f"{self.BASE_URL}/md/v2/orderbooks/MOEX/{clean}"
+                params: Dict[str, Any] = {"depth": 1}
+                if is_fut:
+                    params["instrumentGroup"] = "RFUD"
+                resp = self.session.get(url, params=params, headers=self._headers(), timeout=5)
+                if resp.status_code != 200 and is_fut:
+                    resp = self.session.get(url, params={"depth": 1}, headers=self._headers(), timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    bids = data.get("bids") or []
+                    asks = data.get("asks") or []
+                    b_price = float((bids[0].get("price") if isinstance(bids[0], dict) else 0.0) or 0.0) if bids else 0.0
+                    a_price = float((asks[0].get("price") if isinstance(asks[0], dict) else 0.0) or 0.0) if asks else 0.0
+                    if b_price > 0 and a_price > 0 and a_price >= b_price:
+                        return (b_price, a_price)
+            except Exception as e:
+                logger.debug(f"[Алор REST] get_best_bid_ask({clean}): {e}")
+        return None
 
     def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.strip().upper()

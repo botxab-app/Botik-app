@@ -285,6 +285,10 @@ class BCSBaseBot:
         self.last_balance_check: float = 0
         self.cached_price: Optional[float] = None
         self.last_price_fetch: float = 0
+        self._live_price_confirmed: bool = False
+        self._bot_started_at: float = time_module.time()
+        self._pending_price_outlier: Optional[Tuple[float, float]] = None
+        self._last_price_guard_log_ts: float = 0.0
         self._configured_order_type: str = str(order_type or "market").strip().lower()
         self._session_limit_override: bool = False
         self._market_reject_count: int = 0
@@ -891,12 +895,12 @@ class BCSBaseBot:
                     on_trades_update=self._on_tbank_order_trades,
                 )
                 self.candle_subscriber.start(instruments, time_frame)
-                self.ws_connected = True
-                self.orders_stream_connected = True
-                self.execution_stream_connected = True
+                self.ws_connected = bool(getattr(self.candle_subscriber, "is_connected", False))
+                self.orders_stream_connected = bool(getattr(self.candle_subscriber, "orders_stream_connected", False))
+                self.execution_stream_connected = bool(getattr(self.candle_subscriber, "trades_stream_connected", False))
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
-                logger.info(f"🚀 [T-Bank] Bidirectional gRPC / WebSocket MarketDataStream + OrdersStream успешно подключены для {instruments} (ТФ: {time_frame})")
+                logger.info(f"🚀 [T-Bank] Bidirectional gRPC / WebSocket MarketDataStream + OrdersStream запущены для {instruments} (ТФ: {time_frame})")
                 return
 
         if getattr(self, "broker_id", "bcs") == "alor":
@@ -916,10 +920,10 @@ class BCSBaseBot:
                     on_orderbook_update=self._on_orderbook_update
                 )
                 self.candle_subscriber.start(instruments, time_frame)
-                self.ws_connected = True
+                self.ws_connected = bool(getattr(self.candle_subscriber, "is_connected", False))
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
-                logger.info(f"🚀 [Алор] WebSocket Market Data Stream успешно запущен для {instruments} (ТФ: {time_frame})")
+                logger.info(f"🚀 [Алор] WebSocket Market Data Stream запущен для {instruments} (ТФ: {time_frame})")
                 return
 
         if getattr(self, "broker_id", "bcs") == "finam":
@@ -944,7 +948,9 @@ class BCSBaseBot:
                     on_trade_update=self._on_finam_order_trade,
                 )
                 self.candle_subscriber.start(instruments, time_frame)
-                self.ws_connected = True
+                self.ws_connected = bool(getattr(self.candle_subscriber, "is_connected", False))
+                self.orders_stream_connected = bool(getattr(self.candle_subscriber, "orders_stream_connected", False))
+                self.execution_stream_connected = bool(getattr(self.candle_subscriber, "trades_stream_connected", False))
                 if hasattr(self.adapter, 'stream_subscriber'):
                     self.adapter.stream_subscriber = self.candle_subscriber
                 logger.info(f"🚀 [Финам] gRPC / WebSocket Stream (Quotes, Bars, Orders, Trades) запущен для {instruments} (ТФ: {time_frame})")
@@ -964,12 +970,94 @@ class BCSBaseBot:
         except Exception:
             pass
 
-    def _on_price_update(self, price: float):
-        if price and price > 0:
-            self.cached_price = price
-            self.last_price_fetch = time_module.time()
-            if hasattr(self, 'adapter') and hasattr(self.adapter, 'update_cached_stream_price'):
-                self.adapter.update_cached_stream_price(price, ticker=self.ticker)
+    def _validate_market_price(
+        self,
+        candidate_price: float,
+        source: str = "adapter",
+        max_deviation_pct: float = 4.0,
+    ) -> Tuple[bool, str]:
+        """
+        Защита от аномальных стартовых и единичных выбросных котировок
+        (например, 5722.00 при последней свече 5409.00 или при живом стакане 5408..5410).
+        - Для backtest_mode всегда пропускает цену без искажения.
+        - Проверяет отклонение от свежего двухстороннего стакана (<=30с, спред <=2%).
+        - Проверяет отклонение от последней валидной свечи / опорной цены; для потока сделок (stream)
+          реальный гэп подтверждается либо свежим стаканом, либо двумя подряд согласованными тиками в пределах 10с.
+        """
+        try:
+            cand = float(candidate_price or 0.0)
+        except (TypeError, ValueError):
+            return False, "invalid_number"
+        if cand <= 0:
+            return False, "non_positive"
+        if getattr(self, "backtest_mode", False):
+            return True, ""
+
+        now = time_module.time()
+
+        # 1. Проверяем свежий двухсторонний стакан (самый надёжный рыночный ориентир)
+        ob_mid = 0.0
+        ob_ts = float(getattr(self, "order_book_update_time", 0.0) or 0.0)
+        c_bid = float(getattr(self, "cached_bid", 0.0) or 0.0)
+        c_ask = float(getattr(self, "cached_ask", 0.0) or 0.0)
+        if ob_ts > 0 and (now - ob_ts) <= 30.0 and c_bid > 0 and c_ask >= c_bid and ((c_ask - c_bid) / c_bid) <= 0.02:
+            ob_mid = (c_bid + c_ask) / 2.0
+            dev_ob_pct = abs(cand - ob_mid) / ob_mid * 100.0
+            if dev_ob_pct > max_deviation_pct:
+                return False, f"deviates {dev_ob_pct:.2f}% from live orderbook mid={ob_mid:.4f}"
+            # Котировка согласуется со свежим стаканом (в том числе при реальном утреннем гэпе!)
+            self._pending_price_outlier = None
+            return True, ""
+
+        # 2. Опорная цена из последней валидной свечи (или подтверждённой cached_price)
+        ref_p = 0.0
+        candles = getattr(self, "candles", None) or []
+        if candles:
+            try:
+                ref_p = float(candles[-1].get("close") or 0.0)
+            except (TypeError, ValueError, AttributeError):
+                ref_p = 0.0
+        if ref_p <= 0:
+            ref_p = float(getattr(self, "cached_price", 0.0) or 0.0)
+
+        if ref_p > 0:
+            dev_ref_pct = abs(cand - ref_p) / ref_p * 100.0
+            if dev_ref_pct > max_deviation_pct:
+                # Для живого потока сделок допускаем подтверждение реального гэпа вторым согласованным тиком за 10с
+                if source == "stream":
+                    pending = getattr(self, "_pending_price_outlier", None)
+                    if pending and (now - pending[1]) <= 10.0 and pending[0] > 0:
+                        if abs(cand - pending[0]) / pending[0] <= 0.01:
+                            self._pending_price_outlier = None
+                            return True, "confirmed_gap"
+                    self._pending_price_outlier = (cand, now)
+                return False, f"deviates {dev_ref_pct:.2f}% from ref={ref_p:.4f} (limit {max_deviation_pct:.1f}%)"
+
+        self._pending_price_outlier = None
+        return True, ""
+
+    def _log_anomalous_price_rejected(self, price: float, source: str, reason: str) -> None:
+        now = time_module.time()
+        if now - float(getattr(self, "_last_price_guard_log_ts", 0.0) or 0.0) >= 60.0:
+            self._last_price_guard_log_ts = now
+            logger.warning(
+                f"🛡️ [Price Guard] Отклонена аномальная котировка {self.ticker} ({source}): "
+                f"{price} ({reason}). Используется последняя валидная цена={getattr(self, 'cached_price', None)}."
+            )
+
+    def _on_price_update(self, price: float) -> bool:
+        if not price or price <= 0:
+            return False
+        ok, reason = self._validate_market_price(price, source="stream", max_deviation_pct=5.0)
+        if not ok:
+            self._log_anomalous_price_rejected(price, "stream", reason)
+            return False
+        self.cached_price = price
+        self.last_price_fetch = time_module.time()
+        self._live_price_confirmed = True
+        if hasattr(self, 'adapter') and hasattr(self.adapter, 'update_cached_stream_price'):
+            self.adapter.update_cached_stream_price(price, ticker=self.ticker)
+        return True
 
     def _on_candle_update(self, candle):
         if self.last_candle_callback:
@@ -980,8 +1068,13 @@ class BCSBaseBot:
         if hasattr(self, 'realtime_candle'):
             self.realtime_candle = candle.to_dict()
         if hasattr(self, 'cached_price') and candle.close:
-            self.cached_price = candle.close
-            self.last_price_fetch = time_module.time()
+            ok, reason = self._validate_market_price(candle.close, source="stream", max_deviation_pct=5.0)
+            if ok:
+                self.cached_price = candle.close
+                self.last_price_fetch = time_module.time()
+                self._live_price_confirmed = True
+            else:
+                self._log_anomalous_price_rejected(candle.close, "stream_candle", reason)
 
     def stop_candle_subscription(self):
         if self.candle_subscriber:
@@ -1101,9 +1194,7 @@ class BCSBaseBot:
                             meta["order_id"] = order_id
                         if meta.get("is_short") and not meta.get("is_closing"):
                             self._short_reject_count = 0
-                    self._last_chase_count = 0
-                    if not self._should_preserve_deferred_on_fill(meta):
-                        self.clear_deferred_order()
+                    pending_rev_tinkoff = self._prepare_deferred_on_fill(meta)
 
                     delta_qty = max(0.0, exec_qty - already_applied)
                     if exec_qty > 0:
@@ -1155,6 +1246,7 @@ class BCSBaseBot:
                     )
                 if delta_qty > 0:
                     self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
+                self._restore_pending_reverse_if_flat(meta, pending_rev_tinkoff)
                 for rm_key in (tracked_key, req_id, order_id):
                     if rm_key:
                         self._remove_active_order(rm_key)
@@ -1454,9 +1546,7 @@ class BCSBaseBot:
                             meta["order_id"] = order_id
                         if meta.get("is_short") and not meta.get("is_closing"):
                             self._short_reject_count = 0
-                    self._last_chase_count = 0
-                    if not self._should_preserve_deferred_on_fill(meta):
-                        self.clear_deferred_order()
+                    pending_rev_finam = self._prepare_deferred_on_fill(meta)
 
                     delta_qty = max(0.0, exec_qty - already_applied)
                     if exec_qty > 0:
@@ -1507,6 +1597,7 @@ class BCSBaseBot:
                     )
                 if delta_qty > 0:
                     self._apply_local_execution(side_code, delta_qty, avg_price, is_closing=bool((meta or {}).get("is_closing", False)))
+                self._restore_pending_reverse_if_flat(meta, pending_rev_finam)
                 for rm_key in (tracked_key, cid, order_id):
                     if rm_key:
                         self._remove_active_order(rm_key)
@@ -2047,8 +2138,9 @@ class BCSBaseBot:
                 self.cached_bid = self.last_order_book.bids[0].price
                 self.cached_ask = self.last_order_book.asks[0].price
                 self.cached_spread = self.cached_ask - self.cached_bid
-                if (self.cached_price is None or self.cached_price <= 0) and self.cached_bid > 0 and self.cached_ask >= self.cached_bid:
-                    if ((self.cached_ask - self.cached_bid) / self.cached_bid) <= 0.02:
+                if self.cached_bid > 0 and self.cached_ask >= self.cached_bid and ((self.cached_ask - self.cached_bid) / self.cached_bid) <= 0.02:
+                    self._live_price_confirmed = True
+                    if self.cached_price is None or self.cached_price <= 0:
                         self.cached_price = (self.cached_bid + self.cached_ask) / 2
                         self.last_price_fetch = time_module.time()
             elif self.last_order_book.bids:
@@ -2247,9 +2339,8 @@ class BCSBaseBot:
                     meta = self._active_order_meta.get(client_order_id, {})
                     if meta.get('is_short') and not meta.get('is_closing'):
                         self._short_reject_count = 0
-                    self._last_chase_count = 0
-                    if not self._should_preserve_deferred_on_fill(meta):
-                        self.clear_deferred_order()
+                    pending_rev_bcs_ord = self._prepare_deferred_on_fill(meta)
+                    self._restore_pending_reverse_if_flat(meta, pending_rev_bcs_ord)
                     applied_so_far = float((meta or {}).get('applied_qty', 0.0) or 0.0)
                     target_q = float((meta or {}).get('quantity', 0.0) or ord_qty or 0.0)
                     if target_q > 0 and applied_so_far >= target_q - 1e-6:
@@ -2432,9 +2523,8 @@ class BCSBaseBot:
                             meta_for_exec['status'] = OrderStatus.FILLED
                             if meta_for_exec.get('is_short') and not meta_for_exec.get('is_closing'):
                                 self._short_reject_count = 0
-                        self._last_chase_count = 0
-                        if not self._should_preserve_deferred_on_fill(meta_for_exec):
-                            self.clear_deferred_order()
+                        pending_rev_bcs_exec = self._prepare_deferred_on_fill(meta_for_exec)
+                        self._restore_pending_reverse_if_flat(meta_for_exec, pending_rev_bcs_exec)
                     for rm_key in (client_order_id, order_id):
                         if rm_key:
                             self._remove_active_order(rm_key)
@@ -3897,8 +3987,14 @@ class BCSBaseBot:
                 self.minimum_step = self.price_step
                 self.price_scale = int(moex_spec.get("price_scale") if moex_spec.get("price_scale") is not None else 0)
                 self.step_price = moex_spec.get("step_price")
-                self.initial_margin_buy = moex_spec.get("initial_margin_buy")
-                self.initial_margin_sell = moex_spec.get("initial_margin_sell")
+                broker_id_norm = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
+                is_real_broker = (
+                    not getattr(self, "backtest_mode", False)
+                    and broker_id_norm not in ("paper", "backtest", "")
+                )
+                if not is_real_broker:
+                    self.initial_margin_buy = moex_spec.get("initial_margin_buy")
+                    self.initial_margin_sell = moex_spec.get("initial_margin_sell")
                 self.expiration_date = moex_spec.get("expiration_date")
                 self.basic_asset = moex_spec.get("basic_asset")
                 self.is_can_short = True
@@ -3986,7 +4082,7 @@ class BCSBaseBot:
             if hasattr(self, 'last_price_fetch') and (now - self.last_price_fetch) < 15:
                 return self.cached_price
 
-        # 2. Опрашиваем актуальную цену у адаптера брокера (Т-Банк, БКС и т.д.)
+        # 2. Опрашиваем актуальную цену у адаптера брокера (Т-Банк, БКС, Финам и т.д.)
         if hasattr(self, 'adapter') and self.adapter:
             cls_code = getattr(self, 'class_code', None)
             try:
@@ -3994,16 +4090,22 @@ class BCSBaseBot:
             except TypeError:
                 p = self.adapter.get_ticker_price(self.ticker)
             if p and p > 0:
-                self.cached_price = p
-                self.last_price_fetch = now
-                return p
+                ok, reason = self._validate_market_price(p, source="adapter", max_deviation_pct=4.0)
+                if ok:
+                    self.cached_price = p
+                    self.last_price_fetch = now
+                    return p
+                self._log_anomalous_price_rejected(p, "adapter", reason)
 
         # 3. REST БКС / стакан
         p = self._get_price_rest()
         if p and p > 0:
-            self.cached_price = p
-            self.last_price_fetch = now
-            return p
+            ok, reason = self._validate_market_price(p, source="rest", max_deviation_pct=4.0)
+            if ok:
+                self.cached_price = p
+                self.last_price_fetch = now
+                return p
+            self._log_anomalous_price_rejected(p, "rest", reason)
 
         if self.last_order_book and self.last_order_book.bids and self.last_order_book.asks:
             b_p = float(getattr(self.last_order_book.bids[0], 'price', 0.0) or 0.0)
@@ -4046,6 +4148,10 @@ class BCSBaseBot:
                     if b_p > 0 and a_p > 0 and a_p >= b_p and ((a_p - b_p) / b_p) <= 0.02:
                         p = (b_p + a_p) / 2
                     if p > 0:
+                        ok, reason = self._validate_market_price(p, source="rest", max_deviation_pct=4.0)
+                        if not ok:
+                            self._log_anomalous_price_rejected(p, "rest", reason)
+                            return None
                         self.cached_price = p
                         self.last_price_fetch = time_module.time()
                         return p
@@ -4194,47 +4300,165 @@ class BCSBaseBot:
         except Exception:
             return round(round(float(price) / float(step)) * float(step), scale)
 
+    EMERGENCY_PROTECTIVE_EXIT_REASONS = frozenset({
+        "adverse_exit",
+        "trailing_stop",
+        "breakdown_cross",
+        "expiration",
+    })
+
+    def _is_futures_maker_policy_active(self) -> bool:
+        """
+        Возвращает True, если для текущего робота действует политика Варианта 2 (FORTS):
+        - Входы (open_long/open_short) и штатные выходы (indicator/breakeven/tema_flat_exit) — строго пассивно (Maker: BUY по Bid, SELL по Ask).
+        - Защитные аварийные выходы (adverse_exit/trailing_stop/breakdown_cross/expiration) — агрессивно (Taker: SELL по Bid, BUY по Ask, со сдвигом на 1–2 шага при Order Chasing).
+        """
+        if getattr(self, 'backtest_mode', False):
+            return False
+        return (
+            str(getattr(self, 'bot_type', '') or '').strip().lower() == 'futures'
+            or is_futures_class_code(getattr(self, 'class_code', None))
+        )
+
+    def _is_emergency_protective_exit_reason(self, reason: Optional[str] = None) -> bool:
+        """Определяет, относится ли причина закрытия к аварийным защитным выходам (агрессивное исполнение)."""
+        r = str(reason or '').strip().lower()
+        if not r:
+            ctx = getattr(self, '_next_order_context', None)
+            if isinstance(ctx, dict) and ctx.get('reason'):
+                r = str(ctx.get('reason')).strip().lower()
+        if not r:
+            r = str(getattr(self, '_last_close_reason', '') or '').strip().lower()
+        return r in self.EMERGENCY_PROTECTIVE_EXIT_REASONS
+
+    def _refresh_orderbook_if_stale(self, max_age: float = 30.0) -> bool:
+        """
+        Если кэшированный стакан устарел (> max_age сек) или отсутствует, запрашивает свежие
+        лучшие цены (best_bid, best_ask) у брокерского адаптера (или REST БКС) и обновляет кэш.
+        """
+        now = time_module.time()
+        ob_age = now - float(getattr(self, 'order_book_update_time', 0.0) or 0.0)
+        if (
+            ob_age <= max_age
+            and self.cached_bid
+            and self.cached_ask
+            and self.cached_bid > 0
+            and self.cached_ask > 0
+            and self.cached_ask >= self.cached_bid
+        ):
+            return True
+
+        if getattr(self, 'backtest_mode', False) or not self.ticker:
+            return False
+
+        bid_ask: Optional[Tuple[float, float]] = None
+        if hasattr(self, 'adapter') and self.adapter and hasattr(self.adapter, 'get_best_bid_ask'):
+            try:
+                try:
+                    bid_ask = self.adapter.get_best_bid_ask(self.ticker, class_code=getattr(self, 'class_code', None))
+                except TypeError:
+                    bid_ask = self.adapter.get_best_bid_ask(self.ticker)
+            except Exception as e:
+                logger.debug(f"[{self.ticker}] Ошибка обновления стакана через адаптер: {e}")
+        elif not (hasattr(self, 'adapter') and self.adapter) and self.ensure_valid_token():
+            try:
+                url = f"{self.base_url}/trade-api-market-data-connector/api/v1/orderbook"
+                resp = self.session.get(
+                    url,
+                    headers={'Authorization': f'Bearer {self.access_token}'},
+                    params={'classCode': self.class_code, 'ticker': self.ticker, 'depth': 1},
+                    timeout=5,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    bids = data.get('bids', [])
+                    asks = data.get('asks', [])
+                    def _lvl_p(lvl):
+                        if isinstance(lvl, dict):
+                            return float(lvl.get('price') or lvl.get('p') or 0.0)
+                        if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                            return float(lvl[0])
+                        return 0.0
+                    b_p = _lvl_p(bids[0]) if bids else 0.0
+                    a_p = _lvl_p(asks[0]) if asks else 0.0
+                    if b_p > 0 and a_p > 0 and a_p >= b_p:
+                        bid_ask = (b_p, a_p)
+            except Exception:
+                pass
+
+        if bid_ask and len(bid_ask) == 2:
+            b_val = float(bid_ask[0] or 0.0)
+            a_val = float(bid_ask[1] or 0.0)
+            if b_val > 0 and a_val > 0 and a_val >= b_val:
+                mid = (b_val + a_val) / 2.0
+                ok, reason = self._validate_market_price(mid, source="orderbook_refresh", max_deviation_pct=5.0)
+                if not ok:
+                    self._log_anomalous_price_rejected(mid, "orderbook_refresh", reason)
+                    return False
+                ts_now = time_module.time()
+                self.cached_bid = b_val
+                self.cached_ask = a_val
+                self.cached_spread = max(0.0, a_val - b_val)
+                self.order_book_update_time = ts_now
+                if not self.cached_price or (ts_now - float(getattr(self, 'last_price_fetch', 0.0) or 0.0)) >= 15.0:
+                    self.cached_price = mid
+                    self.last_price_fetch = ts_now
+                return True
+        return False
+
     def get_execution_limit_price(
         self,
         side: str,
         explicit_limit_price: Optional[float] = None,
         passive: bool = False,
+        aggressive_ticks: int = 0,
     ) -> Optional[float]:
         """
         Определяет оптимальную цену лимитной заявки с учетом стакана:
-        - Если передана явная цена, округляет её по шагу цены.
-        - Если passive=True (пассивный набор крупной позиции > 100 000 ₽):
-          берет цену спроса (лучший Bid для BUY и лучший Ask для SELL), не перешагивая спред.
-        - Если passive=False (Marketable Limit):
-          если есть свежий стакан (до 30 сек) с адекватным спредом (<= 2%), берет лучший Ask для BUY
-          и лучший Bid для SELL, чтобы заявка исполнялась сразу по доступной ликвидности.
-        - Иначе берет текущую цену с направленным округлением.
+        - Если передана явная цена, округляет её по шагу цены (с учетом aggressive_ticks при агрессивном выходе).
+        - Если кэш стакана устарел (> 30 сек), запрашивает свежий стакан у брокера.
+        - Если passive=True (Maker-заявка для фьючерсов или пассивный набор крупной позиции > 100 000 ₽):
+          строго берет лучший Bid для BUY и лучший Ask для SELL, никогда не перешагивая спред.
+        - Если passive=False (агрессивная Marketable Limit):
+          берет лучший Ask для BUY и лучший Bid для SELL; при aggressive_ticks > 0 (1–2 шага на
+          перестановках защитного выхода) сдвигает цену на min(2, aggressive_ticks) шагов в сторону рынка.
         """
         side_norm = str(side or '').strip().lower()
         is_buy = side_norm in ('buy', 'long', '1')
         # Для пассивной заявки BUY округляем вниз ('sell'), для пассивной SELL — вверх ('buy')
         round_side = ('sell' if is_buy else 'buy') if passive else side
+        step = float(self.minimum_step or self.price_step or 0.01)
+        eff_ticks = 0 if passive else max(0, min(2, int(aggressive_ticks or 0)))
 
         if explicit_limit_price and explicit_limit_price > 0:
-            return self.adjust_price_to_step(explicit_limit_price, side=round_side)
+            adj_p = float(explicit_limit_price)
+            if eff_ticks > 0:
+                adj_p = (adj_p + eff_ticks * step) if is_buy else max(step, adj_p - eff_ticks * step)
+            return self.adjust_price_to_step(adj_p, side=round_side)
 
+        self._refresh_orderbook_if_stale(max_age=30.0)
         now = time_module.time()
-        ob_age = now - getattr(self, 'order_book_update_time', 0.0)
+        ob_age = now - float(getattr(self, 'order_book_update_time', 0.0) or 0.0)
 
-        if ob_age <= 30.0 and self.cached_bid and self.cached_ask and self.cached_bid > 0 and self.cached_ask > 0:
+        if ob_age <= 30.0 and self.cached_bid and self.cached_ask and self.cached_bid > 0 and self.cached_ask > 0 and self.cached_ask >= self.cached_bid:
             mid = (self.cached_bid + self.cached_ask) / 2.0
             spread_pct = ((self.cached_ask - self.cached_bid) / mid) * 100.0 if mid > 0 else 0.0
             if 0.0 <= spread_pct <= 2.0:
                 if passive:
-                    target_p = self.cached_bid if is_buy else self.cached_ask
+                    target_p = float(self.cached_bid) if is_buy else float(self.cached_ask)
                 else:
-                    target_p = self.cached_ask if is_buy else self.cached_bid
+                    target_p = float(self.cached_ask) if is_buy else float(self.cached_bid)
+                    if eff_ticks > 0:
+                        target_p = (target_p + eff_ticks * step) if is_buy else max(step, target_p - eff_ticks * step)
                 return self.adjust_price_to_step(target_p, side=round_side)
 
         raw_p = self.get_current_price()
         if not raw_p or raw_p <= 0:
             return None
-        return self.adjust_price_to_step(raw_p, side=round_side)
+        target_p = float(raw_p)
+        if eff_ticks > 0:
+            target_p = (target_p + eff_ticks * step) if is_buy else max(step, target_p - eff_ticks * step)
+        return self.adjust_price_to_step(target_p, side=round_side)
 
     def _should_preserve_deferred_on_fill(self, meta: Optional[Dict[str, Any]]) -> bool:
         """
@@ -4251,6 +4475,42 @@ class BCSBaseBot:
         if reason == 'PASSIVE_ACCUMULATION' and not (meta and meta.get('passive_entry')):
             return True
         return False
+
+    def _prepare_deferred_on_fill(self, meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Сбрасывает счетчик перестановок (_last_chase_count = 0) при полном исполнении ордера,
+        изолирует счетчик для отложенного разворота REVERSE_TO_* и извлекает pending_reverse_order
+        для восстановления после обнуления позиции.
+        """
+        self._last_chase_count = 0
+        if self._should_preserve_deferred_on_fill(meta):
+            def_ord = getattr(self, 'deferred_order', None)
+            if isinstance(def_ord, dict) and def_ord.get('reason') in ('REVERSE_TO_LONG', 'REVERSE_TO_SHORT'):
+                def_ord['chases_count'] = 0
+            return None
+        pending_rev = (
+            (meta.get('pending_reverse_order') if isinstance(meta, dict) else None)
+            or ((getattr(self, 'deferred_order', None) or {}).get('pending_reverse_order'))
+        )
+        self.clear_deferred_order()
+        if isinstance(pending_rev, dict):
+            cleaned = dict(pending_rev)
+            cleaned['chases_count'] = 0
+            return cleaned
+        return None
+
+    def _restore_pending_reverse_if_flat(self, meta: Optional[Dict[str, Any]], pending_rev: Optional[Dict[str, Any]]) -> None:
+        """Восстанавливает отложенный разворот REVERSE_TO_* с обнуленным счетчиком после полного закрытия позиции."""
+        if (
+            isinstance(pending_rev, dict)
+            and (meta or {}).get('is_closing')
+            and not self.position_open
+            and not self.short_position_open
+        ):
+            restored = dict(pending_rev)
+            restored['chases_count'] = 0
+            self.deferred_order = restored
+            self._last_chase_count = 0
 
     @staticmethod
     def _is_session_or_clearing_error(err_msg: Optional[str]) -> bool:
@@ -4340,9 +4600,33 @@ class BCSBaseBot:
             return
         now = time_module.time()
         prev_def = getattr(self, 'deferred_order', None) or {}
-        is_passive_entry = bool(meta.get('passive_entry', False) or reason == "PASSIVE_ACCUMULATION")
+        is_reverse_reg = reason in ("REVERSE_TO_LONG", "REVERSE_TO_SHORT")
+        sig_reason_early = str(
+            meta.get('signal_reason')
+            or meta.get('signal_kind')
+            or prev_def.get('signal_reason')
+            or prev_def.get('signal_kind')
+            or ''
+        ).strip().lower()
+        is_emergency_close_fut = (
+            bool(meta.get('is_closing', False))
+            and self._is_futures_maker_policy_active()
+            and sig_reason_early in self.EMERGENCY_PROTECTIVE_EXIT_REASONS
+        )
+        is_passive_entry = bool(
+            meta.get('passive_entry', False)
+            or reason == "PASSIVE_ACCUMULATION"
+            or (is_reverse_reg and self._is_futures_maker_policy_active())
+        ) and not is_emergency_close_fut
+        is_aggressive_exit = bool(
+            meta.get('aggressive_exit', False) or is_emergency_close_fut
+        ) and not is_passive_entry
         max_chases = 20 if is_passive_entry else 5
-        if reason in ("PARTIAL_FILL_REMAINDER", "PASSIVE_ACCUMULATION") and not meta.get('increment_chase'):
+        if is_reverse_reg:
+            # Изоляция счетчика Order Chasing при развороте: новая входная нога всегда начинает с 0
+            chases = 0
+            self._last_chase_count = 0
+        elif reason in ("PARTIAL_FILL_REMAINDER", "PASSIVE_ACCUMULATION") and not meta.get('increment_chase'):
             chases = int(meta.get('chases_count') or 0)
             self._last_chase_count = chases
         else:
@@ -4373,7 +4657,7 @@ class BCSBaseBot:
             or self.cached_price
             or 0.0
         )
-        orig_created = float(prev_def.get('created_at') or meta.get('registered_at') or now)
+        orig_created = now if is_reverse_reg else float(prev_def.get('created_at') or meta.get('registered_at') or now)
         rem_qty = int(float(meta.get('remaining_quantity') or meta.get('quantity') or 0) or 0)
 
         self.deferred_order = {
@@ -4381,6 +4665,7 @@ class BCSBaseBot:
             "is_short": bool(meta.get('is_short', False)),
             "is_closing": bool(meta.get('is_closing', False)),
             "passive_entry": is_passive_entry,
+            "aggressive_exit": is_aggressive_exit,
             "signal_price": sig_price,
             "reason": reason,
             "created_at": orig_created,
@@ -4415,10 +4700,17 @@ class BCSBaseBot:
             elif isinstance(prev_def.get("pending_reverse_order"), dict) and bool(meta.get("is_closing", False)):
                 pending_rev = dict(prev_def["pending_reverse_order"])
         if isinstance(pending_rev, dict):
-            self.deferred_order["pending_reverse_order"] = pending_rev
+            pending_rev_clean = dict(pending_rev)
+            pending_rev_clean["chases_count"] = 0
+            self.deferred_order["pending_reverse_order"] = pending_rev_clean
         scale = getattr(self, 'price_scale', 4) or 4
         qty_note = f", остаток={rem_qty} шт." if (rem_qty > 0 and reason in ("PARTIAL_FILL_REMAINDER", "PASSIVE_ACCUMULATION")) else ""
-        mode_note = " [пассивно по спросу]" if is_passive_entry else ""
+        if is_passive_entry:
+            mode_note = " [пассивно Maker]"
+        elif is_aggressive_exit:
+            mode_note = " [агрессивно Taker]"
+        else:
+            mode_note = ""
         logger.info(
             f"📌 [Заявка вдогонку] Сохранена отложенная заявка {side_norm.upper()} "
             f"({'SHORT' if self.deferred_order['is_short'] else ('CLOSE' if self.deferred_order['is_closing'] else 'LONG')}){mode_note} "
@@ -4607,15 +4899,7 @@ class BCSBaseBot:
                         meta['status'] = OrderStatus.FILLED
                         if meta.get('is_short') and not meta.get('is_closing'):
                             self._short_reject_count = 0
-                        self._last_chase_count = 0
-                        if not self._should_preserve_deferred_on_fill(meta):
-                            pending_rev = (
-                                meta.get('pending_reverse_order')
-                                or ((getattr(self, 'deferred_order', None) or {}).get('pending_reverse_order'))
-                            )
-                            self.clear_deferred_order()
-                        else:
-                            pending_rev = None
+                        pending_rev = self._prepare_deferred_on_fill(meta)
                         exec_price = self._sanitize_execution_price(res.avg_price, meta=meta, source="REST Reconciliation")
                         exec_qty = float(res.executed_qty or meta.get('quantity') or 0.0)
                         pos_tracker = getattr(self, '_order_pos_applied_qty', {}) or {}
@@ -4678,8 +4962,7 @@ class BCSBaseBot:
                                         self.short_position_open = True
                                         self.short_average_price = exec_price if exec_price > 0 else (self.cached_price or 0.0)
                                         self.short_invested = self._compute_position_invested(self.short_quantity, self.short_average_price, side='short')
-                        if isinstance(pending_rev, dict) and meta.get('is_closing') and not self.position_open and not self.short_position_open:
-                            self.deferred_order = dict(pending_rev)
+                        self._restore_pending_reverse_if_flat(meta, pending_rev)
                         self._remove_active_order(oid)
                         self.sync_positions(force_rest=True)
                         self.update_balance()
@@ -4873,7 +5156,9 @@ class BCSBaseBot:
                                                 rem_meta['passive_entry'] = True
                                                 rem_reason = "PASSIVE_ACCUMULATION"
                                         self._register_deferred_order(rem_meta, reason=rem_reason)
-                    elif res.status in (OrderStatus.NEW, OrderStatus.PENDING) and (self.order_type == "limit" or meta.get('passive_entry')):
+                    elif res.status in (OrderStatus.NEW, OrderStatus.PENDING) and (
+                        self.order_type == "limit" or meta.get('passive_entry') or meta.get('aggressive_exit')
+                    ):
                         elapsed_new = now - created_at
                         # Если лимитная заявка висит без исполнения более 90 секунд из-за ухода цены или нехватки ликвидности в стакане,
                         # снимаем её и переставляем вдогонку по актуальной цене стакана
@@ -4890,15 +5175,26 @@ class BCSBaseBot:
                             avail, _ = self.is_trading_available(self.ticker)
                             if avail:
                                 is_passive_chase = bool(meta.get('passive_entry', False))
+                                is_aggr_exit_chase = bool(meta.get('aggressive_exit', False)) and not is_passive_chase
+                                chase_side_buy = str(meta.get('side', '')).strip().lower() in ('buy', 'long', '1')
+                                if is_passive_chase:
+                                    chase_desc = (
+                                        'пассивно (Maker) по лучшему Bid'
+                                        if chase_side_buy
+                                        else 'пассивно (Maker) по лучшему Ask'
+                                    )
+                                elif is_aggr_exit_chase:
+                                    chase_desc = 'агрессивно (Taker) со сдвигом в рынок на 1–2 шага'
+                                else:
+                                    chase_desc = 'по актуальному стакану'
                                 logger.info(
                                     f"🏃 [Order Chasing] Лимитная заявка {oid} не исполнилась за {elapsed_new:.0f} с "
-                                    f"(уровень {meta.get('price')}). Перестановка заявки вдогонку "
-                                    f"{'пассивно по лучшей цене спроса' if is_passive_chase else 'по актуальному стакану'}..."
+                                    f"(уровень {meta.get('price')}). Перестановка заявки вдогонку {chase_desc}..."
                                 )
                                 self._mark_order_cancelled_by_bot(oid, meta.get('order_id'), meta=meta)
                                 cancelled_ok = self.cancel_order(oid)
                                 chase_meta = dict(meta)
-                                if is_passive_chase:
+                                if is_passive_chase and not meta.get('is_closing') and not self._is_futures_maker_policy_active():
                                     chase_meta['increment_chase'] = True
                                     chase_reason = "PASSIVE_ACCUMULATION"
                                 else:
@@ -4939,9 +5235,8 @@ class BCSBaseBot:
                                                 if delta_qty > 0:
                                                     self._apply_local_execution(side_code, delta_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
                                                     meta['applied_qty'] = exec_qty
-                                                self._last_chase_count = 0
-                                                if not self._should_preserve_deferred_on_fill(meta):
-                                                    self.clear_deferred_order()
+                                                pending_rev_chase = self._prepare_deferred_on_fill(meta)
+                                                self._restore_pending_reverse_if_flat(meta, pending_rev_chase)
                                                 self._remove_active_order(oid)
                                                 self.sync_positions(force_rest=True)
                                                 self.update_balance()
@@ -5551,6 +5846,7 @@ class BCSBaseBot:
         is_short: bool = False,
         is_closing: bool = False,
         passive_entry: bool = False,
+        aggressive_exit: bool = False,
     ) -> Optional[str]:
         if hasattr(self, 'adapter') and self.adapter:
             order_side = OrderSide.BUY if side.lower() in ('buy', 'long', '1') else OrderSide.SELL
@@ -5571,6 +5867,7 @@ class BCSBaseBot:
                         'is_short': is_short,
                         'is_closing': is_closing,
                         'passive_entry': bool(passive_entry),
+                        'aggressive_exit': bool(aggressive_exit) and not bool(passive_entry),
                         'in_flight': True,
                     },
                 )
@@ -5598,7 +5895,16 @@ class BCSBaseBot:
                 err_text = str(res.error_message or '')
                 self._handle_sync_order_reject(side, qty, p, is_short, is_closing, err_text, is_limit=True)
             return None
-        return self._send_order_request(side, quantity, "2", price, is_short=is_short, is_closing=is_closing, passive_entry=passive_entry)
+        return self._send_order_request(
+            side,
+            quantity,
+            "2",
+            price,
+            is_short=is_short,
+            is_closing=is_closing,
+            passive_entry=passive_entry,
+            aggressive_exit=aggressive_exit,
+        )
 
     def _send_order_request(
         self,
@@ -5609,6 +5915,7 @@ class BCSBaseBot:
         is_short: bool = False,
         is_closing: bool = False,
         passive_entry: bool = False,
+        aggressive_exit: bool = False,
     ) -> Optional[str]:
         if not self.ensure_valid_token() or not self.ticker:
             return None
@@ -5641,6 +5948,7 @@ class BCSBaseBot:
                         'is_short': is_short,
                         'is_closing': is_closing,
                         'passive_entry': bool(passive_entry),
+                        'aggressive_exit': bool(aggressive_exit) and not bool(passive_entry),
                     },
                 )
                 return client_order_id
@@ -5807,6 +6115,8 @@ class BCSBaseBot:
         limit_price: Optional[float] = None,
         passive_entry: bool = False,
         force_limit: bool = False,
+        aggressive_exit: bool = False,
+        aggressive_ticks: int = 0,
     ) -> bool:
         closing = bool(is_closing)
         side_norm = str(side or '').strip().lower()
@@ -5872,8 +6182,18 @@ class BCSBaseBot:
                 )
                 quantity = available_to_cover
 
-        if self.order_type == "limit" or force_limit or passive_entry:
-            p = self.get_execution_limit_price(side, explicit_limit_price=limit_price, passive=passive_entry)
+        eff_aggressive_exit = bool(aggressive_exit) and not bool(passive_entry)
+        if self.order_type == "limit" or force_limit or passive_entry or eff_aggressive_exit:
+            eff_ticks = 0
+            if eff_aggressive_exit:
+                chase_n = int(getattr(self, '_last_chase_count', 0) or 0)
+                eff_ticks = max(int(aggressive_ticks or 0), min(2, chase_n) if chase_n > 0 else 0)
+            p = self.get_execution_limit_price(
+                side,
+                explicit_limit_price=limit_price,
+                passive=passive_entry,
+                aggressive_ticks=eff_ticks,
+            )
             if not p or p <= 0:
                 return False
             order_id = self.place_limit_order(
@@ -5883,6 +6203,7 @@ class BCSBaseBot:
                 is_short=is_short,
                 is_closing=closing,
                 passive_entry=passive_entry,
+                aggressive_exit=eff_aggressive_exit,
             )
         else:
             order_id = self.place_market_order(side, quantity, is_short=is_short, is_closing=closing)
@@ -5962,7 +6283,7 @@ class BCSBaseBot:
             'order_book_depth': 20
         }
 
-    def close_long(self) -> bool:
+    def close_long(self, aggressive_exit: Optional[bool] = None) -> bool:
         # 1. Защита от дублей: если уже выставлен активный ордер на продажу/закрытие, не отправляем повторный
         with self._active_order_lock:
             for oid in self.active_orders:
@@ -5979,12 +6300,35 @@ class BCSBaseBot:
 
         if self.position_open and not self.short_position_open and self.current_quantity > 0:
             qty = int(self.current_quantity)
-            success = self.execute_trade('sell', qty, is_short=False, is_closing=True)
+            is_fut_maker = self._is_futures_maker_policy_active()
+            is_emergency = (
+                bool(aggressive_exit)
+                if aggressive_exit is not None
+                else self._is_emergency_protective_exit_reason()
+            )
+            if is_fut_maker:
+                use_passive = not is_emergency
+                use_aggressive = is_emergency
+                use_force_limit = True
+            else:
+                use_passive = False
+                use_aggressive = bool(aggressive_exit) if aggressive_exit is not None else False
+                use_force_limit = False
+            success = self.execute_trade(
+                'sell',
+                qty,
+                is_short=False,
+                is_closing=True,
+                passive_entry=use_passive,
+                force_limit=use_force_limit,
+                aggressive_exit=use_aggressive,
+            )
             if success:
                 # При работе через адаптер позиция обновляется строго по факту подтвержденного исполнения
                 # (FILLED / PARTIALLY_FILLED в reconcile_active_orders или WS), чтобы не затирать остаток при частичном исполнении
                 if (
                     self.order_type != "limit"
+                    and not use_force_limit
                     and not getattr(self, 'backtest_mode', False)
                     and not (hasattr(self, 'adapter') and self.adapter)
                     and not self.has_pending_orders()
@@ -5996,7 +6340,7 @@ class BCSBaseBot:
             return False
         return False
 
-    def close_short(self) -> bool:
+    def close_short(self, aggressive_exit: Optional[bool] = None) -> bool:
         # 1. Защита от дублей: если уже выставлен активный ордер на покупку/закрытие шорта, не отправляем повторный
         with self._active_order_lock:
             for oid in self.active_orders:
@@ -6013,10 +6357,33 @@ class BCSBaseBot:
 
         if self.short_position_open and not self.position_open and self.short_quantity > 0:
             qty = int(self.short_quantity)
-            success = self.execute_trade('buy', qty, is_short=False, is_closing=True)
+            is_fut_maker = self._is_futures_maker_policy_active()
+            is_emergency = (
+                bool(aggressive_exit)
+                if aggressive_exit is not None
+                else self._is_emergency_protective_exit_reason()
+            )
+            if is_fut_maker:
+                use_passive = not is_emergency
+                use_aggressive = is_emergency
+                use_force_limit = True
+            else:
+                use_passive = False
+                use_aggressive = bool(aggressive_exit) if aggressive_exit is not None else False
+                use_force_limit = False
+            success = self.execute_trade(
+                'buy',
+                qty,
+                is_short=False,
+                is_closing=True,
+                passive_entry=use_passive,
+                force_limit=use_force_limit,
+                aggressive_exit=use_aggressive,
+            )
             if success:
                 if (
                     self.order_type != "limit"
+                    and not use_force_limit
                     and not getattr(self, 'backtest_mode', False)
                     and not (hasattr(self, 'adapter') and self.adapter)
                     and not self.has_pending_orders()

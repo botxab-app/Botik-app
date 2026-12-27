@@ -120,18 +120,37 @@ class AlorStreamSubscriber:
             self._thread.join(timeout=2.0)
         logger.info("🛑 [Алор Stream] Стрим остановлен")
 
+    _RECONNECT_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while self._is_running and time.time() < end_ts:
+            time.sleep(min(0.5, max(0.05, end_ts - time.time())))
+
+    def _backoff_for_failures(self, fail_count: int) -> float:
+        idx = min(max(0, fail_count - 1), len(self._RECONNECT_BACKOFF_STEPS) - 1)
+        return self._RECONNECT_BACKOFF_STEPS[idx]
+
     def _stream_loop(self):
         """Основной цикл соединения с авто-переподключением и поддержанием сессии."""
         if websocket is None:
             logger.error("❌ [Алор Stream] Модуль websocket-client не установлен")
             return
 
+        fail_count = 0
+        last_err_log_ts = 0.0
         while self._is_running:
+            connected_at = 0.0
             try:
                 jwt_token = self.token_provider() if callable(self.token_provider) else None
                 if not jwt_token:
-                    logger.warning("⚠️ [Алор Stream] Нет валидного JWT-токена, повтор через 5с...")
-                    time.sleep(5)
+                    fail_count += 1
+                    delay = self._backoff_for_failures(fail_count)
+                    now_ts = time.time()
+                    if fail_count == 1 or (now_ts - last_err_log_ts >= 300.0):
+                        last_err_log_ts = now_ts
+                        logger.warning(f"⚠️ [Алор Stream] Нет валидного JWT-токена, повтор через {delay:.0f}с...")
+                    self._sleep_interruptible(delay)
                     continue
 
                 self._last_jwt = jwt_token
@@ -145,6 +164,8 @@ class AlorStreamSubscriber:
 
                 self._ws = ws
                 self.is_connected = True
+                connected_at = time.time()
+                fail_count = 0
                 logger.info("✅ [Алор Stream] Соединение с WebSocket Алор успешно установлено!")
 
                 # Отправка подписок
@@ -176,7 +197,11 @@ class AlorStreamSubscriber:
 
             except Exception as conn_err:
                 if self._is_running:
-                    logger.warning(f"⚠️ [Алор Stream] Ошибка соединения: {conn_err}")
+                    fail_count += 1
+                    now_ts = time.time()
+                    if fail_count == 1 or (now_ts - last_err_log_ts >= 300.0):
+                        last_err_log_ts = now_ts
+                        logger.warning(f"⚠️ [Алор Stream] Ошибка соединения: {conn_err}")
             finally:
                 self.is_connected = False
                 if self._ws:
@@ -189,7 +214,13 @@ class AlorStreamSubscriber:
             if not self._is_running:
                 break
 
-            time.sleep(self._reconnect_delay)
+            if connected_at and (time.time() - connected_at) > 30.0:
+                fail_count = 0
+                delay = self._reconnect_delay
+            else:
+                fail_count = max(1, fail_count)
+                delay = self._backoff_for_failures(fail_count)
+            self._sleep_interruptible(delay)
 
     def _send_subscriptions(self, ws: Any, token: str):
         """Отправка подписок BarsGetAndSubscribe и QuotesSubscribe для инструментов."""

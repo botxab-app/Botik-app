@@ -901,15 +901,12 @@ class BcsAdapter(BaseExchangeAdapter):
                             lot = 1
                             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
                             if moex_fut:
+                                # Из MOEX ISS добираем только биржевые константы контракта; ГО — строго от брокера БКС
                                 if step <= 0 and float(moex_fut.get("price_step") or 0) > 0:
                                     step = float(moex_fut["price_step"])
                                 if scale < 0 and moex_fut.get("price_scale") is not None:
                                     scale = int(moex_fut["price_scale"])
                                 step_price = float(moex_fut.get("step_price") or 0.0)
-                                if im_buy <= 0:
-                                    im_buy = float(moex_fut.get("initial_margin_buy") or 0.0)
-                                if im_sell <= 0:
-                                    im_sell = float(moex_fut.get("initial_margin_sell") or im_buy or 0.0)
                                 if not exp_date:
                                     exp_date = moex_fut.get("expiration_date")
                                 if not basic_asset:
@@ -946,8 +943,8 @@ class BcsAdapter(BaseExchangeAdapter):
                             settle_code=settle_code,
                             name=display_name,
                             step_price=step_price,
-                            initial_margin_buy=im_buy,
-                            initial_margin_sell=im_sell,
+                            initial_margin_buy=im_buy if im_buy > 0 else None,
+                            initial_margin_sell=im_sell if im_sell > 0 else None,
                             expiration_date=exp_date,
                             basic_asset=basic_asset,
                         )
@@ -974,8 +971,8 @@ class BcsAdapter(BaseExchangeAdapter):
                         settle_code="T0" if is_futures_class_code(resolved_cc) else "T1",
                         name=moex_meta.get("name", clean),
                         step_price=float(moex_meta.get("step_price") or 0.0),
-                        initial_margin_buy=float(moex_meta.get("initial_margin_buy") or 0.0),
-                        initial_margin_sell=float(moex_meta.get("initial_margin_sell") or 0.0),
+                        initial_margin_buy=None,
+                        initial_margin_sell=None,
                         expiration_date=moex_meta.get("expiration_date"),
                         basic_asset=moex_meta.get("basic_asset"),
                     )
@@ -995,6 +992,33 @@ class BcsAdapter(BaseExchangeAdapter):
         self._ticker_class_cache[clean] = info.class_code
         self._ticker_info_cache[clean] = info
         return info
+
+    def get_best_bid_ask(self, ticker: str, class_code: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Запрашивает свежие лучшие цены стакана (best_bid, best_ask) через REST API БКС."""
+        clean = ticker.strip().upper()
+        eff_cc = self._resolve_class_code(clean, class_code)
+        if self.authenticate():
+            try:
+                headers = {"Authorization": f"Bearer {self.access_token}"}
+                params = {"classCode": eff_cc, "ticker": clean, "depth": 1}
+                resp = self.session.get(self.ORDERBOOK_URL, headers=headers, params=params, timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    bids = data.get("bids", [])
+                    asks = data.get("asks", [])
+                    def _get_p(lvl):
+                        if isinstance(lvl, dict):
+                            return float(lvl.get("price") or lvl.get("p") or 0.0)
+                        if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                            return float(lvl[0])
+                        return 0.0
+                    b_price = _get_p(bids[0]) if bids else 0.0
+                    a_price = _get_p(asks[0]) if asks else 0.0
+                    if b_price > 0 and a_price > 0 and a_price >= b_price:
+                        return (b_price, a_price)
+            except Exception as e:
+                logger.debug(f"[БКС REST] get_best_bid_ask({clean}): {e}")
+        return None
 
     def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.strip().upper()

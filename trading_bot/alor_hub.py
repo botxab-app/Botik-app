@@ -443,18 +443,35 @@ class AlorMarketDataHub:
                         self._guid_info.pop(guid, None)
                         self._send_unsubscribe(ws, token, guid, f"quotes {ticker}")
 
+    _RECONNECT_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while self._is_running and time.time() < end_ts:
+            time.sleep(min(0.5, max(0.05, end_ts - time.time())))
+
     def _stream_loop(self) -> None:
         if websocket is None:
             log.error(f"[{self.client_id}] модуль websocket-client не установлен — Алор хаб не может подключиться")
             return
 
+        fail_count = 0
+        last_err_log_ts = 0.0
+
         while self._is_running:
             ws = None
+            cycle_started = time.time()
+            connected_long = False
             try:
                 jwt_token = self._get_jwt()
                 if not jwt_token:
-                    log.warning(f"[{self.client_id}] нет валидного JWT-токена Алор, повтор через {self.RECONNECT_DELAY}с...")
-                    time.sleep(self.RECONNECT_DELAY)
+                    fail_count += 1
+                    delay = self._RECONNECT_BACKOFF_STEPS[min(fail_count - 1, len(self._RECONNECT_BACKOFF_STEPS) - 1)]
+                    now_t = time.time()
+                    if fail_count == 1 or (now_t - last_err_log_ts) >= 300.0:
+                        last_err_log_ts = now_t
+                        log.warning(f"[{self.client_id}] нет валидного JWT-токена Алор, повтор через {int(delay)}с...")
+                    self._sleep_interruptible(delay)
                     continue
 
                 self._last_jwt = jwt_token
@@ -469,6 +486,8 @@ class AlorMarketDataHub:
                 self.is_connected = True
                 self.last_reconnect_ts = time.time()
                 self._reconnects += 1
+                fail_count = 0
+                conn_ts = time.time()
                 log.info(f"[{self.client_id}] ✅ общий WebSocket Алор подключен")
 
                 # Очищаем устаревшие команды до массовой подписки, затем подписываемся на всё актуальное
@@ -490,6 +509,7 @@ class AlorMarketDataHub:
                     now = time.time()
                     if now - self._jwt_connected_time >= self.JWT_ROTATE_INTERVAL:
                         log.info(f"[{self.client_id}] 🔄 плановая ротация JWT Алор (25 мин)...")
+                        connected_long = True
                         break
 
                     if not self._drain_commands(ws, jwt_token):
@@ -521,9 +541,17 @@ class AlorMarketDataHub:
                             log.warning(f"[{self.client_id}] разрыв чтения WebSocket Алор: {recv_err}")
                         break
 
+                if (time.time() - conn_ts) > 30.0:
+                    connected_long = True
+
             except Exception as conn_err:
                 if self._is_running:
-                    log.warning(f"[{self.client_id}] ошибка соединения WebSocket Алор: {conn_err}")
+                    now_e = time.time()
+                    if fail_count == 0 or (now_e - last_err_log_ts) >= 300.0:
+                        last_err_log_ts = now_e
+                        log.warning(f"[{self.client_id}] ошибка соединения WebSocket Алор: {conn_err}")
+                    else:
+                        log.debug(f"[{self.client_id}] повторная ошибка соединения WebSocket Алор: {conn_err}")
             finally:
                 self.is_connected = False
                 self._active_bar_guids.clear()
@@ -538,7 +566,13 @@ class AlorMarketDataHub:
 
             if not self._is_running:
                 break
-            time.sleep(self.RECONNECT_DELAY)
+            if connected_long or (time.time() - cycle_started) > 30.0:
+                fail_count = 0
+                self._sleep_interruptible(self.RECONNECT_DELAY)
+            else:
+                fail_count += 1
+                delay = self._RECONNECT_BACKOFF_STEPS[min(fail_count - 1, len(self._RECONNECT_BACKOFF_STEPS) - 1)]
+                self._sleep_interruptible(delay)
 
     # ------------------------------------------------------------------
     # Разбор и маршрутизация входящих фреймов

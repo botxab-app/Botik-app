@@ -67,6 +67,7 @@ except ImportError:
     grpc = None
     ProtoDecimal = None
     GetAssetParamsRequest = None
+    QuoteRequest = None
 
 from .base import (
     BaseExchangeAdapter,
@@ -638,6 +639,8 @@ class FinamAdapter(BaseExchangeAdapter):
     """
     BASE_URL = "https://api.finam.ru/v1"
     GRPC_FAILBACK_INTERVAL = 60.0
+    AUTH_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+    AUTH_ERROR_LOG_INTERVAL = 300.0
 
     def __init__(self, api_token: str, client_id: Optional[str] = None, workdir: str = "."):
         self._broker_id = "finam"
@@ -657,6 +660,12 @@ class FinamAdapter(BaseExchangeAdapter):
         self._use_grpc: bool = False
         self._grpc_client: Optional[Any] = None
         self._last_grpc_attempt_time: float = 0.0
+
+        # Защита от шторма повторных запросов и флуда в логах при аварии API (например, HTTP 503)
+        self._auth_fail_count: int = 0
+        self._auth_backoff_until: float = 0.0
+        self._last_auth_error_log_ts: float = 0.0
+        self._suppressed_auth_errors: int = 0
 
         # Маппинг client_order_id <-> системный order_id и кэш реальных сделок (из SubscribeTrades / SubscribeOrderTrade)
         self._client_to_order_id: Dict[str, str] = {}
@@ -1151,6 +1160,46 @@ class FinamAdapter(BaseExchangeAdapter):
             headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
         return headers
 
+    def _reset_auth_backoff(self) -> None:
+        if self._auth_fail_count > 0:
+            suppressed = self._suppressed_auth_errors
+            extra = f" (после {self._auth_fail_count} неудач, подавлено {suppressed} повторных сообщений)" if suppressed > 0 else ""
+            logger.info(f"🟢 [Финам Adapter] Связь с API авторизации восстановлена{extra}.")
+        self._auth_fail_count = 0
+        self._auth_backoff_until = 0.0
+        self._last_auth_error_log_ts = 0.0
+        self._suppressed_auth_errors = 0
+
+    def _record_auth_failure(self, err_detail: str) -> None:
+        now = time_module.time()
+        self._auth_fail_count += 1
+        step_idx = min(self._auth_fail_count - 1, len(self.AUTH_BACKOFF_STEPS) - 1)
+        backoff_sec = self.AUTH_BACKOFF_STEPS[step_idx]
+        self._auth_backoff_until = now + backoff_sec
+        self._last_error = err_detail
+
+        should_log = (
+            self._auth_fail_count == 1
+            or (now - self._last_auth_error_log_ts) >= self.AUTH_ERROR_LOG_INTERVAL
+        )
+        if should_log:
+            suppressed = self._suppressed_auth_errors
+            self._suppressed_auth_errors = 0
+            self._last_auth_error_log_ts = now
+            supp_txt = f" (подавлено {suppressed} повторных ошибок)" if suppressed > 0 else ""
+            logger.error(
+                f"❌ [Финам REST] {err_detail}{supp_txt}. Повтор через {int(backoff_sec)}с..."
+            )
+        else:
+            self._suppressed_auth_errors += 1
+            logger.debug(
+                f"[Финам REST] Повторная ошибка авторизации (#{self._auth_fail_count}, пауза {int(backoff_sec)}с): {err_detail}"
+            )
+
+    def get_auth_backoff_remaining(self) -> float:
+        rem = float(self._auth_backoff_until) - time_module.time()
+        return max(0.0, rem)
+
     def authenticate(self, force: bool = False) -> bool:
         """
         Выполняет авторизацию в Finam Trade API:
@@ -1158,12 +1207,18 @@ class FinamAdapter(BaseExchangeAdapter):
            каждые GRPC_FAILBACK_INTERVAL (60 сек) предпринимается автоматическая попытка вернуться на gRPC.
         2. Фоновый поток TokenManager в finam-sdk автоматически поддерживает и обновляет JWT.
         3. Если gRPC недоступен или токен передан в виде чистого JWT (ey...) — используется REST sessions.
+        4. При серии ошибок (например, HTTP 503) применяется экспоненциальный backoff и троттлинг логов.
         """
         if not self.api_token:
             logger.error("❌ [Финам Adapter] API токен / Secret Key не указан!")
             return False
 
         with self._auth_lock:
+            now = time_module.time()
+            # Во время активной аварии (backoff) не долбим API на каждом тике из всех потоков
+            if self._auth_fail_count > 0 and now < self._auth_backoff_until:
+                return False
+
             # Шаг 1: Пробуем ведущий gRPC клиент finam-sdk (или восстанавливаем его по таймеру Failback)
             if GRPC_AVAILABLE and not self.api_token.startswith("ey"):
                 if self._use_grpc and self._grpc_client is not None and not force:
@@ -1172,13 +1227,19 @@ class FinamAdapter(BaseExchangeAdapter):
                         if tok:
                             self.jwt_token = tok
                             self._auth_verified = True
+                            self._reset_auth_backoff()
                             return True
                     except Exception:
                         self._use_grpc = False
 
-                if self.probe_or_restore_grpc(force=force or not self._auth_verified):
+                # Передаём только явный force (не принуждаем при _auth_verified=False, чтобы работал GRPC_FAILBACK_INTERVAL)
+                if self.probe_or_restore_grpc(force=force):
+                    self._reset_auth_backoff()
                     return True
-                if not self._auth_verified:
+                if not self._auth_verified and (
+                    self._auth_fail_count == 0
+                    or (now - self._last_auth_error_log_ts) >= self.AUTH_ERROR_LOG_INTERVAL
+                ):
                     logger.warning("⚠️ [Финам Adapter] Не удалось подключиться через gRPC. Переход на временный REST fallback...")
 
             # Шаг 2: Резервный REST API fallback
@@ -1186,12 +1247,14 @@ class FinamAdapter(BaseExchangeAdapter):
             if not force and self.jwt_token and self._auth_verified and (now < self.jwt_expiry - 120):
                 if now - self.last_clock_sync_time >= 300:
                     self.sync_server_clock()
+                self._reset_auth_backoff()
                 return True
 
             if self.api_token.startswith("ey"):
                 self.jwt_token = self.api_token
                 self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
                 self._auth_verified = True
+                self._reset_auth_backoff()
                 exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
                 logger.info(f"🔑 [Финам Adapter] Использован прямой JWT токен Финам (действителен до {exp_str})")
                 self._fetch_account_details_if_needed()
@@ -1217,6 +1280,7 @@ class FinamAdapter(BaseExchangeAdapter):
                             self.jwt_token = str(token).strip()
                             self.jwt_expiry = _extract_jwt_expiry(self.jwt_token)
                             self._auth_verified = True
+                            self._reset_auth_backoff()
                             exp_str = datetime.fromtimestamp(self.jwt_expiry, tz=timezone.utc).strftime("%H:%M:%S UTC")
                             logger.info(f"🟢 [Финам REST] Сессионный JWT токен получен (действует до {exp_str})")
                             self._fetch_account_details_if_needed()
@@ -1224,9 +1288,9 @@ class FinamAdapter(BaseExchangeAdapter):
                             return True
 
                 err_text = resp.text[:300] if resp.text else f"status {resp.status_code}"
-                logger.error(f"❌ [Финам REST] Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
+                self._record_auth_failure(f"Ошибка авторизации в sessions (HTTP {resp.status_code}): {err_text}")
             except Exception as e:
-                logger.error(f"❌ [Финам REST] Исключение при подключении к sessions: {e}")
+                self._record_auth_failure(f"Исключение при подключении к sessions: {e}")
 
             self.jwt_token = None
             self._auth_verified = False
@@ -1757,13 +1821,12 @@ class FinamAdapter(BaseExchangeAdapter):
                     if p_cost > 0 and step_val > 0:
                         step_price_val = round(p_cost * step_val, 6)
 
-                # ГО (начальная маржа): приоритет Finam GetAssetParams (биржевое ГО для конкретного счёта), резерв MOEX ISS
-                im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0)
-                im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0)
-                if im_buy <= 0 and moex_fut:
-                    im_buy = float(moex_fut.get("initial_margin_buy") or 0.0)
-                if im_sell <= 0 and moex_fut:
-                    im_sell = float(moex_fut.get("initial_margin_sell") or 0.0)
+                # ГО (начальная маржа): строго из Finam GetAssetParams (индивидуальное ГО счёта с учётом КНУР/КСУР/КПУР/КВАЛ).
+                # MOEX ISS INITIALMARGIN НЕ подставляется, чтобы не ломать риск-логику брокера.
+                raw_im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0)
+                raw_im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0)
+                im_buy: Optional[float] = raw_im_buy if raw_im_buy > 0 else None
+                im_sell: Optional[float] = raw_im_sell if raw_im_sell > 0 else None
 
                 can_short_val = True
                 if asset_params and asset_params.get("can_short") is False:
@@ -1833,8 +1896,10 @@ class FinamAdapter(BaseExchangeAdapter):
             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if moex_fut and float(moex_fut.get("price_step") or 0) > 0:
                 asset_params = self.get_asset_params(clean, class_code="SPBFUT", force_refresh=force_refresh)
-                im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0) or float(moex_fut.get("initial_margin_buy") or 0.0)
-                im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0) or float(moex_fut.get("initial_margin_sell") or 0.0)
+                raw_im_buy = float((asset_params or {}).get("long_initial_margin") or 0.0)
+                raw_im_sell = float((asset_params or {}).get("short_initial_margin") or 0.0)
+                im_buy = raw_im_buy if raw_im_buy > 0 else None
+                im_sell = raw_im_sell if raw_im_sell > 0 else None
                 can_short_val = False if (asset_params and asset_params.get("can_short") is False) else True
                 return _cache_and_return(TickerInfo(
                     ticker=clean,
@@ -1902,6 +1967,35 @@ class FinamAdapter(BaseExchangeAdapter):
                 self._cached_stream_prices_by_ticker.clear()
                 self._cached_stream_price_time = 0.0
 
+    def get_best_bid_ask(self, ticker: str, class_code: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Запрашивает свежие лучшие цены стакана (best_bid, best_ask) через gRPC LastQuote или REST quotes/latest."""
+        symbol = self.resolve_symbol(ticker, class_code)
+        if self._use_grpc and self._grpc_client and QuoteRequest is not None:
+            try:
+                q_resp = self._grpc_client.market_data.LastQuote(QuoteRequest(symbol=symbol))
+                if q_resp and q_resp.quote:
+                    b = _proto_decimal_to_float(q_resp.quote.bid)
+                    a = _proto_decimal_to_float(q_resp.quote.ask)
+                    if b > 0 and a > 0 and a >= b:
+                        return (b, a)
+            except Exception as e:
+                logger.debug(f"[Финам gRPC] get_best_bid_ask({symbol}): {e}")
+
+        if self.authenticate():
+            try:
+                resp = self._request_api("GET", f"instruments/{symbol}/quotes/latest", timeout=5)
+                if resp and resp.status_code == 200:
+                    data = resp.json()
+                    q_obj = data.get("quote") if isinstance(data.get("quote"), dict) else data
+                    if isinstance(q_obj, dict):
+                        b = float(_to_decimal(q_obj.get("bid"), 0.0)) if q_obj.get("bid") is not None else 0.0
+                        a = float(_to_decimal(q_obj.get("ask"), 0.0)) if q_obj.get("ask") is not None else 0.0
+                        if b > 0 and a > 0 and a >= b:
+                            return (b, a)
+            except Exception as e:
+                logger.debug(f"[Финам REST] get_best_bid_ask({symbol}): {e}")
+        return None
+
     def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = ticker.split("@")[0].strip().upper()
         symbol = self.resolve_symbol(ticker, class_code)
@@ -1917,19 +2011,31 @@ class FinamAdapter(BaseExchangeAdapter):
             try:
                 q_resp = self._grpc_client.market_data.LastQuote(QuoteRequest(symbol=symbol))
                 if q_resp and q_resp.quote:
-                    p = _proto_decimal_to_float(q_resp.quote.last) or _proto_decimal_to_float(q_resp.quote.close)
-                    if p > 0:
-                        self.update_cached_stream_price(p, ticker=clean)
-                        return p
                     b = _proto_decimal_to_float(q_resp.quote.bid)
                     a = _proto_decimal_to_float(q_resp.quote.ask)
+                    sane_mid = (
+                        (b + a) / 2.0
+                        if (b > 0 and a > 0 and a >= b and ((a - b) / b) <= 0.02)
+                        else 0.0
+                    )
+                    p = _proto_decimal_to_float(q_resp.quote.last) or _proto_decimal_to_float(q_resp.quote.close)
+                    if p > 0:
+                        # Защита от устаревшей/аномальной цены close/last при живом двухстороннем стакане в том же ответе
+                        if sane_mid > 0 and abs(p - sane_mid) / sane_mid > 0.03:
+                            logger.warning(
+                                f"🛡️ [Финам Quote Guard] {clean}: last/close={p} отклоняется от живого стакана "
+                                f"bid={b}/ask={a} (mid={sane_mid:.4f}) >3% — используем mid."
+                            )
+                            self.update_cached_stream_price(sane_mid, ticker=clean)
+                            return sane_mid
+                        self.update_cached_stream_price(p, ticker=clean)
+                        return p
                     # Используем mid-price стакана ТОЛЬКО если оба уровня присутствуют и спред узкий (<= 2%).
                     # Никогда не берем одиночный bid или ask при пустом стакане (защита от планок в неторговое время).
-                    if b > 0 and a > 0 and a >= b and ((a - b) / b) <= 0.02:
-                        mid = (b + a) / 2.0
+                    if sane_mid > 0:
                         ref_p = self.get_cached_stream_price(clean, max_age=3600.0)
-                        if not ref_p or abs(mid - ref_p) / ref_p <= 0.10:
-                            return mid
+                        if not ref_p or abs(sane_mid - ref_p) / ref_p <= 0.10:
+                            return sane_mid
             except Exception as e:
                 logger.debug(f"[Финам gRPC] LastQuote error for {symbol}: {e}")
 
@@ -1939,13 +2045,31 @@ class FinamAdapter(BaseExchangeAdapter):
                 resp = self._request_api("GET", f"instruments/{symbol}/quotes/latest", timeout=5)
                 if resp and resp.status_code == 200:
                     data = resp.json()
+                    q_obj = data.get("quote") if isinstance(data.get("quote"), dict) else data
+                    raw_b = q_obj.get("bid") if isinstance(q_obj, dict) else None
+                    raw_a = q_obj.get("ask") if isinstance(q_obj, dict) else None
+                    b = float(_to_decimal(raw_b, 0.0)) if raw_b is not None else 0.0
+                    a = float(_to_decimal(raw_a, 0.0)) if raw_a is not None else 0.0
+                    sane_mid = (
+                        (b + a) / 2.0
+                        if (b > 0 and a > 0 and a >= b and ((a - b) / b) <= 0.02)
+                        else 0.0
+                    )
                     p = data.get("price") or data.get("last") or data.get("close")
                     if isinstance(data.get("quote"), dict):
                         p = p or data["quote"].get("price") or data["quote"].get("last") or data["quote"].get("close")
                     if p:
                         val = float(_to_decimal(p))
                         if val > 0:
+                            if sane_mid > 0 and abs(val - sane_mid) / sane_mid > 0.03:
+                                logger.warning(
+                                    f"🛡️ [Финам REST Quote Guard] {clean}: last/close={val} отклоняется от стакана "
+                                    f"bid={b}/ask={a} (mid={sane_mid:.4f}) >3% — используем mid."
+                                )
+                                return sane_mid
                             return val
+                    if sane_mid > 0:
+                        return sane_mid
             except Exception:
                 pass
 

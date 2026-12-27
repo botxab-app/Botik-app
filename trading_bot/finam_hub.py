@@ -213,6 +213,27 @@ class FinamAccountHub:
 
         self._reconnects: int = 0
         self._events_dispatched: int = 0
+        self._consecutive_failures: int = 0
+        self._last_ws_err_log_ts: float = 0.0
+        self._RECONNECT_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while self._is_running and time.time() < end_ts:
+            time.sleep(min(0.5, max(0.05, end_ts - time.time())))
+
+    def _next_reconnect_delay(self) -> float:
+        self._consecutive_failures += 1
+        idx = min(self._consecutive_failures - 1, len(self._RECONNECT_BACKOFF_STEPS) - 1)
+        return self._RECONNECT_BACKOFF_STEPS[idx]
+
+    def _log_ws_error_throttled(self, msg: str) -> None:
+        now = time.time()
+        if self._consecutive_failures <= 1 or (now - self._last_ws_err_log_ts) >= 300.0:
+            self._last_ws_err_log_ts = now
+            log.warning(msg)
+        else:
+            log.debug(msg)
 
     def _get_account_id(self) -> str:
         if self.account_id:
@@ -820,12 +841,14 @@ class FinamAccountHub:
     def _master_stream_loop(self) -> None:
         while self._is_running:
             if GRPC_AVAILABLE:
+                grpc_had_client = False
                 for grpc_attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
                     client = self._get_active_grpc_client(force_restore=(grpc_attempt > 0))
                     if client is None:
                         break
+                    grpc_had_client = True
                     stream_started_at = time.time()
                     try:
                         log.info(
@@ -854,41 +877,60 @@ class FinamAccountHub:
                     if not self._is_running:
                         break
                     if time.time() - stream_started_at > 30.0:
-                        time.sleep(1.0)
+                        self._consecutive_failures = 0
+                        self._sleep_interruptible(1.0)
                         break
                     if grpc_attempt + 1 < self.FAST_GRPC_RETRIES:
-                        time.sleep(1.5)
+                        self._sleep_interruptible(1.5)
                 else:
-                    if self._is_running:
+                    if self._is_running and grpc_had_client:
                         log.info(f"[{self.client_id}] 🌐 переключение хаба Финам на резервный WebSocket (авто-возврат на gRPC через 60с)...")
+                        ws_ok = False
                         try:
                             self.transport_mode = "ws"
-                            self._run_websocket_streaming()
+                            ws_ok = self._run_websocket_streaming()
                         except Exception as ws_err:
-                            log.warning(f"[{self.client_id}] ошибка резервного WS Финам: {ws_err}")
-                    if not self._is_running:
-                        break
-                    time.sleep(self.RECONNECT_DELAY)
-                    continue
+                            self._log_ws_error_throttled(f"[{self.client_id}] ошибка резервного WS Финам: {ws_err}")
+                        if ws_ok:
+                            self._consecutive_failures = 0
+                            delay = self.RECONNECT_DELAY
+                        else:
+                            delay = self._next_reconnect_delay()
+                        if not self._is_running:
+                            break
+                        self._sleep_interruptible(delay)
+                        continue
 
                 if self._get_active_grpc_client() is None and self._is_running:
+                    ws_ok = False
                     try:
                         self.transport_mode = "ws"
-                        self._run_websocket_streaming()
+                        ws_ok = self._run_websocket_streaming()
                     except Exception as ws_err:
-                        log.warning(f"[{self.client_id}] ошибка WS Финам: {ws_err}")
+                        self._log_ws_error_throttled(f"[{self.client_id}] ошибка WS Финам: {ws_err}")
+                    if ws_ok:
+                        self._consecutive_failures = 0
+                        delay = self.RECONNECT_DELAY
+                    else:
+                        delay = self._next_reconnect_delay()
                     if not self._is_running:
                         break
-                    time.sleep(self.RECONNECT_DELAY)
+                    self._sleep_interruptible(delay)
             else:
+                ws_ok = False
                 try:
                     self.transport_mode = "ws"
-                    self._run_websocket_streaming()
+                    ws_ok = self._run_websocket_streaming()
                 except Exception as ws_err:
-                    log.warning(f"[{self.client_id}] ошибка WS Финам: {ws_err}")
+                    self._log_ws_error_throttled(f"[{self.client_id}] ошибка WS Финам: {ws_err}")
+                if ws_ok:
+                    self._consecutive_failures = 0
+                    delay = self.RECONNECT_DELAY
+                else:
+                    delay = self._next_reconnect_delay()
                 if not self._is_running:
                     break
-                time.sleep(self.RECONNECT_DELAY)
+                self._sleep_interruptible(delay)
 
     def _run_grpc_streaming(self, client: Any) -> None:
         acc_id = self._get_account_id()
@@ -1264,11 +1306,10 @@ class FinamAccountHub:
                     except Exception:
                         pass
 
-    def _run_websocket_streaming(self) -> None:
+    def _run_websocket_streaming(self) -> bool:
         if websocket is None:
             log.error(f"[{self.client_id}] модуль websocket-client не установлен")
-            time.sleep(5.0)
-            return
+            return False
 
         jwt_token = None
         try:
@@ -1276,11 +1317,11 @@ class FinamAccountHub:
         except Exception:
             pass
         if not jwt_token:
-            time.sleep(5.0)
-            return
+            return False
 
         self._last_jwt = jwt_token
         self._jwt_connected_time = time.time()
+        ws_started_at = time.time()
         headers = {
             "Authorization": jwt_token if jwt_token.startswith("Bearer ") else f"Bearer {jwt_token}",
             "User-Agent": "Botik-Trade/1.0",
@@ -1295,6 +1336,7 @@ class FinamAccountHub:
         self.is_connected = True
         self.last_reconnect_ts = time.time()
         self._reconnects += 1
+        self._consecutive_failures = 0
         log.info(f"[{self.client_id}] ✅ резервный WebSocket-хаб Финам подключен")
 
         # Очищаем устаревшие команды до полной подписки
@@ -1355,6 +1397,7 @@ class FinamAccountHub:
             except Exception:
                 pass
             self._ws = None
+        return (time.time() - ws_started_at) > 10.0
 
     def _handle_ws_frame(self, frame: str) -> None:
         try:

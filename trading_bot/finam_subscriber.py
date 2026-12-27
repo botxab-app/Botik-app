@@ -438,6 +438,17 @@ class FinamStreamSubscriber:
             except Exception as cb_err:
                 logger.debug(f"[Финам Stream] Ошибка callback on_trade_update: {cb_err}")
 
+    _RECONNECT_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while self._is_running and time.time() < end_ts:
+            time.sleep(min(0.5, max(0.05, end_ts - time.time())))
+
+    def _backoff_for_failures(self, fail_count: int) -> float:
+        idx = min(max(0, fail_count - 1), len(self._RECONNECT_BACKOFF_STEPS) - 1)
+        return self._RECONNECT_BACKOFF_STEPS[idx]
+
     def _master_stream_loop(self):
         """
         Главный управляющий цикл:
@@ -445,24 +456,32 @@ class FinamStreamSubscriber:
         2. При недоступности gRPC переключается на резервный WebSocket.
         3. Каждые GRPC_FAILBACK_INTERVAL (60 сек) проверяет доступность gRPC и автоматически возвращает стрим на ведущий gRPC-канал.
         """
+        fail_count = 0
+        last_err_log_ts = 0.0
         while self._is_running:
             if GRPC_AVAILABLE:
+                grpc_client_available = False
                 for grpc_attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
-                    client = self._get_active_grpc_client(force_restore=(grpc_attempt > 0))
+                    client = self._get_active_grpc_client(force_restore=(grpc_attempt > 0 and fail_count == 0))
                     if client is None:
                         break
+                    grpc_client_available = True
                     stream_started_at = time.time()
                     try:
-                        logger.info(
-                            f"🌐 [Финам Stream] Запуск ведущего gRPC Streaming (HTTP/2, попытка {grpc_attempt + 1}/{self.FAST_GRPC_RETRIES})..."
-                        )
+                        if fail_count == 0 or grpc_attempt == 0:
+                            logger.info(
+                                f"🌐 [Финам Stream] Запуск ведущего gRPC Streaming (HTTP/2, попытка {grpc_attempt + 1}/{self.FAST_GRPC_RETRIES})..."
+                            )
                         self._using_grpc_stream = True
                         self.transport_mode = "grpc"
                         self._run_grpc_streaming(client)
                     except Exception as grpc_loop_err:
-                        logger.warning(f"⚠️ [Финам Stream gRPC] Ошибка стрима: {grpc_loop_err}")
+                        now_ts = time.time()
+                        if fail_count == 0 or (now_ts - last_err_log_ts >= 300.0):
+                            last_err_log_ts = now_ts
+                            logger.warning(f"⚠️ [Финам Stream gRPC] Ошибка стрима: {grpc_loop_err}")
                     finally:
                         self._using_grpc_stream = False
                         self.is_connected = False
@@ -474,44 +493,73 @@ class FinamStreamSubscriber:
                         break
                     # Если gRPC проработал долго (> 30 сек), сбрасываем счетчик и сразу переподключаем gRPC без ухода в WS
                     if time.time() - stream_started_at > 30.0:
-                        time.sleep(1.0)
+                        fail_count = 0
+                        self._sleep_interruptible(1.0)
                         break
                     if grpc_attempt + 1 < self.FAST_GRPC_RETRIES:
-                        time.sleep(1.5)
+                        self._sleep_interruptible(1.5 if fail_count == 0 else min(10.0, self._backoff_for_failures(fail_count)))
                 else:
                     # Все быстрые попытки gRPC подряд завершились неудачей -> временный переход на резервный WebSocket
-                    if self._is_running:
-                        logger.info("🌐 [Финам Stream] Временное переключение на резервный WebSocket стрим (с авто-возвратом на gRPC)...")
+                    if grpc_client_available and self._is_running:
+                        if fail_count == 0:
+                            logger.info("🌐 [Финам Stream] Временное переключение на резервный WebSocket стрим (с авто-возвратом на gRPC)...")
+                        ws_ok = False
                         try:
                             self.transport_mode = "ws"
-                            self._run_websocket_streaming()
+                            ws_ok = bool(self._run_websocket_streaming())
                         except Exception as ws_err:
-                            logger.warning(f"⚠️ [Финам Stream WS] Ошибка резервного стрима: {ws_err}")
-                    if not self._is_running:
-                        break
-                    time.sleep(self._reconnect_delay)
-                    continue
+                            now_ts = time.time()
+                            if fail_count == 0 or (now_ts - last_err_log_ts >= 300.0):
+                                last_err_log_ts = now_ts
+                                logger.warning(f"⚠️ [Финам Stream WS] Ошибка резервного стрима: {ws_err}")
+                        if not self._is_running:
+                            break
+                        if ws_ok:
+                            fail_count = 0
+                            self._sleep_interruptible(self._reconnect_delay)
+                        else:
+                            fail_count += 1
+                            self._sleep_interruptible(self._backoff_for_failures(fail_count))
+                        continue
 
                 # Если gRPC еще не был инициализирован вовсе — пробуем резервный WS с проверкой Failback
-                if self._get_active_grpc_client() is None and self._is_running:
+                if not grpc_client_available and self._is_running:
+                    ws_ok = False
                     try:
                         self.transport_mode = "ws"
-                        self._run_websocket_streaming()
+                        ws_ok = bool(self._run_websocket_streaming())
                     except Exception as ws_err:
-                        logger.warning(f"⚠️ [Финам Stream WS] Ошибка стрима: {ws_err}")
+                        now_ts = time.time()
+                        if fail_count == 0 or (now_ts - last_err_log_ts >= 300.0):
+                            last_err_log_ts = now_ts
+                            logger.warning(f"⚠️ [Финам Stream WS] Ошибка стрима: {ws_err}")
                     if not self._is_running:
                         break
-                    time.sleep(self._reconnect_delay)
+                    if ws_ok:
+                        fail_count = 0
+                        self._sleep_interruptible(self._reconnect_delay)
+                    else:
+                        fail_count += 1
+                        self._sleep_interruptible(self._backoff_for_failures(fail_count))
             else:
                 # Резервный WebSocket цикл при отсутствии grpcio
+                ws_ok = False
                 try:
                     self.transport_mode = "ws"
-                    self._run_websocket_streaming()
+                    ws_ok = bool(self._run_websocket_streaming())
                 except Exception as ws_err:
-                    logger.warning(f"⚠️ [Финам Stream WS] Ошибка стрима: {ws_err}")
+                    now_ts = time.time()
+                    if fail_count == 0 or (now_ts - last_err_log_ts >= 300.0):
+                        last_err_log_ts = now_ts
+                        logger.warning(f"⚠️ [Финам Stream WS] Ошибка стрима: {ws_err}")
                 if not self._is_running:
                     break
-                time.sleep(self._reconnect_delay)
+                if ws_ok:
+                    fail_count = 0
+                    self._sleep_interruptible(self._reconnect_delay)
+                else:
+                    fail_count += 1
+                    self._sleep_interruptible(self._backoff_for_failures(fail_count))
 
     def _dispatch_grpc_account(self, acc_resp: Any) -> None:
         """Обрабатывает событие из gRPC потока SubscribeAccount и передает баланс и позиции в адаптер."""
@@ -867,15 +915,15 @@ class FinamStreamSubscriber:
                 )
                 break
 
-    def _run_websocket_streaming(self):
+    def _run_websocket_streaming(self) -> bool:
         """
         Резервный цикл WebSocket-клиента (QUOTES, BARS, ORDERS, TRADES)
         с периодической проверкой (каждые 60 сек) и автоматическим возвратом (Failback) на ведущий gRPC-канал.
+        Возвращает True, если сессия проработала стабильно (>10с), иначе False (для backoff).
         """
         if websocket is None:
             logger.error("❌ [Финам Stream] Модуль websocket-client не установлен")
-            time.sleep(5)
-            return
+            return False
 
         jwt_token = None
         try:
@@ -884,8 +932,7 @@ class FinamStreamSubscriber:
             pass
 
         if not jwt_token:
-            time.sleep(5)
-            return
+            return False
 
         self._last_jwt = jwt_token
         self._jwt_connected_time = time.time()
@@ -901,6 +948,7 @@ class FinamStreamSubscriber:
 
         self._ws = ws
         self.is_connected = True
+        connected_at = time.time()
         logger.info("✅ [Финам Stream WS] Резервный WebSocket подключен (активен мониторинг возврата на ведущий gRPC)!")
 
         self._send_ws_subscriptions(ws, jwt_token)
@@ -948,6 +996,7 @@ class FinamStreamSubscriber:
         except Exception:
             pass
         self._ws = None
+        return (time.time() - connected_at) > 10.0
 
     def _send_ws_subscriptions(self, ws: Any, token: str):
         """Отправляет WsRequest подписки на QUOTES, BARS, а также ORDERS и TRADES счета."""

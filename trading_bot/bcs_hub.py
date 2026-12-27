@@ -164,6 +164,16 @@ class BcsMarketDataHub:
         self._thread.start()
         log.info(f"[{self.client_id}] запущен общий Market Data WebSocket БКС ({self.WS_URL})")
 
+    def _bot_log_paths(self) -> List[str]:
+        with self._lock:
+            proxies = list(self._proxy_regs.keys())
+        out: List[str] = []
+        for p in proxies:
+            lp = getattr(p, "bot_log_path", None)
+            if lp and str(lp) not in out:
+                out.append(str(lp))
+        return out
+
     def _get_token(self) -> Optional[str]:
         try:
             if self.adapter is not None and hasattr(self.adapter, "get_valid_token"):
@@ -171,7 +181,10 @@ class BcsMarketDataHub:
             if callable(self.token_provider):
                 return self.token_provider()
         except Exception as e:
-            log.warning(f"[{self.client_id}] ошибка получения access_token БКС: {e}")
+            log.warning(
+                f"[{self.client_id}] ошибка получения access_token БКС: {e}",
+                extra={"bot_log_paths": self._bot_log_paths()},
+            )
         return None
 
     def register(self, reg: BcsMdRegistration) -> None:
@@ -474,7 +487,11 @@ class BcsMarketDataHub:
                 self.last_reconnect_ts = time.time()
                 self._reconnects += 1
                 reconnect_attempts = 0
-                log.info(f"[{self.client_id}] ✅ общий Market Data WebSocket БКС подключен")
+                recon_suffix = f" (переподключение #{self._reconnects - 1})" if self._reconnects > 1 else ""
+                log.info(
+                    f"[{self.client_id}] ✅ общий Market Data WebSocket БКС подключен{recon_suffix}",
+                    extra={"bot_log_paths": self._bot_log_paths()},
+                )
 
                 while True:
                     try:
@@ -498,11 +515,21 @@ class BcsMarketDataHub:
                         try:
                             ws.ping()
                             last_ping = now
-                        except Exception:
+                        except Exception as ping_err:
+                            if self._is_running:
+                                log.warning(
+                                    f"[{self.client_id}] разрыв Market Data WS БКС (ping): {ping_err}",
+                                    extra={"bot_log_paths": self._bot_log_paths()},
+                                )
                             break
                     try:
                         frame = ws.recv()
                         if not frame:
+                            if self._is_running:
+                                log.warning(
+                                    f"[{self.client_id}] Market Data WS БКС закрыт сервером, переподключение...",
+                                    extra={"bot_log_paths": self._bot_log_paths()},
+                                )
                             break
                         if isinstance(frame, bytes):
                             frame = frame.decode("utf-8", errors="ignore")
@@ -511,12 +538,18 @@ class BcsMarketDataHub:
                         continue
                     except Exception as recv_err:
                         if self._is_running:
-                            log.warning(f"[{self.client_id}] разрыв Market Data WS БКС: {recv_err}")
+                            log.warning(
+                                f"[{self.client_id}] разрыв Market Data WS БКС: {recv_err}",
+                                extra={"bot_log_paths": self._bot_log_paths()},
+                            )
                         break
 
             except Exception as conn_err:
                 if self._is_running:
-                    log.warning(f"[{self.client_id}] ошибка соединения Market Data WS БКС: {conn_err}")
+                    log.warning(
+                        f"[{self.client_id}] ошибка соединения Market Data WS БКС: {conn_err}",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             finally:
                 self.is_connected = False
                 self._active_candles.clear()
@@ -619,8 +652,12 @@ class BcsMarketDataHub:
             return
 
         if "errors" in data:
+            bot_paths = self._bot_log_paths()
             for err in data.get("errors", []) or []:
-                log.warning(f"[{self.client_id}] БКС MarketData WS ошибка: {err}")
+                log.warning(
+                    f"[{self.client_id}] БКС MarketData WS ошибка: {err}",
+                    extra={"bot_log_paths": bot_paths},
+                )
 
 
 class BcsTradingStreamsHub:
@@ -659,6 +696,16 @@ class BcsTradingStreamsHub:
         self._execution_ws: Optional[Any] = None
         self._threads: List[threading.Thread] = []
 
+    def _bot_log_paths(self) -> List[str]:
+        with self._lock:
+            proxies = list(self._proxies)
+        out: List[str] = []
+        for p in proxies:
+            lp = getattr(p, "bot_log_path", None)
+            if lp and str(lp) not in out:
+                out.append(str(lp))
+        return out
+
     def _get_token(self) -> Optional[str]:
         try:
             if self.adapter is not None and hasattr(self.adapter, "get_valid_token"):
@@ -666,7 +713,10 @@ class BcsTradingStreamsHub:
             if callable(self.token_provider):
                 return self.token_provider()
         except Exception as e:
-            log.warning(f"[{self.client_id}] ошибка получения access_token для торговых WS БКС: {e}")
+            log.warning(
+                f"[{self.client_id}] ошибка получения access_token для торговых WS БКС: {e}",
+                extra={"bot_log_paths": self._bot_log_paths()},
+            )
         return None
 
     def _ensure_started(self) -> None:
@@ -824,7 +874,10 @@ class BcsTradingStreamsHub:
 
                 def _on_open(_w):
                     self.portfolio_connected = True
-                    log.info(f"[{self.client_id}] ✅ общий Portfolio WS БКС подключен")
+                    log.info(
+                        f"[{self.client_id}] ✅ общий Portfolio WS БКС подключен",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
                     self._broadcast_portfolio_open()
 
                 def _on_msg(_w, message):
@@ -851,7 +904,10 @@ class BcsTradingStreamsHub:
                 self._portfolio_ws = ws
                 ws.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as e:
-                log.warning(f"[{self.client_id}] Portfolio WS БКС исключение: {e}")
+                log.warning(
+                    f"[{self.client_id}] Portfolio WS БКС исключение: {e}",
+                    extra={"bot_log_paths": self._bot_log_paths()},
+                )
             finally:
                 self.portfolio_connected = False
                 self._portfolio_ws = None
@@ -877,7 +933,10 @@ class BcsTradingStreamsHub:
                     nonlocal opened_ok
                     opened_ok = True
                     self._broadcast_orders_status(True)
-                    log.info(f"[{self.client_id}] ✅ общий Orders WS БКС подключен ({ws_url})")
+                    log.info(
+                        f"[{self.client_id}] ✅ общий Orders WS БКС подключен ({ws_url})",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
 
                 def _on_msg(_w, message):
                     if isinstance(message, bytes):
@@ -890,7 +949,10 @@ class BcsTradingStreamsHub:
                     now = time.time()
                     if now - last_err_log >= 60.0:
                         last_err_log = now
-                        log.warning(f"[{self.client_id}] Orders WS БКС ошибка ({ws_url}): {err}")
+                        log.warning(
+                            f"[{self.client_id}] Orders WS БКС ошибка ({ws_url}): {err}",
+                            extra={"bot_log_paths": self._bot_log_paths()},
+                        )
 
                 def _on_close(_w, _c, _m):
                     self._broadcast_orders_status(False)
@@ -909,7 +971,10 @@ class BcsTradingStreamsHub:
                 now = time.time()
                 if now - last_err_log >= 60.0:
                     last_err_log = now
-                    log.warning(f"[{self.client_id}] Orders WS БКС исключение: {e}")
+                    log.warning(
+                        f"[{self.client_id}] Orders WS БКС исключение: {e}",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             finally:
                 self._broadcast_orders_status(False)
                 self._orders_ws = None
@@ -932,7 +997,10 @@ class BcsTradingStreamsHub:
 
                 def _on_open(_w):
                     self._broadcast_execution_status(True)
-                    log.info(f"[{self.client_id}] ✅ общий Execution WS БКС подключен")
+                    log.info(
+                        f"[{self.client_id}] ✅ общий Execution WS БКС подключен",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
 
                 def _on_msg(_w, message):
                     if isinstance(message, bytes):
@@ -945,7 +1013,10 @@ class BcsTradingStreamsHub:
                     now = time.time()
                     if now - last_err_log >= 60.0:
                         last_err_log = now
-                        log.warning(f"[{self.client_id}] Execution WS БКС ошибка: {err}")
+                        log.warning(
+                            f"[{self.client_id}] Execution WS БКС ошибка: {err}",
+                            extra={"bot_log_paths": self._bot_log_paths()},
+                        )
 
                 def _on_close(_w, _c, _m):
                     self._broadcast_execution_status(False)
@@ -964,7 +1035,10 @@ class BcsTradingStreamsHub:
                 now = time.time()
                 if now - last_err_log >= 60.0:
                     last_err_log = now
-                    log.warning(f"[{self.client_id}] Execution WS БКС исключение: {e}")
+                    log.warning(
+                        f"[{self.client_id}] Execution WS БКС исключение: {e}",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             finally:
                 self._broadcast_execution_status(False)
                 self._execution_ws = None

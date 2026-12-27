@@ -177,17 +177,26 @@ class PerBotFileLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(record, "_per_bot_written", False):
             return
-        log_path = getattr(tbank_hub.CTX, "bot_log_path", None)
-        if not log_path:
-            return
-        h = self._get_handler(log_path)
-        if h is None:
+        paths: List[str] = []
+        ctx_path = getattr(tbank_hub.CTX, "bot_log_path", None)
+        if ctx_path:
+            paths.append(str(ctx_path))
+        extra_paths = getattr(record, "bot_log_paths", None)
+        if extra_paths:
+            for p in extra_paths:
+                if p and str(p) not in paths:
+                    paths.append(str(p))
+        if not paths:
             return
         record._per_bot_written = True
-        try:
-            h.emit(record)
-        except Exception:
-            pass
+        for log_path in paths:
+            h = self._get_handler(log_path)
+            if h is None:
+                continue
+            try:
+                h.emit(record)
+            except Exception:
+                pass
 
     def close_path(self, path: str) -> None:
         with self._lock:
@@ -1488,6 +1497,11 @@ class ShardController:
         if runner is None:
             return {"success": True, "botId": bid, "found": False, "wasRunning": False}
 
+        if getattr(runner, "bot_log_path", None):
+            log.info(
+                f"🛑 [RobotHost] Получена команда остановки робота {bid} — завершаем работу...",
+                extra={"bot_log_paths": [runner.bot_log_path]},
+            )
         runner.stop()
         if runner.thread and runner.thread.is_alive():
             runner.thread.join(timeout=max(0.2, min(float(wait_sec), 15.0)))
@@ -1543,6 +1557,12 @@ class ShardController:
             runners = list(self.runners.values())
             self.runners.clear()
             self._stopping_runners.extend(runners)
+        log_paths = [r.bot_log_path for r in runners if getattr(r, "bot_log_path", None)]
+        if log_paths:
+            log.info(
+                f"🛑 [RobotHost] Остановка шарда {self.shard_name}: завершаем работу робота...",
+                extra={"bot_log_paths": log_paths},
+            )
         for r in runners:
             r.stop()
         deadline = time.time() + max(1.0, float(timeout_sec))

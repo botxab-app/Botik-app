@@ -553,6 +553,95 @@ class TestMABot601AndTail50SyncLifecycle(unittest.TestCase):
             bot.run_tick()
             self.assertEqual(len(adapter.candle_calls), 2)
 
+    def test_open_candle_stays_open_outside_market_hours(self):
+        # Simulate starting/restarting outside MOEX session while the current weekly/hourly bucket is still active.
+        now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        bars_30 = _gen_bars(30, step_minutes=60, start_dt=now_hour - timedelta(hours=29))
+        current_open_bar = bars_30[-1]
+        prev_closed_bar = bars_30[-2]
+
+        adapter = _MockBcsLiveAdapter(lambda ticker, iv, count: [dict(b) for b in bars_30[-count:]])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(MABot, "is_market_open", return_value=False):
+                bot = self._make_bot(tmpdir, adapter)
+                st = bot.store.stats()
+                self.assertEqual(st["closed"], 29)
+                self.assertEqual(st["has_open"], 1)
+                self.assertEqual(bot.store.open_bar_key(), current_open_bar["time"])
+                self.assertEqual(bot._tracked_open_bar_key, current_open_bar["time"])
+                self.assertEqual(bot._last_synced_closed_bar_key, prev_closed_bar["time"])
+
+                # Off-hours sync (e.g. ws_reconnect) must also keep the current bucket bar open
+                ok = bot._sync_bcs_historical_candles(reason="ws_reconnect", tail_count=30)
+                self.assertTrue(ok)
+                st_after = bot.store.stats()
+                self.assertEqual(st_after["closed"], 29)
+                self.assertEqual(st_after["has_open"], 1)
+                self.assertEqual(bot._tracked_open_bar_key, current_open_bar["time"])
+
+                # An older bar strictly before the current bucket must still be treated as closed
+                self.assertFalse(bot._is_bar_key_open(prev_closed_bar["time"]))
+                self.assertTrue(bot._is_bar_key_open(current_open_bar["time"]))
+
+    def test_per_bot_log_handler_routes_extra_bot_log_paths_from_hub_thread(self):
+        import logging
+        import robot_host
+        from trading_bot.bcs_hub import BcsMarketDataHub, BcsMdRegistration, BcsTradingStreamsHub
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log1 = os.path.join(tmpdir, "bot1", "bot.log")
+            log2 = os.path.join(tmpdir, "bot2", "bot.log")
+            handler = robot_host.PerBotFileLogHandler()
+            test_logger = logging.getLogger("test.bcs_hub_routing")
+            test_logger.setLevel(logging.INFO)
+            test_logger.propagate = False
+            test_logger.addHandler(handler)
+            try:
+                class _DummyProxy:
+                    def __init__(self, path):
+                        self.bot_log_path = path
+
+                md_hub = BcsMarketDataHub(
+                    client_id="client-1",
+                    token_provider=lambda: None,
+                    adapter=None,
+                    dispatcher=MagicMock(),
+                )
+                p1, p2 = _DummyProxy(log1), _DummyProxy(log2)
+                md_hub._proxy_regs[p1] = [
+                    BcsMdRegistration(proxy=p1, ticker="IMOEXF", class_code="SPBFUT", timeframe="W", candles=True, price=True, orderbook=False)
+                ]
+                md_hub._proxy_regs[p2] = [
+                    BcsMdRegistration(proxy=p2, ticker="SBER", class_code="TQBR", timeframe="H1", candles=True, price=True, orderbook=False)
+                ]
+                self.assertEqual(set(md_hub._bot_log_paths()), {log1, log2})
+
+                tr_hub = BcsTradingStreamsHub(
+                    client_id="client-1",
+                    token_provider=lambda: None,
+                    adapter=None,
+                    dispatcher=MagicMock(),
+                )
+                tr_hub._proxies.add(p1)
+                tr_hub._proxies.add(p2)
+                self.assertEqual(set(tr_hub._bot_log_paths()), {log1, log2})
+
+                # Emit from a thread without CTX.bot_log_path, passing extra={"bot_log_paths": ...}
+                test_logger.warning(
+                    "[client-1] разрыв Market Data WS БКС: connection lost",
+                    extra={"bot_log_paths": md_hub._bot_log_paths()},
+                )
+            finally:
+                test_logger.removeHandler(handler)
+                handler.close()
+
+            with open(log1, "r", encoding="utf-8") as f1, open(log2, "r", encoding="utf-8") as f2:
+                c1, c2 = f1.read(), f2.read()
+            self.assertIn("разрыв Market Data WS БКС: connection lost", c1)
+            self.assertIn("разрыв Market Data WS БКС: connection lost", c2)
+
 
 if __name__ == "__main__":
     unittest.main()
+

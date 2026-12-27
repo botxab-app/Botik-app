@@ -135,6 +135,10 @@ class FuturesBot(MABot):
         self._last_spec_refresh_slot: Optional[str] = None
         self._last_spec_refresh_ts: float = 0.0
         self._last_spec_refresh_attempt_ts: float = 0.0
+        self._initial_margin_source: str = "unavailable"
+        self._broker_margin_stale: bool = False
+        self._last_broker_margin_ts: float = 0.0
+        self._last_cached_margin_log_ts: float = 0.0
 
         super().__init__(
             refresh_token=refresh_token,
@@ -195,10 +199,15 @@ class FuturesBot(MABot):
             bot_type="futures",
         )
 
+        # Если при старте на реальном брокере (например, в клиринг или при сбое API) брокер не вернул ГО,
+        # пробуем восстановить последнее сохранённое брокерское ГО из state.json (никогда не подставляя MOEX ISS)
+        if self._is_real_broker():
+            self._restore_cached_broker_margin_from_state()
+
         # Страховка параметров на случай неполных данных от адаптера при инициализации
         self._apply_futures_spec_fallbacks()
         self._futures_spec_ready = True
-        if self.has_valid_futures_spec():
+        if self.has_valid_futures_spec() and not getattr(self, "_broker_margin_stale", False):
             self._last_spec_refresh_slot = self._compute_spec_refresh_slot()
             self._last_spec_refresh_ts = time_module.time()
 
@@ -228,13 +237,63 @@ class FuturesBot(MABot):
             return
         return super()._sanitize_corrupted_pl_history()
 
+    def _is_real_broker(self) -> bool:
+        """Возвращает True для реальных брокерских счетов (БКС, Финам, Т-Банк, Алор), False для paper/backtest."""
+        if getattr(self, "backtest_mode", False):
+            return False
+        broker_id = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
+        return broker_id not in ("paper", "backtest", "")
+
+    def _restore_cached_broker_margin_from_state(self) -> bool:
+        """
+        Восстанавливает последнее подтверждённое брокерское ГО из state.json, если при старте
+        брокер временно вернул пустое/нулевое ГО (ночной клиринг, техработы, 503).
+        Восстанавливаются ТОЛЬКО значения с источником 'broker' или 'broker_cached' (никогда MOEX).
+        """
+        cur_buy = float(getattr(self, "initial_margin_buy", 0.0) or 0.0)
+        cur_sell = float(getattr(self, "initial_margin_sell", 0.0) or 0.0)
+        if cur_buy > 0 or cur_sell > 0:
+            return False
+        state_file = getattr(self, "state_file", None)
+        if not state_file:
+            return False
+        try:
+            import json
+            import os
+            if not os.path.exists(state_file):
+                return False
+            with open(state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            fstate = (data or {}).get("futures_state") or {}
+            src = str(fstate.get("initial_margin_source") or "").strip().lower()
+            if src not in ("broker", "broker_cached"):
+                return False
+            saved_buy = float(fstate.get("initial_margin_buy") or 0.0)
+            saved_sell = float(fstate.get("initial_margin_sell") or 0.0)
+            if saved_buy <= 0 and saved_sell <= 0:
+                return False
+            self.initial_margin_buy = saved_buy if saved_buy > 0 else saved_sell
+            self.initial_margin_sell = saved_sell if saved_sell > 0 else saved_buy
+            self._initial_margin_source = "broker_cached"
+            self._broker_margin_stale = True
+            logger.info(
+                f"🛡️ [Futures ГО] Брокер при старте не вернул ГО для {self.ticker} — "
+                f"восстановлено последнее брокерское ГО из state.json "
+                f"(buy={self.initial_margin_buy:,.2f} ₽, sell={self.initial_margin_sell:,.2f} ₽) до обновления от брокера."
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"[Futures ГО] Не удалось восстановить сохранённое брокерское ГО из state.json: {e}")
+            return False
+
     def _apply_futures_spec_fallbacks(self) -> None:
         if (not self.step_price or float(self.step_price) <= 0) and self.fallback_step_price:
             self.step_price = float(self.fallback_step_price)
-        if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and self.fallback_initial_margin:
-            self.initial_margin_buy = float(self.fallback_initial_margin)
-        if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and self.fallback_initial_margin:
-            self.initial_margin_sell = float(self.fallback_initial_margin)
+        if not self._is_real_broker():
+            if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and self.fallback_initial_margin:
+                self.initial_margin_buy = float(self.fallback_initial_margin)
+            if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and self.fallback_initial_margin:
+                self.initial_margin_sell = float(self.fallback_initial_margin)
         if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and (
             self.initial_margin_buy and float(self.initial_margin_buy) > 0
         ):
@@ -266,13 +325,24 @@ class FuturesBot(MABot):
 
         res = super().get_instrument_info(ticker, class_code=target_cc, force_refresh=force_refresh)
 
+        is_real = self._is_real_broker()
+        broker_im_buy = float(self.initial_margin_buy) if (self.initial_margin_buy is not None and float(self.initial_margin_buy) > 0) else 0.0
+        broker_im_sell = float(self.initial_margin_sell) if (self.initial_margin_sell is not None and float(self.initial_margin_sell) > 0) else 0.0
+
+        # Для реальных брокеров MOEX ISS используется ТОЛЬКО для биржевых констант контракта
+        # (price_step, step_price, expiration_date, basic_asset) — ГО с MOEX никогда не подставляется!
         needs_moex_enrich = (
             force_refresh
             or (not getattr(self, "price_step", None) or float(self.price_step or 0.0) <= 0)
             or (not getattr(self, "step_price", None) or float(self.step_price or 0.0) <= 0)
-            or (not getattr(self, "initial_margin_buy", None) or float(self.initial_margin_buy or 0.0) <= 0)
-            or (not getattr(self, "initial_margin_sell", None) or float(self.initial_margin_sell or 0.0) <= 0)
             or not getattr(self, "expiration_date", None)
+            or (
+                not is_real
+                and (
+                    (not getattr(self, "initial_margin_buy", None) or float(self.initial_margin_buy or 0.0) <= 0)
+                    or (not getattr(self, "initial_margin_sell", None) or float(self.initial_margin_sell or 0.0) <= 0)
+                )
+            )
         )
         if needs_moex_enrich and not getattr(self, "backtest_mode", False):
             try:
@@ -286,18 +356,19 @@ class FuturesBot(MABot):
                     and prev_sp is not None
                     and abs(float(self.step_price) - float(prev_sp)) > 1e-9
                 )
-                adapter_changed_im = (
-                    self.initial_margin_buy is not None
-                    and float(self.initial_margin_buy) > 0
-                    and prev_im_buy is not None
-                    and abs(float(self.initial_margin_buy) - float(prev_im_buy)) > 1e-6
-                )
                 if ((not self.step_price or float(self.step_price) <= 0) or (force_refresh and not adapter_changed_sp)) and moex_spec.get("step_price"):
                     self.step_price = float(moex_spec["step_price"])
-                if ((not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_buy"):
-                    self.initial_margin_buy = float(moex_spec["initial_margin_buy"])
-                if ((not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_sell"):
-                    self.initial_margin_sell = float(moex_spec["initial_margin_sell"])
+                if not is_real:
+                    adapter_changed_im = (
+                        self.initial_margin_buy is not None
+                        and float(self.initial_margin_buy) > 0
+                        and prev_im_buy is not None
+                        and abs(float(self.initial_margin_buy) - float(prev_im_buy)) > 1e-6
+                    )
+                    if ((not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_buy"):
+                        self.initial_margin_buy = float(moex_spec["initial_margin_buy"])
+                    if ((not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) or (force_refresh and not adapter_changed_im)) and moex_spec.get("initial_margin_sell"):
+                        self.initial_margin_sell = float(moex_spec["initial_margin_sell"])
                 if (not self.expiration_date or force_refresh) and moex_spec.get("expiration_date"):
                     self.expiration_date = str(moex_spec["expiration_date"])
                 if not self.basic_asset and moex_spec.get("basic_asset"):
@@ -308,13 +379,52 @@ class FuturesBot(MABot):
                 if getattr(self, "price_scale", None) is None and moex_spec.get("price_scale") is not None:
                     self.price_scale = int(moex_spec["price_scale"])
 
-        # Если при принудительном обновлении адаптер/ISS временно вернул пустые значения, сохраняем предыдущие валидные
+        # Сохранение последнего валидного step_price при временном сбое
         if (not self.step_price or float(self.step_price) <= 0) and prev_sp and float(prev_sp) > 0:
             self.step_price = float(prev_sp)
-        if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and prev_im_buy and float(prev_im_buy) > 0:
-            self.initial_margin_buy = float(prev_im_buy)
-        if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and prev_im_sell and float(prev_im_sell) > 0:
-            self.initial_margin_sell = float(prev_im_sell)
+
+        # Строгий учёт источника ГО и защита от ночного сброса ГО брокером
+        if is_real:
+            if broker_im_buy > 0 or broker_im_sell > 0:
+                self.initial_margin_buy = broker_im_buy if broker_im_buy > 0 else (
+                    float(prev_im_buy) if (prev_im_buy and float(prev_im_buy) > 0) else broker_im_sell
+                )
+                self.initial_margin_sell = broker_im_sell if broker_im_sell > 0 else (
+                    float(prev_im_sell) if (prev_im_sell and float(prev_im_sell) > 0) else broker_im_buy
+                )
+                self._initial_margin_source = "broker"
+                self._broker_margin_stale = False
+                self._last_broker_margin_ts = time_module.time()
+            else:
+                # Брокер временно вернул 0 / None (ночной клиринг, техработы, 503):
+                # сохраняем последнее валидное БРОКЕРСКОЕ ГО, никогда не затирая его нулём или MOEX ISS.
+                restored_buy = float(prev_im_buy) if (prev_im_buy and float(prev_im_buy) > 0) else None
+                restored_sell = float(prev_im_sell) if (prev_im_sell and float(prev_im_sell) > 0) else None
+                self.initial_margin_buy = restored_buy
+                self.initial_margin_sell = restored_sell
+                self._broker_margin_stale = True
+                if restored_buy or restored_sell:
+                    self._initial_margin_source = "broker_cached"
+                    now_ts = time_module.time()
+                    if now_ts - float(getattr(self, "_last_cached_margin_log_ts", 0.0) or 0.0) >= 300.0:
+                        self._last_cached_margin_log_ts = now_ts
+                        logger.warning(
+                            f"🛡️ [Futures ГО] Брокер временно не вернул ГО для {ticker} (клиринг/сбой) — "
+                            f"сохранено последнее брокерское ГО (buy={restored_buy or restored_sell:,.2f} ₽, "
+                            f"sell={restored_sell or restored_buy:,.2f} ₽); подстановка MOEX ISS отключена."
+                        )
+                else:
+                    self._initial_margin_source = "unavailable"
+        else:
+            if (not self.initial_margin_buy or float(self.initial_margin_buy) <= 0) and prev_im_buy and float(prev_im_buy) > 0:
+                self.initial_margin_buy = float(prev_im_buy)
+            if (not self.initial_margin_sell or float(self.initial_margin_sell) <= 0) and prev_im_sell and float(prev_im_sell) > 0:
+                self.initial_margin_sell = float(prev_im_sell)
+            if (self.initial_margin_buy and float(self.initial_margin_buy) > 0) or (self.initial_margin_sell and float(self.initial_margin_sell) > 0):
+                self._initial_margin_source = "backtest" if getattr(self, "backtest_mode", False) else "moex_paper"
+            else:
+                self._initial_margin_source = "unavailable"
+            self._broker_margin_stale = False
 
         self._apply_futures_spec_fallbacks()
         self.lot_size = 1
@@ -327,6 +437,7 @@ class FuturesBot(MABot):
             res["stepPrice"] = self.step_price
             res["initialMarginBuy"] = self.initial_margin_buy
             res["initialMarginSell"] = self.initial_margin_sell
+            res["initialMarginSource"] = self._initial_margin_source
             res["expirationDate"] = self.expiration_date
             res["basicAsset"] = self.basic_asset
             res["canShort"] = True
@@ -340,6 +451,7 @@ class FuturesBot(MABot):
                 "stepPrice": self.step_price,
                 "initialMarginBuy": self.initial_margin_buy,
                 "initialMarginSell": self.initial_margin_sell,
+                "initialMarginSource": self._initial_margin_source,
                 "expirationDate": self.expiration_date,
                 "basicAsset": self.basic_asset,
                 "scale": self.price_scale,
@@ -370,7 +482,8 @@ class FuturesBot(MABot):
     def refresh_futures_spec(self, force: bool = False, now_utc: Optional[datetime] = None) -> bool:
         """
         Периодически (при смене торгового дня, после дневного клиринга 14:05 МСК, после вечернего
-        клиринга 19:05 МСК или раз в 4 часа) перезапрашивает актуальные step_price и ГО контракта.
+        клиринга 19:05 МСК, раз в 4 часа, либо при устаревшем брокерском ГО) перезапрашивает
+        актуальные step_price и брокерское ГО контракта.
         """
         if not self.ticker:
             return False
@@ -381,16 +494,21 @@ class FuturesBot(MABot):
         last_attempt = float(getattr(self, "_last_spec_refresh_attempt_ts", 0.0) or 0.0)
 
         slot_changed = last_slot != target_slot
+        margin_stale = bool(self._is_real_broker() and getattr(self, "_broker_margin_stale", False))
         need_refresh = (
             force
             or not self.has_valid_futures_spec()
             or slot_changed
+            or margin_stale
             or (not getattr(self, "backtest_mode", False) and (now_ts - last_ts >= 14400.0))
         )
         if not need_refresh:
             return False
-        if not force and not slot_changed and not getattr(self, "backtest_mode", False) and (now_ts - last_attempt < 30.0):
-            return False
+        if not force and not getattr(self, "backtest_mode", False):
+            if margin_stale and (now_ts - last_attempt < 60.0):
+                return False
+            if not margin_stale and not slot_changed and (now_ts - last_attempt < 30.0):
+                return False
 
         self._last_spec_refresh_attempt_ts = now_ts
         old_sp = self.get_effective_step_price()
@@ -406,8 +524,10 @@ class FuturesBot(MABot):
         if not self.has_valid_futures_spec():
             return False
 
-        self._last_spec_refresh_slot = target_slot
-        self._last_spec_refresh_ts = now_ts
+        # Фиксируем слот только если получено свежее ГО от брокера (иначе повторим опрос через 60с)
+        if not (self._is_real_broker() and getattr(self, "_broker_margin_stale", False)):
+            self._last_spec_refresh_slot = target_slot
+            self._last_spec_refresh_ts = now_ts
 
         new_sp = self.get_effective_step_price()
         new_im_buy = self.get_effective_initial_margin("buy")
@@ -428,7 +548,7 @@ class FuturesBot(MABot):
                     self.short_quantity, self.short_average_price, side="short"
                 )
             logger.info(
-                f"🔄 [Futures Spec Refresh] Обновлена биржевая спецификация {self.ticker} ({target_slot}): "
+                f"🔄 [Futures Spec Refresh] Обновлена спецификация {self.ticker} ({target_slot}, ГО={self._initial_margin_source}): "
                 f"step_price {old_sp:.4f} -> {new_sp:.4f} ₽, "
                 f"ГО buy {old_im_buy:,.2f} -> {new_im_buy:,.2f} ₽, "
                 f"ГО sell {old_im_sell:,.2f} -> {new_im_sell:,.2f} ₽."
@@ -480,9 +600,9 @@ class FuturesBot(MABot):
 
     def get_effective_initial_margin(self, side: str = "buy", ref_price: Optional[float] = None) -> float:
         """
-        Возвращает биржевое ГО (начальную маржу в ₽) за 1 контракт с учетом направления сделки.
-        Приоритет: initial_margin_{buy|sell} -> противоположная сторона -> явный параметр бэктеста.
-        Искусственная оценка («25% от номинала») не используется, чтобы исключить реджекты биржи.
+        Возвращает ГО (начальную маржу в ₽) за 1 контракт с учетом направления сделки.
+        Для реальных брокеров — СТРОГО индивидуальное ГО брокера (КНУР/КСУР/КПУР/КВАЛ).
+        Для paper/backtest допускается fallback_initial_margin.
         """
         is_short = str(side or "").strip().lower() in ("sell", "short", "2")
         primary = self.initial_margin_sell if is_short else self.initial_margin_buy
@@ -491,9 +611,10 @@ class FuturesBot(MABot):
             return float(primary)
         if secondary is not None and float(secondary) > 0:
             return float(secondary)
-        fb = getattr(self, "fallback_initial_margin", None)
-        if fb is not None and float(fb) > 0:
-            return float(fb)
+        if not self._is_real_broker():
+            fb = getattr(self, "fallback_initial_margin", None)
+            if fb is not None and float(fb) > 0:
+                return float(fb)
         return 0.0
 
     def has_valid_futures_spec(self, side: str = "buy") -> bool:
@@ -505,9 +626,9 @@ class FuturesBot(MABot):
 
     def ensure_futures_spec_loaded(self, side: str = "buy") -> bool:
         """
-        Гарантирует наличие биржевой спецификации (price_step, step_price, ГО) перед расчетом объема и отправкой заявок.
-        При отсутствии параметров пытается повторно загрузить их из API брокера / MOEX ISS; при неудаче блокирует вход.
-        Также проверяет необходимость планового обновления STEPPRICE и ГО при смене торгового дня / после клиринга.
+        Гарантирует наличие спецификации (price_step, step_price и брокерского ГО) перед расчетом объема и отправкой заявок.
+        При отсутствии параметров пытается повторно загрузить их; для реальных брокеров ГО с MOEX не подставляется,
+        а новые входы безопасно блокируются до получения ГО от брокера.
         """
         if self.has_valid_futures_spec(side=side):
             self.refresh_futures_spec(force=False)
@@ -521,16 +642,18 @@ class FuturesBot(MABot):
             except Exception as e:
                 logger.debug(f"[Futures Spec Guard] Повторный запрос спецификации {self.ticker} не удался: {e}")
         if self.has_valid_futures_spec(side=side):
-            self._last_spec_refresh_slot = self._compute_spec_refresh_slot()
-            self._last_spec_refresh_ts = now_ts
+            if not (self._is_real_broker() and getattr(self, "_broker_margin_stale", False)):
+                self._last_spec_refresh_slot = self._compute_spec_refresh_slot()
+                self._last_spec_refresh_ts = now_ts
             return True
         if now_ts - float(getattr(self, "_last_missing_spec_log_ts", 0.0) or 0.0) >= 60.0:
             self._last_missing_spec_log_ts = now_ts
+            go_note = "брокерское ГО (MOEX ISS не подставляется)" if self._is_real_broker() else "ГО"
             logger.warning(
-                f"🛑 [Futures Spec Guard] Не получены обязательные биржевые параметры {self.ticker} "
+                f"🛑 [Futures Spec Guard] Не получены обязательные параметры {self.ticker} "
                 f"(price_step={getattr(self, 'price_step', None)}, step_price={self.get_effective_step_price() or None}, "
-                f"ГО={self.get_effective_initial_margin(side=side) or None}). "
-                f"Выставление новых заявок заблокировано во избежание реджекта биржи."
+                f"{go_note}={self.get_effective_initial_margin(side=side) or None}). "
+                f"Выставление новых заявок заблокировано до получения данных от брокера."
             )
         return False
 
@@ -1119,6 +1242,8 @@ class FuturesBot(MABot):
                 "price_step": getattr(self, "price_step", None),
                 "initial_margin_buy": getattr(self, "initial_margin_buy", None),
                 "initial_margin_sell": getattr(self, "initial_margin_sell", None),
+                "initial_margin_source": getattr(self, "_initial_margin_source", "unavailable"),
+                "broker_margin_stale": bool(getattr(self, "_broker_margin_stale", False)),
                 "effective_initial_margin": round(eff_margin, 2) if eff_margin > 0 else None,
                 "contract_notional_rub": round(notional_rub, 2) if notional_rub > 0 else None,
                 "expiration_date": getattr(self, "expiration_date", None),

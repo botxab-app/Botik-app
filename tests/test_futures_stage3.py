@@ -857,18 +857,18 @@ class TestFuturesStage3Bot(unittest.TestCase):
             adapter.pos_qty = 5.0
             adapter.pos_avg = 110000.0
 
-            # Моделируем частичное исполнение закрывающего ордера: 2 из 5 контрактов исполнены сразу
-            def _partial_close_market(ticker, side, quantity, client_order_id=None):
+            # Моделируем частичное исполнение закрывающего ордера (по Варианту 2 штатный выход фьючерса идёт лимитным Maker-ордером): 2 из 5 контрактов исполнены сразу
+            def _partial_close_limit(ticker, side, quantity, price, client_order_id=None):
                 oid = "ord_partial_close_1"
                 cid_val = client_order_id or "cid_partial_close_1"
                 adapter.sent_orders.append({
                     "order_id": oid,
                     "client_order_id": cid_val,
-                    "order_type": "market",
+                    "order_type": "limit",
                     "ticker": ticker,
                     "side": side.value,
                     "quantity": quantity,
-                    "price": 110200.0,
+                    "price": price,
                 })
                 adapter.pos_qty = 3.0
                 res = OrderResult(
@@ -885,7 +885,7 @@ class TestFuturesStage3Bot(unittest.TestCase):
                 adapter.order_statuses[cid_val] = res
                 return res
 
-            with patch.object(adapter, "place_market_order", side_effect=_partial_close_market):
+            with patch.object(adapter, "place_limit_order", side_effect=_partial_close_limit):
                 closed = bot.close_long()
             self.assertTrue(closed)
             # Позиция НЕ должна сброситься в 0 и НЕ должна перевернуться в фантомный SHORT: остаток = 3 контракта

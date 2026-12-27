@@ -299,8 +299,9 @@ class CandleStore:
     ) -> int:
         """
         Атомарная синхронизация хранилища с эталонной историей свечей брокера (полной или хвоста из 50 свечей).
-        Сохраняет свечи с объемом > 0 (включая выходные и внебиржевые), более ранние свечи буфера (< first_new_k)
-        и текущую живую свечу, поддерживая строго инвариант: self._max закрытых (+1 открытая при allow_live_extra=True).
+        Сохраняет все уже накопленные валидные свечи с объемом > 0 (включая выходные, внебиржевые и бары,
+        временно пропущенные в неполном ответе REST) и обновляет OHLCV по тем барам, которые реально пришли
+        от брокера, поддерживая строго инвариант: self._max закрытых (+1 открытая при allow_live_extra=True).
         При закрытии 601-й свечи автоматически вытесняет 1-ю (самую старую), чтобы 2-я стала 1-й.
         """
         if not candles:
@@ -309,24 +310,27 @@ class CandleStore:
         if not valid_list:
             return 0
         new_map: Dict[str, Dict] = {}
-        msk_tz = timezone(timedelta(hours=3))
-        first_new_k = candle_key(valid_list[0])
         norm_open = normalize_candle_time(open_bar_key) if open_bar_key else None
 
         with self._lock:
-            # Сохраняем уже накопленные свечи выходного дня с реальным объемом, чтобы они не терялись,
-            # а также более ранние свечи (< first_new_k), чтобы синхронизация хвоста (например, 50 свечей)
-            # сохраняла всю предыдущую историю до self._max закрытых свечей.
+            # Сохраняем все уже накопленные валидные свечи (OHLC > 0 и volume > 0), чтобы:
+            # 1) синхронизация хвоста (например, 50 свечей) сохраняла более раннюю историю;
+            # 2) свечи выходного дня не терялись;
+            # 3) неполный ответ REST брокера с временным «пробелом» (например, пропуск будних баров
+            #    утром в выходной) не удалял уже имеющиеся валидные бары из буфера (защита от 600 -> 582).
             for existing_k, existing_c in self._by_time.items():
                 try:
+                    o_raw = existing_c.get("open")
+                    h_raw = existing_c.get("high")
+                    l_raw = existing_c.get("low")
+                    c_raw = existing_c.get("close")
+                    if o_raw is None or h_raw is None or l_raw is None or c_raw is None:
+                        continue
+                    if min(safe_float(o_raw), safe_float(h_raw), safe_float(l_raw), safe_float(c_raw)) <= 0.0:
+                        continue
                     if safe_float(existing_c.get("volume", 0)) <= 0.0:
                         continue
-                    if first_new_k and existing_k < first_new_k:
-                        new_map[existing_k] = dict(existing_c)
-                        continue
-                    dt_msk = datetime.fromisoformat(existing_k.replace("Z", "+00:00")).astimezone(msk_tz)
-                    if dt_msk.weekday() >= 5:
-                        new_map[existing_k] = dict(existing_c)
+                    new_map[existing_k] = dict(existing_c)
                 except Exception:
                     pass
 

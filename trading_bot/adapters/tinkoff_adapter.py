@@ -218,7 +218,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._positions_cache: Optional[List[Position]] = None
         self._positions_cache_time: float = 0.0
 
+        self._auth_lock = threading.RLock()
         self._auth_verified: bool = False
+        self._auth_fail_count: int = 0
+        self._auth_backoff_until: float = 0.0
+        self._last_auth_error_log_ts: float = 0.0
+        self._suppressed_auth_errors: int = 0
         self._last_grpc_attempt_time: float = 0.0
         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -227,6 +232,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
     GRPC_FAILBACK_INTERVAL = 60.0
     PORTFOLIO_CACHE_TTL = 2.5
+    AUTH_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
+    AUTH_ERROR_LOG_INTERVAL = 300.0
 
     @property
     def broker_id(self) -> str:
@@ -399,59 +406,106 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 continue
         return last_status or 500, {}, last_text[:200]
 
+    def _reset_auth_backoff(self) -> None:
+        if self._auth_fail_count > 0:
+            suppressed = self._suppressed_auth_errors
+            extra = f" (после {self._auth_fail_count} неудач, подавлено {suppressed} повторных сообщений)" if suppressed > 0 else ""
+            logger.info(f"🟢 [Т-Банк Adapter] Связь с API авторизации восстановлена{extra}.")
+        self._auth_fail_count = 0
+        self._auth_backoff_until = 0.0
+        self._last_auth_error_log_ts = 0.0
+        self._suppressed_auth_errors = 0
+
+    def _record_auth_failure(self, err_detail: str) -> None:
+        now = time_module.time()
+        self._auth_fail_count += 1
+        step_idx = min(self._auth_fail_count - 1, len(self.AUTH_BACKOFF_STEPS) - 1)
+        backoff_sec = self.AUTH_BACKOFF_STEPS[step_idx]
+        self._auth_backoff_until = now + backoff_sec
+
+        should_log = (
+            self._auth_fail_count == 1
+            or (now - self._last_auth_error_log_ts) >= self.AUTH_ERROR_LOG_INTERVAL
+        )
+        if should_log:
+            suppressed = self._suppressed_auth_errors
+            self._suppressed_auth_errors = 0
+            self._last_auth_error_log_ts = now
+            supp_txt = f" (подавлено {suppressed} повторных ошибок)" if suppressed > 0 else ""
+            logger.error(f"[Т-Банк Adapter] {err_detail}{supp_txt}. Повтор через {int(backoff_sec)}с...")
+        else:
+            self._suppressed_auth_errors += 1
+            logger.debug(
+                f"[Т-Банк Adapter] Повторная ошибка авторизации (#{self._auth_fail_count}, пауза {int(backoff_sec)}с): {err_detail}"
+            )
+
+    def get_auth_backoff_remaining(self) -> float:
+        rem = float(self._auth_backoff_until) - time_module.time()
+        return max(0.0, rem)
+
     def authenticate(self) -> bool:
         if not self.api_token:
             return False
-        if self._auth_verified and self.account_id:
-            if not self._use_grpc and GRPC_AVAILABLE:
-                self.probe_or_restore_grpc(force=False)
-            return True
+        with self._auth_lock:
+            now = time_module.time()
+            if self._auth_verified and self.account_id:
+                if not self._use_grpc and GRPC_AVAILABLE:
+                    self.probe_or_restore_grpc(force=False)
+                return True
 
-        # 1. Приоритет: нативный ведущий gRPC (invest-public-api.tbank.ru:443)
-        if GRPC_AVAILABLE and self._grpc_client:
+            if self._auth_fail_count > 0 and now < self._auth_backoff_until:
+                return False
+
+            # 1. Приоритет: нативный ведущий gRPC (invest-public-api.tbank.ru:443)
+            if GRPC_AVAILABLE and self._grpc_client:
+                try:
+                    self._last_grpc_attempt_time = now
+                    data = self._grpc_client.get_accounts(timeout=10.0)
+                    accounts = data.get("accounts", [])
+                    if accounts:
+                        if not self.account_id:
+                            self.account_id = accounts[0].get("id")
+                        self._use_grpc = True
+                        self._auth_verified = True
+                        self._broker_name = "Т-Банк (T-Invest gRPC API)"
+                        self._reset_auth_backoff()
+                        logger.info(
+                            f"🔑 [Т-Банк gRPC] Авторизация по HTTP/2 успешна ({self._grpc_client.current_target}). "
+                            f"Счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                        )
+                        return True
+                except Exception as grpc_err:
+                    if self._auth_fail_count == 0 or (now - self._last_auth_error_log_ts) >= self.AUTH_ERROR_LOG_INTERVAL:
+                        logger.warning(f"⚠️ [Т-Банк gRPC] Переключение на временный REST-шлюз после ошибки gRPC: {grpc_err}")
+                    self._use_grpc = False
+                    self._broker_name = "Т-Банк (T-Invest API v2)"
+
+            # 2. Резерв: официальный REST-шлюз (invest-public-api.tbank.ru/rest)
             try:
-                self._last_grpc_attempt_time = time_module.time()
-                data = self._grpc_client.get_accounts(timeout=10.0)
-                accounts = data.get("accounts", [])
-                if accounts:
-                    if not self.account_id:
-                        self.account_id = accounts[0].get("id")
-                    self._use_grpc = True
-                    self._auth_verified = True
-                    self._broker_name = "Т-Банк (T-Invest gRPC API)"
-                    logger.info(
-                        f"🔑 [Т-Банк gRPC] Авторизация по HTTP/2 успешна ({self._grpc_client.current_target}). "
-                        f"Счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
-                    )
-                    return True
-            except Exception as grpc_err:
-                logger.warning(f"⚠️ [Т-Банк gRPC] Переключение на временный REST-шлюз после ошибки gRPC: {grpc_err}")
-                self._use_grpc = False
-                self._broker_name = "Т-Банк (T-Invest API v2)"
+                service = "SandboxService" if self.sandbox else "UsersService"
+                status_code, data, err_msg = self._rest_post(service, "GetAccounts", {}, timeout=10.0)
+                if status_code == 200:
+                    accounts = data.get("accounts", [])
+                    if accounts:
+                        if not self.account_id:
+                            self.account_id = accounts[0].get("id")
+                        self._auth_verified = True
+                        self._reset_auth_backoff()
+                        logger.info(
+                            f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                        )
+                        return True
+                    elif self.account_id:
+                        self._auth_verified = True
+                        self._reset_auth_backoff()
+                        return True
+                    self._record_auth_failure("Ошибка авторизации: API вернул пустой список счетов")
+                else:
+                    self._record_auth_failure(f"Ошибка авторизации (HTTP {status_code}): {err_msg}")
+            except Exception as e:
+                self._record_auth_failure(f"Ошибка авторизации: {e}")
 
-        # 2. Резерв: официальный REST-шлюз (invest-public-api.tbank.ru/rest)
-        try:
-            service = "SandboxService" if self.sandbox else "UsersService"
-            status_code, data, err_msg = self._rest_post(service, "GetAccounts", {}, timeout=10.0)
-            if status_code == 200:
-                accounts = data.get("accounts", [])
-                if accounts:
-                    if not self.account_id:
-                        self.account_id = accounts[0].get("id")
-                    self._auth_verified = True
-                    logger.info(
-                        f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
-                    )
-                    return True
-                elif self.account_id:
-                    self._auth_verified = True
-                    return True
-            else:
-                logger.error(f"[Т-Банк Adapter] Ошибка авторизации (HTTP {status_code}): {err_msg}")
-        except Exception as e:
-            logger.error(f"[Т-Банк Adapter] Ошибка авторизации: {e}")
-
-        return bool(self.account_id and self._auth_verified)
+            return bool(self.account_id and self._auth_verified)
 
     def _resolve_class_code(self, ticker: str, class_code: Optional[str] = None) -> str:
         clean = (ticker or "").strip().upper()
@@ -558,16 +612,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if raw_ba:
                 basic_asset = raw_ba
 
-            # Если каких-то фьючерсных полей нет (например, пришло только из GetInstrumentBy / FindInstrument), добираем с MOEX ISS
-            if not step_price or (not margin_buy and not margin_sell) or not expiration_date:
+            # Если каких-то биржевых констант контракта нет (шаг цены, стоимость шага, экспирация), добираем с MOEX ISS.
+            # ГО (initial_margin) берётся СТРОГО от брокера (initialMarginOnBuy/Sell) без подстановки MOEX ISS.
+            if not step_price or not expiration_date:
                 moex_fut = self._load_moex_futures_spec(clean_ticker, force_refresh=force_refresh)
                 if moex_fut:
                     if not step_price and float(moex_fut.get("step_price") or 0) > 0:
                         step_price = float(moex_fut["step_price"])
-                    if not margin_buy and float(moex_fut.get("initial_margin") or 0) > 0:
-                        margin_buy = float(moex_fut["initial_margin"])
-                    if not margin_sell and float(moex_fut.get("initial_margin") or 0) > 0:
-                        margin_sell = float(moex_fut["initial_margin"])
                     if not expiration_date and moex_fut.get("expiration_date"):
                         expiration_date = str(moex_fut["expiration_date"])[:10]
                     if not basic_asset and moex_fut.get("basic_asset"):
@@ -917,13 +968,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
         if cached is not None and (hint_fut is None or cached.is_futures == hint_fut):
             return cached
 
-        # Резерв спецификации фьючерса через MOEX ISS FORTS RFUD
+        # Резерв биржевых констант фьючерса через MOEX ISS FORTS RFUD (ГО НЕ подставляется — только от брокера)
         if hint_fut or (hint_fut is None and clean not in KNOWN_LOT_SIZES):
             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
             if moex_fut:
                 step = float(moex_fut.get("price_step") or 0.01)
                 scale = int(moex_fut.get("price_scale") if moex_fut.get("price_scale") is not None else _calc_price_scale(step))
-                margin = float(moex_fut.get("initial_margin") or 0.0) or None
                 sp = float(moex_fut.get("step_price") or 0.0) or None
                 info = TickerInfo(
                     ticker=clean,
@@ -934,8 +984,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     class_code="SPBFUT",
                     name=str(moex_fut.get("name") or clean),
                     step_price=sp,
-                    initial_margin_buy=margin,
-                    initial_margin_sell=margin,
+                    initial_margin_buy=None,
+                    initial_margin_sell=None,
                     expiration_date=moex_fut.get("expiration_date"),
                     basic_asset=moex_fut.get("basic_asset"),
                 )
@@ -951,6 +1001,28 @@ class TinkoffAdapter(BaseExchangeAdapter):
             price_scale=2,
             class_code=eff_cc,
         )
+
+    def get_best_bid_ask(self, ticker: str, class_code: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Запрашивает свежие лучшие цены стакана (best_bid, best_ask) через Т-Банк GetOrderBook."""
+        clean = (ticker or "").strip().upper()
+        instrument_id = self.resolve_instrument_id(clean, class_code=class_code)
+        figi = self._figi_cache.get(clean) or instrument_id
+        if instrument_id and self.authenticate():
+            try:
+                payload: Dict[str, Any] = {"instrumentId": instrument_id, "depth": 1}
+                if figi:
+                    payload["figi"] = figi
+                sc, data, _ = self._rest_post("MarketDataService", "GetOrderBook", payload, timeout=5.0)
+                if sc == 200 and isinstance(data, dict):
+                    bids = data.get("bids") or []
+                    asks = data.get("asks") or []
+                    b_price = quotation_to_float(bids[0].get("price")) if bids and isinstance(bids[0], dict) else 0.0
+                    a_price = quotation_to_float(asks[0].get("price")) if asks and isinstance(asks[0], dict) else 0.0
+                    if b_price > 0 and a_price > 0 and a_price >= b_price:
+                        return (b_price, a_price)
+            except Exception as e:
+                logger.debug(f"[Т-Банк] get_best_bid_ask({clean}): {e}")
+        return None
 
     def get_ticker_price(self, ticker: str, class_code: Optional[str] = None) -> Optional[float]:
         clean = (ticker or "").strip().upper()

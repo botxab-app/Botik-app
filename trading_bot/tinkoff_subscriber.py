@@ -545,15 +545,19 @@ class TinkoffStreamSubscriber:
         Фоновый поток подписки на статусы поручений Т-Банка (OrdersStreamService/OrderStateStream).
         Приоритет — ведущий gRPC-канал (с быстрым реконнектом); резерв — WebSocket с Failback на gRPC каждые 60 сек.
         """
+        fail_count = 0
         while self._is_running and self.account_id:
+            cycle_started = time.time()
             if GRPC_AVAILABLE and self._grpc_client:
                 for attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
+                    attempt_started = time.time()
                     try:
-                        logger.info(
-                            f"📡 [T-Bank OrdersStream] Подключение к ведущему gRPC OrderStateStream (счёт: {self.account_id})..."
-                        )
+                        if fail_count == 0 or attempt == 0:
+                            logger.info(
+                                f"📡 [T-Bank OrdersStream] Подключение к ведущему gRPC OrderStateStream (счёт: {self.account_id})..."
+                            )
                         stream = self._grpc_client.order_state_stream(
                             accounts=[str(self.account_id)],
                             ping_delay_millis=60000,
@@ -567,6 +571,7 @@ class TinkoffStreamSubscriber:
                             if not isinstance(event, dict):
                                 continue
                             if "subscription" in event:
+                                fail_count = 0
                                 logger.info(
                                     f"✅ [T-Bank OrdersStream] Подписка gRPC OrderStateStream активна (stream_id={event['subscription'].get('streamId')})"
                                 )
@@ -599,9 +604,12 @@ class TinkoffStreamSubscriber:
                                 self._grpc_client.reset_stream_channel("order_state")
                     finally:
                         self.orders_stream_connected = False
+                        self.trades_stream_connected = False
                         self._order_state_stream = None
+                    if (time.time() - attempt_started) > 30.0:
+                        fail_count = 0
                     if self._is_running and attempt + 1 < self.FAST_GRPC_RETRIES:
-                        time.sleep(1.5)
+                        self._sleep_interruptible(1.5 if fail_count == 0 else min(10.0, self._backoff_for_failures(fail_count)))
 
             if not self._is_running:
                 break
@@ -615,23 +623,42 @@ class TinkoffStreamSubscriber:
                     callback=self.on_order_state_update,
                     stream_label="OrdersStream",
                 )
+            if (time.time() - cycle_started) > 30.0:
+                fail_count = 0
+            else:
+                fail_count += 1
             if self._is_running:
-                time.sleep(3.0)
+                self._sleep_interruptible(self._backoff_for_failures(fail_count))
+
+    _RECONNECT_BACKOFF_STEPS = (3.0, 10.0, 20.0, 30.0, 60.0)
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while self._is_running and time.time() < end_ts:
+            time.sleep(min(0.5, max(0.05, end_ts - time.time())))
+
+    def _backoff_for_failures(self, fail_count: int) -> float:
+        idx = min(max(0, fail_count - 1), len(self._RECONNECT_BACKOFF_STEPS) - 1)
+        return self._RECONNECT_BACKOFF_STEPS[idx]
 
     def _trades_stream_loop(self):
         """
         Фоновый поток подписки на сделки по поручениям Т-Банка (OrdersStreamService/TradesStream).
         Приоритет — ведущий gRPC-канал (с быстрым реконнектом); резерв — WebSocket с Failback на gRPC каждые 60 сек.
         """
+        fail_count = 0
         while self._is_running and self.account_id:
+            cycle_started = time.time()
             if GRPC_AVAILABLE and self._grpc_client:
                 for attempt in range(self.FAST_GRPC_RETRIES):
                     if not self._is_running:
                         break
+                    attempt_started = time.time()
                     try:
-                        logger.info(
-                            f"📡 [T-Bank TradesStream] Подключение к ведущему gRPC TradesStream (счёт: {self.account_id})..."
-                        )
+                        if fail_count == 0 or attempt == 0:
+                            logger.info(
+                                f"📡 [T-Bank TradesStream] Подключение к ведущему gRPC TradesStream (счёт: {self.account_id})..."
+                            )
                         stream = self._grpc_client.trades_stream(
                             accounts=[str(self.account_id)],
                             ping_delay_ms=60000,
@@ -644,6 +671,7 @@ class TinkoffStreamSubscriber:
                             if not isinstance(event, dict):
                                 continue
                             if "subscription" in event:
+                                fail_count = 0
                                 logger.info(
                                     f"✅ [T-Bank TradesStream] Подписка gRPC TradesStream активна (stream_id={event['subscription'].get('streamId')})"
                                 )
@@ -661,8 +689,10 @@ class TinkoffStreamSubscriber:
                     finally:
                         self.trades_stream_connected = False
                         self._trades_stream = None
+                    if (time.time() - attempt_started) > 30.0:
+                        fail_count = 0
                     if self._is_running and attempt + 1 < self.FAST_GRPC_RETRIES:
-                        time.sleep(1.5)
+                        self._sleep_interruptible(1.5 if fail_count == 0 else min(10.0, self._backoff_for_failures(fail_count)))
 
             if not self._is_running:
                 break
@@ -676,8 +706,12 @@ class TinkoffStreamSubscriber:
                     callback=self.on_trades_update,
                     stream_label="TradesStream",
                 )
+            if (time.time() - cycle_started) > 30.0:
+                fail_count = 0
+            else:
+                fail_count += 1
             if self._is_running:
-                time.sleep(3.0)
+                self._sleep_interruptible(self._backoff_for_failures(fail_count))
 
     def _build_subscription_messages(self) -> List[Dict[str, Any]]:
         """Формирует список запросов подписки (свечи, тики, стакан) для отправки в поток."""
@@ -786,8 +820,11 @@ class TinkoffStreamSubscriber:
         ws_url_list = [self.PRIMARY_WS_URL, self.BACKUP_WS_URL]
         url_idx = 0
         verify_ssl = True
+        fail_count = 0
+        last_err_log_ts = 0.0
 
         while self._is_running:
+            cycle_started = time.time()
             # 1. Пробуем ведущий нативный gRPC HTTP/2 стрим (до FAST_GRPC_RETRIES быстрых попыток)
             if GRPC_AVAILABLE and self._grpc_client:
                 self._use_grpc = True
@@ -801,25 +838,32 @@ class TinkoffStreamSubscriber:
                         break
                     if ok or (time.time() - started_at > 30.0):
                         grpc_recovered = True
+                        fail_count = 0
                         break
                     if grpc_attempt + 1 < self.FAST_GRPC_RETRIES:
-                        time.sleep(1.5)
+                        self._sleep_interruptible(1.5 if fail_count == 0 else min(10.0, self._backoff_for_failures(fail_count)))
                 if not self._is_running:
                     break
                 if grpc_recovered:
-                    time.sleep(1.0)
+                    self._sleep_interruptible(1.0)
                     continue
 
             # 2. Временный резервный WebSocket стрим с периодической проверкой Failback на gRPC
             url = ws_url_list[url_idx % len(ws_url_list)]
+            ws_connected_long = False
             try:
                 sub_messages = self._build_subscription_messages()
                 if not sub_messages:
-                    logger.warning("⚠️ [T-Bank Stream] Ожидание резолва instrument_id для подписки...")
-                    time.sleep(self._reconnect_delay)
+                    fail_count += 1
+                    now_m = time.time()
+                    if fail_count == 1 or (now_m - last_err_log_ts) >= 300.0:
+                        last_err_log_ts = now_m
+                        logger.warning("⚠️ [T-Bank Stream] Ожидание резолва instrument_id для подписки...")
+                    self._sleep_interruptible(self._backoff_for_failures(fail_count))
                     continue
 
-                logger.info(f"🌐 [T-Bank Stream WS] Временное подключение к резервному MarketDataStream ({url.split('/')[2]})...")
+                if fail_count == 0 or (time.time() - last_err_log_ts) >= 300.0:
+                    logger.info(f"🌐 [T-Bank Stream WS] Временное подключение к резервному MarketDataStream ({url.split('/')[2]})...")
                 headers = {
                     "Authorization": f"Bearer {self.token}",
                     "x-app-name": "botik.martingale",
@@ -849,6 +893,8 @@ class TinkoffStreamSubscriber:
                 self.is_connected = True
                 self.transport_mode = "ws"
                 self.last_reconnect_ts = time.time()
+                fail_count = 0
+                ws_conn_ts = time.time()
                 logger.info("✅ [T-Bank Stream WS] Резервный WebSocket подключен (активен мониторинг возврата на ведущий gRPC)!")
 
                 for msg in sub_messages:
@@ -864,6 +910,7 @@ class TinkoffStreamSubscriber:
                                 "🔄 [T-Bank Stream Failback] Ведущий gRPC-канал снова доступен! "
                                 "Переключение с резервного WebSocket обратно на ведущий gRPC..."
                             )
+                            ws_connected_long = True
                             break
 
                     try:
@@ -880,6 +927,9 @@ class TinkoffStreamSubscriber:
                             logger.warning(f"⚠️ [T-Bank Stream] Ошибка чтения фрейма: {recv_err}")
                         break
 
+                if (time.time() - ws_conn_ts) > 30.0:
+                    ws_connected_long = True
+
             except ssl.SSLCertVerificationError as ssl_err:
                 if verify_ssl:
                     logger.warning(
@@ -890,7 +940,12 @@ class TinkoffStreamSubscriber:
                     continue
             except Exception as conn_err:
                 if self._is_running:
-                    logger.warning(f"⚠️ [T-Bank Stream] Ошибка соединения: {conn_err}")
+                    now_e = time.time()
+                    if fail_count == 0 or (now_e - last_err_log_ts) >= 300.0:
+                        last_err_log_ts = now_e
+                        logger.warning(f"⚠️ [T-Bank Stream] Ошибка соединения: {conn_err}")
+                    else:
+                        logger.debug(f"[T-Bank Stream] Повторная ошибка соединения: {conn_err}")
                     url_idx += 1
             finally:
                 self.is_connected = False
@@ -904,7 +959,12 @@ class TinkoffStreamSubscriber:
             if not self._is_running:
                 break
 
-            time.sleep(self._reconnect_delay)
+            if ws_connected_long or (time.time() - cycle_started) > 30.0:
+                fail_count = 0
+                self._sleep_interruptible(self._reconnect_delay)
+            else:
+                fail_count += 1
+                self._sleep_interruptible(max(self._reconnect_delay, self._backoff_for_failures(fail_count)))
 
     def _handle_frame(self, frame: str):
         """Парсинг JSON сообщений из WebSocket."""

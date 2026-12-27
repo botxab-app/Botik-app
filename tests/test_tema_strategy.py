@@ -509,6 +509,115 @@ class TestTemaStrategy(unittest.TestCase):
         self.assertEqual(params["tema_short_bars"], 10)
         self.assertEqual(params["tema_flat_exit_bars"], 10)
 
+    def test_tema_restart_preserves_new_bar_signal_and_active_live_signal(self):
+        # With tema_period=1, TEMA(close) == close.
+        # Bar B1 (idx 19) is the 3rd rising bar -> active_bar_signal = 'BUY'.
+        # Bar B2 (idx 20) drops -> 1st falling bar -> active_bar_signal = 'SELL' (tema_short_bars=1).
+        closes_b1 = [100.0 - i * 0.5 for i in range(17)] + [93.0, 95.0, 97.0]
+        closes_b2 = closes_b1 + [94.0]
+        candles_b1 = _make_candles(closes_b1)
+        candles_b2 = _make_candles(closes_b2)
+        b1_key = candles_b1[-1]["time"]
+        b2_key = candles_b2[-1]["time"]
+
+        def _spawn(tmpdir, candles, tema_period=1):
+            adapter = _StubAdapter(price=candles[-1]["close"], candles=candles)
+            return MABot(
+                refresh_token="",
+                ticker="SBER",
+                interval_minutes=5,
+                trade_mode="both",
+                strategies=["tema"],
+                use_ma=False,
+                use_tema=True,
+                tema_period=tema_period,
+                tema_long_bars=3,
+                tema_short_bars=1,
+                tema_flat_exit_bars=0,
+                use_candle_subscription=False,
+                clear_console=False,
+                workdir=tmpdir,
+                adapter=adapter,
+                broker="paper",
+                backtest_mode=False,
+                closed_candles_only=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Brand-new start on B1: BUY on startup bar must be suppressed.
+            bot1 = _spawn(tmp, candles_b1)
+            self.assertEqual(bot1._tema_last_eval_bar_key, b1_key)
+            self.assertEqual(bot1._tema_startup_bar_key, b1_key)
+            self.assertIsNone(bot1.check_signal_tema())
+
+            # 2) Restart on the SAME startup bar B1: must stay suppressed.
+            bot2 = _spawn(tmp, candles_b1)
+            self.assertEqual(bot2._tema_startup_bar_key, b1_key)
+            self.assertIsNone(bot2.check_signal_tema())
+
+            # 3) Restart AFTER new bar B2 closed while offline: SELL signal MUST fire!
+            bot3 = _spawn(tmp, candles_b2)
+            self.assertEqual(bot3._tema_last_eval_bar_key, b2_key)
+            self.assertEqual(bot3._tema_startup_bar_key, b1_key)
+            self.assertEqual(bot3.check_signal_tema(), "SELL")
+
+            # 4) Restart AGAIN while still on live signal bar B2: SELL signal MUST still be active!
+            bot4 = _spawn(tmp, candles_b2)
+            self.assertEqual(bot4._tema_startup_bar_key, b1_key)
+            self.assertEqual(bot4.check_signal_tema(), "SELL")
+
+            # 5) Restart after config change (tema_period 1 -> 2): resets saved state and latches B2.
+            bot5 = _spawn(tmp, candles_b2, tema_period=2)
+            self.assertEqual(bot5._tema_startup_bar_key, b2_key)
+            self.assertIsNone(bot5.check_signal_tema())
+
+    def test_tema_restart_preserves_new_bar_flat_exit(self):
+        # Bar B1: 1 flat bar (not triggered for flat_exit_bars=2).
+        # Bar B2: 2nd flat bar -> flat_exit triggered!
+        closes_b1 = [100.0 + i * 1.0 for i in range(15)] + [114.0]
+        closes_b2 = closes_b1 + [114.0]
+        candles_b1 = _make_candles(closes_b1)
+        candles_b2 = _make_candles(closes_b2)
+
+        def _spawn(tmpdir, candles):
+            adapter = _StubAdapter(price=candles[-1]["close"], candles=candles)
+            return MABot(
+                refresh_token="",
+                ticker="SBER",
+                interval_minutes=5,
+                trade_mode="both",
+                strategies=["tema"],
+                use_ma=False,
+                use_tema=True,
+                tema_period=1,
+                tema_long_bars=3,
+                tema_short_bars=1,
+                tema_flat_exit_bars=2,
+                use_candle_subscription=False,
+                clear_console=False,
+                workdir=tmpdir,
+                adapter=adapter,
+                broker="paper",
+                backtest_mode=False,
+                closed_candles_only=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot1 = _spawn(tmp, candles_b1)
+            self.assertFalse(bot1._tema_flat_exit_triggered)
+
+            # Restart after B2 closed with 2nd flat bar -> flat_exit must NOT be auto-consumed!
+            bot2 = _spawn(tmp, candles_b2)
+            self.assertTrue(bot2._tema_flat_exit_triggered)
+            self.assertNotEqual(bot2._tema_flat_exit_consumed_bar_key, candles_b2[-1]["time"])
+
+            # Fresh bot started directly on already-flat B2 must auto-consume startup flat bar.
+            with tempfile.TemporaryDirectory() as tmp_fresh:
+                bot_fresh = _spawn(tmp_fresh, candles_b2)
+                self.assertTrue(bot_fresh._tema_flat_exit_triggered)
+                self.assertEqual(bot_fresh._tema_flat_exit_consumed_bar_key, candles_b2[-1]["time"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
