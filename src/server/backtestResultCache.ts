@@ -73,13 +73,31 @@ function collectPythonFiles(rootDir: string, currentDir: string, out: string[]):
   }
 }
 
+function collectRootPythonFiles(rootDir: string): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.py')) {
+      out.push(entry.name);
+    }
+  }
+  out.sort();
+  return out;
+}
+
 /**
- * Automatically computes a deterministic SHA-256 fingerprint across all `trading_bot/**\/*.py` files.
+ * Automatically computes a deterministic SHA-256 fingerprint across all `trading_bot/**\/*.py` files
+ * AND root-level `*.py` files (including `martingale_v3.py` used by `backtest_engine.py`).
  * Any change to strategy, indicator, adapter, or data-loader Python code automatically invalidates
  * cached backtest results without relying on a manual version constant.
  */
-export function computeEngineVersion(tradingBotDir?: string): string {
-  const isDefaultDir = !tradingBotDir;
+export function computeEngineVersion(tradingBotDir?: string, rootDirOverride?: string): string {
+  const isDefaultDir = !tradingBotDir && !rootDirOverride;
   if (isDefaultDir && cachedDefaultEngineVersion) {
     return cachedDefaultEngineVersion;
   }
@@ -89,8 +107,17 @@ export function computeEngineVersion(tradingBotDir?: string): string {
   collectPythonFiles(targetDir, targetDir, relFiles);
   relFiles.sort();
 
+  const rootDir = rootDirOverride
+    ? path.resolve(rootDirOverride)
+    : !tradingBotDir
+      ? path.resolve(process.cwd())
+      : path.basename(targetDir) === 'trading_bot'
+        ? path.dirname(targetDir)
+        : null;
+  const rootPyFiles = rootDir ? collectRootPythonFiles(rootDir) : [];
+
   const hash = crypto.createHash('sha256');
-  hash.update('botik-engine-v1\n');
+  hash.update('botik-engine-v2\n');
   for (const rel of relFiles) {
     const fullPath = path.join(targetDir, ...rel.split('/'));
     try {
@@ -101,6 +128,20 @@ export function computeEngineVersion(tradingBotDir?: string): string {
       hash.update('\n');
     } catch {
       // Skip unreadable transient files
+    }
+  }
+  if (rootDir) {
+    for (const fileName of rootPyFiles) {
+      const fullPath = path.join(rootDir, fileName);
+      try {
+        const content = fs.readFileSync(fullPath);
+        hash.update(`__root__/${fileName}`);
+        hash.update('\0');
+        hash.update(content);
+        hash.update('\n');
+      } catch {
+        // Skip unreadable transient files
+      }
     }
   }
 

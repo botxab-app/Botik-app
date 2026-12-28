@@ -58,6 +58,13 @@ BCS_ORDERS_WS_URLS = (
     "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/transaction-status",
 )
 BCS_EXECUTION_WS_URL = "wss://ws.broker.ru/trade-api-bff-operations/api/v1/orders/execution/ws"
+BCS_MARGINAL_INDICATORS_WS_URL = "wss://ws.broker.ru/trade-api-bff-marginal-indicators/api/v1/marginal-indicators/ws"
+BCS_LIMITS_WS_URL = "wss://ws.broker.ru/trade-api-bff-limit/api/v1/limits/ws"
+_BCS_FUTURES_CLASSES = frozenset({"SPBFUT", "RFUD", "SPBF", "FUT", "FORTS"})
+
+
+def _is_futures_cc(class_code: Any) -> bool:
+    return str(class_code or "").strip().upper() in _BCS_FUTURES_CLASSES
 
 BCS_TF_MINUTES: Dict[str, int] = {
     "M1": 1,
@@ -101,6 +108,7 @@ class BcsMdRegistration:
     orderbook: bool
     orderbook_depth: int = 20
     extra_m1_price: bool = False
+    quotes: bool = False
 
 
 class BcsMarketDataHub:
@@ -132,16 +140,20 @@ class BcsMarketDataHub:
         self._candle_subs: Dict[Tuple[str, str, str], Set[BcsMdRegistration]] = {}
         # (ticker, class_code) -> set of registrations needing orderbook
         self._ob_subs: Dict[Tuple[str, str], Set[BcsMdRegistration]] = {}
+        # (ticker, class_code) -> set of registrations needing Quotes (dataType=3: buyDepo/sellDepo)
+        self._quotes_subs: Dict[Tuple[str, str], Set[BcsMdRegistration]] = {}
         self._proxy_regs: Dict[Any, List[BcsMdRegistration]] = {}
 
-        # Кэш последних свечей, цен и стаканов
+        # Кэш последних свечей, цен, стаканов и котировок (Quotes / ГО)
         self.last_candles: Dict[Tuple[str, str, str], Any] = {}
         self.last: Dict[str, Tuple[float, float]] = {}
         self._last_orderbooks: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._last_quotes: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
         # Активные подписки текущего WS-соединения
         self._active_candles: Set[Tuple[str, str, str]] = set()
         self._active_obs: Dict[Tuple[str, str], int] = {}
+        self._active_quotes: Set[Tuple[str, str]] = set()
 
         self._cmd_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._is_running = False
@@ -190,9 +202,12 @@ class BcsMarketDataHub:
     def register(self, reg: BcsMdRegistration) -> None:
         new_candle_keys: List[Tuple[str, str, str]] = []
         new_ob_key: Optional[Tuple[str, str, int]] = None
+        new_quotes_key: Optional[Tuple[str, str]] = None
         cached_candle = None
         cached_price: Optional[float] = None
         cached_ob: Optional[Dict[str, Any]] = None
+        cached_quote: Optional[Dict[str, Any]] = None
+        need_quotes = bool(reg.quotes or _is_futures_cc(reg.class_code))
 
         with self._lock:
             self._proxy_regs.setdefault(reg.proxy, []).append(reg)
@@ -231,12 +246,24 @@ class BcsMarketDataHub:
                 else:
                     cached_ob = self._last_orderbooks.get(okey)
 
+            if need_quotes:
+                qkey = (reg.ticker, reg.class_code)
+                qset = self._quotes_subs.setdefault(qkey, set())
+                q_empty = len(qset) == 0
+                qset.add(reg)
+                if q_empty:
+                    new_quotes_key = qkey
+                else:
+                    cached_quote = self._last_quotes.get(qkey)
+
             self._ensure_started()
 
         for ckey in new_candle_keys:
             self._cmd_queue.put(("sub_candle", ckey))
         if new_ob_key is not None:
             self._cmd_queue.put(("sub_ob", new_ob_key))
+        if new_quotes_key is not None:
+            self._cmd_queue.put(("sub_quotes", new_quotes_key))
 
         # Мгновенный прогрев поздно присоединившегося робота
         if cached_candle is not None and reg.candles and reg.proxy.on_candle_update:
@@ -245,11 +272,16 @@ class BcsMarketDataHub:
             self._submit(reg.proxy, reg.proxy.on_price_update, (cached_price,), reg.ticker, droppable=True)
         if cached_ob is not None and reg.orderbook and reg.proxy.on_orderbook_update:
             self._submit(reg.proxy, reg.proxy.on_orderbook_update, (cached_ob,), reg.ticker, droppable=True)
+        if cached_quote is not None and need_quotes:
+            q_cb = getattr(reg.proxy, "on_quotes_update", None)
+            if callable(q_cb):
+                self._submit(reg.proxy, q_cb, (cached_quote,), reg.ticker, droppable=True)
 
     def unregister(self, proxy: Any) -> bool:
         """Отписывает прокси робота. Возвращает True, если в MarketDataHub не осталось роботов."""
         unsub_candles: List[Tuple[str, str, str]] = []
         unsub_obs: List[Tuple[str, str]] = []
+        unsub_quotes: List[Tuple[str, str]] = []
 
         with self._lock:
             regs = self._proxy_regs.pop(proxy, [])
@@ -275,12 +307,23 @@ class BcsMarketDataHub:
                             self._ob_subs.pop(okey, None)
                             self._last_orderbooks.pop(okey, None)
                             unsub_obs.append(okey)
+                if reg.quotes or _is_futures_cc(reg.class_code):
+                    qkey = (reg.ticker, reg.class_code)
+                    qset = self._quotes_subs.get(qkey)
+                    if qset is not None:
+                        qset.discard(reg)
+                        if not qset:
+                            self._quotes_subs.pop(qkey, None)
+                            self._last_quotes.pop(qkey, None)
+                            unsub_quotes.append(qkey)
             is_empty = len(self._proxy_regs) == 0
 
         for ckey in unsub_candles:
             self._cmd_queue.put(("unsub_candle", ckey))
         for okey in unsub_obs:
             self._cmd_queue.put(("unsub_ob", okey))
+        for qkey in unsub_quotes:
+            self._cmd_queue.put(("unsub_quotes", qkey))
 
         return is_empty
 
@@ -380,9 +423,25 @@ class BcsMarketDataHub:
             self._active_obs.pop(okey, None)
             log.info(f"[{self.client_id}] 🔕 БКС OrderBook unsubscribe: {ticker} ({class_code})")
 
+    def _send_quotes_sub(self, ws: Any, ticker: str, class_code: str, subscribe: bool) -> None:
+        qkey = (ticker, class_code)
+        msg = {
+            "subscribeType": 0 if subscribe else 1,
+            "dataType": 3,
+            "instruments": [{"ticker": ticker, "classCode": class_code}],
+        }
+        ws.send(json.dumps(msg))
+        if subscribe:
+            self._active_quotes.add(qkey)
+            log.info(f"[{self.client_id}] 📡 БКС Quotes subscribe (ГО/котировки): {ticker} ({class_code})")
+        else:
+            self._active_quotes.discard(qkey)
+            log.info(f"[{self.client_id}] 🔕 БКС Quotes unsubscribe: {ticker} ({class_code})")
+
     def _subscribe_all_current(self, ws: Any) -> None:
         self._active_candles.clear()
         self._active_obs.clear()
+        self._active_quotes.clear()
         with self._lock:
             candle_keys = list(self._candle_subs.keys())
             ob_items = [
@@ -390,6 +449,7 @@ class BcsMarketDataHub:
                 for (t, cc), rset in self._ob_subs.items()
                 if rset
             ]
+            quote_keys = [qkey for qkey, rset in self._quotes_subs.items() if rset]
 
         # Группируем свечи по таймфрейму для компактных батч-подписок
         by_tf: Dict[str, List[Tuple[str, str]]] = {}
@@ -418,6 +478,16 @@ class BcsMarketDataHub:
             }))
             for t, cc in insts:
                 self._active_obs[(t, cc)] = depth
+
+        # Батч-подписка на Quotes (dataType=3: buyDepo / sellDepo)
+        if quote_keys:
+            ws.send(json.dumps({
+                "subscribeType": 0,
+                "dataType": 3,
+                "instruments": [{"ticker": t, "classCode": cc} for t, cc in quote_keys],
+            }))
+            for t, cc in quote_keys:
+                self._active_quotes.add((t, cc))
 
     def _drain_commands(self, ws: Any) -> bool:
         while True:
@@ -459,6 +529,21 @@ class BcsMarketDataHub:
                     prev_depth = self._active_obs.get(okey, 20)
                     try:
                         self._send_ob_sub(ws, okey[0], okey[1], prev_depth, False)
+                    except Exception:
+                        pass
+            elif cmd == "sub_quotes":
+                qkey = payload
+                with self._lock:
+                    needed = bool(self._quotes_subs.get(qkey))
+                if needed and qkey not in self._active_quotes:
+                    self._send_quotes_sub(ws, qkey[0], qkey[1], True)
+            elif cmd == "unsub_quotes":
+                qkey = payload
+                with self._lock:
+                    needed = bool(self._quotes_subs.get(qkey))
+                if not needed and qkey in self._active_quotes:
+                    try:
+                        self._send_quotes_sub(ws, qkey[0], qkey[1], False)
                     except Exception:
                         pass
 
@@ -554,6 +639,7 @@ class BcsMarketDataHub:
                 self.is_connected = False
                 self._active_candles.clear()
                 self._active_obs.clear()
+                self._active_quotes.clear()
                 if ws is not None:
                     try:
                         ws.close()
@@ -605,6 +691,47 @@ class BcsMarketDataHub:
             return
         self._frames_received += 1
         resp_type = data.get("responseType")
+
+        if resp_type == "Quotes":
+            ticker = str(data.get("ticker") or "").strip().upper()
+            raw_cc = str(data.get("classCode") or "").strip().upper()
+            if not raw_cc and ticker and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
+                raw_cc = str(self.adapter._ticker_class_cache.get(ticker) or "").strip().upper()
+            class_code = raw_cc or "SPBFUT"
+            if not ticker:
+                return
+            qkey = (ticker, class_code)
+            try:
+                buy_depo = float(data.get("buyDepo") or 0.0)
+            except (TypeError, ValueError):
+                buy_depo = 0.0
+            try:
+                sell_depo = float(data.get("sellDepo") or 0.0)
+            except (TypeError, ValueError):
+                sell_depo = 0.0
+            if (buy_depo > 0 or sell_depo > 0) and self.adapter is not None and hasattr(self.adapter, "update_broker_margin"):
+                try:
+                    self.adapter.update_broker_margin(
+                        ticker,
+                        buy_depo=buy_depo if buy_depo > 0 else None,
+                        sell_depo=sell_depo if sell_depo > 0 else None,
+                        source="bcs_quotes_ws",
+                    )
+                except Exception:
+                    pass
+            with self._lock:
+                self._last_quotes[qkey] = data
+                regs = list(self._quotes_subs.get(qkey, ()))
+                if not regs:
+                    # Если биржа прислала RFUD вместо SPBFUT (или наоборот), найдём подписчиков по тикеру
+                    for (rt, _rcc), rset in self._quotes_subs.items():
+                        if rt == ticker:
+                            regs.extend(rset)
+            for reg in regs:
+                q_cb = getattr(reg.proxy, "on_quotes_update", None)
+                if callable(q_cb):
+                    self._submit(reg.proxy, q_cb, (data,), ticker, droppable=True)
+            return
 
         if resp_type == "OrderBook":
             ticker = str(data.get("ticker") or "").strip().upper()
@@ -688,12 +815,17 @@ class BcsTradingStreamsHub:
         self.portfolio_connected = False
         self.orders_connected = False
         self.execution_connected = False
+        self.marginal_connected = False
+        self.limits_connected = False
         self._last_portfolio_message: Optional[str] = None
         self._last_portfolio_ts: float = 0.0
 
         self._portfolio_ws: Optional[Any] = None
         self._orders_ws: Optional[Any] = None
         self._execution_ws: Optional[Any] = None
+        self._marginal_ws: Optional[Any] = None
+        self._limits_ws: Optional[Any] = None
+        self._futures_streams_started = False
         self._threads: List[threading.Thread] = []
 
     def _bot_log_paths(self) -> List[str]:
@@ -739,8 +871,27 @@ class BcsTradingStreamsHub:
             self._threads.append(t)
         log.info(f"[{self.client_id}] запущены общие торговые WebSocket БКС (Portfolio, Orders, Execution)")
 
+    def _ensure_futures_streams_started(self) -> None:
+        if self._futures_streams_started or not self._is_running:
+            return
+        self._futures_streams_started = True
+        for label, fn in (
+            ("Marginal", self._marginal_loop),
+            ("Limits", self._limits_loop),
+        ):
+            t = threading.Thread(
+                target=fn,
+                name=f"BcsHub-{label}-{self.client_id[:16]}",
+                daemon=True,
+            )
+            t.start()
+            self._threads.append(t)
+        log.info(f"[{self.client_id}] запущены общие срочные WebSocket БКС (MarginalIndicators, Limits)")
+
     def register(self, proxy: Any) -> None:
         cached_msg: Optional[str] = None
+        bot_cc = getattr(getattr(proxy, "bot", None), "class_code", "")
+        is_fut_bot = _is_futures_cc(bot_cc) or str(getattr(getattr(proxy, "bot", None), "bot_type", "")).lower() == "futures"
         with self._lock:
             self._proxies.add(proxy)
             p_conn = self.portfolio_connected
@@ -749,6 +900,8 @@ class BcsTradingStreamsHub:
             if p_conn and self._last_portfolio_message and (time.time() - self._last_portfolio_ts) <= 300.0:
                 cached_msg = self._last_portfolio_message
             self._ensure_started()
+            if is_fut_bot:
+                self._ensure_futures_streams_started()
 
         # Синхронизируем статусы и сразу прогреваем нового робота последним снимком портфеля
         bot = proxy.bot
@@ -766,10 +919,13 @@ class BcsTradingStreamsHub:
 
     def stop(self) -> None:
         self._is_running = False
+        self._futures_streams_started = False
         self.portfolio_connected = False
         self.orders_connected = False
         self.execution_connected = False
-        for ws in (self._portfolio_ws, self._orders_ws, self._execution_ws):
+        self.marginal_connected = False
+        self.limits_connected = False
+        for ws in (self._portfolio_ws, self._orders_ws, self._execution_ws, self._marginal_ws, self._limits_ws):
             if ws is not None:
                 try:
                     ws.close()
@@ -778,6 +934,8 @@ class BcsTradingStreamsHub:
         self._portfolio_ws = None
         self._orders_ws = None
         self._execution_ws = None
+        self._marginal_ws = None
+        self._limits_ws = None
         for t in list(self._threads):
             if t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=2.0)
@@ -1045,6 +1203,184 @@ class BcsTradingStreamsHub:
             if self._is_running:
                 time.sleep(self.RECONNECT_DELAY)
 
+    def _handle_marginal_indicators_message(self, message: str) -> None:
+        """
+        Разбирает WS-фрейм marginal-indicators БКС:
+        извлекает `futuresParameters.futuresPortfolio[].futuresCollateral` и калибрует
+        фактическое брокерское ГО на 1 контракт при открытой позиции.
+        """
+        try:
+            data = json.loads(message)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        fp = data.get("futuresParameters") or {}
+        if not isinstance(fp, dict):
+            return
+        items = fp.get("futuresPortfolio") or []
+        if not isinstance(items, list):
+            return
+        with self._lock:
+            proxies = list(self._proxies)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ticker = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
+            if not ticker:
+                continue
+            try:
+                collateral = float(item.get("futuresCollateral") or 0.0)
+            except (TypeError, ValueError):
+                collateral = 0.0
+            if collateral <= 0:
+                continue
+            qty = 0.0
+            try:
+                qty = abs(float(item.get("quantity") or item.get("balance") or 0.0))
+            except (TypeError, ValueError):
+                qty = 0.0
+            if qty <= 0:
+                for p in proxies:
+                    if str(getattr(p, "ticker", "")).upper() == ticker:
+                        b = getattr(p, "bot", None)
+                        if b is not None:
+                            q_cand = abs(float(getattr(b, "current_quantity", 0.0) or 0.0)) or abs(float(getattr(b, "short_quantity", 0.0) or 0.0))
+                            if q_cand > 0:
+                                qty = q_cand
+                                break
+            if qty <= 0:
+                continue
+            per_contract = round(collateral / qty, 2)
+            if per_contract <= 0:
+                continue
+            if self.adapter is not None and hasattr(self.adapter, "update_broker_margin"):
+                try:
+                    self.adapter.update_broker_margin(
+                        ticker,
+                        buy_depo=per_contract,
+                        sell_depo=per_contract,
+                        source="bcs_marginal_ws",
+                    )
+                except Exception:
+                    pass
+            for p in proxies:
+                if str(getattr(p, "ticker", "")).upper() == ticker:
+                    cb = getattr(getattr(p, "bot", None), "_on_quotes_margin_update", None)
+                    if callable(cb):
+                        self._submit(p, cb, (per_contract, per_contract, "bcs_marginal_ws"), droppable=True)
+
+    def _marginal_loop(self) -> None:
+        if websocket is None:
+            return
+        last_err_log = 0.0
+        while self._is_running:
+            try:
+                tok = self._get_token()
+                if not tok:
+                    time.sleep(self.RECONNECT_DELAY)
+                    continue
+                headers = {"Authorization": f"Bearer {tok}"}
+
+                def _on_open(_w):
+                    self.marginal_connected = True
+                    log.info(
+                        f"[{self.client_id}] ✅ общий MarginalIndicators WS БКС подключен",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
+
+                def _on_msg(_w, message):
+                    if isinstance(message, bytes):
+                        message = message.decode("utf-8", errors="ignore")
+                    self._handle_marginal_indicators_message(message)
+
+                def _on_err(_w, err):
+                    nonlocal last_err_log
+                    self.marginal_connected = False
+                    now = time.time()
+                    if now - last_err_log >= 120.0:
+                        last_err_log = now
+                        log.debug(f"[{self.client_id}] MarginalIndicators WS БКС ошибка: {err}")
+
+                def _on_close(_w, _c, _m):
+                    self.marginal_connected = False
+
+                ws = websocket.WebSocketApp(
+                    BCS_MARGINAL_INDICATORS_WS_URL,
+                    on_open=_on_open,
+                    on_message=_on_msg,
+                    on_error=_on_err,
+                    on_close=_on_close,
+                    header=headers,
+                )
+                self._marginal_ws = ws
+                ws.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                log.debug(f"[{self.client_id}] MarginalIndicators WS БКС исключение: {e}")
+            finally:
+                self.marginal_connected = False
+                self._marginal_ws = None
+            if self._is_running:
+                time.sleep(self.RECONNECT_DELAY)
+
+    def _limits_loop(self) -> None:
+        if websocket is None:
+            return
+        last_err_log = 0.0
+        while self._is_running:
+            try:
+                tok = self._get_token()
+                if not tok:
+                    time.sleep(self.RECONNECT_DELAY)
+                    continue
+                headers = {"Authorization": f"Bearer {tok}"}
+
+                def _on_open(_w):
+                    self.limits_connected = True
+                    log.info(
+                        f"[{self.client_id}] ✅ общий Limits WS БКС подключен",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
+
+                def _on_msg(_w, message):
+                    if isinstance(message, bytes):
+                        message = message.decode("utf-8", errors="ignore")
+                    try:
+                        data = json.loads(message)
+                        if self.adapter is not None and hasattr(self.adapter, "update_futures_limits"):
+                            self.adapter.update_futures_limits(data)
+                    except Exception:
+                        pass
+
+                def _on_err(_w, err):
+                    nonlocal last_err_log
+                    self.limits_connected = False
+                    now = time.time()
+                    if now - last_err_log >= 120.0:
+                        last_err_log = now
+                        log.debug(f"[{self.client_id}] Limits WS БКС ошибка: {err}")
+
+                def _on_close(_w, _c, _m):
+                    self.limits_connected = False
+
+                ws = websocket.WebSocketApp(
+                    BCS_LIMITS_WS_URL,
+                    on_open=_on_open,
+                    on_message=_on_msg,
+                    on_error=_on_err,
+                    on_close=_on_close,
+                    header=headers,
+                )
+                self._limits_ws = ws
+                ws.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                log.debug(f"[{self.client_id}] Limits WS БКС исключение: {e}")
+            finally:
+                self.limits_connected = False
+                self._limits_ws = None
+            if self._is_running:
+                time.sleep(self.RECONNECT_DELAY)
+
 
 class BcsTradingBotProxy:
     """Прокси-регистрация экземпляра HostedMABot в общих торговых WS и OrderBook БКС."""
@@ -1063,10 +1399,11 @@ class BcsTradingBotProxy:
         self._ob_attached = False
         self._md_hub: Optional[BcsMarketDataHub] = None
 
-        # Совместимость с интерфейсом BcsMarketDataHub для orderbook
+        # Совместимость с интерфейсом BcsMarketDataHub для orderbook и quotes (ГО)
         self.on_candle_update = None
         self.on_price_update = None
         self.on_orderbook_update = self._on_orderbook
+        self.on_quotes_update = self._on_quotes
 
         owned = getattr(CTX, "proxies", None)
         if isinstance(owned, list):
@@ -1076,6 +1413,11 @@ class BcsTradingBotProxy:
         self.bot.orderbook_ws_connected = True
         self.bot.order_book_subscribed = True
         self.bot._process_orderbook_data(data)
+
+    def _on_quotes(self, data: Dict[str, Any]) -> None:
+        cb = getattr(self.bot, "_on_quotes_update", None)
+        if callable(cb):
+            cb(data)
 
     def attach_trading(self) -> None:
         if self._trading_attached:
@@ -1107,6 +1449,7 @@ class BcsTradingBotProxy:
                 price=False,
                 orderbook=True,
                 orderbook_depth=depth,
+                quotes=_is_futures_cc(class_code),
             )
         )
         self.bot.orderbook_ws_connected = md_hub.is_connected or True
@@ -1268,6 +1611,7 @@ def make_bcs_candle_proxy_class(registry: BcsHubRegistry):
             on_candle_update: Optional[Callable] = None,
             on_price_update: Optional[Callable] = None,
             on_orderbook_update: Optional[Callable] = None,
+            on_quotes_update: Optional[Callable] = None,
             **_ignored,
         ):
             self.client = CTX.client
@@ -1280,6 +1624,7 @@ def make_bcs_candle_proxy_class(registry: BcsHubRegistry):
             self.on_candle_update = on_candle_update
             self.on_price_update = on_price_update
             self.on_orderbook_update = on_orderbook_update
+            self.on_quotes_update = on_quotes_update
             self._subscriptions: List[Dict[str, str]] = []
             self._timeframe = "M1"
             self._is_running = False
@@ -1318,6 +1663,7 @@ def make_bcs_candle_proxy_class(registry: BcsHubRegistry):
                         orderbook=bool(self.on_orderbook_update),
                         orderbook_depth=20,
                         extra_m1_price=(self._timeframe != "M1" and bool(self.on_price_update)),
+                        quotes=bool(self.on_quotes_update) or _is_futures_cc(class_code),
                     )
                 )
             log.info(f"подключён к общему Market Data WS БКС: {self._subscriptions} (ТФ: {self._timeframe})")

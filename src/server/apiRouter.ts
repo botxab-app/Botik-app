@@ -827,102 +827,182 @@ apiRouter.get('/moex/quotes', async (req: Request, res: Response) => {
   }
 });
 
-// 2. Get status for all bots
+// Кэш сканирования живых «осиротевших» процессов в bot_data/*/bot.pid (раз в 15 с вместо каждого GET /api/bots)
+interface OrphanBotEntry {
+  id: string;
+  ticker: string;
+  name: string;
+  userId?: string;
+  userEmail?: string;
+  rawConfig?: any;
+}
+const ORPHAN_SCAN_TTL_MS = 15_000;
+let orphanScanCache: { ts: number; entries: OrphanBotEntry[] } = { ts: 0, entries: [] };
+
+function getAliveOrphanBotEntries(): OrphanBotEntry[] {
+  const now = Date.now();
+  if (now - orphanScanCache.ts < ORPHAN_SCAN_TTL_MS) {
+    return orphanScanCache.entries;
+  }
+
+  const entries: OrphanBotEntry[] = [];
+  const botDataDir = path.join(process.cwd(), 'bot_data');
+  if (fs.existsSync(botDataDir)) {
+    try {
+      const dirs = fs.readdirSync(botDataDir);
+      for (const d of dirs) {
+        const pidPath = path.join(botDataDir, d, 'bot.pid');
+        if (!fs.existsSync(pidPath)) continue;
+        let isAlive = false;
+        try {
+          const p = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
+          if (p && botProcessManager.isPidAlive(p)) isAlive = true;
+        } catch (_) {}
+
+        if (!isAlive) continue;
+
+        let ticker = 'TQBR';
+        let name = `Робот ${d}`;
+        let userId: string | undefined;
+        let userEmail: string | undefined;
+        let rawConfig: any;
+        const cfgPath = path.join(botDataDir, d, 'config.json');
+        if (fs.existsSync(cfgPath)) {
+          try {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            rawConfig = cfg;
+            if (cfg.ticker) ticker = cfg.ticker;
+            if (cfg.name) name = cfg.name;
+            if (cfg.userId) userId = String(cfg.userId);
+            if (cfg.userEmail) userEmail = String(cfg.userEmail);
+          } catch (_) {}
+        }
+        entries.push({ id: d, ticker, name, userId, userEmail, rawConfig });
+      }
+    } catch (_) {}
+  }
+
+  orphanScanCache = { ts: now, entries };
+  return entries;
+}
+
+const managedOwnerCache = new Map<
+  string,
+  { ts: number; ticker: string; name: string; userId?: string; userEmail?: string; rawConfig?: any }
+>();
+
+function getCachedManagedBotOwner(managedId: string): {
+  ticker: string;
+  name: string;
+  userId?: string;
+  userEmail?: string;
+  rawConfig?: any;
+} | null {
+  const now = Date.now();
+  const cached = managedOwnerCache.get(managedId);
+  if (cached && now - cached.ts < ORPHAN_SCAN_TTL_MS) {
+    return cached;
+  }
+
+  const cfgPath = path.join(process.cwd(), 'bot_data', managedId, 'config.json');
+  if (!fs.existsSync(cfgPath)) {
+    managedOwnerCache.set(managedId, {
+      ts: now,
+      ticker: 'TQBR',
+      name: `Робот ${managedId}`,
+    });
+    return null;
+  }
+  try {
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+    const entry = {
+      ts: now,
+      ticker: cfg.ticker || 'TQBR',
+      name: cfg.name || `Робот ${managedId}`,
+      userId: cfg.userId ? String(cfg.userId) : undefined,
+      userEmail: cfg.userEmail ? String(cfg.userEmail) : undefined,
+      rawConfig: cfg,
+    };
+    managedOwnerCache.set(managedId, entry);
+    if (managedOwnerCache.size > 2000) {
+      for (const [k, v] of managedOwnerCache.entries()) {
+        if (now - v.ts >= ORPHAN_SCAN_TTL_MS) {
+          managedOwnerCache.delete(k);
+        }
+      }
+    }
+    return entry;
+  } catch (_) {
+    return null;
+  }
+}
+
+// 2. Get status for caller's bots only (Admin Fleet uses /api/admin/fleet)
 apiRouter.get('/bots', (req: Request, res: Response) => {
   try {
-    const configPath = path.join(process.cwd(), 'long_bot_config.json');
-    let configs: any[] = [];
-    if (fs.existsSync(configPath)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-        configs = raw.bots || [];
-      } catch (_) {}
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.json({ success: true, data: [] });
     }
 
-    // Also check state directory for existing bot states
-    const statesDir = path.join(process.cwd(), 'state');
-    const knownBotIds = new Set(configs.map((c) => c.id));
-    if (fs.existsSync(statesDir)) {
-      const files = fs.readdirSync(statesDir);
-      for (const f of files) {
-        if (f.startsWith('bot_') && f.endsWith('_state.json')) {
-          const id = f.replace('bot_', '').replace('_state.json', '');
-          if (!knownBotIds.has(id)) {
-            knownBotIds.add(id);
-            configs.push({ id, ticker: 'TQBR', name: `Робот ${id}` });
-          }
+    const callerId = caller.user.id;
+    const callerEmailLower = caller.user.email?.toLowerCase();
+
+    const userBotMap = new Map<string, { id: string; ticker: string; name: string }>();
+    const profileBots = Array.isArray(caller.user.bots) ? caller.user.bots : [];
+    for (const b of profileBots) {
+      if (b && b.id) {
+        userBotMap.set(b.id, {
+          id: b.id,
+          ticker: b.ticker || 'TQBR',
+          name: b.name || `Робот ${b.id}`,
+        });
+      }
+    }
+
+    // Проверяем активные процессы менеджера (с кэшированием владельца на 15 с — без чтения диска по чужим роботам)
+    for (const managedId of botProcessManager.getManagedBotIds()) {
+      if (userBotMap.has(managedId)) continue;
+      const meta = getCachedManagedBotOwner(managedId);
+      if (!meta) continue;
+      const isOwned =
+        meta.userId === callerId ||
+        (callerEmailLower && meta.userEmail?.toLowerCase() === callerEmailLower);
+      if (isOwned) {
+        userBotMap.set(managedId, {
+          id: managedId,
+          ticker: meta.ticker,
+          name: meta.name,
+        });
+        if (meta.rawConfig) {
+          userStore.addOrUpdateBot(callerId, meta.rawConfig);
         }
       }
     }
 
-    // Also check bot_data directory ONLY for active running processes
-    const botDataDir = path.join(process.cwd(), 'bot_data');
-    if (fs.existsSync(botDataDir)) {
-      try {
-        const dirs = fs.readdirSync(botDataDir);
-        for (const d of dirs) {
-          if (!knownBotIds.has(d)) {
-            const pidPath = path.join(botDataDir, d, 'bot.pid');
-            let isAlive = false;
-            if (fs.existsSync(pidPath)) {
-              try {
-                const p = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
-                if (p && botProcessManager.isPidAlive(p)) isAlive = true;
-              } catch (_) {}
-            }
-
-            // Only add if process is actively running in the OS
-            if (isAlive) {
-              let ticker = 'TQBR';
-              let name = `Робот ${d}`;
-              const cfgPath = path.join(botDataDir, d, 'config.json');
-              if (fs.existsSync(cfgPath)) {
-                try {
-                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-                  if (cfg.ticker) ticker = cfg.ticker;
-                  if (cfg.name) name = cfg.name;
-                } catch (_) {}
-              }
-              knownBotIds.add(d);
-              configs.push({ id: d, ticker, name });
-            }
-          }
+    // Проверяем кэшированный (15 с) скан живых процессов bot_data/*/bot.pid для автоподхвата роботов владельца
+    for (const orphan of getAliveOrphanBotEntries()) {
+      if (userBotMap.has(orphan.id)) continue;
+      const isOwned =
+        orphan.userId === callerId ||
+        (callerEmailLower && orphan.userEmail?.toLowerCase() === callerEmailLower);
+      if (isOwned) {
+        userBotMap.set(orphan.id, {
+          id: orphan.id,
+          ticker: orphan.ticker,
+          name: orphan.name,
+        });
+        if (orphan.rawConfig) {
+          userStore.addOrUpdateBot(callerId, orphan.rawConfig);
         }
-      } catch (_) {}
+      }
     }
 
-    const statuses = configs.map((c) =>
-      botProcessManager.getBotProcessStatus(c.id, c.ticker, c.name)
+    const statuses = Array.from(userBotMap.values()).map((c) =>
+      botProcessManager.getBotProcessStatusCached(c.id, c.ticker, c.name)
     );
 
-    // Filter statuses strictly to caller's own bots (Admin Fleet uses /api/admin/fleet)
-    const caller = resolveCallerUser(req);
-    let filteredStatuses = statuses;
-    if (caller.user) {
-      const allowedIds = new Set(Array.isArray(caller.user.bots) ? caller.user.bots.map((b: any) => b.id) : []);
-
-      // Auto-include any process actively running in OS that is strictly owned by this user
-      for (const st of statuses) {
-        if (!allowedIds.has(st.botId) && st.status === 'running') {
-          const cfgPath = path.join(process.cwd(), 'bot_data', st.botId, 'config.json');
-          if (fs.existsSync(cfgPath)) {
-            try {
-              const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-              if (cfg.userId === caller.user.id || cfg.userEmail?.toLowerCase() === caller.user.email?.toLowerCase()) {
-                allowedIds.add(st.botId);
-                userStore.addOrUpdateBot(caller.user.id, cfg);
-              }
-            } catch (_) {}
-          }
-        }
-      }
-
-      filteredStatuses = statuses.filter((s) => allowedIds.has(s.botId));
-    } else {
-      filteredStatuses = [];
-    }
-
-    res.json({ success: true, data: filteredStatuses });
+    res.json({ success: true, data: statuses });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

@@ -11,6 +11,7 @@ except ImportError:
 from typing import Optional, Dict, List, Tuple, Any
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+import threading
 import time as time_module
 
 try:
@@ -366,7 +367,26 @@ def validate_ticker(ticker: str) -> bool:
 
 
 _MOEX_STATUS_CACHE: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}
+_MOEX_STATUS_FAIL: Dict[str, float] = {}
+_MOEX_STATUS_INFLIGHT: set = set()
+_MOEX_STATUS_LOCK = threading.Lock()
+_MOEX_STATUS_SESSION: Optional[Any] = None
 _MOEX_STATUS_TTL = 30.0  # seconds
+_MOEX_STATUS_FAIL_TTL = 30.0  # seconds
+
+
+def _get_moex_status_session() -> Any:
+    """Возвращает общую для процесса requests.Session для переиспользования TCP/TLS к iss.moex.com."""
+    global _MOEX_STATUS_SESSION
+    if _MOEX_STATUS_SESSION is not None:
+        return _MOEX_STATUS_SESSION
+    with _MOEX_STATUS_LOCK:
+        if _MOEX_STATUS_SESSION is None:
+            if hasattr(requests, "Session"):
+                _MOEX_STATUS_SESSION = requests.Session()
+            else:
+                _MOEX_STATUS_SESSION = requests
+        return _MOEX_STATUS_SESSION
 
 
 def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> Tuple[Optional[str], Optional[str]]:
@@ -376,7 +396,7 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
     Возвращает (TRADINGSTATUS, TRADINGSESSION):
       TRADINGSTATUS: 'T' (активно торгуется), 'N' (не торгуется), 'A' (аукцион)
       TRADINGSESSION: '1' (основная сессия), '2' (вечерняя сессия), '0' или None (закрыта)
-    Кэшируется на 30 секунд.
+    Успешный ответ и ошибка кэшируются на 30 секунд; параллельные запросы по одному тикеру не дублируются.
     """
     clean_ticker = (ticker or "SBER").strip().upper()
     is_fut = _is_futures_board(class_code)
@@ -388,9 +408,23 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
     if cached and (now_ts - cached[0] < _MOEX_STATUS_TTL):
         return cached[1], cached[2]
 
+    fail_ts = _MOEX_STATUS_FAIL.get(cache_key)
+    if fail_ts is not None and (now_ts - fail_ts < _MOEX_STATUS_FAIL_TTL):
+        if cached:
+            return cached[1], cached[2]
+        return None, None
+
+    with _MOEX_STATUS_LOCK:
+        if cache_key in _MOEX_STATUS_INFLIGHT:
+            if cached:
+                return cached[1], cached[2]
+            return None, None
+        _MOEX_STATUS_INFLIGHT.add(cache_key)
+
     url = f"{_build_moex_iss_security_url(clean_ticker, class_code=class_code)}?iss.meta=off&iss.only=marketdata"
     try:
-        resp = requests.get(url, timeout=4)
+        sess = _get_moex_status_session()
+        resp = sess.get(url, timeout=(2, 3))
         if resp.status_code == 200:
             data = resp.json()
             md = data.get("marketdata", {})
@@ -402,10 +436,17 @@ def get_moex_trading_status(ticker: str = "SBER", class_code: str = "TQBR") -> T
                 status = str(row_dict.get("TRADINGSTATUS") or "").strip().upper() or None
                 session = str(row_dict.get("TRADINGSESSION") or "").strip() or None
                 _MOEX_STATUS_CACHE[cache_key] = (now_ts, status, session)
+                _MOEX_STATUS_FAIL.pop(cache_key, None)
                 return status, session
             update_exchange_clock_offset_from_response(resp=resp)
+        # Не-200 ответ или пустой marketdata — запоминаем ошибку на 30 с, чтобы не вешать тики
+        _MOEX_STATUS_FAIL[cache_key] = now_ts
     except Exception as e:
+        _MOEX_STATUS_FAIL[cache_key] = now_ts
         logger.debug(f"[MOEX ISS] Ошибка запроса статуса торгов {clean_ticker} ({clean_board}): {e}")
+    finally:
+        with _MOEX_STATUS_LOCK:
+            _MOEX_STATUS_INFLIGHT.discard(cache_key)
 
     # При сбое возвращаем ранее сохраненный кэш или None
     if cached:

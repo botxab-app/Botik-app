@@ -47,6 +47,14 @@ test('classifyBacktestLane separates fast and heavy requests accurately', () => 
 });
 
 test('resolveBacktestQueueConfig scales by CPU and respects valid env overrides', () => {
+  const singleCoreHost = resolveBacktestQueueConfig({}, 1);
+  assert.equal(singleCoreHost.fastSlots, 1);
+  assert.equal(singleCoreHost.heavySlots, 1);
+
+  const twoCoreHost = resolveBacktestQueueConfig({}, 2);
+  assert.equal(twoCoreHost.fastSlots, 1);
+  assert.equal(twoCoreHost.heavySlots, 1);
+
   const smallHost = resolveBacktestQueueConfig({}, 4);
   assert.equal(smallHost.fastSlots, 2);
   assert.equal(smallHost.heavySlots, 1);

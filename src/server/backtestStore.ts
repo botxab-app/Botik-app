@@ -427,7 +427,10 @@ export class BacktestStore {
   }
 
   /**
-   * One-time safe migration from legacy `saved_backtests.json` into an empty PostgreSQL table.
+   * Safe idempotent merge from legacy `saved_backtests.json` into PostgreSQL using
+   * `ON CONFLICT (id) DO NOTHING`, even if the table already contains rows.
+   * Writes a `.pg-merged` marker (file size + mtime) only after all records merge cleanly,
+   * so partial failures automatically retry on next start while completed merges are skipped.
    * Never populates RAM cache and never rewrites `saved_backtests.json`.
    */
   private async ensurePgReady(): Promise<void> {
@@ -439,20 +442,55 @@ export class BacktestStore {
 
     this.pgMigrationPromise = (async () => {
       if (!fs.existsSync(this.filePath)) return;
+      const markerPath = `${this.filePath}.pg-merged`;
       try {
-        const existing = await this.queryFn<{ one: number }>(
-          `SELECT 1 AS one FROM saved_backtests LIMIT 1`
-        );
-        if (existing.rows.length > 0) return;
+        const stat = fs.statSync(this.filePath);
+        const fileSize = stat.size;
+        const fileMtimeMs = Math.trunc(stat.mtimeMs);
+
+        if (fs.existsSync(markerPath)) {
+          try {
+            const marker = JSON.parse(fs.readFileSync(markerPath, 'utf-8'));
+            if (marker && marker.size === fileSize && marker.mtimeMs === fileMtimeMs) {
+              return;
+            }
+          } catch {
+            // Invalid marker -> re-run safe idempotent merge
+          }
+        }
 
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed) || parsed.length === 0) return;
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          this.atomicWriteJson(markerPath, {
+            size: fileSize,
+            mtimeMs: fileMtimeMs,
+            mergedAt: new Date().toISOString(),
+          });
+          return;
+        }
 
+        let hadFailure = false;
         for (const item of parsed) {
           if (item && typeof item.id === 'string' && typeof item.shareToken === 'string') {
-            await this.insertPostgresRecord(item as SavedBacktestRecord);
+            try {
+              await this.insertPostgresRecord(item as SavedBacktestRecord);
+            } catch (itemErr: any) {
+              hadFailure = true;
+              console.warn(
+                `[BacktestStore] PG legacy merge error for record ${item.id}:`,
+                itemErr?.message || itemErr
+              );
+            }
           }
+        }
+
+        if (!hadFailure) {
+          this.atomicWriteJson(markerPath, {
+            size: fileSize,
+            mtimeMs: fileMtimeMs,
+            mergedAt: new Date().toISOString(),
+          });
         }
       } catch (err: any) {
         console.warn('[BacktestStore] PG legacy migration skipped:', err?.message || err);

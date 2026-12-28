@@ -76,6 +76,30 @@ BACKTEST_SYSTEMD_USER="true"
 pm2 restart botik-test --update-env
 ```
 
+### 5. Настроить `kill_timeout: 6000` в PM2 для корректного graceful shutdown
+
+По умолчанию PM2 ждёт после `SIGINT` всего **1,6 сек**, тогда как сервер отводит на корректную остановку активных бэктестов до **4,5 сек**. Сами Python-процессы всё равно завершатся (`PR_SET_PDEATHSIG`), но клиенты в браузере не успеют получить чистый ответ «Сервер перезапускается».
+
+В `ecosystem.config.js`:
+
+```js
+module.exports = {
+  apps: [
+    {
+      name: 'botik-test',
+      // ...
+      kill_timeout: 6000,
+    },
+  ],
+};
+```
+
+Или при запуске из CLI:
+
+```bash
+pm2 start ... --name botik-test --kill-timeout 6000
+```
+
 ---
 
 ## Вариант B: PM2 работает от `root`
@@ -134,19 +158,36 @@ BACKTEST_WORKER_MAX_RSS_MB="768"
 - Каждый воркер запускается с теми же ограничениями (`systemd-run --slice=botik-backtest.slice`, `nice`, `oom_score_adj=1000`, `PR_SET_PDEATHSIG`, allowlist переменных окружения).
 - Воркер автоматически пересоздаётся после `BACKTEST_WORKER_MAX_JOBS` расчётов, при превышении `BACKTEST_WORKER_MAX_RSS_MB` или после простоя `BACKTEST_WORKER_IDLE_TTL_MS`.
 - При таймауте, отмене запроса пользователем или переполнении вывода воркер **немедленно уничтожается** (`SIGTERM` → `SIGKILL`) и никогда не возвращается в пул.
+- Запросы с персональным токеном брокера (`alor_jwt_token` в режиме `ticks_real`) **автоматически обходят общий тёплый пул** и всегда выполняются в отдельном одноразовом изолированном процессе, чтобы учётные данные никогда не попадали в переиспользуемую память воркера.
 
 ---
 
 ## Этап 6: Ночной предзагрузчик свечей популярных тикеров MOEX
 
-Чтобы утренние и дневные бэктесты по популярным бумагам (`SBER`, `GAZP`, `LKOH`, `ROSN`, `YDEX` и др.) с первого раза читались прямо из PostgreSQL без ожидания ответов MOEX ISS, установите systemd timer `botik-moex-preloader.timer` (запуск ежедневно в 06:30 МСК, внутри `botik-backtest.slice` с `Nice=15` и `IOSchedulingClass=idle`).
+Чтобы утренние и дневные бэктесты по популярным бумагам (`SBER`, `GAZP`, `LKOH`, `ROSN`, `YDEX`, `T` и др.) с первого раза читались прямо из PostgreSQL без ожидания ответов MOEX ISS, установите systemd timer `botik-moex-preloader.timer` (запуск ежедневно в 06:30 МСК, внутри `botik-backtest.slice` с `Nice=15` и `IOSchedulingClass=idle`).
 
-### Установка (для non-root пользователя)
+### Установка (Вариант 1 — системный systemd, рекомендуется с явным `User=`/`Group=`)
+
+> **Важно:** системный сервис видит только системный `botik-backtest.slice`. Если раньше вы ставили slice только в `~/.config/systemd/user/`, обязательно скопируйте его и в `/etc/systemd/system/`, иначе systemd создаст пустой slice без квот.
+
+```bash
+sudo cp scripts/systemd/botik-backtest.slice /etc/systemd/system/botik-backtest.slice
+sudo cp scripts/systemd/botik-moex-preloader.service /etc/systemd/system/
+sudo cp scripts/systemd/botik-moex-preloader.timer /etc/systemd/system/
+# Укажите вашего пользователя PM2 (User=/Group=), WorkingDirectory и путь к .env:
+sudo nano /etc/systemd/system/botik-moex-preloader.service
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now botik-moex-preloader.timer
+systemctl list-timers botik-moex-preloader.timer
+```
+
+### Установка (Вариант 2 — пользовательский `systemd --user`)
 
 ```bash
 cp scripts/systemd/botik-moex-preloader.service ~/.config/systemd/user/
 cp scripts/systemd/botik-moex-preloader.timer ~/.config/systemd/user/
-# Поправьте WorkingDirectory и путь к .env в botik-moex-preloader.service:
+# Удалите строки User= и Group= (в user-юнитах они не нужны) и поправьте WorkingDirectory / .env:
 nano ~/.config/systemd/user/botik-moex-preloader.service
 
 systemctl --user daemon-reload

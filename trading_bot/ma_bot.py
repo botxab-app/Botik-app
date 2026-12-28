@@ -2711,9 +2711,8 @@ class MABot(BCSBaseBot):
         """
         Проверяет, можно ли подавать отложенную заявку вдогонку:
         1. Срок давности сигнала не превышает 18 часов (одна смена торговых суток).
-        2. Количество перестановок (chases_count) не превысило 5.
-        3. Цена не ушла слишком далеко без нас (не более 3.5% проскальзывания по тренду)
-           и не пробила порог слома против сигнала (adverse_exit_percent * 1.5).
+        2. Лимит перестановок отсутствует — бот догоняет рынок, пока сигнал индикаторов актуален.
+        3. Цена не пробила порог слома против сигнала (adverse_exit_percent * 1.5).
         4. Текущее состояние индикаторов не развернулось в противоположную сторону.
         """
         if not deferred or not curr_p or curr_p <= 0:
@@ -2724,12 +2723,7 @@ class MABot(BCSBaseBot):
         if (now - created_at) > 64800.0:
             return False, "Истек срок ожидания отложенной заявки (>18 ч)"
 
-        is_passive_def = bool(deferred.get("passive_entry") or deferred.get("reason") == "PASSIVE_ACCUMULATION")
-        max_chases = 20 if is_passive_def else 5
         chases = int(deferred.get("chases_count") or 0)
-        if chases > max_chases:
-            return False, f"Превышен лимит попыток перестановки ({chases}/{max_chases})"
-
         side = str(deferred.get("side") or "buy").lower()
         target_sig = "BUY" if side in ("buy", "long", "1") else "SELL"
         def_reason_raw = str(deferred.get("reason") or "")
@@ -2742,10 +2736,10 @@ class MABot(BCSBaseBot):
         if is_closing:
             if target_sig == "SELL" and self.position_open:
                 attempt_disp = chases if chases > 0 else 1
-                return True, f"Дозакрытие открытой позиции LONG (попытка={attempt_disp}/{max_chases})"
+                return True, f"Дозакрытие открытой позиции LONG (перестановка #{attempt_disp})"
             if target_sig == "BUY" and self.short_position_open:
                 attempt_disp = chases if chases > 0 else 1
-                return True, f"Дозакрытие открытой позиции SHORT (попытка={attempt_disp}/{max_chases})"
+                return True, f"Дозакрытие открытой позиции SHORT (перестановка #{attempt_disp})"
             return False, "Позиция уже закрыта"
 
         if self.daily_loss_exceeded:
@@ -2754,19 +2748,11 @@ class MABot(BCSBaseBot):
         sig_price = float(deferred.get("signal_price") or 0.0)
         if sig_price > 0:
             max_adverse_pct = self._get_deferred_adverse_threshold_pct(sig_price, side)
-            max_runaway_pct = 3.5
             if target_sig == "BUY":
-                # Если цена улетела вверх более чем на 3.5% без нас — догонять поздно
-                runaway_pct = ((curr_p - sig_price) / sig_price) * 100.0
                 adverse_pct = ((sig_price - curr_p) / sig_price) * 100.0
             else:
-                # Для SELL (шорт): если цена упала более чем на 3.5% без нас — догонять поздно;
-                # если цена чуть выше вчерашней (в пределах max_adverse_pct) — это даже более выгодная цена для входа в шорт
-                runaway_pct = ((sig_price - curr_p) / sig_price) * 100.0
                 adverse_pct = ((curr_p - sig_price) / sig_price) * 100.0
 
-            if runaway_pct > max_runaway_pct:
-                return False, f"Цена ушла по тренду без нас на {runaway_pct:.2f}% (лимит вдогонку {max_runaway_pct:.1f}%)"
             if adverse_pct > max_adverse_pct:
                 return False, f"Цена пошла против сигнала на {adverse_pct:.2f}% (порог отмены {max_adverse_pct:.2f}%)"
 
@@ -2777,8 +2763,8 @@ class MABot(BCSBaseBot):
         scale = getattr(self, "price_scale", 4) or 4
         p_unit = self._get_price_unit()
         reason_code = deferred.get("reason", "DEFERRED")
-        attempt_disp = chases if (reason_code in ("LIMIT_CHASE_TIMEOUT", "PASSIVE_ACCUMULATION") and chases > 0) else min(max_chases, chases + 1)
-        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} {p_unit} -> текущая={curr_p:.{scale}f} {p_unit}, попытка={attempt_disp}/{max_chases}"
+        attempt_disp = chases if (reason_code in ("LIMIT_CHASE_TIMEOUT", "PASSIVE_ACCUMULATION") and chases > 0) else (chases + 1)
+        return True, f"причина={reason_code}, цена сигнала={sig_price:.{scale}f} {p_unit} -> текущая={curr_p:.{scale}f} {p_unit}, перестановка #{attempt_disp}"
 
     def get_effective_spread(self) -> float:
         """
@@ -3210,8 +3196,15 @@ class MABot(BCSBaseBot):
 
         while self.is_active:
             try:
+                wake_ev = getattr(self, '_orderbook_wake_event', None)
+                if wake_ev is not None:
+                    wake_ev.clear()
                 sleep_sec = self.run_tick()
-                time_module.sleep(sleep_sec if isinstance(sleep_sec, (int, float)) else 5.0)
+                wait_s = float(sleep_sec) if isinstance(sleep_sec, (int, float)) else 5.0
+                if wake_ev is not None and self.has_pending_orders():
+                    wake_ev.wait(timeout=max(0.05, wait_s))
+                else:
+                    time_module.sleep(max(0.05, wait_s))
             except KeyboardInterrupt:
                 break
             except Exception as e:
@@ -4401,15 +4394,11 @@ class MABot(BCSBaseBot):
                                         in_clr_cd = now_fail < float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0)
                                         self._order_retry_cooldown_until = max(
                                             float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
-                                            now_fail + 30.0,
+                                            now_fail + 3.0,
                                         )
                                         if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
-                                            max_ch = 20 if is_passive_topup else 5
                                             new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                             self.deferred_order['chases_count'] = new_chases
-                                            if new_chases > max_ch:
-                                                self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
-                                                self._last_chase_count = 0
 
                     elif signal == 'SELL':
                         is_partial_topup = bool(is_deferred_execution and deferred_reason in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'))
@@ -4571,16 +4560,22 @@ class MABot(BCSBaseBot):
                                         in_clr_cd = now_fail < float(getattr(self, '_clearing_cooldown_until_ts', 0.0) or 0.0)
                                         self._order_retry_cooldown_until = max(
                                             float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
-                                            now_fail + 30.0,
+                                            now_fail + 3.0,
                                         )
                                         if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
-                                            max_ch = 20 if is_passive_topup else 5
                                             new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                             self.deferred_order['chases_count'] = new_chases
-                                            if new_chases > max_ch:
-                                                self.clear_deferred_order(f"Не удалось выставить заявку вдогонку после {max_ch} попыток")
-                                                self._last_chase_count = 0
 
                 self.save_state()
-                return pending_bar_close_sleep if pending_bar_close_sleep is not None else 5.0
+                base_sleep = pending_bar_close_sleep if pending_bar_close_sleep is not None else 5.0
+                if not getattr(self, 'backtest_mode', False):
+                    if self.has_pending_orders():
+                        return min(base_sleep, 0.5)
+                    if (
+                        getattr(self, 'deferred_order', None)
+                        and market_open
+                        and time_module.time() >= float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0)
+                    ):
+                        return min(base_sleep, 1.0)
+                return base_sleep
         return 5.0

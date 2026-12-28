@@ -272,3 +272,76 @@ test('BacktestService delegates to enabled BacktestWorkerPool and shuts it down 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('BacktestWorkerPool rejects alor_jwt_token payloads and BacktestService bypasses warm pool for Alor JWT jobs', async () => {
+  const { dir, scriptPath } = createFakeWorkerScript();
+  const pool = new BacktestWorkerPool(
+    {
+      enabled: true,
+      maxIdleWorkers: 2,
+      maxJobsPerWorker: 10,
+      idleTtlMs: 30_000,
+    },
+    {
+      pythonExecutable: 'python3',
+      workerArgs: [scriptPath],
+    }
+  );
+  const service = new BacktestService(
+    { fastSlots: 2, heavySlots: 1 },
+    new BacktestResultCache(),
+    pool
+  );
+  const user = makeTestUser('u_alor_jwt');
+
+  try {
+    // 1. Direct call to BacktestWorkerPool.runJob with alor_jwt_token must be rejected without spawning any worker
+    await assert.rejects(
+      () =>
+        pool.runJob(
+          { ticker: 'SBER', alor_jwt_token: 'secret-user-alor-jwt' },
+          { timeoutMs: 5_000 }
+        ),
+      (err: any) => err?.code === 'SENSITIVE_PAYLOAD_FORBIDDEN' && err?.status === 400
+    );
+    assert.equal(pool.getStats().spawnedTotal, 0, 'Worker pool must never spawn a worker for Alor JWT payload');
+
+    // 2. BacktestService with enabled warm pool must route ticks_real + Alor JWT to one-shot isolated execution
+    let oneShotCalls = 0;
+    let receivedTokenInOneShot = '';
+    (service as any).resolveAlorJwtForTicks = async () => 'ephemeral-user-alor-jwt';
+    (service as any).runOneShotPythonBacktest = async (payload: Record<string, any>) => {
+      oneShotCalls += 1;
+      receivedTokenInOneShot = String(payload.alor_jwt_token || '');
+      return {
+        ok: true,
+        used_one_shot: true,
+        data_load_ms: 5,
+        simulation_ms: 10,
+        summary: { total_trades: 0 },
+      };
+    };
+
+    const rep = await service.runBacktest(
+      {
+        strategy: 'antigeil',
+        mode: 'ticks_real',
+        ticker: 'SBER',
+        timeframe: 'M5',
+        startDate: '2025-01-10',
+        endDate: '2025-01-12',
+      },
+      user,
+      { skipRateLimit: true, bypassResultCache: true }
+    );
+
+    assert.equal(rep.ok, true);
+    assert.equal(rep.used_one_shot, true);
+    assert.equal(oneShotCalls, 1, 'Alor JWT job must execute via one-shot isolated process');
+    assert.equal(receivedTokenInOneShot, 'ephemeral-user-alor-jwt');
+    assert.equal(pool.getStats().spawnedTotal, 0, 'Warm worker pool must not be touched for Alor JWT jobs');
+  } finally {
+    await service.shutdown(1000);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

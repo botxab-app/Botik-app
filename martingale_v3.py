@@ -980,7 +980,7 @@ class LongBot:
             # Попытка восстановить состояние из PostgreSQL через локальный API
             try:
                 import urllib.request
-                req_url = f"http://127.0.0.1:3000/api/internal/bots/{self.bot_id}/state"
+                req_url = f"http://127.0.0.1:{self._get_internal_api_port()}/api/internal/bots/{self.bot_id}/state"
                 req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0'})
                 with urllib.request.urlopen(req, timeout=1.5) as resp:
                     if resp.status == 200:
@@ -3371,22 +3371,43 @@ class LongBot:
             except Exception:
                 pass
 
-            # 3. Синхронизация состояния напрямую в PostgreSQL через локальный серверный API
+            # 3. Синхронизация состояния в PostgreSQL через локальный серверный API
+            # Отправляем только если изменились значимые поля (кроме last_price/updated_at/market_status/price_source) или раз в 15 с
             try:
-                import urllib.request
-                req_url = f"http://127.0.0.1:3000/api/internal/bots/{self.bot_id}/state"
-                req_data = json.dumps(state_data).encode('utf-8')
-                req = urllib.request.Request(
-                    req_url,
-                    data=req_data,
-                    headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0'}
-                )
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    pass
+                _ignored_sync_keys = ("last_price", "updated_at", "market_status", "price_source")
+                _sig_payload = {k: v for k, v in state_data.items() if k not in _ignored_sync_keys}
+                _sync_sig = json.dumps(_sig_payload, sort_keys=True, ensure_ascii=False, default=str)
+                _now_sync = time_module.time()
+                _last_sig = getattr(self, "_last_node_sync_sig", None)
+                _last_ts = float(getattr(self, "_last_node_sync_ts", 0.0) or 0.0)
+                if _sync_sig != _last_sig or (_now_sync - _last_ts) >= 15.0:
+                    self._last_node_sync_sig = _sync_sig
+                    self._last_node_sync_ts = _now_sync
+                    import urllib.request
+                    req_url = f"http://127.0.0.1:{self._get_internal_api_port()}/api/internal/bots/{self.bot_id}/state"
+                    req_data = json.dumps(state_data).encode('utf-8')
+                    req = urllib.request.Request(
+                        req_url,
+                        data=req_data,
+                        headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0'}
+                    )
+                    with urllib.request.urlopen(req, timeout=1.0) as resp:
+                        pass
             except Exception:
                 pass
         except Exception:
             pass
+
+    @staticmethod
+    def _get_internal_api_port() -> int:
+        raw_port = str(os.environ.get('PORT') or '3000').strip()
+        try:
+            port = int(raw_port)
+            if 1 <= port <= 65535:
+                return port
+        except (TypeError, ValueError):
+            pass
+        return 3000
 
     def run_tick(self) -> float:
         """

@@ -88,12 +88,14 @@ class LastCandleSubscriber:
         refresh_token: str,
         on_candle_update: Optional[Callable] = None,
         on_price_update: Optional[Callable] = None,
-        on_orderbook_update: Optional[Callable] = None
+        on_orderbook_update: Optional[Callable] = None,
+        on_quotes_update: Optional[Callable] = None,
     ):
         self.refresh_token = refresh_token
         self.on_candle_update = on_candle_update
         self.on_price_update = on_price_update
         self.on_orderbook_update = on_orderbook_update
+        self.on_quotes_update = on_quotes_update
 
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0.0
@@ -269,6 +271,21 @@ class LastCandleSubscriber:
                     await websocket.send(json.dumps(sub_orderbook))
                     logger.info('[CANDLE][WS] Подписка на стакан (depth=20) отправлена')
 
+                    # 3. Подписка на котировки (Quotes, dataType=3) для получения актуального ГО (buyDepo/sellDepo) по фьючерсам
+                    fut_insts = [
+                        i for i in instruments
+                        if str(i.get('classCode') or '').strip().upper() in ('SPBFUT', 'RFUD', 'SPBF', 'FUT', 'FORTS')
+                    ]
+                    quotes_insts = fut_insts if fut_insts else (instruments if self.on_quotes_update else [])
+                    if quotes_insts:
+                        sub_quotes = {
+                            'subscribeType': 0,
+                            'dataType': 3,
+                            'instruments': quotes_insts,
+                        }
+                        await websocket.send(json.dumps(sub_quotes))
+                        logger.info(f'[CANDLE][WS] Подписка на Quotes (dataType=3, ГО/котировки) отправлена: {quotes_insts}')
+
                     async for message in websocket:
                         if not self._is_running:
                             break
@@ -315,6 +332,18 @@ class LastCandleSubscriber:
 
             if response_type == 'OrderBookSuccess':
                 logger.info(f'[CANDLE][ORDERBOOK_SUBSCRIBED] ticker={data.get("ticker", "")}')
+                return
+
+            if response_type == 'QuotesSuccess':
+                logger.info(f'[CANDLE][QUOTES_SUBSCRIBED] ticker={data.get("ticker", "")}')
+                return
+
+            if response_type == 'Quotes':
+                if self.on_quotes_update:
+                    try:
+                        self.on_quotes_update(data)
+                    except Exception as e:
+                        logger.debug(f"[CANDLE][QUOTES_UPDATE][ERROR] {e}")
                 return
 
             # Обновление стакана в реальном времени (передаем в on_orderbook_update, не искажая цену сделок)
@@ -441,7 +470,15 @@ class LastCandleSubscriber:
                     ws.send(json.dumps(sub_m1))
                 sub_ob = {'subscribeType': 0, 'dataType': 0, 'depth': 20, 'instruments': instruments}
                 ws.send(json.dumps(sub_ob))
-                logger.info('[CANDLE][WS] Подписка на стакан (depth=20) и свечи отправлена')
+                fut_insts = [
+                    i for i in instruments
+                    if str(i.get('classCode') or '').strip().upper() in ('SPBFUT', 'RFUD', 'SPBF', 'FUT', 'FORTS')
+                ]
+                quotes_insts = fut_insts if fut_insts else (instruments if self.on_quotes_update else [])
+                if quotes_insts:
+                    sub_q = {'subscribeType': 0, 'dataType': 3, 'instruments': quotes_insts}
+                    ws.send(json.dumps(sub_q))
+                logger.info('[CANDLE][WS] Подписка на стакан (depth=20), свечи и Quotes (dataType=3) отправлена')
 
             def on_msg(ws, message):
                 if isinstance(message, bytes):
@@ -449,7 +486,13 @@ class LastCandleSubscriber:
                 try:
                     data = json.loads(message)
                     resp_type = data.get('responseType')
-                    if resp_type == 'OrderBook':
+                    if resp_type == 'Quotes':
+                        if self.on_quotes_update:
+                            try:
+                                self.on_quotes_update(data)
+                            except Exception as exc:
+                                logger.debug(f"[CANDLE][QUOTES_UPDATE][ERROR] {exc}")
+                    elif resp_type == 'OrderBook':
                         if self.on_orderbook_update:
                             try:
                                 self.on_orderbook_update(data)

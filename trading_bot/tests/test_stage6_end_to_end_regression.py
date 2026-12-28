@@ -364,13 +364,13 @@ class TestStage6EndToEndRegression(unittest.TestCase):
             self.assertTrue(bot._is_emergency_protective_exit_reason("adverse_exit"))
             self.assertFalse(bot._is_emergency_protective_exit_reason("tema_flat_exit"))
 
-            # Вход LONG -> строго пассивно BUY по Bid (5408.0)
+            # Вход LONG -> Maker #1 внутри 2-тикового спреда (Bid+1 = 5409.0 < Ask 5410.0)
             entry_price = bot.get_execution_limit_price("buy", passive=True)
-            self.assertEqual(entry_price, 5408.0)
+            self.assertEqual(entry_price, 5409.0)
 
-            # Штатный выход из LONG -> строго пассивно SELL по Ask (5410.0)
+            # Штатный выход из LONG -> Maker #1 внутри 2-тикового спреда (Ask-1 = 5409.0 > Bid 5408.0)
             norm_exit_price = bot.get_execution_limit_price("sell", passive=True)
-            self.assertEqual(norm_exit_price, 5410.0)
+            self.assertEqual(norm_exit_price, 5409.0)
 
             # Защитный выход ADVERSE-EXIT из LONG -> агрессивно SELL по Bid (5408.0), а при перестановке chasing -> 5407.0 / 5406.0
             prot_exit_0 = bot.get_execution_limit_price("sell", passive=False, aggressive_ticks=0)

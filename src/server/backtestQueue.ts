@@ -33,7 +33,7 @@ export function resolveBacktestQueueConfig(
   env: NodeJS.ProcessEnv = process.env,
   cpuCount: number = os.cpus().length || 2
 ): BacktestQueueConfig {
-  const defaultFastSlots = cpuCount >= 6 ? 3 : 2;
+  const defaultFastSlots = cpuCount >= 6 ? 3 : cpuCount >= 3 ? 2 : 1;
   const defaultHeavySlots = cpuCount >= 8 ? 2 : 1;
 
   return {

@@ -41,7 +41,7 @@ DEFAULT_PRELOAD_TICKERS: Tuple[str, ...] = (
     "ROSN",
     "NVTK",
     "YDEX",
-    "TCSG",
+    "T",
     "GMKN",
     "PLZL",
     "VTBR",

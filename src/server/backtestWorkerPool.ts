@@ -604,6 +604,16 @@ export class BacktestWorkerPool {
     if (options.signal?.aborted) {
       throw this.createError(499, 'Запрос бэктеста отменён.', 'ABORTED');
     }
+    if (
+      typeof pythonPayload?.alor_jwt_token === 'string' &&
+      pythonPayload.alor_jwt_token.trim().length > 0
+    ) {
+      throw this.createError(
+        400,
+        'Запросы с персональным токеном брокера не выполняются в общем тёплом пуле воркеров.',
+        'SENSITIVE_PAYLOAD_FORBIDDEN'
+      );
+    }
 
     const worker = await this.acquireWorker();
     if (this.isShuttingDown) {

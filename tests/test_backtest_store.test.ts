@@ -316,3 +316,176 @@ test('BacktestStore falls back to local saved_backtests.json cleanly when Postgr
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('BacktestStore merges legacy saved_backtests.json into non-empty PostgreSQL via ON CONFLICT DO NOTHING and caches completion in .pg-merged', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-btstore-merge-'));
+  const pg = createFakePgHarness();
+  const sampleReport = makeSampleReport();
+
+  try {
+    // 1. Pre-populate PG with bt_existing (PG has newer title)
+    pg.rowsById.set('bt_existing', {
+      id: 'bt_existing',
+      share_token: 'tok_existing',
+      user_id: 'u_owner',
+      author_name: 'Owner',
+      title: 'PG Authoritative Title',
+      strategy: 'multik',
+      mode: 'tf_closed',
+      ticker: 'SBER',
+      timeframe: 'H1',
+      start_date: '2026-01-01',
+      end_date: '2026-01-20',
+      is_public: false,
+      include_config: false,
+      params: { strategy: 'multik' },
+      summary: sampleReport.summary,
+      dataset: sampleReport.dataset,
+      report: sampleReport,
+      views_count: 5,
+      created_at: '2026-01-21T10:00:00.000Z',
+      updated_at: '2026-01-21T10:00:00.000Z',
+    });
+
+    // 2. Write legacy saved_backtests.json containing bt_existing (stale title) + bt_missing_1 + bt_missing_2
+    const legacyPath = path.join(tmpDir, 'saved_backtests.json');
+    const makeLegacyRec = (id: string, title: string, createdAt: string) => ({
+      id,
+      shareToken: `tok_${id}`,
+      userId: 'u_owner',
+      authorName: 'Owner',
+      title,
+      strategy: 'multik',
+      mode: 'tf_closed',
+      ticker: 'SBER',
+      timeframe: 'H1',
+      startDate: '2026-01-01',
+      endDate: '2026-01-20',
+      isPublic: false,
+      includeConfig: false,
+      params: { strategy: 'multik' },
+      summary: sampleReport.summary,
+      dataset: sampleReport.dataset,
+      report: sampleReport,
+      viewsCount: 0,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    fs.writeFileSync(
+      legacyPath,
+      JSON.stringify([
+        makeLegacyRec('bt_existing', 'Stale Legacy Title', '2026-01-19T10:00:00.000Z'),
+        makeLegacyRec('bt_missing_1', 'Legacy Missing 1', '2026-01-18T10:00:00.000Z'),
+        makeLegacyRec('bt_missing_2', 'Legacy Missing 2', '2026-01-17T10:00:00.000Z'),
+      ]),
+      'utf-8'
+    );
+
+    // 3. First BacktestStore instance in PG mode merges all missing records while keeping PG version of bt_existing
+    const store1 = new BacktestStore({
+      stateDir: tmpDir,
+      isPostgresActive: () => true,
+      queryFn: pg.queryFn,
+    });
+    const list1 = await store1.listByUser('u_owner');
+    assert.equal(list1.length, 3);
+    const byId = new Map(list1.map((r) => [r.id, r]));
+    assert.equal(byId.get('bt_existing')?.title, 'PG Authoritative Title', 'ON CONFLICT DO NOTHING must preserve existing PG row');
+    assert.equal(byId.get('bt_missing_1')?.title, 'Legacy Missing 1');
+    assert.equal(byId.get('bt_missing_2')?.title, 'Legacy Missing 2');
+
+    const markerPath = `${legacyPath}.pg-merged`;
+    assert.equal(fs.existsSync(markerPath), true, 'successful merge must write .pg-merged marker');
+
+    // 4. Second BacktestStore instance sees matching .pg-merged marker and skips all INSERTs
+    const beforeSecondStart = pg.queriesLog.length;
+    const store2 = new BacktestStore({
+      stateDir: tmpDir,
+      isPostgresActive: () => true,
+      queryFn: pg.queryFn,
+    });
+    const list2 = await store2.listByUser('u_owner');
+    assert.equal(list2.length, 3);
+    const secondInserts = pg.queriesLog
+      .slice(beforeSecondStart)
+      .filter((q) => /^INSERT INTO saved_backtests/i.test(q.sql));
+    assert.equal(secondInserts.length, 0, 'subsequent start with matching .pg-merged must issue zero INSERT queries');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BacktestStore retries legacy merge if any record failed to insert and only writes .pg-merged on full success', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-btstore-merge-retry-'));
+  const pg = createFakePgHarness();
+  const sampleReport = makeSampleReport();
+  let shouldFailOnce = true;
+
+  const flakyQueryFn: typeof pg.queryFn = async (text, params = []) => {
+    if (/^INSERT INTO saved_backtests/i.test(text.trim()) && params[0] === 'bt_flaky' && shouldFailOnce) {
+      shouldFailOnce = false;
+      throw new Error('simulated transient PG error');
+    }
+    return pg.queryFn(text, params);
+  };
+
+  try {
+    const legacyPath = path.join(tmpDir, 'saved_backtests.json');
+    const markerPath = `${legacyPath}.pg-merged`;
+    const makeRec = (id: string, title: string) => ({
+      id,
+      shareToken: `tok_${id}`,
+      userId: 'u_owner',
+      authorName: 'Owner',
+      title,
+      strategy: 'multik',
+      mode: 'tf_closed',
+      ticker: 'SBER',
+      timeframe: 'H1',
+      startDate: '2026-01-01',
+      endDate: '2026-01-20',
+      isPublic: false,
+      includeConfig: false,
+      params: { strategy: 'multik' },
+      summary: sampleReport.summary,
+      dataset: sampleReport.dataset,
+      report: sampleReport,
+      viewsCount: 0,
+      createdAt: '2026-01-20T10:00:00.000Z',
+      updatedAt: '2026-01-20T10:00:00.000Z',
+    });
+
+    fs.writeFileSync(
+      legacyPath,
+      JSON.stringify([
+        makeRec('bt_flaky', 'Flaky Record'),
+        makeRec('bt_ok', 'Healthy Record'),
+      ]),
+      'utf-8'
+    );
+
+    // 1. First store encounters transient failure on bt_flaky -> bt_ok still merges, marker NOT created
+    const store1 = new BacktestStore({
+      stateDir: tmpDir,
+      isPostgresActive: () => true,
+      queryFn: flakyQueryFn,
+    });
+    const list1 = await store1.listByUser('u_owner');
+    assert.equal(list1.length, 1);
+    assert.equal(list1[0].id, 'bt_ok');
+    assert.equal(fs.existsSync(markerPath), false, 'partial failure must NOT write .pg-merged marker');
+
+    // 2. Next store instance retries cleanly, inserts bt_flaky, and creates .pg-merged marker
+    const store2 = new BacktestStore({
+      stateDir: tmpDir,
+      isPostgresActive: () => true,
+      queryFn: flakyQueryFn,
+    });
+    const list2 = await store2.listByUser('u_owner');
+    assert.equal(list2.length, 2);
+    assert.equal(fs.existsSync(markerPath), true, 'full retry success must write .pg-merged marker');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -157,6 +157,18 @@ def main() -> int:
             )
             continue
 
+        if str(config.get("alor_jwt_token") or "").strip():
+            config.pop("alor_jwt_token", None)
+            _write_proto_line(
+                proto_out,
+                {
+                    "type": "error",
+                    "jobId": job_id,
+                    "error": "Запросы с персональным токеном брокера должны выполняться в изолированном процессе.",
+                },
+            )
+            continue
+
         progress_cb = _make_worker_progress_cb(proto_out, job_id=job_id, min_interval_sec=0.5)
         try:
             report = run_backtest(config, progress_cb=progress_cb)

@@ -150,6 +150,178 @@ class OrderBook:
         return None
 
 
+def compute_orderbook_chase_plan(
+    *,
+    side: str,
+    my_price: float,
+    my_rem_qty: float,
+    best_bid: Optional[float],
+    best_bid_qty: float,
+    best_ask: Optional[float],
+    best_ask_qty: float,
+    step: float,
+    order_age_sec: float = 0.0,
+    dwell_taker_sec: float = 2.0,
+    allow_taker_on_min_spread: bool = True,
+    aggressive_exit: bool = False,
+    chase_count: int = 0,
+) -> Dict[str, Any]:
+    """
+    Чистая функция планирования перестановки активной лимитной заявки по текущему стакану.
+    Правила:
+      1. Никогда не перебивает саму себя, если наша заявка уже единственная лучшая в стакане
+         (best_ask == my_price и best_ask_qty <= my_rem_qty для SELL; симметрично для BUY).
+      2. Как только мы перестали быть первыми в стакане (перебили ценой или впереди/рядом чужой объём):
+         - если спред >= 2 шагов: переставляемся на 1 шаг лучше рынка (best_ask - step / best_bid + step) — Maker #1;
+         - если спред == 1 шаг (минимальный): при allow_taker_on_min_spread=True допускается удар в
+           встречный край стакана (best_bid для SELL / best_ask для BUY — Taker), сразу при перебитии
+           или после короткого ожидания dwell_taker_sec на общей лучшей цене.
+      3. Для защитного агрессивного выхода (aggressive_exit=True) бьёт в рынок со сдвигом до 2 шагов.
+    Возвращает словарь: {"action": "hold"|"reprice", "target_price": Optional[float], "mode": str, "reason": str}.
+    """
+    eff_step = float(step or 0.0)
+    if eff_step <= 0:
+        eff_step = 0.01
+    eps = eff_step * 0.25
+
+    try:
+        my_p = float(my_price or 0.0)
+        rem_q = max(0.0, float(my_rem_qty or 0.0))
+        b_bid = float(best_bid or 0.0)
+        b_ask = float(best_ask or 0.0)
+        b_bid_q = max(0.0, float(best_bid_qty or 0.0))
+        b_ask_q = max(0.0, float(best_ask_qty or 0.0))
+    except (TypeError, ValueError):
+        return {"action": "hold", "target_price": None, "mode": "none", "reason": "invalid_inputs"}
+
+    if my_p <= 0 or b_bid <= 0 or b_ask <= 0 or b_ask < b_bid:
+        return {"action": "hold", "target_price": None, "mode": "none", "reason": "no_orderbook"}
+
+    mid = (b_bid + b_ask) / 2.0
+    if mid > 0 and ((b_ask - b_bid) / mid) > 0.05:
+        return {"action": "hold", "target_price": None, "mode": "none", "reason": "abnormal_spread"}
+
+    side_norm = str(side or "").strip().lower()
+    is_buy = side_norm in ("buy", "long", "1")
+    spread = b_ask - b_bid
+    has_two_tick_spread = spread >= (2.0 * eff_step - eps)
+
+    if aggressive_exit:
+        shift_ticks = min(2, max(0, int(chase_count or 0)))
+        if is_buy:
+            target = b_ask + shift_ticks * eff_step
+            if my_p < b_ask - eps:
+                return {"action": "reprice", "target_price": target, "mode": "taker_strike", "reason": "aggressive_exit_chase"}
+            if order_age_sec >= dwell_taker_sec:
+                next_ticks = min(2, shift_ticks + 1)
+                next_target = b_ask + next_ticks * eff_step
+                if next_target > my_p + eps:
+                    return {"action": "reprice", "target_price": next_target, "mode": "taker_strike", "reason": "aggressive_exit_step"}
+            return {"action": "hold", "target_price": None, "mode": "taker_strike", "reason": "aggressive_exit_at_market"}
+        else:
+            target = max(eff_step, b_bid - shift_ticks * eff_step)
+            if my_p > b_bid + eps:
+                return {"action": "reprice", "target_price": target, "mode": "taker_strike", "reason": "aggressive_exit_chase"}
+            if order_age_sec >= dwell_taker_sec:
+                next_ticks = min(2, shift_ticks + 1)
+                next_target = max(eff_step, b_bid - next_ticks * eff_step)
+                if next_target < my_p - eps:
+                    return {"action": "reprice", "target_price": next_target, "mode": "taker_strike", "reason": "aggressive_exit_step"}
+            return {"action": "hold", "target_price": None, "mode": "taker_strike", "reason": "aggressive_exit_at_market"}
+
+    if is_buy:
+        # 1) Мы уже строго лучше лучшего Bid
+        if my_p > b_bid + eps:
+            return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "strictly_first"}
+        # 2) Мы стоим ровно на лучшем Bid
+        if abs(my_p - b_bid) <= eps:
+            if b_bid_q <= 0 or b_bid_q <= rem_q + 1e-6:
+                return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "sole_first_in_book"}
+            # На лучшем Bid есть чужой объём (мы не одни первые в очереди)
+            if has_two_tick_spread:
+                return {
+                    "action": "reprice",
+                    "target_price": b_bid + eff_step,
+                    "mode": "maker_first",
+                    "reason": "shared_top_level_step_ahead",
+                }
+            if allow_taker_on_min_spread and order_age_sec >= dwell_taker_sec:
+                return {
+                    "action": "reprice",
+                    "target_price": b_ask,
+                    "mode": "taker_strike",
+                    "reason": "min_spread_queue_taker",
+                }
+            return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "min_spread_dwell_wait"}
+        # 3) Нас перебили (best_bid > my_price) — мы больше не первые в стакане!
+        if has_two_tick_spread:
+            return {
+                "action": "reprice",
+                "target_price": b_bid + eff_step,
+                "mode": "maker_first",
+                "reason": "outbid_step_ahead",
+            }
+        if allow_taker_on_min_spread:
+            return {
+                "action": "reprice",
+                "target_price": b_ask,
+                "mode": "taker_strike",
+                "reason": "outbid_min_spread_taker",
+            }
+        return {
+            "action": "reprice",
+            "target_price": b_bid,
+            "mode": "maker_join",
+            "reason": "outbid_join_best",
+        }
+    else:
+        # SELL: симметричная логика
+        # 1) Мы уже строго лучше лучшего Ask
+        if my_p < b_ask - eps:
+            return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "strictly_first"}
+        # 2) Мы стоим ровно на лучшем Ask
+        if abs(my_p - b_ask) <= eps:
+            if b_ask_q <= 0 or b_ask_q <= rem_q + 1e-6:
+                return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "sole_first_in_book"}
+            # На лучшем Ask стоит чужой объём — мы не единственные первые в очереди
+            if has_two_tick_spread:
+                return {
+                    "action": "reprice",
+                    "target_price": max(eff_step, b_ask - eff_step),
+                    "mode": "maker_first",
+                    "reason": "shared_top_level_step_ahead",
+                }
+            if allow_taker_on_min_spread and order_age_sec >= dwell_taker_sec:
+                return {
+                    "action": "reprice",
+                    "target_price": b_bid,
+                    "mode": "taker_strike",
+                    "reason": "min_spread_queue_taker",
+                }
+            return {"action": "hold", "target_price": None, "mode": "maker_first", "reason": "min_spread_dwell_wait"}
+        # 3) Нас перебили (best_ask < my_price) — мы больше не первые в стакане!
+        if has_two_tick_spread:
+            return {
+                "action": "reprice",
+                "target_price": max(eff_step, b_ask - eff_step),
+                "mode": "maker_first",
+                "reason": "outbid_step_ahead",
+            }
+        if allow_taker_on_min_spread:
+            return {
+                "action": "reprice",
+                "target_price": b_bid,
+                "mode": "taker_strike",
+                "reason": "outbid_min_spread_taker",
+            }
+        return {
+            "action": "reprice",
+            "target_price": b_ask,
+            "mode": "maker_join",
+            "reason": "outbid_join_best",
+        }
+
+
 class BCSBaseBot:
     _GLOBAL_RECOVERY_LOCK = threading.Lock()
     
@@ -370,6 +542,7 @@ class BCSBaseBot:
         self.orderbook_ws_thread = None
         self.orderbook_ws_connected = False
         self._orderbook_async_loop = None
+        self._orderbook_wake_event = threading.Event()
 
         self.candle_subscriber: Optional['LastCandleSubscriber'] = None
         self.last_candle_callback = None
@@ -956,17 +1129,65 @@ class BCSBaseBot:
                 logger.info(f"🚀 [Финам] gRPC / WebSocket Stream (Quotes, Bars, Orders, Trades) запущен для {instruments} (ТФ: {time_frame})")
                 return
 
-        self.candle_subscriber = LastCandleSubscriber(
-            refresh_token=self.refresh_token,
-            on_candle_update=self._on_candle_update,
-            on_price_update=self._on_price_update,
-            on_orderbook_update=self._on_orderbook_update
-        )
+        try:
+            self.candle_subscriber = LastCandleSubscriber(
+                refresh_token=self.refresh_token,
+                on_candle_update=self._on_candle_update,
+                on_price_update=self._on_price_update,
+                on_orderbook_update=self._on_orderbook_update,
+                on_quotes_update=self._on_quotes_update,
+            )
+        except TypeError:
+            self.candle_subscriber = LastCandleSubscriber(
+                refresh_token=self.refresh_token,
+                on_candle_update=self._on_candle_update,
+                on_price_update=self._on_price_update,
+                on_orderbook_update=self._on_orderbook_update,
+            )
         self.candle_subscriber.start(instruments, time_frame)
 
     def _on_orderbook_update(self, data: Dict[str, Any]):
         try:
             self._process_orderbook_data(data)
+        except Exception:
+            pass
+
+    def _on_quotes_update(self, data: Dict[str, Any]):
+        """Принимает события Quotes (dataType=3) от БКС для живого обновления брокерского ГО (buyDepo/sellDepo)."""
+        try:
+            if not isinstance(data, dict):
+                return
+            ticker = str(data.get("ticker") or self.ticker or "").strip().upper()
+            if self.ticker and ticker and ticker != str(self.ticker).strip().upper():
+                return
+            try:
+                buy_depo = float(data.get("buyDepo") or 0.0)
+            except (TypeError, ValueError):
+                buy_depo = 0.0
+            try:
+                sell_depo = float(data.get("sellDepo") or 0.0)
+            except (TypeError, ValueError):
+                sell_depo = 0.0
+            if buy_depo <= 0 and sell_depo <= 0:
+                return
+            adapter = getattr(self, "adapter", None)
+            if adapter is not None and hasattr(adapter, "update_broker_margin"):
+                try:
+                    adapter.update_broker_margin(
+                        ticker or str(self.ticker or ""),
+                        buy_depo=buy_depo if buy_depo > 0 else None,
+                        sell_depo=sell_depo if sell_depo > 0 else None,
+                        source="bcs_quotes_ws",
+                    )
+                except Exception:
+                    pass
+            margin_cb = getattr(self, "_on_quotes_margin_update", None)
+            if callable(margin_cb):
+                margin_cb(
+                    buy_depo=buy_depo if buy_depo > 0 else None,
+                    sell_depo=sell_depo if sell_depo > 0 else None,
+                    source="bcs_quotes_ws",
+                )
         except Exception:
             pass
 
@@ -2158,6 +2379,12 @@ class BCSBaseBot:
                 self.cached_bid = None
                 self.cached_ask = None
                 self.cached_spread = None
+
+            # Если есть активные заявки в стакане — мгновенно будим основной цикл для проверки первенства
+            if getattr(self, 'active_orders', None):
+                wake_ev = getattr(self, '_orderbook_wake_event', None)
+                if wake_ev is not None:
+                    wake_ev.set()
         except Exception as e:
             logger.debug(f"[OrderBook] Ошибка разбора стакана: {e}")
 
@@ -4445,7 +4672,14 @@ class BCSBaseBot:
             spread_pct = ((self.cached_ask - self.cached_bid) / mid) * 100.0 if mid > 0 else 0.0
             if 0.0 <= spread_pct <= 2.0:
                 if passive:
-                    target_p = float(self.cached_bid) if is_buy else float(self.cached_ask)
+                    # Ставимся первыми в стакан с наилучшей ценой (Maker #1):
+                    # при спреде >= 2 шагов улучшаем лучший Bid/Ask на 1 шаг (не перешагивая спред);
+                    # при спреде 1 шаг — встаём на лучший Bid (BUY) / лучший Ask (SELL).
+                    spread_val = float(self.cached_ask) - float(self.cached_bid)
+                    if spread_val >= (2.0 * step - step * 0.25):
+                        target_p = (float(self.cached_bid) + step) if is_buy else max(step, float(self.cached_ask) - step)
+                    else:
+                        target_p = float(self.cached_bid) if is_buy else float(self.cached_ask)
                 else:
                     target_p = float(self.cached_ask) if is_buy else float(self.cached_bid)
                     if eff_ticks > 0:
@@ -4621,7 +4855,6 @@ class BCSBaseBot:
         is_aggressive_exit = bool(
             meta.get('aggressive_exit', False) or is_emergency_close_fut
         ) and not is_passive_entry
-        max_chases = 20 if is_passive_entry else 5
         if is_reverse_reg:
             # Изоляция счетчика Order Chasing при развороте: новая входная нога всегда начинает с 0
             chases = 0
@@ -4632,19 +4865,7 @@ class BCSBaseBot:
         else:
             chases = int(meta.get('chases_count') or prev_def.get('chases_count') or getattr(self, '_last_chase_count', 0) or 0)
         if reason == "LIMIT_CHASE_TIMEOUT" or (reason == "PASSIVE_ACCUMULATION" and meta.get('increment_chase')):
-            if chases >= max_chases:
-                logger.warning(
-                    f"⚠️ [Заявка вдогонку] Достигнут лимит перестановок ({max_chases}/{max_chases}) для лимитной заявки {self.ticker}. "
-                    f"Дальнейшее преследование цены остановлено."
-                )
-                self.deferred_order = None
-                self._last_chase_count = 0
-                if hasattr(self, 'save_state'):
-                    try:
-                        self.save_state()
-                    except Exception:
-                        pass
-                return
+            # Безлимитное преследование цены: счётчик перестановок ведётся только для диагностики и никогда не сбрасывает заявку
             chases += 1
             self._last_chase_count = chases
 
@@ -4706,7 +4927,7 @@ class BCSBaseBot:
         scale = getattr(self, 'price_scale', 4) or 4
         qty_note = f", остаток={rem_qty} шт." if (rem_qty > 0 and reason in ("PARTIAL_FILL_REMAINDER", "PASSIVE_ACCUMULATION")) else ""
         if is_passive_entry:
-            mode_note = " [пассивно Maker]"
+            mode_note = " [лучшая цена стакана / Maker #1]"
         elif is_aggressive_exit:
             mode_note = " [агрессивно Taker]"
         else:
@@ -4714,7 +4935,7 @@ class BCSBaseBot:
         logger.info(
             f"📌 [Заявка вдогонку] Сохранена отложенная заявка {side_norm.upper()} "
             f"({'SHORT' if self.deferred_order['is_short'] else ('CLOSE' if self.deferred_order['is_closing'] else 'LONG')}){mode_note} "
-            f"по {self.ticker}: причина={reason}, цена сигнала={sig_price:.{scale}f} ₽{qty_note}, попытка={chases}/{max_chases}"
+            f"по {self.ticker}: причина={reason}, цена сигнала={sig_price:.{scale}f} ₽{qty_note}, перестановка #{chases}"
         )
         if hasattr(self, 'save_state'):
             try:
@@ -4849,14 +5070,375 @@ class BCSBaseBot:
         )
         return ref
 
+    _ORDERBOOK_CHASE_MIN_INTERVAL_SEC = 1.0
+    _ORDERBOOK_CHASE_DWELL_TAKER_SEC = 2.0
+
+    def _get_orderbook_top_of_book(self, max_age: float = 30.0) -> Tuple[Optional[float], float, Optional[float], float]:
+        """Возвращает (best_bid, best_bid_qty, best_ask, best_ask_qty) из свежего стакана."""
+        now = time_module.time()
+        ob_ts = float(getattr(self, 'order_book_update_time', 0.0) or 0.0)
+        if ob_ts <= 0 or (now - ob_ts) > max_age:
+            return None, 0.0, None, 0.0
+        ob = getattr(self, 'last_order_book', None)
+        if ob is not None and getattr(ob, 'bids', None) and getattr(ob, 'asks', None):
+            try:
+                b0 = ob.bids[0]
+                a0 = ob.asks[0]
+                bp = float(getattr(b0, 'price', 0.0) or 0.0)
+                bq = float(getattr(b0, 'quantity', 0.0) or 0.0)
+                ap = float(getattr(a0, 'price', 0.0) or 0.0)
+                aq = float(getattr(a0, 'quantity', 0.0) or 0.0)
+                if bp > 0 and ap > 0 and ap >= bp:
+                    return bp, bq, ap, aq
+            except Exception:
+                pass
+        c_bid = float(getattr(self, 'cached_bid', 0.0) or 0.0)
+        c_ask = float(getattr(self, 'cached_ask', 0.0) or 0.0)
+        if c_bid > 0 and c_ask > 0 and c_ask >= c_bid:
+            return c_bid, 0.0, c_ask, 0.0
+        return None, 0.0, None, 0.0
+
+    def _fast_reprice_active_order(
+        self,
+        oid: str,
+        meta: Dict[str, Any],
+        target_price: float,
+        reason: str,
+        mode: str = "maker_first",
+        force_same_price: bool = False,
+    ) -> bool:
+        """
+        Быстро переставляет активную лимитную заявку на новую лучшую цену стакана:
+        1. Сначала пытается нативно изменить заявку на бирже (БКС update_order / Т-Банк replace_order)
+           без снятия и без 5-секундной паузы цикла.
+        2. При отсутствии нативного edit или отказе — мгновенный cancel + немедленный place_limit_order
+           в том же вызове (и только при ошибке повторного выставления — перевод в deferred_order).
+        Лимита числа перестановок нет; встроен антифлуд >= 1.0с на ордер.
+        """
+        if not oid or not isinstance(meta, dict):
+            return False
+        now = time_module.time()
+        min_iv = float(getattr(self, '_ORDERBOOK_CHASE_MIN_INTERVAL_SEC', 1.0) or 1.0)
+        last_rep_ts = float(meta.get('last_reprice_ts') or 0.0)
+        if not force_same_price and last_rep_ts > 0 and (now - last_rep_ts) < min_iv:
+            return False
+
+        side = str(meta.get('side') or 'buy').strip().lower()
+        is_buy = side in ('buy', 'long', '1')
+        step = float(getattr(self, 'minimum_step', None) or getattr(self, 'price_step', None) or 0.01)
+        if step <= 0:
+            step = 0.01
+
+        is_taker_mode = (mode == "taker_strike")
+        round_side = side if is_taker_mode else ('sell' if is_buy else 'buy')
+        adj_target = self.adjust_price_to_step(float(target_price), side=round_side)
+        if not adj_target or adj_target <= 0:
+            return False
+
+        old_price = float(meta.get('price') or 0.0)
+        if not force_same_price and old_price > 0 and abs(adj_target - old_price) < (step * 0.25):
+            return False
+
+        planka = self.get_orderbook_planka_state(side)
+        if planka.get('blocked'):
+            p_log_map = getattr(self, '_last_planka_log', None)
+            if isinstance(p_log_map, dict):
+                if now - float(p_log_map.get(str(oid), 0.0) or 0.0) >= 60.0:
+                    p_log_map[str(oid)] = now
+                    logger.info(
+                        f"⏸️ [Планка] Заявка {oid} ({side.upper()}) оставлена без перестановки: {planka.get('reason')}"
+                    )
+            return False
+
+        avail, _ = self.is_trading_available(self.ticker)
+        if not avail:
+            return False
+
+        orig_qty = float(meta.get('quantity') or 0.0)
+        applied_qty = float(meta.get('applied_qty') or 0.0)
+        rem_qty = max(0, int(round(orig_qty - applied_qty)))
+        if rem_qty <= 0:
+            return False
+
+        prev_chases = int(meta.get('chases_count') or getattr(self, '_last_chase_count', 0) or 0)
+        new_chases = prev_chases + 1
+        scale = int(getattr(self, 'price_scale', 4) or 4)
+        mode_tag = "TAKER (удар в стакан)" if is_taker_mode else "MAKER #1 (лучшая цена)"
+        meta['last_reprice_ts'] = now
+
+        adapter = getattr(self, 'adapter', None)
+        broker_id = str(getattr(self, 'broker_id', 'bcs') or 'bcs').strip().lower()
+        alt_oid = meta.get('order_id')
+
+        # --- Путь А: Нативное изменение заявки (БКС update_order / Т-Банк replace_order) ---
+        native_res = None
+        if adapter is not None:
+            if broker_id == 'bcs' and hasattr(adapter, 'update_order'):
+                try:
+                    native_res = adapter.update_order(
+                        order_id=str(alt_oid or oid),
+                        quantity=rem_qty,
+                        price=adj_target,
+                        order_type=OrderType.LIMIT,
+                        ticker=self.ticker,
+                        client_order_id=oid,
+                    )
+                except Exception as e:
+                    logger.debug(f"[OrderBook Chase] БКС update_order({oid}) ошибка: {e}")
+                    native_res = None
+            elif broker_id in ('tinkoff', 'tbank') and alt_oid and hasattr(adapter, 'replace_order'):
+                try:
+                    native_res = adapter.replace_order(
+                        order_id=str(alt_oid),
+                        quantity=rem_qty,
+                        price=adj_target,
+                        ticker=self.ticker,
+                    )
+                except Exception as e:
+                    logger.debug(f"[OrderBook Chase] Т-Банк replace_order({alt_oid}) ошибка: {e}")
+                    native_res = None
+
+        if native_res is not None and getattr(native_res, 'success', False):
+            new_cid = str(getattr(native_res, 'client_order_id', None) or oid)
+            new_exchange_oid = str(getattr(native_res, 'order_id', None) or alt_oid or new_cid)
+            with self._active_order_lock:
+                if new_cid != oid:
+                    self._mark_order_cancelled_by_bot(oid, alt_oid, meta=None)
+                    if oid in self.active_orders:
+                        idx = self.active_orders.index(oid)
+                        self.active_orders[idx] = new_cid
+                    elif new_cid not in self.active_orders:
+                        self.active_orders.append(new_cid)
+                    self._active_order_meta.pop(oid, None)
+                    self._active_order_meta[new_cid] = meta
+                    self._order_creation_time.pop(oid, None)
+                    self._order_creation_time[new_cid] = now
+                else:
+                    self._order_creation_time[oid] = now
+                meta['price'] = adj_target
+                meta['order_id'] = new_exchange_oid
+                meta['client_order_id'] = new_cid
+                meta['chases_count'] = new_chases
+                meta['last_reprice_ts'] = now
+                meta['last_rest_status_ts'] = now
+                if getattr(native_res, 'status', None):
+                    meta['status'] = native_res.status
+                if hasattr(self, '_placed_order_ids') and isinstance(self._placed_order_ids, set):
+                    self._placed_order_ids.add(new_cid)
+                    if new_exchange_oid:
+                        self._placed_order_ids.add(new_exchange_oid)
+            self._last_chase_count = new_chases
+            logger.info(
+                f"⚡ [OrderBook Chase #{new_chases}] Нативно переставлена заявка {side.upper()} {self.ticker} "
+                f"({rem_qty} шт.): {old_price:.{scale}f} -> {adj_target:.{scale}f} [{mode_tag}, причина={reason}]"
+            )
+            if getattr(native_res, 'status', None) == OrderStatus.FILLED:
+                exec_qty = float(getattr(native_res, 'executed_qty', 0.0) or rem_qty)
+                exec_price = self._sanitize_execution_price(
+                    getattr(native_res, 'avg_price', None) or adj_target,
+                    meta=meta,
+                    source="Native Reprice Fill",
+                )
+                side_code = '1' if is_buy else '2'
+                self._update_realized_pl_from_execution(
+                    {
+                        'orderId': new_exchange_oid,
+                        'clientOrderId': new_cid,
+                        'ticker': self.ticker,
+                        'side': side_code,
+                        'executedQuantity': exec_qty + applied_qty,
+                        'price': exec_price,
+                        'commission': float(getattr(native_res, 'commission', 0.0) or 0.0),
+                    },
+                    _already_deduped=True,
+                    meta=meta,
+                )
+                if exec_qty > 0:
+                    self._apply_local_execution(side_code, exec_qty, exec_price, is_closing=bool(meta.get('is_closing', False)))
+                    meta['applied_qty'] = applied_qty + exec_qty
+                pending_rev = self._prepare_deferred_on_fill(meta)
+                self._restore_pending_reverse_if_flat(meta, pending_rev)
+                self._remove_active_order(new_cid)
+                self.sync_positions(force_rest=True)
+                self.update_balance()
+            return True
+
+        # --- Путь Б: Быстрый cancel + немедленный place_limit_order (без 5-секундного ожидания цикла) ---
+        logger.info(
+            f"🏃 [OrderBook Chase #{new_chases}] Перестановка заявки {side.upper()} {self.ticker} ({oid}): "
+            f"{old_price:.{scale}f} -> {adj_target:.{scale}f} [{mode_tag}, причина={reason}]"
+        )
+        self._mark_order_cancelled_by_bot(oid, alt_oid, meta=meta)
+        cancelled_ok = self.cancel_order(oid)
+
+        if not cancelled_ok:
+            # Проверяем, не исполнилась ли заявка перед отменой и не осталась ли она активной на бирже
+            with self._active_order_lock:
+                still_tracked = oid in self.active_orders
+            if not still_tracked:
+                # cancel_order уже обработал полное исполнение (FILLED) и удалил ордер
+                return True
+            still_on_exchange = False
+            if adapter is not None:
+                try:
+                    post_st = adapter.get_order_status(alt_oid or oid, client_order_id=oid)
+                    if post_st and post_st.status == OrderStatus.FILLED:
+                        exec_price = self._sanitize_execution_price(post_st.avg_price, meta=meta, source="OrderBook Chase Fill")
+                        exec_qty = float(post_st.executed_qty or meta.get('quantity') or 0.0)
+                        already_app = float(meta.get('applied_qty', 0.0) or 0.0)
+                        delta_q = max(0.0, exec_qty - already_app)
+                        side_code = '1' if is_buy else '2'
+                        self._update_realized_pl_from_execution(
+                            {
+                                'orderId': post_st.order_id or alt_oid or oid,
+                                'clientOrderId': post_st.client_order_id or oid,
+                                'ticker': self.ticker,
+                                'side': side_code,
+                                'executedQuantity': exec_qty,
+                                'price': exec_price,
+                                'commission': float(getattr(post_st, 'commission', 0.0) or 0.0),
+                            },
+                            _already_deduped=True,
+                            meta=meta,
+                        )
+                        if delta_q > 0:
+                            self._apply_local_execution(side_code, delta_q, exec_price, is_closing=bool(meta.get('is_closing', False)))
+                            meta['applied_qty'] = exec_qty
+                        pending_rev = self._prepare_deferred_on_fill(meta)
+                        self._restore_pending_reverse_if_flat(meta, pending_rev)
+                        self._remove_active_order(oid)
+                        self.sync_positions(force_rest=True)
+                        self.update_balance()
+                        return True
+                    active_b_orders = adapter.get_active_orders(self.ticker)
+                    b_ids = {str(o.order_id) for o in active_b_orders} | {str(o.client_order_id) for o in active_b_orders}
+                    if oid in b_ids or (alt_oid and str(alt_oid) in b_ids):
+                        still_on_exchange = True
+                except Exception:
+                    pass
+            if still_on_exchange:
+                self._unmark_order_cancelled_by_bot(oid, alt_oid, meta=meta)
+                logger.warning(
+                    f"⚠️ [OrderBook Chase] Заявка {oid} всё ещё активна на бирже — дубль не выставляется."
+                )
+                return False
+
+        # Вычисляем фактический остаток после отмены (с учётом возможного частичного исполнения в cancel_order)
+        new_rem_qty = max(0, int(round(float(meta.get('quantity') or 0.0) - float(meta.get('applied_qty') or 0.0))))
+        chase_meta = dict(meta)
+        chase_meta['remaining_quantity'] = new_rem_qty
+        chase_meta['chases_count'] = prev_chases
+        orig_passive = bool(meta.get('passive_entry', False))
+        orig_aggr = bool(meta.get('aggressive_exit', False)) and not orig_passive
+        is_short_flag = bool(meta.get('is_short', False))
+        is_closing_flag = bool(meta.get('is_closing', False))
+
+        self._remove_active_order(oid)
+        if new_rem_qty <= 0:
+            self.sync_positions()
+            return True
+
+        new_oid = None
+        if hasattr(self, 'place_limit_order') and callable(self.place_limit_order):
+            try:
+                new_oid = self.place_limit_order(
+                    side,
+                    new_rem_qty,
+                    adj_target,
+                    is_short=is_short_flag,
+                    is_closing=is_closing_flag,
+                    passive_entry=orig_passive,
+                    aggressive_exit=orig_aggr,
+                )
+            except Exception as e:
+                logger.warning(f"⚠️ [OrderBook Chase] Ошибка немедленной перестановки {self.ticker}: {e}")
+                new_oid = None
+
+        if new_oid:
+            with self._active_order_lock:
+                new_meta = self._active_order_meta.get(new_oid)
+                if isinstance(new_meta, dict):
+                    new_meta['chases_count'] = new_chases
+                    new_meta['last_reprice_ts'] = now
+                    for k in ('signal_price', 'signal_reason', 'signal_kind', 'signal_sources', 'pending_reverse_order'):
+                        if k in meta and meta[k] is not None:
+                            new_meta[k] = meta[k]
+            self._last_chase_count = new_chases
+            return True
+
+        # Если мгновенно перевыставить не удалось — сохраняем в безлимитную очередь вдогонку
+        if orig_passive and not is_closing_flag and not self._is_futures_maker_policy_active():
+            chase_meta['increment_chase'] = True
+            chase_reason = "PASSIVE_ACCUMULATION"
+        else:
+            chase_reason = "LIMIT_CHASE_TIMEOUT"
+        self._register_deferred_order(chase_meta, reason=chase_reason)
+        self.sync_positions()
+        return True
+
+    def _maybe_chase_active_order_by_orderbook(self, oid: str, meta: Dict[str, Any], now: float) -> bool:
+        """
+        Проверяет, является ли активная лимитная заявка первой в стакане.
+        Если заявку перебили или впереди чужой объём — немедленно переставляет её на лучшую цену
+        (или бьёт в встречный край стакана как Taker на 1-тиковом спреде).
+        """
+        if getattr(self, 'backtest_mode', False):
+            return False
+        if not oid or not isinstance(meta, dict) or meta.get('in_flight'):
+            return False
+
+        my_price = float(meta.get('price') or 0.0)
+        if my_price <= 0:
+            return False
+
+        best_bid, best_bid_qty, best_ask, best_ask_qty = self._get_orderbook_top_of_book(max_age=30.0)
+        if not best_bid or not best_ask:
+            return False
+
+        step = float(getattr(self, 'minimum_step', None) or getattr(self, 'price_step', None) or 0.01)
+        if step <= 0:
+            step = 0.01
+
+        created_at = float(self._order_creation_time.get(oid, now) or now)
+        order_age = max(0.0, now - created_at)
+        rem_qty = max(0.0, float(meta.get('quantity') or 0.0) - float(meta.get('applied_qty') or 0.0))
+        if rem_qty <= 0:
+            return False
+
+        plan = compute_orderbook_chase_plan(
+            side=str(meta.get('side') or 'buy'),
+            my_price=my_price,
+            my_rem_qty=rem_qty,
+            best_bid=best_bid,
+            best_bid_qty=best_bid_qty,
+            best_ask=best_ask,
+            best_ask_qty=best_ask_qty,
+            step=step,
+            order_age_sec=order_age,
+            dwell_taker_sec=float(getattr(self, '_ORDERBOOK_CHASE_DWELL_TAKER_SEC', 2.0) or 2.0),
+            allow_taker_on_min_spread=True,
+            aggressive_exit=bool(meta.get('aggressive_exit', False)) and not bool(meta.get('passive_entry', False)),
+            chase_count=int(meta.get('chases_count') or 0),
+        )
+        if plan.get('action') != 'reprice' or not plan.get('target_price'):
+            return False
+
+        return self._fast_reprice_active_order(
+            oid,
+            meta,
+            float(plan['target_price']),
+            reason=str(plan.get('reason') or 'orderbook_chase'),
+            mode=str(plan.get('mode') or 'maker_first'),
+        )
+
     def reconcile_active_orders(self, force: bool = False) -> None:
         """
-        Фоновая двухфазная сверка (Reconciliation) активных ордеров по REST:
-        1. Проверяет ордера, находящиеся в active_orders более 2 секунд без терминального статуса из WS.
+        Фоновая двухфазная сверка (Reconciliation) активных ордеров по REST и живое удержание первенства в стакане:
+        1. Проверяет первенство активных лимитных заявок в стакане (OrderBook Chase) с мгновенной перестановкой.
         2. Запрашивает статус через adapter.get_order_status(id) / adapter.get_active_orders().
         3. Защита от race condition: терминальный статус (FILLED, CANCELLED, REJECTED) монотонен
            и не может быть перезаписан промежуточным.
-        4. Для лимитных заявок без движения более 90 сек выполняет перестановку вдогонку (Order Chasing).
+        4. При устаревшем/недоступном стакане > 90 сек выполняет страховочную перестановку без лимита попыток.
         5. При снятии заявки биржей в конце сессии (CANCELLED) сохраняет отложенную заявку (deferred_order)
            для автоматического исполнения на следующей сессии при сохранении тренда.
         """
@@ -4869,10 +5451,28 @@ class BCSBaseBot:
         for oid in current_orders:
             created_at = self._order_creation_time.get(oid, now)
             meta = self._active_order_meta.get(oid, {})
-            # Не опрашиваем в первые 2 секунды (даем шанс быстрому WS), если не force и не backtest_mode
-            if not force and not getattr(self, 'backtest_mode', False) and (now - created_at < 2.0):
+            if meta.get('in_flight'):
                 continue
-            
+
+            # Если до первого планового REST-опроса (< 2с) живой стакан уже показал, что нашу лимитную заявку
+            # перебили, переставляем её немедленно (с антифлуд-паузой >= 1.0с внутри _fast_reprice_active_order)
+            is_chased_limit = bool(
+                self.order_type == "limit" or meta.get('passive_entry') or meta.get('aggressive_exit')
+            )
+            if not force and not getattr(self, 'backtest_mode', False) and (now - created_at < 2.0):
+                if is_chased_limit:
+                    self._maybe_chase_active_order_by_orderbook(oid, meta, now)
+                continue
+
+            # Ограничиваем частоту REST-опросов статуса до 1 раза в 2с, если не force/backtest,
+            # при этом проверку первенства в стакане выполняем на каждом быстром тике (0.5с / по WS-событию)!
+            last_rest_ts = float(meta.get('last_rest_status_ts') or 0.0)
+            if not force and not getattr(self, 'backtest_mode', False) and (now - last_rest_ts) < 2.0:
+                if is_chased_limit:
+                    self._maybe_chase_active_order_by_orderbook(oid, meta, now)
+                continue
+            meta['last_rest_status_ts'] = now
+
             # Проверяем статус через брокерский адаптер
             res = None
             if hasattr(self, 'adapter') and self.adapter:
@@ -5159,9 +5759,14 @@ class BCSBaseBot:
                     elif res.status in (OrderStatus.NEW, OrderStatus.PENDING) and (
                         self.order_type == "limit" or meta.get('passive_entry') or meta.get('aggressive_exit')
                     ):
+                        # 1. Живое удержание первенства в стакане: переставляем заявку сразу, как только
+                        # она перестаёт быть первой в стакане (с допуском удара в best_bid/best_ask при спреде 1 тик)
+                        chased_live = self._maybe_chase_active_order_by_orderbook(oid, meta, now)
+                        if chased_live:
+                            continue
+
                         elapsed_new = now - created_at
-                        # Если лимитная заявка висит без исполнения более 90 секунд из-за ухода цены или нехватки ликвидности в стакане,
-                        # снимаем её и переставляем вдогонку по актуальной цене стакана
+                        # 2. Страховочный фоллбэк на случай устаревшего/недоступного WS-стакана (>= 90 сек)
                         if elapsed_new >= 90.0:
                             planka = self.get_orderbook_planka_state(meta.get('side'))
                             if planka.get('blocked'):
@@ -5176,20 +5781,28 @@ class BCSBaseBot:
                             if avail:
                                 is_passive_chase = bool(meta.get('passive_entry', False))
                                 is_aggr_exit_chase = bool(meta.get('aggressive_exit', False)) and not is_passive_chase
-                                chase_side_buy = str(meta.get('side', '')).strip().lower() in ('buy', 'long', '1')
-                                if is_passive_chase:
-                                    chase_desc = (
-                                        'пассивно (Maker) по лучшему Bid'
-                                        if chase_side_buy
-                                        else 'пассивно (Maker) по лучшему Ask'
+                                chase_side = str(meta.get('side') or 'buy')
+                                self._refresh_orderbook_if_stale(max_age=1.0)
+                                target_fallback = self.get_execution_limit_price(
+                                    chase_side,
+                                    passive=is_passive_chase,
+                                    aggressive_ticks=(min(2, int(meta.get('chases_count', 0) or 0) + 1) if is_aggr_exit_chase else 0),
+                                )
+                                if target_fallback and target_fallback > 0:
+                                    repriced = self._fast_reprice_active_order(
+                                        oid,
+                                        meta,
+                                        target_fallback,
+                                        reason="fallback_timeout_90s",
+                                        mode=("taker_strike" if is_aggr_exit_chase else "maker_first"),
+                                        force_same_price=True,
                                     )
-                                elif is_aggr_exit_chase:
-                                    chase_desc = 'агрессивно (Taker) со сдвигом в рынок на 1–2 шага'
-                                else:
-                                    chase_desc = 'по актуальному стакану'
+                                    if repriced:
+                                        continue
+                                # Если мгновенная перестановка не удалась — классический cancel + deferred
                                 logger.info(
                                     f"🏃 [Order Chasing] Лимитная заявка {oid} не исполнилась за {elapsed_new:.0f} с "
-                                    f"(уровень {meta.get('price')}). Перестановка заявки вдогонку {chase_desc}..."
+                                    f"(уровень {meta.get('price')}). Отмена и постановка в очередь перестановки..."
                                 )
                                 self._mark_order_cancelled_by_bot(oid, meta.get('order_id'), meta=meta)
                                 cancelled_ok = self.cancel_order(oid)
@@ -5204,7 +5817,6 @@ class BCSBaseBot:
                                     self._register_deferred_order(chase_meta, reason=chase_reason)
                                     self.sync_positions()
                                 else:
-                                    # Если отмена не прошла — проверяем, не исполнилась ли заявка только что или не висит ли она еще на бирже
                                     still_on_exchange = False
                                     if hasattr(self, 'adapter') and self.adapter:
                                         try:

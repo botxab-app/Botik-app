@@ -159,6 +159,7 @@ class BotProcessManager {
   private processes: Map<string, ProcessItem> = new Map();
   private crashStats: Map<string, CrashStat> = new Map();
   private logs: Map<string, LogEntry[]> = new Map();
+  private statusCache: Map<string, { ts: number; info: BotProcessInfo }> = new Map();
   private maxLogsPerBot = 500;
   private activeBotsFilePath: string;
 
@@ -1054,16 +1055,26 @@ class BotProcessManager {
       const stat = fs.statSync(logPath);
       if (stat.size === 0) return [];
 
-      // Читаем не более 256KB с конца файла для максимальной производительности
-      const maxBytes = 256 * 1024;
+      // Читаем адаптивный хвост файла с конца: 32 КБ для <= 100 строк (статус берёт 50), 128 КБ для <= 500, иначе 256 КБ
+      const maxBytes = limit <= 100 ? 32 * 1024 : limit <= 500 ? 128 * 1024 : 256 * 1024;
       const start = Math.max(0, stat.size - maxBytes);
       const length = stat.size - start;
       const buffer = Buffer.alloc(length);
       const fd = fs.openSync(logPath, 'r');
-      fs.readSync(fd, buffer, 0, length, start);
-      fs.closeSync(fd);
+      try {
+        fs.readSync(fd, buffer, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
 
-      const content = buffer.toString('utf-8');
+      let content = buffer.toString('utf-8');
+      if (start > 0) {
+        // Отбрасываем первую обрезанную строку, чтобы не парсить фрагмент середины строки
+        const firstNewlineIdx = content.indexOf('\n');
+        if (firstNewlineIdx >= 0) {
+          content = content.slice(firstNewlineIdx + 1);
+        }
+      }
       const lines = content.split('\n').filter((l) => l.trim().length > 0);
       const recentLines = lines.slice(-limit);
 
@@ -1800,6 +1811,44 @@ class BotProcessManager {
     }
 
     return { success: true, message: `Робот ${botId} не запущен.` };
+  }
+
+  public getManagedBotIds(): string[] {
+    return Array.from(this.processes.keys());
+  }
+
+  public invalidateBotStatusCache(botId?: string): void {
+    if (botId) {
+      this.statusCache.delete(botId);
+    } else {
+      this.statusCache.clear();
+    }
+  }
+
+  public getBotProcessStatusCached(
+    botId: string,
+    ticker: string = '',
+    name: string = '',
+    ttlMs = 1000
+  ): BotProcessInfo {
+    const now = Date.now();
+    const cached = this.statusCache.get(botId);
+    if (cached && now - cached.ts < ttlMs) {
+      return cached.info;
+    }
+
+    const info = this.getBotProcessStatus(botId, ticker, name);
+    this.statusCache.set(botId, { ts: now, info });
+
+    if (this.statusCache.size > 2000) {
+      for (const [k, v] of this.statusCache.entries()) {
+        if (now - v.ts >= ttlMs) {
+          this.statusCache.delete(k);
+        }
+      }
+    }
+
+    return info;
   }
 
   public getBotProcessStatus(botId: string, ticker: string = '', name: string = ''): BotProcessInfo {

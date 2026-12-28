@@ -37,6 +37,7 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
 
     let isMounted = true;
     const fetchServerLogs = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const fetched = await botApiService.getLogs(config.id, 200);
         if (isMounted && fetched && fetched.length > 0) {
@@ -54,11 +55,22 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
     };
 
     fetchServerLogs();
-    const interval = setInterval(fetchServerLogs, 1500);
+    const interval = setInterval(fetchServerLogs, 2000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        fetchServerLogs();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     return () => {
       isMounted = false;
       clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [config?.id]);
 

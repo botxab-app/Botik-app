@@ -85,6 +85,33 @@ test('computeEngineVersion is deterministic, updates on Python code changes, and
   }
 });
 
+test('computeEngineVersion also hashes root-level Python files (e.g. martingale_v3.py)', () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-engine-root-'));
+  const tradingBotDir = path.join(repoRoot, 'trading_bot');
+  try {
+    fs.mkdirSync(tradingBotDir, { recursive: true });
+    fs.writeFileSync(path.join(tradingBotDir, 'backtest_engine.py'), 'ENGINE = 1\n');
+    const martingalePath = path.join(repoRoot, 'martingale_v3.py');
+    const originalContent = 'GRID_STEP = 0.5\n';
+    fs.writeFileSync(martingalePath, originalContent);
+
+    const v1 = computeEngineVersion(tradingBotDir);
+    assert.match(v1, /^[a-f0-9]{32}$/);
+
+    // Modifying root-level martingale_v3.py MUST invalidate ENGINE_VERSION
+    fs.writeFileSync(martingalePath, 'GRID_STEP = 0.75\n');
+    const v2 = computeEngineVersion(tradingBotDir);
+    assert.notEqual(v2, v1, 'changes to root-level martingale_v3.py must invalidate engine version');
+
+    // Reverting restores exact deterministic hash
+    fs.writeFileSync(martingalePath, originalContent);
+    const v3 = computeEngineVersion(tradingBotDir);
+    assert.equal(v3, v1);
+  } finally {
+    fs.rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
 test('canonicalizeJson and buildBacktestCacheKey enforce canonical hashing, Alor isolation, futures scope, and today guard', () => {
   assert.equal(
     canonicalizeJson({ b: 2, a: { z: 1, y: [3, 2] }, undef: undefined }),

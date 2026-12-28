@@ -1271,6 +1271,16 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                 "mkt": True,
                 "step": 0,
             }
+            clock = {"now": 1794823200.0}  # 2026-11-16T10:00:00Z
+            in_tick = {"active": False}
+            orig_run_tick = bot.run_tick
+
+            def wrapped_run_tick():
+                in_tick["active"] = True
+                try:
+                    return orig_run_tick()
+                finally:
+                    in_tick["active"] = False
 
             def fake_get_bar():
                 return state["bar"]
@@ -1282,8 +1292,11 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                 return state["mkt"]
 
             def fake_sleep(sec):
-                if sec < 1.0:
+                # Внутренние короткие sleep внутри run_tick() не переключают шаг теста
+                if in_tick["active"]:
                     return
+                # Детерминированно продвигаем виртуальные часы между тиками цикла
+                clock["now"] += max(1.0, float(sec or 1.0))
                 # Emulate instant exchange WS removal of immediately FILLED orders
                 for oid in list(bot.active_orders):
                     bot._remove_active_order(oid)
@@ -1337,6 +1350,7 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                     bot.position_open = False
                     bot.current_quantity = 0.0
                     bot.deferred_order = None
+                    bot.daily_loss_date = (datetime.now(timezone.utc) - timedelta(hours=3, minutes=45)).strftime("%Y-%m-%d")
                     bot.daily_loss_limit = 50.0
                     bot.daily_realized_pl = -100.0
                     state["mkt"] = False
@@ -1345,8 +1359,10 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                 else:
                     bot.is_active = False
 
+            bot._orderbook_wake_event = None
             bot.is_active = True
             with patch.object(bot, "ensure_valid_token", return_value=True), \
+                 patch.object(bot, "run_tick", side_effect=wrapped_run_tick), \
                  patch.object(bot, "_get_current_bar_key", side_effect=fake_get_bar), \
                  patch.object(bot, "check_signal", side_effect=fake_check_sig), \
                  patch.object(bot, "is_market_open", side_effect=fake_is_mkt), \
@@ -1354,6 +1370,7 @@ class TestP0P1P2BotFixes(unittest.TestCase):
                  patch.object(bot, "sync_positions", return_value=True), \
                  patch.object(bot, "update_balance", return_value=None), \
                  patch.object(bot, "_sync_bcs_historical_candles", return_value=None), \
+                 patch("time.time", side_effect=lambda: clock["now"]), \
                  patch("time.sleep", side_effect=fake_sleep):
                 bot.run()
 
@@ -1934,6 +1951,16 @@ class TestProductionAuditFixes(unittest.TestCase):
             bot.macd_line, bot.signal_line = -0.50, 0.0
 
             state = {"step": 0, "bar": "2026-11-16T10:00"}
+            clock = {"now": 1794823200.0}  # 2026-11-16T10:00:00Z
+            in_tick = {"active": False}
+            orig_run_tick = bot.run_tick
+
+            def wrapped_run_tick():
+                in_tick["active"] = True
+                try:
+                    return orig_run_tick()
+                finally:
+                    in_tick["active"] = False
 
             open_calls = []
             orig_open_long = bot.open_long
@@ -1943,8 +1970,9 @@ class TestProductionAuditFixes(unittest.TestCase):
                 return orig_open_long(*args, **kwargs)
 
             def fake_sleep(sec):
-                if sec < 1.0:
+                if in_tick["active"]:
                     return
+                clock["now"] += max(1.0, float(sec or 1.0))
                 for oid in list(bot.active_orders):
                     bot._remove_active_order(oid)
                 state["step"] += 1
@@ -1968,8 +1996,10 @@ class TestProductionAuditFixes(unittest.TestCase):
                 else:
                     bot.is_active = False
 
+            bot._orderbook_wake_event = None
             bot.is_active = True
             with patch.object(bot, "ensure_valid_token", return_value=True), \
+                 patch.object(bot, "run_tick", side_effect=wrapped_run_tick), \
                  patch.object(bot, "_get_current_bar_key", side_effect=lambda: state["bar"]), \
                  patch.object(bot, "is_market_open", return_value=True), \
                  patch.object(bot, "get_current_price", return_value=100.0), \
@@ -1977,6 +2007,7 @@ class TestProductionAuditFixes(unittest.TestCase):
                  patch.object(bot, "update_balance", return_value=None), \
                  patch.object(bot, "_sync_bcs_historical_candles", return_value=None), \
                  patch.object(bot, "open_long", side_effect=spy_open_long), \
+                 patch("time.time", side_effect=lambda: clock["now"]), \
                  patch("time.sleep", side_effect=fake_sleep):
                 bot.run()
 

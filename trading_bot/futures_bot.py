@@ -557,6 +557,74 @@ class FuturesBot(MABot):
                 self.save_state()
         return True
 
+    def _on_quotes_margin_update(
+        self,
+        buy_depo: Optional[float] = None,
+        sell_depo: Optional[float] = None,
+        source: str = "broker_quotes_ws",
+    ) -> bool:
+        """
+        Мгновенно обновляет брокерское ГО фьючерса по событию из потока брокера
+        (например, БКС Market Data WS Quotes `buyDepo`/`sellDepo` или MarginalIndicators WS),
+        снимая блокировку Futures Spec Guard без ожидания следующего клирингового слота.
+        """
+        if not self._is_real_broker():
+            return False
+        try:
+            b_val = float(buy_depo) if buy_depo is not None else 0.0
+        except (TypeError, ValueError):
+            b_val = 0.0
+        try:
+            s_val = float(sell_depo) if sell_depo is not None else 0.0
+        except (TypeError, ValueError):
+            s_val = 0.0
+        if b_val <= 0 and s_val <= 0:
+            return False
+
+        old_buy = float(getattr(self, "initial_margin_buy", 0.0) or 0.0)
+        old_sell = float(getattr(self, "initial_margin_sell", 0.0) or 0.0)
+        was_stale_or_missing = (
+            old_buy <= 0
+            or old_sell <= 0
+            or bool(getattr(self, "_broker_margin_stale", False))
+            or str(getattr(self, "_initial_margin_source", "") or "") != "broker"
+        )
+
+        new_buy = b_val if b_val > 0 else (old_buy if old_buy > 0 else s_val)
+        new_sell = s_val if s_val > 0 else (old_sell if old_sell > 0 else b_val)
+
+        self.initial_margin_buy = new_buy
+        self.initial_margin_sell = new_sell
+        self._initial_margin_source = "broker"
+        self._broker_margin_stale = False
+        self._last_broker_margin_ts = time_module.time()
+
+        if self.position_open and self.current_quantity > 0:
+            self.current_invested = self._compute_position_invested(
+                self.current_quantity, self.average_price, side="long"
+            )
+        if self.short_position_open and self.short_quantity > 0:
+            self.short_invested = self._compute_position_invested(
+                self.short_quantity, self.short_average_price, side="short"
+            )
+
+        sig_change = (
+            was_stale_or_missing
+            or (old_buy > 0 and abs(new_buy - old_buy) / old_buy >= 0.005)
+            or (old_sell > 0 and abs(new_sell - old_sell) / old_sell >= 0.005)
+        )
+        if sig_change:
+            logger.info(
+                f"✅ [Futures ГО] Получено актуальное брокерское ГО для {self.ticker} ({source}): "
+                f"buy={new_buy:,.2f} ₽, sell={new_sell:,.2f} ₽."
+            )
+            if not getattr(self, "backtest_mode", False) and hasattr(self, "save_state"):
+                try:
+                    self.save_state()
+                except Exception:
+                    pass
+        return True
+
     # ---------- Контрактная математика FORTS (шаг цены, стоимость шага, ГО, вариационная маржа) ----------
 
     def get_effective_step_price(self) -> float:

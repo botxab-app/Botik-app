@@ -515,7 +515,7 @@ export default function App() {
     botApiService.syncConfig(payload);
   }, [configs, globalRefreshToken, customPresets, currentUser?.id, isLoadedFromServer]);
 
-  // High-frequency polling for Python process statuses & live bot state (1000ms)
+  // Polling for Python process statuses & live bot state (2000ms, paused in hidden tabs)
   // Low-frequency background polling for server system info & MOEX fallback quotes (5000ms)
   useEffect(() => {
     let isMounted = true;
@@ -525,7 +525,7 @@ export default function App() {
     let cachedQuotes: Record<string, any> = {};
 
     const pollServer = async () => {
-      if (isPolling) return;
+      if (isPolling || (typeof document !== 'undefined' && document.hidden)) return;
       isPolling = true;
 
       try {
@@ -659,12 +659,23 @@ export default function App() {
     };
 
     pollServer();
-    // High-frequency 1-second interval ensures UI cards match live terminal ticks without lag
-    const interval = setInterval(pollServer, 1000);
+    // 2-second interval reduces Node CPU load across open tabs; pauses in hidden tabs
+    const interval = setInterval(pollServer, 2000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollServer();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     return () => {
       isMounted = false;
       clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [configs]);
 

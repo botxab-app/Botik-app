@@ -5,12 +5,21 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# Отредактируйте пути и пользователя под вашу VPS перед установкой:
+# Отредактируйте пользователя и пути под вашу VPS перед установкой в /etc/systemd/system/!
+# Важно: User/Group должны совпадать с пользователем PM2, иначе созданные файлы (locks/SQLite/.json.gz)
+# будут принадлежать root и станут недоступны приложению на запись.
+# (При установке как пользовательский юнит ~/.config/systemd/user/ удалите строки User= и Group=.)
+User=botik
+Group=botik
 WorkingDirectory=/opt/botik
 EnvironmentFile=-/opt/botik/.env
 ExecStart=/usr/bin/python3 -m trading_bot.moex_preloader --json
 
-# Работает внутри того же низкоприоритетного slice, что и бэктесты — никогда не мешает боевым ботам
+# Работает внутри того же низкоприоритетного slice, что и бэктесты — никогда не мешает боевым ботам.
+# ВНИМАНИЕ: системный сервис (/etc/systemd/system/) видит ТОЛЬКО системный slice!
+# Если botik-backtest.slice ранее ставился только в ~/.config/systemd/user/, обязательно скопируйте его
+# также в /etc/systemd/system/botik-backtest.slice и выполните `sudo systemctl daemon-reload`,
+# иначе systemd создаст пустой slice без лимитов CPU/RAM/IO.
 Slice=botik-backtest.slice
 Nice=15
 IOSchedulingClass=idle

@@ -1054,10 +1054,12 @@ class BacktestDataProvider:
         class_code: str = "TQBR",
         max_pages: int = 200,
         http_session: Optional[Any] = None,
+        retry_delays: Tuple[float, ...] = (0.35, 1.0),
     ) -> List[Dict[str, Any]]:
         clean = ticker.strip().upper()
         url = self._build_security_url(clean, class_code=class_code, suffix="candles.json")
         sess = http_session if http_session is not None else self.session
+        retryable_statuses = (429, 500, 502, 503, 504)
 
         rows_out: List[Dict[str, Any]] = []
         start = 0
@@ -1070,9 +1072,39 @@ class BacktestDataProvider:
                 "iss.meta": "off",
                 "iss.only": "candles",
             }
-            resp = sess.get(url, params=params, timeout=12)
-            if resp.status_code != 200:
-                break
+            resp = None
+            last_exc: Optional[Exception] = None
+            max_attempts = 1 + len(retry_delays)
+            for attempt in range(max_attempts):
+                try:
+                    resp = sess.get(url, params=params, timeout=12)
+                    last_exc = None
+                except Exception as exc:
+                    last_exc = exc
+                    resp = None
+                    if attempt < len(retry_delays):
+                        time_module.sleep(retry_delays[attempt])
+                        continue
+                    raise RuntimeError(
+                        f"Сбой сети MOEX ISS при загрузке свечей {clean} ({class_code}, "
+                        f"interval={iss_interval}, {from_msk_date}..{till_msk_date}, start={start}): {exc}"
+                    ) from exc
+
+                if resp.status_code == 200:
+                    break
+                if resp.status_code in retryable_statuses and attempt < len(retry_delays):
+                    time_module.sleep(retry_delays[attempt])
+                    continue
+                raise RuntimeError(
+                    f"MOEX ISS вернул HTTP {resp.status_code} при загрузке свечей {clean} ({class_code}, "
+                    f"interval={iss_interval}, {from_msk_date}..{till_msk_date}, start={start})"
+                )
+
+            if resp is None or resp.status_code != 200:
+                raise RuntimeError(
+                    f"MOEX ISS не вернул корректный ответ для {clean} ({from_msk_date}..{till_msk_date})"
+                )
+
             payload = resp.json()
             c_block = payload.get("candles", {})
             cd = c_block.get("data", [])
@@ -1343,15 +1375,23 @@ class BacktestDataProvider:
 
                     def _fetch_one_chunk(chunk_pair: Tuple[date, date]) -> Tuple[date, date, List[Dict[str, Any]]]:
                         ch_s, ch_e = chunk_pair
+                        own_sess = not self._custom_http_session
                         sess = self.session if self._custom_http_session else requests.Session()
-                        fetched_list = self._fetch_moex_candles_range(
-                            clean,
-                            from_msk_date=ch_s.isoformat(),
-                            till_msk_date=ch_e.isoformat(),
-                            iss_interval=iss_interval,
-                            class_code=board,
-                            http_session=sess,
-                        )
+                        try:
+                            fetched_list = self._fetch_moex_candles_range(
+                                clean,
+                                from_msk_date=ch_s.isoformat(),
+                                till_msk_date=ch_e.isoformat(),
+                                iss_interval=iss_interval,
+                                class_code=board,
+                                http_session=sess,
+                            )
+                        finally:
+                            if own_sess and hasattr(sess, "close"):
+                                try:
+                                    sess.close()
+                                except Exception:
+                                    pass
                         return ch_s, ch_e, fetched_list
 
                     fetched_chunks: List[Tuple[date, date, List[Dict[str, Any]]]] = []

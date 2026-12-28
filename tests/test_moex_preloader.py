@@ -65,6 +65,8 @@ class _FakePreloadProvider:
 
 class MoexPreloaderTest(unittest.TestCase):
     def test_parse_tickers_and_timeframes_sanitization(self) -> None:
+        self.assertIn("T", DEFAULT_PRELOAD_TICKERS)
+        self.assertNotIn("TCSG", DEFAULT_PRELOAD_TICKERS)
         self.assertEqual(parse_tickers(""), list(DEFAULT_PRELOAD_TICKERS))
         self.assertEqual(parse_timeframes(""), list(DEFAULT_PRELOAD_TIMEFRAMES))
 
@@ -124,6 +126,20 @@ class MoexPreloaderTest(unittest.TestCase):
         # Пауза вызывается N-1 раз (5 раз для 6 запросов)
         self.assertEqual(len(sleeps), 5)
         self.assertTrue(all(abs(s - 0.2) < 1e-9 for s in sleeps))
+
+    def test_adapter_fallback_lot_tables_include_t_ticker(self) -> None:
+        from trading_bot.base_bot import KNOWN_LOT_SIZES as BASE_LOTS
+        from trading_bot.adapters.bcs_adapter import KNOWN_LOT_SIZES as BCS_LOTS
+        from trading_bot.adapters.finam_adapter import KNOWN_LOT_SIZES as FINAM_LOTS
+        from trading_bot.adapters.tinkoff_adapter import KNOWN_LOT_SIZES as TINKOFF_LOTS
+
+        for name, table in (
+            ("base_bot", BASE_LOTS),
+            ("bcs_adapter", BCS_LOTS),
+            ("finam_adapter", FINAM_LOTS),
+            ("tinkoff_adapter", TINKOFF_LOTS),
+        ):
+            self.assertEqual(table.get("T"), 1, f"{name}.KNOWN_LOT_SIZES must map 'T' -> 1")
 
 
 if __name__ == "__main__":

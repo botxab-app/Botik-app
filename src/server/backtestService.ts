@@ -2258,7 +2258,12 @@ export class BacktestService {
   ): Promise<Record<string, any>> {
     const timeoutMs = options.timeoutMs ?? this.queueConfig.fastTimeoutMs;
 
-    if (this.workerPool.isEnabled() && !options.pythonExecutable) {
+    const hasSensitiveCredentials = Boolean(
+      typeof pythonPayload?.alor_jwt_token === 'string' &&
+        pythonPayload.alor_jwt_token.trim().length > 0
+    );
+
+    if (this.workerPool.isEnabled() && !options.pythonExecutable && !hasSensitiveCredentials) {
       return this.workerPool.runJob(pythonPayload, {
         timeoutMs,
         maxOutputBytes: MAX_STDOUT_BYTES,
@@ -2267,6 +2272,14 @@ export class BacktestService {
       });
     }
 
+    return this.runOneShotPythonBacktest(pythonPayload, options, timeoutMs);
+  }
+
+  private runOneShotPythonBacktest(
+    pythonPayload: Record<string, any>,
+    options: RunBacktestOptions,
+    timeoutMs: number
+  ): Promise<Record<string, any>> {
     const pythonExe = options.pythonExecutable || 'python3';
     const isolationCfg = resolveBacktestIsolationConfig();
     const childEnv = buildSafePythonEnv(isolationCfg, timeoutMs);

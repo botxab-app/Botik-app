@@ -104,6 +104,8 @@ class BcsAdapter(BaseExchangeAdapter):
     CANDLES_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/candles-chart"
     ORDERBOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/orderbook"
     SCHEDULE_URL = "https://be.broker.ru/trade-api-information-service/api/v1/trading-schedule/daily-schedule"
+    DISCOUNTS_URL = "https://be.broker.ru/trade-api-bff-marginal-indicators/api/v1/instruments-discounts"
+    LIMITS_URL = "https://be.broker.ru/trade-api-bff-limit/api/v1/limits"
 
     # Статусы для сервиса trade-api-bff-operations (OrderData: 0=Новая, 1=Частично исполнена, 2=Исполнена, 4=Отменена, 5=Заменена, 6=Отменяется, 8=Отклонена, 9=Заменяется, 10=Ожидает подтверждения)
     STATUS_MAP = {
@@ -239,6 +241,12 @@ class BcsAdapter(BaseExchangeAdapter):
         self._ticker_class_cache: Dict[str, str] = {}
         self._price_cache_lock = threading.Lock()
         self._cached_stream_prices_by_ticker: Dict[str, Tuple[float, float]] = {}
+        self._margin_cache_lock = threading.Lock()
+        self._broker_margin_cache: Dict[str, Dict[str, Any]] = {}
+        self._discounts_cache: Dict[str, Dict[str, float]] = {}
+        self._discounts_cache_time: float = 0.0
+        self._futures_limits_cache: Optional[Dict[str, Any]] = None
+        self._futures_limits_cache_time: float = 0.0
 
     def _resolve_class_code(self, ticker: Optional[str], class_code: Optional[str] = None) -> str:
         """Возвращает код режима торгов (TQBR или SPBFUT) для тикера с учетом хинта и кэша."""
@@ -279,6 +287,233 @@ class BcsAdapter(BaseExchangeAdapter):
             if rec and rec[0] > 0 and (time_module.time() - rec[1]) <= max_age:
                 return rec[0]
         return None
+
+    def update_broker_margin(
+        self,
+        ticker: str,
+        buy_depo: Optional[float] = None,
+        sell_depo: Optional[float] = None,
+        source: str = "bcs_quotes_ws",
+    ) -> bool:
+        """
+        Обновляет кэш брокерского ГО БКС (из Market Data WS Quotes dataType=3 `buyDepo`/`sellDepo`
+        или калибровки Marginal Indicators WS `futuresCollateral`).
+        """
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return False
+        b_val = self._to_float(buy_depo)
+        s_val = self._to_float(sell_depo)
+        if b_val <= 0 and s_val <= 0:
+            return False
+        now = time_module.time()
+        with self._margin_cache_lock:
+            prev = dict(self._broker_margin_cache.get(clean) or {})
+            eff_buy = b_val if b_val > 0 else self._to_float(prev.get("buy"))
+            eff_sell = s_val if s_val > 0 else self._to_float(prev.get("sell"))
+            if eff_buy <= 0 and eff_sell > 0:
+                eff_buy = eff_sell
+            if eff_sell <= 0 and eff_buy > 0:
+                eff_sell = eff_buy
+            self._broker_margin_cache[clean] = {
+                "buy": eff_buy if eff_buy > 0 else None,
+                "sell": eff_sell if eff_sell > 0 else None,
+                "source": str(source or "bcs_quotes_ws"),
+                "ts": now,
+            }
+            cached_info = self._ticker_info_cache.get(clean)
+            if cached_info is not None:
+                if eff_buy > 0:
+                    cached_info.initial_margin_buy = eff_buy
+                if eff_sell > 0:
+                    cached_info.initial_margin_sell = eff_sell
+        return True
+
+    def get_cached_broker_margin(
+        self,
+        ticker: str,
+        max_age: float = 43200.0,
+    ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+        """Возвращает (buy_margin, sell_margin, source) из кэша потоков БКС."""
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return None, None, None
+        lock = getattr(self, "_margin_cache_lock", None)
+        cache = getattr(self, "_broker_margin_cache", None)
+        if lock is None or cache is None:
+            return None, None, None
+        with lock:
+            rec = cache.get(clean)
+            if not rec:
+                return None, None, None
+            ts = float(rec.get("ts") or 0.0)
+            if max_age > 0 and (time_module.time() - ts) > max_age:
+                return None, None, None
+            b_val = self._to_float(rec.get("buy"))
+            s_val = self._to_float(rec.get("sell"))
+            return (
+                b_val if b_val > 0 else None,
+                s_val if s_val > 0 else None,
+                str(rec.get("source") or "bcs_quotes_ws"),
+            )
+
+    def update_futures_limits(self, data: Any) -> Optional[Dict[str, float]]:
+        """Сохраняет снимок лимитов срочного рынка FORTS (futuresLimits) из Limits API/WS БКС."""
+        if not isinstance(data, dict):
+            return None
+        fl_list = data.get("futuresLimits")
+        if not isinstance(fl_list, list) or not fl_list:
+            return None
+        total_avail = 0.0
+        total_used = 0.0
+        total_limit = 0.0
+        parsed_any = False
+        for entry in fl_list:
+            if not isinstance(entry, dict):
+                continue
+            cbp_limit = self._to_float(entry.get("cbpLimit") or entry.get("cbplimit") or entry.get("limit"))
+            cbp_planned = self._to_float(entry.get("cbplPlanned") or entry.get("cbplplanned") or entry.get("planned"))
+            used_orders = self._to_float(entry.get("cbplUsedForOrders") or entry.get("cbplusedForOrders"))
+            used_pos = self._to_float(entry.get("cbplUsedForPositions") or entry.get("cbplusedForPositions"))
+            used = used_orders + used_pos
+            if cbp_planned > 0 or cbp_limit > 0 or used > 0:
+                parsed_any = True
+                if cbp_planned > 0:
+                    total_avail += cbp_planned
+                elif cbp_limit > 0:
+                    total_avail += max(0.0, cbp_limit - used)
+                total_used += used
+                total_limit += max(cbp_limit, cbp_planned + used)
+        if not parsed_any:
+            return None
+        snapshot = {
+            "available": total_avail,
+            "used": total_used,
+            "total": total_limit if total_limit > 0 else (total_avail + total_used),
+        }
+        lock = getattr(self, "_margin_cache_lock", None)
+        if lock is not None:
+            with lock:
+                self._futures_limits_cache = snapshot
+                self._futures_limits_cache_time = time_module.time()
+        return snapshot
+
+    def get_futures_limits(self, force_refresh: bool = False) -> Optional[Dict[str, float]]:
+        """Запрашивает GET /trade-api-bff-limit/api/v1/limits (с кэшем 5с) для срочного рынка FORTS."""
+        lock = getattr(self, "_margin_cache_lock", None)
+        if not force_refresh and lock is not None:
+            with lock:
+                cached = getattr(self, "_futures_limits_cache", None)
+                ts = float(getattr(self, "_futures_limits_cache_time", 0.0) or 0.0)
+                if cached is not None and (time_module.time() - ts) < 5.0:
+                    return dict(cached)
+        if not self.authenticate():
+            return None
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}
+            resp = self.session.get(self.LIMITS_URL, headers=headers, timeout=8)
+            if getattr(resp, "status_code", None) == 200:
+                data = resp.json()
+                snap = self.update_futures_limits(data)
+                if snap is not None:
+                    return snap
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка запроса limits БКС: {e}")
+        return None
+
+    def get_instrument_discounts(self, force_refresh: bool = False) -> Dict[str, Dict[str, float]]:
+        """
+        Запрашивает клиентские ставки риска (дисконты) БКС:
+        GET /trade-api-bff-marginal-indicators/api/v1/instruments-discounts.
+        Возвращает словарь {TICKER: {'discount_long': float, 'discount_short': float}} (доли 0..1).
+        """
+        lock = getattr(self, "_margin_cache_lock", None)
+        now = time_module.time()
+        if not force_refresh and lock is not None:
+            with lock:
+                cached = getattr(self, "_discounts_cache", None)
+                ts = float(getattr(self, "_discounts_cache_time", 0.0) or 0.0)
+                if cached and (now - ts) < 300.0:
+                    return dict(cached)
+        if not self.authenticate():
+            return dict(getattr(self, "_discounts_cache", None) or {})
+        try:
+            headers = {"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}
+            resp = self.session.get(self.DISCOUNTS_URL, headers=headers, timeout=10)
+            if getattr(resp, "status_code", None) == 200:
+                raw = resp.json()
+                items = raw if isinstance(raw, list) else (
+                    raw.get("data") or raw.get("instruments") or raw.get("discounts") or []
+                    if isinstance(raw, dict) else []
+                )
+                parsed: Dict[str, Dict[str, float]] = {}
+                if isinstance(items, list):
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        t = str(it.get("ticker") or it.get("symbol") or "").strip().upper()
+                        if not t:
+                            continue
+                        d_long = self._to_float(it.get("discountLong") if it.get("discountLong") is not None else it.get("discount_long"))
+                        d_short = self._to_float(it.get("discountShort") if it.get("discountShort") is not None else it.get("discount_short"))
+                        # Защита на случай возврата процентов (например, 20 вместо 0.20)
+                        if d_long > 1.0 and d_long <= 100.0:
+                            d_long /= 100.0
+                        if d_short > 1.0 and d_short <= 100.0:
+                            d_short /= 100.0
+                        if 0.0 < d_long <= 1.0 or 0.0 < d_short <= 1.0:
+                            parsed[t] = {
+                                "discount_long": d_long if 0.0 < d_long <= 1.0 else d_short,
+                                "discount_short": d_short if 0.0 < d_short <= 1.0 else d_long,
+                            }
+                if parsed and lock is not None:
+                    with lock:
+                        self._discounts_cache = parsed
+                        self._discounts_cache_time = time_module.time()
+                    return dict(parsed)
+        except Exception as e:
+            logger.debug(f"[BCS Adapter] Ошибка запроса instruments-discounts БКС: {e}")
+        return dict(getattr(self, "_discounts_cache", None) or {})
+
+    def _estimate_margin_from_discounts(
+        self,
+        ticker: str,
+        price_step: float,
+        step_price: float,
+        ref_price: Optional[float] = None,
+        class_code: Optional[str] = None,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """
+        Рассчитывает клиентское брокерское ГО БКС по ставке риска (instruments-discounts):
+        notional = (ref_price / price_step) * step_price; ГО = notional * discount.
+        Возвращает (None, None), если БКС не вернул ставку риска для тикера.
+        """
+        clean = (ticker or "").strip().upper()
+        if not clean or price_step <= 0 or step_price <= 0:
+            return None, None
+        discounts = self.get_instrument_discounts(force_refresh=False)
+        rec = discounts.get(clean)
+        if not rec:
+            return None, None
+        d_long = float(rec.get("discount_long") or 0.0)
+        d_short = float(rec.get("discount_short") or 0.0)
+        if d_long <= 0 and d_short <= 0:
+            return None, None
+        eff_price = self._to_float(ref_price)
+        if eff_price <= 0:
+            eff_price = self._to_float(self.get_cached_stream_price(clean, max_age=3600.0))
+        if eff_price <= 0:
+            ba = self.get_best_bid_ask(clean, class_code=class_code)
+            if ba and ba[0] > 0 and ba[1] > 0:
+                eff_price = (ba[0] + ba[1]) / 2.0
+        if eff_price <= 0:
+            return None, None
+        notional = (eff_price / float(price_step)) * float(step_price)
+        if notional <= 0:
+            return None, None
+        im_b = round(notional * d_long, 2) if d_long > 0 else None
+        im_s = round(notional * d_short, 2) if d_short > 0 else None
+        return im_b, im_s
 
     @property
     def broker_id(self) -> str:
@@ -409,6 +644,23 @@ class BcsAdapter(BaseExchangeAdapter):
 
             if "T0" not in terms_avail and rub_available > 0:
                 terms_avail["T0"] = rub_available
+
+            # Если стандартный moneyLimit пуст (чисто срочный субсчёт FORTS), используем futuresLimits БКС
+            if rub_available <= 0 and not terms_qty:
+                fl_snap = None
+                lock = getattr(self, "_margin_cache_lock", None)
+                if lock is not None:
+                    with lock:
+                        cached_fl = getattr(self, "_futures_limits_cache", None)
+                        ts_fl = float(getattr(self, "_futures_limits_cache_time", 0.0) or 0.0)
+                        if cached_fl and (time_module.time() - ts_fl) < 60.0:
+                            fl_snap = dict(cached_fl)
+                if fl_snap is None:
+                    fl_snap = self.get_futures_limits(force_refresh=force_refresh)
+                if fl_snap and float(fl_snap.get("available") or 0.0) > 0:
+                    rub_available = float(fl_snap["available"])
+                    rub_locked = float(fl_snap.get("used") or 0.0)
+                    terms_avail["T0"] = rub_available
 
             return AccountBalance(
                 currency="RUB",
@@ -900,6 +1152,7 @@ class BcsAdapter(BaseExchangeAdapter):
                             # даже если БКС в поле lotSize возвращает LOTVOLUME (например, 10 для IMOEXF).
                             lot = 1
                             moex_fut = self._load_moex_futures_spec(clean, force_refresh=force_refresh)
+                            moex_ref_price = 0.0
                             if moex_fut:
                                 # Из MOEX ISS добираем только биржевые константы контракта; ГО — строго от брокера БКС
                                 if step <= 0 and float(moex_fut.get("price_step") or 0) > 0:
@@ -907,12 +1160,51 @@ class BcsAdapter(BaseExchangeAdapter):
                                 if scale < 0 and moex_fut.get("price_scale") is not None:
                                     scale = int(moex_fut["price_scale"])
                                 step_price = float(moex_fut.get("step_price") or 0.0)
+                                moex_ref_price = self._to_float(
+                                    moex_fut.get("last_price")
+                                    or moex_fut.get("settle_price")
+                                    or moex_fut.get("current_price")
+                                )
                                 if not exp_date:
                                     exp_date = moex_fut.get("expiration_date")
                                 if not basic_asset:
                                     basic_asset = moex_fut.get("basic_asset")
                                 if display_name == clean and moex_fut.get("name"):
                                     display_name = str(moex_fut["name"])
+
+                            # Источник ГО №2 (приоритет после /instruments/by-tickers):
+                            # живой поток БКС Quotes WS (dataType=3: buyDepo/sellDepo) или MarginalIndicators WS.
+                            if im_buy <= 0 or im_sell <= 0:
+                                cached_b, cached_s, cached_src = self.get_cached_broker_margin(clean)
+                                if im_buy <= 0 and cached_b and cached_b > 0:
+                                    im_buy = cached_b
+                                if im_sell <= 0 and cached_s and cached_s > 0:
+                                    im_sell = cached_s
+                                if (cached_b or cached_s) and (im_buy > 0 or im_sell > 0):
+                                    logger.debug(
+                                        f"[BCS Adapter] ГО для {clean} получено из {cached_src}: "
+                                        f"buy={im_buy:.2f} ₽, sell={im_sell:.2f} ₽"
+                                    )
+
+                            # Источник ГО №3: клиентские ставки риска БКС (/api/v1/instruments-discounts).
+                            # Никогда не подставляет MOEX ISS INITIALMARGIN — только брокерский дисконт БКС!
+                            if (im_buy <= 0 or im_sell <= 0) and step > 0 and step_price > 0:
+                                disc_b, disc_s = self._estimate_margin_from_discounts(
+                                    clean,
+                                    price_step=step,
+                                    step_price=step_price,
+                                    ref_price=moex_ref_price if moex_ref_price > 0 else None,
+                                    class_code=item_cc,
+                                )
+                                if im_buy <= 0 and disc_b and disc_b > 0:
+                                    im_buy = disc_b
+                                if im_sell <= 0 and disc_s and disc_s > 0:
+                                    im_sell = disc_s
+                                if (disc_b or disc_s) and (im_buy > 0 or im_sell > 0):
+                                    logger.info(
+                                        f"🛡️ [BCS Adapter] ГО для {clean} рассчитано по клиентским ставкам риска БКС "
+                                        f"(instruments-discounts): buy={im_buy:,.2f} ₽, sell={im_sell:,.2f} ₽"
+                                    )
                         elif lot <= 0:
                             moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc, force_refresh=force_refresh)
                             if moex_meta and int(moex_meta.get("lot_size") or 0) > 0:

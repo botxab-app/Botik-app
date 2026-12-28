@@ -223,6 +223,23 @@ class BacktestWorkerProtocolSmokeTest(unittest.TestCase):
                 self.assertEqual(ready_msg.get("type"), "ready")
                 self.assertEqual(ready_msg.get("pid"), proc.pid)
 
+                # Defense-in-depth: shared warm worker must reject payloads carrying personal broker JWTs
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "type": "run",
+                            "jobId": "jwt_guard_1",
+                            "config": {"ticker": "SBER", "alor_jwt_token": "secret-jwt"},
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                err_line = proc.stdout.readline().strip()
+                err_msg = json.loads(err_line)
+                self.assertEqual(err_msg.get("type"), "error")
+                self.assertEqual(err_msg.get("jobId"), "jwt_guard_1")
+
                 proc.stdin.write(json.dumps({"type": "shutdown"}) + "\n")
                 proc.stdin.flush()
                 proc.stdin.close()

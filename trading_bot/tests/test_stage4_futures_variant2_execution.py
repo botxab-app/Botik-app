@@ -180,7 +180,7 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
             self.assertEqual(len(adapter.market_orders), 0, f"Futures LONG must not send market orders (order_type={ot})")
             self.assertEqual(len(adapter.limit_orders), 1)
             self.assertEqual(adapter.limit_orders[0]["side"], OrderSide.BUY)
-            self.assertEqual(adapter.limit_orders[0]["price"], 5400.0)  # strictly Bid
+            self.assertEqual(adapter.limit_orders[0]["price"], 5401.0)  # first-in-book Maker #1 (Bid+step < Ask)
             cid_long = adapter.limit_orders[0]["client_order_id"]
             self.assertTrue(bot._active_order_meta[cid_long]["passive_entry"])
             self.assertFalse(bot._active_order_meta[cid_long]["aggressive_exit"])
@@ -193,7 +193,7 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
             self.assertEqual(len(adapter.market_orders), 0)
             self.assertEqual(len(adapter.limit_orders), 2)
             self.assertEqual(adapter.limit_orders[1]["side"], OrderSide.SELL)
-            self.assertEqual(adapter.limit_orders[1]["price"], 5403.0)  # strictly Ask
+            self.assertEqual(adapter.limit_orders[1]["price"], 5402.0)  # first-in-book Maker #1 (Ask-step > Bid)
             cid_short = adapter.limit_orders[1]["client_order_id"]
             self.assertTrue(bot._active_order_meta[cid_short]["passive_entry"])
             self.assertFalse(bot._active_order_meta[cid_short]["aggressive_exit"])
@@ -209,12 +209,12 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
             ok = bot.close_long()
             self.assertTrue(ok)
             self.assertEqual(adapter.limit_orders[-1]["side"], OrderSide.SELL)
-            self.assertEqual(adapter.limit_orders[-1]["price"], 5403.0, f"{normal_reason} close_long must quote Ask (Maker)")
+            self.assertEqual(adapter.limit_orders[-1]["price"], 5402.0, f"{normal_reason} close_long must quote Maker #1 inside 3-tick spread")
             cid = adapter.limit_orders[-1]["client_order_id"]
             self.assertTrue(bot._active_order_meta[cid]["passive_entry"])
             self.assertFalse(bot._active_order_meta[cid]["aggressive_exit"])
 
-            # Close SHORT passively at Bid
+            # Close SHORT passively at Maker #1 (Bid+step)
             bot.active_orders.clear()
             bot._active_order_meta.clear()
             bot.position_open = False
@@ -226,7 +226,7 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
             ok_s = bot.close_short()
             self.assertTrue(ok_s)
             self.assertEqual(adapter.limit_orders[-1]["side"], OrderSide.BUY)
-            self.assertEqual(adapter.limit_orders[-1]["price"], 5400.0, f"{normal_reason} close_short must quote Bid (Maker)")
+            self.assertEqual(adapter.limit_orders[-1]["price"], 5401.0, f"{normal_reason} close_short must quote Maker #1 inside 3-tick spread")
             cid_s = adapter.limit_orders[-1]["client_order_id"]
             self.assertTrue(bot._active_order_meta[cid_s]["passive_entry"])
             self.assertFalse(bot._active_order_meta[cid_s]["aggressive_exit"])
@@ -299,18 +299,18 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
 
         p_buy_maker = bot.get_execution_limit_price("buy", passive=True)
         self.assertEqual(adapter.bid_ask_calls, 1)
-        self.assertEqual(p_buy_maker, 5410.0)
+        self.assertEqual(p_buy_maker, 5411.0)
         self.assertEqual(bot.cached_bid, 5410.0)
         self.assertEqual(bot.cached_ask, 5412.0)
 
         # Fresh cache now — second call should NOT hit adapter again
         p_sell_maker = bot.get_execution_limit_price("sell", passive=True)
         self.assertEqual(adapter.bid_ask_calls, 1)
-        self.assertEqual(p_sell_maker, 5412.0)
+        self.assertEqual(p_sell_maker, 5411.0)
 
         # Passive mode must NEVER cross spread even if aggressive_ticks is passed
         p_buy_clamped = bot.get_execution_limit_price("buy", passive=True, aggressive_ticks=2)
-        self.assertEqual(p_buy_clamped, 5410.0)
+        self.assertEqual(p_buy_clamped, 5411.0)
 
     def test_stale_orderbook_refresh_rejects_anomalous_quote(self):
         adapter = _FakeAdapter(best_bid=6200.0, best_ask=6205.0)  # >14% anomaly vs cached 5401
@@ -335,15 +335,16 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
         )
 
         bot.reconcile_active_orders(force=True)
-        self.assertEqual(len(bot.active_orders), 0)
-        self.assertIsNotNone(bot.deferred_order)
-        self.assertEqual(bot.deferred_order["reason"], "LIMIT_CHASE_TIMEOUT")
-        self.assertTrue(bot.deferred_order["passive_entry"])
-        self.assertFalse(bot.deferred_order["aggressive_exit"])
-        self.assertEqual(bot.deferred_order["chases_count"], 1)
+        # Instant fast reprice keeps 1 active order in book while preserving passive_entry=True and chases_count=1
+        self.assertEqual(len(bot.active_orders), 1)
+        new_cid = bot.active_orders[0]
+        self.assertNotEqual(new_cid, cid)
+        self.assertTrue(bot._active_order_meta[new_cid]["passive_entry"])
+        self.assertFalse(bot._active_order_meta[new_cid]["aggressive_exit"])
+        self.assertEqual(bot._active_order_meta[new_cid]["chases_count"], 1)
         self.assertEqual(bot._last_chase_count, 1)
 
-        # 2. Aggressive protective exit times out -> LIMIT_CHASE_TIMEOUT with aggressive_exit=True, passive_entry=False
+        # 2. Aggressive protective exit times out -> instant reprice preserving aggressive_exit=True, passive_entry=False
         adapter2 = _FakeAdapter(best_bid=5400.0, best_ask=5402.0)
         bot2 = _make_bot(FuturesBot, bot_type="futures", class_code="SPBFUT", order_type="market", adapter=adapter2)
         bot2.position_open = True
@@ -358,11 +359,12 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
         )
 
         bot2.reconcile_active_orders(force=True)
-        self.assertIsNotNone(bot2.deferred_order)
-        self.assertEqual(bot2.deferred_order["reason"], "LIMIT_CHASE_TIMEOUT")
-        self.assertFalse(bot2.deferred_order["passive_entry"])
-        self.assertTrue(bot2.deferred_order["aggressive_exit"])
-        self.assertEqual(bot2.deferred_order["chases_count"], 1)
+        self.assertEqual(len(bot2.active_orders), 1)
+        new_cid2 = bot2.active_orders[0]
+        self.assertNotEqual(new_cid2, cid2)
+        self.assertFalse(bot2._active_order_meta[new_cid2]["passive_entry"])
+        self.assertTrue(bot2._active_order_meta[new_cid2]["aggressive_exit"])
+        self.assertEqual(bot2._active_order_meta[new_cid2]["chases_count"], 1)
         self.assertEqual(bot2._last_chase_count, 1)
 
     def test_chase_counter_isolated_across_reversal_legs(self):
@@ -389,7 +391,7 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
         self.assertEqual(bot.deferred_order["chases_count"], 0)
         self.assertTrue(bot.deferred_order["passive_entry"])
 
-        # Now closing order chases 3 times, temporarily displacing REVERSE_TO_SHORT into pending_reverse_order
+        # Now closing order chases 3 times immediately while keeping REVERSE_TO_SHORT isolated at chases_count=0
         bot._next_order_context = {"reason": "indicator", "sources": ["tema"]}
         self.assertTrue(bot.close_long())
         cid = bot.active_orders[0]
@@ -397,21 +399,19 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
 
         for expected_chase in (1, 2, 3):
             bot._order_creation_time[cid] = time.time() - 95.0
+            bot._active_order_meta[cid]["last_reprice_ts"] = time.time() - 10.0
             adapter.order_statuses[oid] = OrderResult(
-                success=True, order_id=oid, client_order_id=cid, status=OrderStatus.NEW, avg_price=5402.0
+                success=True, order_id=oid, client_order_id=cid, status=OrderStatus.NEW, avg_price=5401.0
             )
             bot.reconcile_active_orders(force=True)
             self.assertEqual(bot._last_chase_count, expected_chase)
-            self.assertEqual(bot.deferred_order["chases_count"], expected_chase)
-            self.assertIn("pending_reverse_order", bot.deferred_order)
-            self.assertEqual(bot.deferred_order["pending_reverse_order"]["reason"], "REVERSE_TO_SHORT")
-            self.assertEqual(bot.deferred_order["pending_reverse_order"]["chases_count"], 0)
-
-            # Re-submit closing leg
-            bot._next_order_context = {"reason": "indicator", "sources": ["tema"]}
-            self.assertTrue(bot.close_long())
+            self.assertEqual(len(bot.active_orders), 1)
             cid = bot.active_orders[0]
             oid = bot._active_order_meta[cid]["order_id"]
+            self.assertEqual(bot._active_order_meta[cid]["chases_count"], expected_chase)
+            self.assertIsNotNone(bot.deferred_order)
+            self.assertEqual(bot.deferred_order["reason"], "REVERSE_TO_SHORT")
+            self.assertEqual(bot.deferred_order["chases_count"], 0)
 
         # Closing order finally fills!
         bot._order_creation_time[cid] = time.time() - 5.0
@@ -421,11 +421,11 @@ class TestStage4FuturesVariant2Execution(unittest.TestCase):
             client_order_id=cid,
             status=OrderStatus.FILLED,
             executed_qty=2.0,
-            avg_price=5402.0,
+            avg_price=5401.0,
         )
         bot.reconcile_active_orders(force=True)
 
-        # Position is flat, _last_chase_count is 0, and REVERSE_TO_SHORT is restored cleanly with chases_count=0!
+        # Position is flat, _last_chase_count is 0, and REVERSE_TO_SHORT is preserved cleanly with chases_count=0!
         self.assertFalse(bot.position_open)
         self.assertEqual(bot._last_chase_count, 0)
         self.assertIsNotNone(bot.deferred_order)
