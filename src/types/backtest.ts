@@ -38,6 +38,27 @@ export interface BacktestCommissionInfo {
   tariff?: string;
 }
 
+export type BacktestJobLane = 'fast' | 'heavy';
+export type BacktestJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface BacktestJobSnapshot {
+  jobId: string;
+  lane: BacktestJobLane;
+  status: BacktestJobStatus;
+  queuePosition: number | null;
+  queuedAhead: number;
+  stage: string;
+  percent: number;
+  enqueuedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  waitMs: number | null;
+  runId?: string;
+  report?: BacktestReport;
+  error?: string;
+  errorCode?: string;
+}
+
 export interface BacktestCapabilities {
   modes: BacktestModeMeta[];
   timeframes: BacktestTimeframe[];
@@ -47,6 +68,11 @@ export interface BacktestCapabilities {
   limits: {
     maxConcurrentGlobal: number;
     maxConcurrentPerUser: number;
+    fastSlots?: number;
+    heavySlots?: number;
+    maxQueuedPerUser?: number;
+    fastTimeoutSeconds?: number;
+    heavyTimeoutSeconds?: number;
     rateLimitMaxRuns: number;
     rateLimitWindowSeconds: number;
   };
@@ -245,6 +271,8 @@ export interface BacktestReport {
   commission_info?: BacktestCommissionInfo;
   warnings?: BacktestWarningItem[];
   elapsed_ms: number;
+  data_load_ms?: number;
+  simulation_ms?: number;
   dataset: BacktestDatasetMeta;
   summary: BacktestSummary;
   trades: BacktestClosedTrade[];

@@ -1,9 +1,35 @@
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { userStore, StoredUser } from './userStore';
+import {
+  BacktestIsolationConfig,
+  buildBacktestSpawnCommand,
+  buildSystemdUserEnvPatch,
+  isSystemdRunAvailable,
+  resolveBacktestIsolationConfig,
+  shouldUseSystemdUserBus,
+} from './backtestIsolation';
+import {
+  BacktestLane,
+  BacktestMetricsSnapshot,
+  BacktestMetricsTracker,
+  BacktestQueueConfig,
+  classifyBacktestLane,
+  FairLaneQueue,
+  parsePythonProgressLine,
+  resolveBacktestQueueConfig,
+} from './backtestQueue';
+import {
+  BacktestCacheKeyResult,
+  BacktestResultCache,
+  backtestResultCache,
+  buildBacktestCacheKey,
+  computeEngineVersion,
+} from './backtestResultCache';
+import { BacktestWorkerPool, BacktestWorkerPoolStats } from './backtestWorkerPool';
 
 export type BacktestStrategy = 'antigeil' | 'multik' | 'futures';
 export type BacktestMode = 'tf_closed' | 'm1_fast' | 'm1_liquidity' | 'ticks_real';
@@ -178,9 +204,7 @@ const ALLOWED_TRADE_MODES = new Set(['long', 'short', 'both']);
 const ALLOWED_ORDER_TYPES = new Set(['market', 'limit']);
 const FUTURES_CLASS_CODES = new Set(['SPBFUT', 'RFUD', 'FORTS', 'FUT']);
 
-const MAX_GLOBAL_CONCURRENT = 3;
 const MAX_STDOUT_BYTES = 24 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 55_000;
 const RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 const RATE_LIMIT_MAX_RUNS = 15;
 
@@ -283,7 +307,36 @@ export interface RunBacktestOptions {
   timeoutMs?: number;
   pythonExecutable?: string;
   skipRateLimit?: boolean;
+  bypassResultCache?: boolean;
+  bypassSingleFlight?: boolean;
+  onProgress?: (stage: string, percent: number) => void;
 }
+
+export type BacktestJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type BacktestJobEventType = 'queued' | 'progress' | 'completed' | 'failed' | 'cancelled';
+
+export interface BacktestJobSnapshot {
+  jobId: string;
+  lane: BacktestLane;
+  status: BacktestJobStatus;
+  queuePosition: number | null;
+  queuedAhead: number;
+  stage: string;
+  percent: number;
+  enqueuedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  waitMs: number | null;
+  runId?: string;
+  report?: Record<string, any>;
+  error?: string;
+  errorCode?: string;
+}
+
+export type BacktestJobListener = (
+  event: BacktestJobEventType,
+  snapshot: BacktestJobSnapshot
+) => void;
 
 function pick(obj: Record<string, any>, ...keys: string[]): unknown {
   for (const key of keys) {
@@ -976,7 +1029,11 @@ export function validateAndNormalizeBacktestRequest(
   };
 }
 
-function buildSafePythonEnv(): Record<string, string> {
+function buildSafePythonEnv(
+  isolationCfg: BacktestIsolationConfig,
+  timeoutMs: number,
+  includeCpuRlimit = true
+): Record<string, string> {
   const safeEnvKeys = [
     'PATH',
     'HOME',
@@ -988,6 +1045,8 @@ function buildSafePythonEnv(): Record<string, string> {
     'SYSTEMROOT',
     'TEMP',
     'TMP',
+    'XDG_RUNTIME_DIR',
+    'DBUS_SESSION_BUS_ADDRESS',
     'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH',
     'SSL_CERT_FILE',
     'REQUESTS_CA_BUNDLE',
@@ -1005,11 +1064,20 @@ function buildSafePythonEnv(): Record<string, string> {
     pythonPaths.push(process.env.PYTHONPATH);
   }
   const defaultCaBundle = '/etc/ssl/certs/ca-certificates.crt';
+  const rlimitCpuSec =
+    isolationCfg.rlimitCpuSec ?? Math.max(20, Math.ceil(timeoutMs / 1000) + 15);
   const childEnv: Record<string, string> = {
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8',
     MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX || '2',
     PYTHONPATH: pythonPaths.join(path.delimiter),
+    BACKTEST_PARENT_PID: String(process.pid),
+    BACKTEST_OOM_SCORE_ADJ: isolationCfg.oomScoreAdj,
+    ...(includeCpuRlimit ? { BACKTEST_RLIMIT_CPU_SEC: String(rlimitCpuSec) } : {}),
+    ...(isolationCfg.cpuAffinity ? { BACKTEST_CPU_AFFINITY: isolationCfg.cpuAffinity } : {}),
+    ...(isolationCfg.rlimitAsMb !== undefined
+      ? { BACKTEST_RLIMIT_AS_MB: String(isolationCfg.rlimitAsMb) }
+      : {}),
     ...(fs.existsSync(defaultCaBundle) ? { REQUESTS_CA_BUNDLE: defaultCaBundle } : {}),
   };
 
@@ -1018,11 +1086,19 @@ function buildSafePythonEnv(): Record<string, string> {
       childEnv[key] = process.env[key]!;
     }
   }
+
+  if (process.platform === 'linux' && shouldUseSystemdUserBus(isolationCfg)) {
+    Object.assign(childEnv, buildSystemdUserEnvPatch(childEnv));
+  }
+
   return childEnv;
 }
 
 const RECENT_RUN_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_CACHED_RUNS = 60;
+const JOB_RETENTION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_TRACKED_JOBS = 120;
+const JOB_ID_REGEX = /^btj_[a-f0-9]{16,32}$/;
 
 interface CachedBacktestRun {
   runId: string;
@@ -1032,13 +1108,85 @@ interface CachedBacktestRun {
   expiresAt: number;
 }
 
-class BacktestService {
-  private activeGlobalCount = 0;
-  private readonly activeUsers = new Set<string>();
+interface TrackedBacktestChild {
+  child: ChildProcess;
+  terminate: (reason: 'timeout' | 'abort' | 'overflow' | 'shutdown', graceMs?: number) => void;
+}
+
+interface SingleFlightGroup {
+  cacheKey: string;
+  leader: InternalBacktestJob;
+  followers: Set<InternalBacktestJob>;
+  leaderCancelledByCaller: boolean;
+}
+
+interface InternalBacktestJob {
+  jobId: string;
+  userId: string;
+  lane: BacktestLane;
+  slotLane: BacktestLane | null;
+  normalized: NormalizedBacktestPayload;
+  options: RunBacktestOptions;
+  cacheKeyInfo: BacktestCacheKeyResult | null;
+  singleFlightGroup: SingleFlightGroup | null;
+  isFollower: boolean;
+  status: BacktestJobStatus;
+  queuePosition: number | null;
+  queuedAhead: number;
+  stage: string;
+  percent: number;
+  enqueuedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  waitMs: number | null;
+  runId?: string;
+  report?: Record<string, any>;
+  error?: string;
+  errorCode?: string;
+  abortController: AbortController;
+  listeners: Set<BacktestJobListener>;
+  completionPromise: Promise<Record<string, any>>;
+  resolveCompletion: (report: Record<string, any>) => void;
+  rejectCompletion: (err: Error) => void;
+}
+
+export class BacktestService {
+  private readonly queueConfig: BacktestQueueConfig;
+  private readonly resultCache: BacktestResultCache;
+  private readonly workerPool: BacktestWorkerPool;
+  private readonly engineVersion: string;
+  private readonly fastQueue = new FairLaneQueue<InternalBacktestJob>();
+  private readonly heavyQueue = new FairLaneQueue<InternalBacktestJob>();
+  private readonly activeJobs = new Set<InternalBacktestJob>();
+  private readonly activeFollowerJobs = new Set<InternalBacktestJob>();
+  private readonly inFlightByCacheKey = new Map<string, SingleFlightGroup>();
+  private readonly jobsById = new Map<string, InternalBacktestJob>();
+  private activeFastSlotCount = 0;
+  private activeHeavySlotCount = 0;
+  private readonly activeChildren = new Set<TrackedBacktestChild>();
   private readonly rateWindowMap = new Map<string, { count: number; resetAt: number }>();
   private readonly recentRunsCache = new Map<string, CachedBacktestRun>();
+  private readonly metrics = new BacktestMetricsTracker();
+  private isShuttingDown = false;
 
-  constructor() {
+  constructor(
+    queueOverrides?: Partial<BacktestQueueConfig>,
+    resultCacheOverride?: BacktestResultCache,
+    workerPoolOverride?: BacktestWorkerPool
+  ) {
+    this.queueConfig = {
+      ...resolveBacktestQueueConfig(),
+      ...(queueOverrides || {}),
+    };
+    this.resultCache = resultCacheOverride || new BacktestResultCache();
+    this.workerPool =
+      workerPoolOverride ||
+      new BacktestWorkerPool(undefined, {
+        envBuilder: (isolationCfg) => buildSafePythonEnv(isolationCfg, 60_000, false),
+        errorFactory: (status, message, code) => new BacktestHttpError(status, message, code),
+      });
+    this.engineVersion = computeEngineVersion();
+
     const timer = setInterval(() => {
       const now = Date.now();
       for (const [uid, entry] of this.rateWindowMap.entries()) {
@@ -1051,9 +1199,35 @@ class BacktestService {
           this.recentRunsCache.delete(rid);
         }
       }
+      this.pruneTerminalJobs(now);
     }, 300_000);
     if (typeof timer.unref === 'function') {
       timer.unref();
+    }
+  }
+
+  public getEngineVersion(): string {
+    return this.engineVersion;
+  }
+
+  private pruneTerminalJobs(now = Date.now()): void {
+    for (const [jid, job] of this.jobsById.entries()) {
+      if (
+        job.status !== 'queued' &&
+        job.status !== 'running' &&
+        job.finishedAt !== null &&
+        now - job.finishedAt > JOB_RETENTION_TTL_MS
+      ) {
+        this.jobsById.delete(jid);
+      }
+    }
+    if (this.jobsById.size > MAX_TRACKED_JOBS) {
+      for (const [jid, job] of this.jobsById.entries()) {
+        if (this.jobsById.size <= MAX_TRACKED_JOBS) break;
+        if (job.status !== 'queued' && job.status !== 'running') {
+          this.jobsById.delete(jid);
+        }
+      }
     }
   }
 
@@ -1108,11 +1282,34 @@ class BacktestService {
       brokerFuturesCommissions: BROKER_FUTURES_COMMISSION_DEFAULTS,
       brokerFuturesTariffs: BROKER_FUTURES_TARIFFS,
       limits: {
-        maxConcurrentGlobal: MAX_GLOBAL_CONCURRENT,
-        maxConcurrentPerUser: 1,
+        maxConcurrentGlobal: this.queueConfig.fastSlots + this.queueConfig.heavySlots,
+        maxConcurrentPerUser: this.queueConfig.maxQueuedPerUser,
+        fastSlots: this.queueConfig.fastSlots,
+        heavySlots: this.queueConfig.heavySlots,
+        maxQueuedPerUser: this.queueConfig.maxQueuedPerUser,
+        fastTimeoutSeconds: Math.round(this.queueConfig.fastTimeoutMs / 1000),
+        heavyTimeoutSeconds: Math.round(this.queueConfig.heavyTimeoutMs / 1000),
         rateLimitMaxRuns: RATE_LIMIT_MAX_RUNS,
         rateLimitWindowSeconds: Math.round(RATE_LIMIT_WINDOW_MS / 1000),
       },
+    };
+  }
+
+  public getWorkerPoolStats(): BacktestWorkerPoolStats {
+    return this.workerPool.getStats();
+  }
+
+  public getMetrics(): BacktestMetricsSnapshot & { workerPool: BacktestWorkerPoolStats } {
+    return {
+      ...this.metrics.snapshot({
+        activeFast: this.activeFastSlotCount,
+        activeHeavy: this.activeHeavySlotCount,
+        queuedFast: this.fastQueue.size(),
+        queuedHeavy: this.heavyQueue.size(),
+        fastSlots: this.queueConfig.fastSlots,
+        heavySlots: this.queueConfig.heavySlots,
+      }),
+      workerPool: this.workerPool.getStats(),
     };
   }
 
@@ -1131,6 +1328,788 @@ class BacktestService {
       );
     }
     rec.count += 1;
+  }
+
+  private countUserPendingJobs(userId: string): number {
+    let activeForUser = 0;
+    for (const job of this.activeJobs) {
+      if (job.userId === userId && job.status === 'running') {
+        activeForUser += 1;
+      }
+    }
+    for (const f of this.activeFollowerJobs) {
+      if (f.userId === userId && (f.status === 'queued' || f.status === 'running')) {
+        activeForUser += 1;
+      }
+    }
+    return activeForUser + this.fastQueue.countByUser(userId) + this.heavyQueue.countByUser(userId);
+  }
+
+  private buildJobSnapshot(job: InternalBacktestJob, includeReport = true): BacktestJobSnapshot {
+    const snap: BacktestJobSnapshot = {
+      jobId: job.jobId,
+      lane: job.lane,
+      status: job.status,
+      queuePosition: job.status === 'queued' ? job.queuePosition : null,
+      queuedAhead: job.status === 'queued' ? job.queuedAhead : 0,
+      stage: job.stage,
+      percent: job.percent,
+      enqueuedAt: job.enqueuedAt,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      waitMs: job.waitMs,
+    };
+    if (job.runId) snap.runId = job.runId;
+    if (includeReport && job.status === 'completed' && job.report) {
+      snap.report = job.report;
+    }
+    if (job.error) snap.error = job.error;
+    if (job.errorCode) snap.errorCode = job.errorCode;
+    return snap;
+  }
+
+  private emitJobEvent(job: InternalBacktestJob, event: BacktestJobEventType): void {
+    if (job.listeners.size === 0) return;
+    const snap = this.buildJobSnapshot(job, event === 'completed');
+    for (const listener of Array.from(job.listeners)) {
+      try {
+        listener(event, snap);
+      } catch {
+        // Never allow listener errors to disrupt queue execution
+      }
+    }
+  }
+
+  private lookupAuthorizedJob(jobId: string, callerUser: StoredUser): InternalBacktestJob {
+    if (typeof jobId !== 'string' || !JOB_ID_REGEX.test(jobId.trim())) {
+      throw new BacktestHttpError(404, 'Задача бэктеста не найдена.', 'JOB_NOT_FOUND');
+    }
+    const job = this.jobsById.get(jobId.trim());
+    if (!job) {
+      throw new BacktestHttpError(
+        404,
+        'Задача бэктеста не найдена или истекла (возможно, сервер был перезапущен).',
+        'JOB_NOT_FOUND'
+      );
+    }
+    const isAdmin = callerUser.role === 'admin';
+    if (job.userId !== callerUser.id && !isAdmin) {
+      // Return 404 instead of 403 to prevent job ID enumeration across users
+      throw new BacktestHttpError(404, 'Задача бэктеста не найдена.', 'JOB_NOT_FOUND');
+    }
+    return job;
+  }
+
+  private refreshQueuePositions(emitChanges: boolean): void {
+    const fastPositions = this.fastQueue.getPositions((j) => j.jobId);
+    const heavyPositions = this.heavyQueue.getPositions((j) => j.jobId);
+
+    for (const job of this.jobsById.values()) {
+      if (job.isFollower) continue;
+      if (job.status !== 'queued' && !job.singleFlightGroup?.leaderCancelledByCaller) continue;
+      const pos =
+        job.lane === 'fast'
+          ? fastPositions.get(job.jobId) ?? null
+          : heavyPositions.get(job.jobId) ?? null;
+      if (pos === null && job.status !== 'queued') continue;
+      const ahead = pos !== null ? Math.max(0, pos - 1) : 0;
+      const changed = job.queuePosition !== pos || job.queuedAhead !== ahead;
+      if (job.status === 'queued') {
+        job.queuePosition = pos;
+        job.queuedAhead = ahead;
+        if (emitChanges && changed) {
+          this.emitJobEvent(job, 'queued');
+        }
+      }
+      if (job.singleFlightGroup && job.singleFlightGroup.followers.size > 0) {
+        for (const follower of job.singleFlightGroup.followers) {
+          if (follower.status !== 'queued') continue;
+          const fChanged = follower.queuePosition !== pos || follower.queuedAhead !== ahead;
+          follower.queuePosition = pos;
+          follower.queuedAhead = ahead;
+          if (emitChanges && fChanged) {
+            this.emitJobEvent(follower, 'queued');
+          }
+        }
+      }
+    }
+  }
+
+  private pumpQueue(): void {
+    while (!this.isShuttingDown) {
+      let nextJob: InternalBacktestJob | undefined;
+      let slotLane: BacktestLane | null = null;
+
+      if (this.activeHeavySlotCount < this.queueConfig.heavySlots && this.heavyQueue.size() > 0) {
+        nextJob = this.heavyQueue.dequeue();
+        slotLane = 'heavy';
+      } else if (
+        this.activeFastSlotCount < this.queueConfig.fastSlots &&
+        this.fastQueue.size() > 0
+      ) {
+        nextJob = this.fastQueue.dequeue();
+        slotLane = 'fast';
+      } else if (
+        this.activeHeavySlotCount < this.queueConfig.heavySlots &&
+        this.heavyQueue.size() === 0 &&
+        this.fastQueue.size() > 0
+      ) {
+        // Work-conserving dispatch: fast jobs may borrow an idle heavy slot when heavy queue is empty.
+        // Heavy jobs NEVER steal fast slots.
+        nextJob = this.fastQueue.dequeue();
+        slotLane = 'heavy';
+      } else {
+        break;
+      }
+
+      if (!nextJob || !slotLane) break;
+      this.startJob(nextJob, slotLane);
+    }
+
+    this.refreshQueuePositions(true);
+  }
+
+  private startJob(job: InternalBacktestJob, slotLane: BacktestLane): void {
+    const group = job.singleFlightGroup;
+    const hasActiveFollowers = Boolean(group && group.followers.size > 0);
+    if (job.status !== 'queued' && !hasActiveFollowers) return;
+
+    if (slotLane === 'fast') {
+      this.activeFastSlotCount += 1;
+    } else {
+      this.activeHeavySlotCount += 1;
+    }
+    this.activeJobs.add(job);
+
+    const now = Date.now();
+    job.slotLane = slotLane;
+    if (job.status === 'queued') {
+      job.status = 'running';
+      job.startedAt = now;
+      job.waitMs = Math.max(0, now - job.enqueuedAt);
+      job.queuePosition = null;
+      job.queuedAhead = 0;
+      job.stage = 'Подготовка запуска...';
+      job.percent = Math.max(job.percent, 2);
+      this.emitJobEvent(job, 'progress');
+    } else {
+      // Leader caller cancelled while queued, but followers are still waiting
+      job.startedAt = now;
+      job.stage = 'Подготовка запуска...';
+      job.percent = Math.max(job.percent, 2);
+    }
+
+    if (group && group.followers.size > 0) {
+      for (const follower of group.followers) {
+        if (follower.status !== 'queued') continue;
+        follower.status = 'running';
+        follower.startedAt = now;
+        follower.waitMs = Math.max(0, now - follower.enqueuedAt);
+        follower.queuePosition = null;
+        follower.queuedAhead = 0;
+        follower.stage = job.stage;
+        follower.percent = Math.max(follower.percent, job.percent);
+        this.emitJobEvent(follower, 'progress');
+      }
+    }
+
+    void this.runQueuedJob(job, slotLane);
+  }
+
+  private detachSingleFlightGroup(job: InternalBacktestJob): void {
+    const group = job.singleFlightGroup;
+    if (!group) return;
+    if (this.inFlightByCacheKey.get(group.cacheKey) === group) {
+      this.inFlightByCacheKey.delete(group.cacheKey);
+    }
+  }
+
+  private async runQueuedJob(job: InternalBacktestJob, slotLane: BacktestLane): Promise<void> {
+    const group = job.singleFlightGroup;
+
+    const isExecutionStillWanted = () =>
+      !job.abortController.signal.aborted &&
+      (job.status === 'running' || Boolean(group && group.followers.size > 0));
+
+    try {
+      const pythonPayload: Record<string, any> = { ...job.normalized };
+      if (job.normalized.mode === 'ticks_real') {
+        if (!isExecutionStillWanted()) {
+          throw new BacktestHttpError(499, 'Запрос бэктеста отменён.', 'ABORTED');
+        }
+        const alorJwt = await this.resolveAlorJwtForTicks(job.userId);
+        if (alorJwt) {
+          pythonPayload.alor_jwt_token = alorJwt;
+        }
+      }
+
+      if (!isExecutionStillWanted()) {
+        throw new BacktestHttpError(499, 'Запрос бэктеста отменён.', 'ABORTED');
+      }
+
+      const executionTimeoutMs =
+        job.options.timeoutMs ??
+        (job.lane === 'fast'
+          ? this.queueConfig.fastTimeoutMs
+          : this.queueConfig.heavyTimeoutMs);
+
+      const report = await this.executePythonBacktest(pythonPayload, {
+        ...job.options,
+        timeoutMs: executionTimeoutMs,
+        signal: job.abortController.signal,
+        onProgress: (stage, percent) => {
+          if (!isExecutionStillWanted()) return;
+          const clampedPercent = Math.max(job.percent, Math.min(99, percent));
+          const nextStage = stage || job.stage;
+          const changed = clampedPercent !== job.percent || nextStage !== job.stage;
+          if (changed) {
+            job.percent = clampedPercent;
+            job.stage = nextStage;
+            if (job.status === 'running') {
+              this.emitJobEvent(job, 'progress');
+            }
+          }
+          if (group && group.followers.size > 0) {
+            for (const follower of group.followers) {
+              if (follower.status !== 'running') continue;
+              const fPct = Math.max(follower.percent, clampedPercent);
+              if (fPct !== follower.percent || nextStage !== follower.stage) {
+                follower.percent = fPct;
+                follower.stage = nextStage;
+                this.emitJobEvent(follower, 'progress');
+              }
+              follower.options.onProgress?.(follower.stage, follower.percent);
+            }
+          }
+          if (job.status === 'running') {
+            job.options.onProgress?.(job.stage, job.percent);
+          }
+        },
+      });
+
+      this.detachSingleFlightGroup(job);
+
+      if (!isExecutionStillWanted()) {
+        return;
+      }
+
+      // Persist to backtest_result_cache before resolving callers so immediate repeat runs hit cache
+      if (job.cacheKeyInfo?.cacheable && !job.options.bypassResultCache) {
+        try {
+          await this.resultCache.set(
+            {
+              cacheKey: job.cacheKeyInfo.cacheKey,
+              engineVersion: job.cacheKeyInfo.engineVersion,
+              ticker: job.normalized.ticker,
+              strategy: job.normalized.strategy,
+              mode: job.normalized.mode,
+              startDate: job.normalized.start_date,
+              endDate: job.normalized.end_date,
+              userScope: job.cacheKeyInfo.userScope,
+              ttlMs: job.cacheKeyInfo.ttlMs,
+            },
+            report
+          );
+        } catch {
+          // Cache write failures are non-fatal
+        }
+      }
+
+      const nowFinished = Date.now();
+      const dataLoadMs =
+        typeof report.data_load_ms === 'number' && Number.isFinite(report.data_load_ms)
+          ? report.data_load_ms
+          : 0;
+      const simulationMs =
+        typeof report.simulation_ms === 'number' && Number.isFinite(report.simulation_ms)
+          ? report.simulation_ms
+          : 0;
+      const totalMs = Math.max(0, nowFinished - (job.startedAt ?? job.enqueuedAt));
+
+      this.metrics.recordCompleted({
+        waitMs: job.waitMs ?? 0,
+        dataLoadMs,
+        simulationMs,
+        totalMs,
+      });
+
+      if (job.status === 'running') {
+        const runId = this.rememberRunResult(job.userId, job.normalized, report);
+        const reportWithRunId = { ...report, runId };
+        job.status = 'completed';
+        job.finishedAt = nowFinished;
+        job.percent = 100;
+        job.stage = 'Расчёт завершён';
+        job.runId = runId;
+        job.report = reportWithRunId;
+        this.emitJobEvent(job, 'completed');
+        job.listeners.clear();
+        job.resolveCompletion(reportWithRunId);
+      }
+
+      if (group && group.followers.size > 0) {
+        for (const follower of Array.from(group.followers)) {
+          this.activeFollowerJobs.delete(follower);
+          if (follower.status !== 'running' && follower.status !== 'queued') continue;
+          const fRunId = this.rememberRunResult(follower.userId, follower.normalized, report);
+          const fReport = { ...report, runId: fRunId };
+          follower.status = 'completed';
+          follower.finishedAt = nowFinished;
+          follower.queuePosition = null;
+          follower.queuedAhead = 0;
+          follower.percent = 100;
+          follower.stage = 'Расчёт завершён';
+          follower.runId = fRunId;
+          follower.report = fReport;
+          this.metrics.cacheHitsTotal += 1;
+          this.emitJobEvent(follower, 'completed');
+          follower.listeners.clear();
+          follower.resolveCompletion(fReport);
+        }
+        group.followers.clear();
+      }
+    } catch (err: any) {
+      this.detachSingleFlightGroup(job);
+
+      const btErr =
+        err instanceof BacktestHttpError
+          ? err
+          : new BacktestHttpError(
+              500,
+              err?.message || 'Ошибка выполнения бэктеста.',
+              'BACKTEST_ERROR'
+            );
+
+      const nowFinished = Date.now();
+
+      if (job.status === 'running') {
+        job.finishedAt = nowFinished;
+        job.error = btErr.message;
+        job.errorCode = btErr.code;
+
+        if (btErr.code === 'ABORTED' || btErr.status === 499) {
+          job.status = 'cancelled';
+          this.metrics.cancelledTotal += 1;
+          this.emitJobEvent(job, 'cancelled');
+        } else {
+          job.status = 'failed';
+          if (btErr.code === 'TIMEOUT') {
+            this.metrics.timedOutTotal += 1;
+          } else {
+            this.metrics.failedTotal += 1;
+          }
+          this.emitJobEvent(job, 'failed');
+        }
+        job.listeners.clear();
+        job.rejectCompletion(btErr);
+      }
+
+      if (group && group.followers.size > 0) {
+        for (const follower of Array.from(group.followers)) {
+          this.activeFollowerJobs.delete(follower);
+          if (follower.status !== 'running' && follower.status !== 'queued') continue;
+          follower.finishedAt = nowFinished;
+          follower.queuePosition = null;
+          follower.queuedAhead = 0;
+          follower.error = btErr.message;
+          follower.errorCode = btErr.code;
+          if (btErr.code === 'ABORTED' || btErr.status === 499) {
+            follower.status = 'cancelled';
+            this.metrics.cancelledTotal += 1;
+            this.emitJobEvent(follower, 'cancelled');
+          } else {
+            follower.status = 'failed';
+            this.metrics.failedTotal += 1;
+            this.emitJobEvent(follower, 'failed');
+          }
+          follower.listeners.clear();
+          follower.rejectCompletion(btErr);
+        }
+        group.followers.clear();
+      }
+    } finally {
+      this.detachSingleFlightGroup(job);
+      this.activeJobs.delete(job);
+      if (slotLane === 'fast') {
+        this.activeFastSlotCount = Math.max(0, this.activeFastSlotCount - 1);
+      } else {
+        this.activeHeavySlotCount = Math.max(0, this.activeHeavySlotCount - 1);
+      }
+      this.pumpQueue();
+    }
+  }
+
+  private cancelJobInternal(job: InternalBacktestJob): BacktestJobSnapshot {
+    if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+      return this.buildJobSnapshot(job);
+    }
+
+    const cancelErr = new BacktestHttpError(499, 'Запрос бэктеста отменён.', 'ABORTED');
+    const group = job.singleFlightGroup;
+
+    // Follower cancellation never aborts the shared leader unless nobody else is waiting
+    if (job.isFollower) {
+      this.activeFollowerJobs.delete(job);
+      if (group) {
+        group.followers.delete(job);
+      }
+      job.status = 'cancelled';
+      job.finishedAt = Date.now();
+      job.queuePosition = null;
+      job.queuedAhead = 0;
+      job.stage = 'Отменено';
+      job.error = cancelErr.message;
+      job.errorCode = cancelErr.code;
+      this.metrics.cancelledTotal += 1;
+      this.emitJobEvent(job, 'cancelled');
+      job.listeners.clear();
+      job.rejectCompletion(cancelErr);
+
+      if (group && group.leaderCancelledByCaller && group.followers.size === 0) {
+        this.detachSingleFlightGroup(group.leader);
+        if (group.leader.lane === 'fast') {
+          this.fastQueue.remove((item) => item.jobId === group.leader.jobId);
+        } else {
+          this.heavyQueue.remove((item) => item.jobId === group.leader.jobId);
+        }
+        group.leader.abortController.abort();
+        this.refreshQueuePositions(true);
+      }
+      return this.buildJobSnapshot(job);
+    }
+
+    // Leader cancellation while active followers remain: detach caller cleanly, keep shared work alive
+    if (group && group.followers.size > 0) {
+      group.leaderCancelledByCaller = true;
+      job.status = 'cancelled';
+      job.finishedAt = Date.now();
+      job.queuePosition = null;
+      job.queuedAhead = 0;
+      job.stage = 'Отменено';
+      job.error = cancelErr.message;
+      job.errorCode = cancelErr.code;
+      this.metrics.cancelledTotal += 1;
+      this.emitJobEvent(job, 'cancelled');
+      job.listeners.clear();
+      job.rejectCompletion(cancelErr);
+      return this.buildJobSnapshot(job);
+    }
+
+    this.detachSingleFlightGroup(job);
+
+    if (job.status === 'queued') {
+      if (job.lane === 'fast') {
+        this.fastQueue.remove((item) => item.jobId === job.jobId);
+      } else {
+        this.heavyQueue.remove((item) => item.jobId === job.jobId);
+      }
+      job.status = 'cancelled';
+      job.finishedAt = Date.now();
+      job.queuePosition = null;
+      job.queuedAhead = 0;
+      job.stage = 'Отменено';
+      job.error = cancelErr.message;
+      job.errorCode = cancelErr.code;
+      this.metrics.cancelledTotal += 1;
+      this.emitJobEvent(job, 'cancelled');
+      job.listeners.clear();
+      job.rejectCompletion(cancelErr);
+      this.refreshQueuePositions(true);
+      return this.buildJobSnapshot(job);
+    }
+
+    // Running leader with no followers
+    job.status = 'cancelled';
+    job.finishedAt = Date.now();
+    job.stage = 'Отменено';
+    job.error = cancelErr.message;
+    job.errorCode = cancelErr.code;
+    this.metrics.cancelledTotal += 1;
+    this.emitJobEvent(job, 'cancelled');
+    job.listeners.clear();
+    job.rejectCompletion(cancelErr);
+    job.abortController.abort();
+    return this.buildJobSnapshot(job);
+  }
+
+  private hasAlorBrokerToken(userId: string): boolean {
+    try {
+      return Boolean(userStore.getDecryptedBrokerToken(userId, 'alor'));
+    } catch {
+      return false;
+    }
+  }
+
+  private createJobShell(
+    userId: string,
+    lane: BacktestLane,
+    normalized: NormalizedBacktestPayload,
+    options: RunBacktestOptions,
+    cacheKeyInfo: BacktestCacheKeyResult | null
+  ): InternalBacktestJob {
+    const jobId = `btj_${crypto.randomBytes(12).toString('hex')}`;
+    let resolveCompletion!: (report: Record<string, any>) => void;
+    let rejectCompletion!: (err: Error) => void;
+    const completionPromise = new Promise<Record<string, any>>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    // Prevent UnhandledPromiseRejection when job is consumed asynchronously via /api/backtest/jobs
+    completionPromise.catch(() => {});
+
+    return {
+      jobId,
+      userId,
+      lane,
+      slotLane: null,
+      normalized,
+      options,
+      cacheKeyInfo,
+      singleFlightGroup: null,
+      isFollower: false,
+      status: 'queued',
+      queuePosition: null,
+      queuedAhead: 0,
+      stage: 'В очереди на расчёт',
+      percent: 0,
+      enqueuedAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      waitMs: null,
+      abortController: new AbortController(),
+      listeners: new Set(),
+      completionPromise,
+      resolveCompletion,
+      rejectCompletion,
+    };
+  }
+
+  private attachFollowerToSingleFlight(
+    group: SingleFlightGroup,
+    callerUser: StoredUser,
+    lane: BacktestLane,
+    normalized: NormalizedBacktestPayload,
+    options: RunBacktestOptions,
+    cacheKeyInfo: BacktestCacheKeyResult
+  ): InternalBacktestJob {
+    const follower = this.createJobShell(callerUser.id, lane, normalized, options, cacheKeyInfo);
+    follower.singleFlightGroup = group;
+    follower.isFollower = true;
+
+    const leader = group.leader;
+    const leaderIsRunning = this.activeJobs.has(leader) || leader.status === 'running';
+    if (leaderIsRunning) {
+      follower.status = 'running';
+      follower.startedAt = Date.now();
+      follower.waitMs = 0;
+      follower.queuePosition = null;
+      follower.queuedAhead = 0;
+      follower.stage = leader.stage || 'Выполнение симуляции...';
+      follower.percent = leader.percent;
+    } else {
+      follower.status = 'queued';
+      follower.queuePosition = leader.queuePosition;
+      follower.queuedAhead = leader.queuedAhead;
+      follower.stage = leader.stage || 'В очереди на расчёт';
+      follower.percent = leader.percent;
+    }
+
+    group.followers.add(follower);
+    this.activeFollowerJobs.add(follower);
+    this.jobsById.set(follower.jobId, follower);
+    this.metrics.enqueuedTotal += 1;
+    return follower;
+  }
+
+  private async createAndEnqueueJob(
+    rawBody: unknown,
+    callerUser: StoredUser,
+    options: RunBacktestOptions = {}
+  ): Promise<InternalBacktestJob> {
+    if (this.isShuttingDown) {
+      throw new BacktestHttpError(
+        503,
+        'Сервер перезапускается. Повторите запуск бэктеста через пару секунд.',
+        'SERVICE_SHUTTING_DOWN'
+      );
+    }
+
+    const normalized = validateAndNormalizeBacktestRequest(rawBody, callerUser);
+
+    if (this.countUserPendingJobs(callerUser.id) >= this.queueConfig.maxQueuedPerUser) {
+      throw new BacktestHttpError(
+        429,
+        `У вас уже запущено или ожидает максимум бэктестов (${this.queueConfig.maxQueuedPerUser}). Дождитесь завершения или отмените один из них.`,
+        'USER_QUEUE_LIMIT'
+      );
+    }
+    if (!options.skipRateLimit) {
+      this.checkUserRateLimit(callerUser.id);
+    }
+    if (options.signal?.aborted) {
+      throw new BacktestHttpError(499, 'Запрос бэктеста отменён клиентом.', 'ABORTED');
+    }
+
+    this.pruneTerminalJobs();
+
+    const lane = classifyBacktestLane(normalized.mode, normalized.start_date, normalized.end_date);
+    const hasAlorToken =
+      normalized.mode === 'ticks_real' ? this.hasAlorBrokerToken(callerUser.id) : false;
+    const cacheKeyInfo = buildBacktestCacheKey(normalized, {
+      engineVersion: this.engineVersion,
+      userId: callerUser.id,
+      hasAlorToken,
+    });
+    const allowSingleFlight = normalized.use_cache !== false && !options.bypassSingleFlight;
+
+    // 1. Fast-path single-flight check (identical job already in-flight)
+    if (allowSingleFlight) {
+      const existing = this.inFlightByCacheKey.get(cacheKeyInfo.cacheKey);
+      if (existing && existing.leader.options.pythonExecutable === options.pythonExecutable) {
+        return this.attachFollowerToSingleFlight(
+          existing,
+          callerUser,
+          lane,
+          normalized,
+          options,
+          cacheKeyInfo
+        );
+      }
+    }
+
+    // 2. Persistent result cache check (PG gzip / local LRU fallback)
+    if (cacheKeyInfo.cacheable && !options.bypassResultCache) {
+      const cachedReport = await this.resultCache.get(cacheKeyInfo.cacheKey);
+      if (this.isShuttingDown) {
+        throw new BacktestHttpError(
+          503,
+          'Сервер перезапускается. Повторите запуск бэктеста через пару секунд.',
+          'SERVICE_SHUTTING_DOWN'
+        );
+      }
+      if (options.signal?.aborted) {
+        throw new BacktestHttpError(499, 'Запрос бэктеста отменён клиентом.', 'ABORTED');
+      }
+      if (cachedReport) {
+        const now = Date.now();
+        const runId = this.rememberRunResult(callerUser.id, normalized, cachedReport);
+        const reportWithRunId = { ...cachedReport, runId };
+        const cachedJob = this.createJobShell(
+          callerUser.id,
+          lane,
+          normalized,
+          options,
+          cacheKeyInfo
+        );
+        cachedJob.status = 'completed';
+        cachedJob.startedAt = now;
+        cachedJob.finishedAt = now;
+        cachedJob.waitMs = 0;
+        cachedJob.percent = 100;
+        cachedJob.stage = 'Загружено из кэша результатов';
+        cachedJob.runId = runId;
+        cachedJob.report = reportWithRunId;
+        this.jobsById.set(cachedJob.jobId, cachedJob);
+        this.metrics.enqueuedTotal += 1;
+        this.metrics.cacheHitsTotal += 1;
+        cachedJob.resolveCompletion(reportWithRunId);
+        return cachedJob;
+      }
+
+      // Re-check single-flight after async cache lookup to catch simultaneous cold-cache arrivals
+      if (allowSingleFlight) {
+        const existingAfterLookup = this.inFlightByCacheKey.get(cacheKeyInfo.cacheKey);
+        if (
+          existingAfterLookup &&
+          existingAfterLookup.leader.options.pythonExecutable === options.pythonExecutable
+        ) {
+          return this.attachFollowerToSingleFlight(
+            existingAfterLookup,
+            callerUser,
+            lane,
+            normalized,
+            options,
+            cacheKeyInfo
+          );
+        }
+      }
+    }
+
+    if (this.fastQueue.size() + this.heavyQueue.size() >= this.queueConfig.maxGlobalQueued) {
+      throw new BacktestHttpError(
+        429,
+        'Очередь бэктестов временно переполнена. Повторите попытку через пару секунд.',
+        'QUEUE_FULL'
+      );
+    }
+
+    const job = this.createJobShell(callerUser.id, lane, normalized, options, cacheKeyInfo);
+
+    if (allowSingleFlight) {
+      const group: SingleFlightGroup = {
+        cacheKey: cacheKeyInfo.cacheKey,
+        leader: job,
+        followers: new Set(),
+        leaderCancelledByCaller: false,
+      };
+      job.singleFlightGroup = group;
+      this.inFlightByCacheKey.set(cacheKeyInfo.cacheKey, group);
+    }
+
+    this.jobsById.set(job.jobId, job);
+    this.metrics.enqueuedTotal += 1;
+
+    if (lane === 'fast') {
+      this.fastQueue.enqueue(job);
+    } else {
+      this.heavyQueue.enqueue(job);
+    }
+
+    this.refreshQueuePositions(false);
+    this.pumpQueue();
+    return job;
+  }
+
+  public async enqueueBacktestJob(
+    rawBody: unknown,
+    callerUser: StoredUser,
+    options: RunBacktestOptions = {}
+  ): Promise<BacktestJobSnapshot> {
+    const job = await this.createAndEnqueueJob(rawBody, callerUser, options);
+    return this.buildJobSnapshot(job);
+  }
+
+  public getJobSnapshot(jobId: string, callerUser: StoredUser): BacktestJobSnapshot {
+    const job = this.lookupAuthorizedJob(jobId, callerUser);
+    return this.buildJobSnapshot(job);
+  }
+
+  public subscribeToJob(
+    jobId: string,
+    callerUser: StoredUser,
+    listener: BacktestJobListener
+  ): { initialEvent: BacktestJobEventType; snapshot: BacktestJobSnapshot; unsubscribe: () => void } {
+    const job = this.lookupAuthorizedJob(jobId, callerUser);
+    const initialEvent: BacktestJobEventType =
+      job.status === 'running' ? 'progress' : job.status;
+    const snapshot = this.buildJobSnapshot(job, job.status === 'completed');
+
+    if (job.status === 'queued' || job.status === 'running') {
+      job.listeners.add(listener);
+    }
+
+    return {
+      initialEvent,
+      snapshot,
+      unsubscribe: () => {
+        job.listeners.delete(listener);
+      },
+    };
+  }
+
+  public cancelBacktestJob(jobId: string, callerUser: StoredUser): BacktestJobSnapshot {
+    const job = this.lookupAuthorizedJob(jobId, callerUser);
+    return this.cancelJobInternal(job);
   }
 
   private async resolveAlorJwtForTicks(userId: string): Promise<string | undefined> {
@@ -1155,56 +2134,121 @@ class BacktestService {
     }
   }
 
+  public getActiveProcessCount(): number {
+    return this.activeChildren.size + this.workerPool.getActiveProcessCount();
+  }
+
+  public async shutdown(graceMs = 3000): Promise<void> {
+    this.isShuttingDown = true;
+
+    const shutdownErr = new BacktestHttpError(
+      503,
+      'Сервер перезапускается, расчёт бэктеста был остановлен. Повторите запуск через пару секунд.',
+      'SERVICE_SHUTTING_DOWN'
+    );
+
+    // Drain and fail all queued jobs (plus any single-flight followers) immediately
+    const drained = [...this.fastQueue.drainAll(), ...this.heavyQueue.drainAll()];
+    const now = Date.now();
+    for (const job of drained) {
+      this.detachSingleFlightGroup(job);
+      if (job.status === 'queued') {
+        job.status = 'failed';
+        job.finishedAt = now;
+        job.queuePosition = null;
+        job.queuedAhead = 0;
+        job.error = shutdownErr.message;
+        job.errorCode = shutdownErr.code;
+        this.metrics.failedTotal += 1;
+        this.emitJobEvent(job, 'failed');
+        job.listeners.clear();
+        job.rejectCompletion(shutdownErr);
+      }
+      if (job.singleFlightGroup && job.singleFlightGroup.followers.size > 0) {
+        for (const follower of Array.from(job.singleFlightGroup.followers)) {
+          this.activeFollowerJobs.delete(follower);
+          if (follower.status !== 'queued' && follower.status !== 'running') continue;
+          follower.status = 'failed';
+          follower.finishedAt = now;
+          follower.queuePosition = null;
+          follower.queuedAhead = 0;
+          follower.error = shutdownErr.message;
+          follower.errorCode = shutdownErr.code;
+          this.metrics.failedTotal += 1;
+          this.emitJobEvent(follower, 'failed');
+          follower.listeners.clear();
+          follower.rejectCompletion(shutdownErr);
+        }
+        job.singleFlightGroup.followers.clear();
+      }
+    }
+    this.inFlightByCacheKey.clear();
+
+    const entries = Array.from(this.activeChildren);
+    const poolShutdownPromise = this.workerPool.shutdown(graceMs);
+
+    if (entries.length === 0) {
+      await poolShutdownPromise;
+      return;
+    }
+
+    const waitPromises = entries.map(
+      (entry) =>
+        new Promise<void>((resolve) => {
+          if (entry.child.exitCode !== null || entry.child.signalCode !== null) {
+            this.activeChildren.delete(entry);
+            resolve();
+            return;
+          }
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            this.activeChildren.delete(entry);
+            resolve();
+          };
+          entry.child.once('close', finish);
+          entry.child.once('exit', finish);
+          entry.terminate('shutdown', graceMs);
+        })
+    );
+
+    await Promise.race([
+      Promise.all([poolShutdownPromise, ...waitPromises]),
+      new Promise<void>((resolve) => {
+        const hardTimer = setTimeout(resolve, graceMs + 600);
+        if (typeof hardTimer.unref === 'function') {
+          hardTimer.unref();
+        }
+      }),
+    ]);
+  }
+
   public async runBacktest(
     rawBody: unknown,
     callerUser: StoredUser,
     options: RunBacktestOptions = {}
   ): Promise<Record<string, any>> {
-    const normalized = validateAndNormalizeBacktestRequest(rawBody, callerUser);
+    const job = await this.createAndEnqueueJob(rawBody, callerUser, options);
 
-    if (this.activeUsers.has(callerUser.id)) {
-      throw new BacktestHttpError(
-        429,
-        'У вас уже выполняется один бэктест. Дождитесь завершения или отмените текущий расчёт.',
-        'USER_CONCURRENCY_LIMIT'
-      );
-    }
-    if (this.activeGlobalCount >= MAX_GLOBAL_CONCURRENT) {
-      throw new BacktestHttpError(
-        429,
-        'Сервер бэктестирования временно занят другими расчётами. Повторите попытку через пару секунд.',
-        'GLOBAL_CONCURRENCY_LIMIT'
-      );
-    }
-    if (!options.skipRateLimit) {
-      this.checkUserRateLimit(callerUser.id);
-    }
+    const onExternalAbort = () => {
+      this.cancelJobInternal(job);
+    };
 
-    if (options.signal?.aborted) {
-      throw new BacktestHttpError(499, 'Запрос бэктеста отменён клиентом.', 'ABORTED');
+    if (options.signal) {
+      if (options.signal.aborted) {
+        this.cancelJobInternal(job);
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
-
-    this.activeUsers.add(callerUser.id);
-    this.activeGlobalCount += 1;
 
     try {
-      const pythonPayload: Record<string, any> = { ...normalized };
-      if (normalized.mode === 'ticks_real') {
-        const alorJwt = await this.resolveAlorJwtForTicks(callerUser.id);
-        if (alorJwt) {
-          pythonPayload.alor_jwt_token = alorJwt;
-        }
-      }
-
-      const report = await this.executePythonBacktest(pythonPayload, options);
-      const runId = this.rememberRunResult(callerUser.id, normalized, report);
-      return {
-        ...report,
-        runId,
-      };
+      return await job.completionPromise;
     } finally {
-      this.activeUsers.delete(callerUser.id);
-      this.activeGlobalCount = Math.max(0, this.activeGlobalCount - 1);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -1212,17 +2256,35 @@ class BacktestService {
     pythonPayload: Record<string, any>,
     options: RunBacktestOptions
   ): Promise<Record<string, any>> {
+    const timeoutMs = options.timeoutMs ?? this.queueConfig.fastTimeoutMs;
+
+    if (this.workerPool.isEnabled() && !options.pythonExecutable) {
+      return this.workerPool.runJob(pythonPayload, {
+        timeoutMs,
+        maxOutputBytes: MAX_STDOUT_BYTES,
+        signal: options.signal,
+        onProgress: options.onProgress,
+      });
+    }
+
     const pythonExe = options.pythonExecutable || 'python3';
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const childEnv = buildSafePythonEnv();
+    const isolationCfg = resolveBacktestIsolationConfig();
+    const childEnv = buildSafePythonEnv(isolationCfg, timeoutMs);
+    const useSystemd = isSystemdRunAvailable(isolationCfg, childEnv);
+    const spawnCmd = buildBacktestSpawnCommand(
+      pythonExe,
+      ['-m', 'trading_bot.backtest_engine', '--json'],
+      isolationCfg,
+      useSystemd
+    );
     const serializedInput = JSON.stringify(pythonPayload);
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      let killedReason: 'timeout' | 'abort' | 'overflow' | null = null;
+      let killedReason: 'timeout' | 'abort' | 'overflow' | 'shutdown' | null = null;
       let killTimer: NodeJS.Timeout | null = null;
 
-      const child = spawn(pythonExe, ['-m', 'trading_bot.backtest_engine', '--json'], {
+      const child = spawn(spawnCmd.command, spawnCmd.args, {
         cwd: process.cwd(),
         env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1231,7 +2293,7 @@ class BacktestService {
 
       if (child.pid) {
         try {
-          os.setPriority(child.pid, 10);
+          os.setPriority(child.pid, isolationCfg.nice);
         } catch {
           // Ignore EPERM/ESRCH if container restricts priority changes
         }
@@ -1241,16 +2303,26 @@ class BacktestService {
       let stdoutBytes = 0;
       const stderrChunks: Buffer[] = [];
       let stderrBytes = 0;
+      let stderrLineBuf = '';
 
-      const cleanupListeners = () => {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        if (killTimer) clearTimeout(killTimer);
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onAbort);
+      const handleStderrLine = (line: string) => {
+        if (!line) return;
+        const progress = parsePythonProgressLine(line);
+        if (progress) {
+          options.onProgress?.(progress.stage, progress.percent);
+          return;
+        }
+        if (stderrBytes < 65_536) {
+          const buf = Buffer.from(`${line}\n`, 'utf-8');
+          stderrChunks.push(buf);
+          stderrBytes += buf.length;
         }
       };
 
-      const terminateChild = (reason: 'timeout' | 'abort' | 'overflow') => {
+      const terminateChild = (
+        reason: 'timeout' | 'abort' | 'overflow' | 'shutdown',
+        graceMs = 2000
+      ) => {
         if (killedReason) return;
         killedReason = reason;
         try {
@@ -1264,9 +2336,27 @@ class BacktestService {
           } catch {
             // ignore
           }
-        }, 2000);
+        }, graceMs);
         if (typeof killTimer.unref === 'function') {
           killTimer.unref();
+        }
+      };
+
+      const trackedEntry: TrackedBacktestChild = {
+        child,
+        terminate: terminateChild,
+      };
+      this.activeChildren.add(trackedEntry);
+      child.once('exit', () => {
+        this.activeChildren.delete(trackedEntry);
+      });
+
+      const cleanupListeners = () => {
+        this.activeChildren.delete(trackedEntry);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
         }
       };
 
@@ -1280,6 +2370,10 @@ class BacktestService {
         } else {
           options.signal.addEventListener('abort', onAbort, { once: true });
         }
+      }
+
+      if (this.isShuttingDown) {
+        terminateChild('shutdown');
       }
 
       const timeoutTimer = setTimeout(() => {
@@ -1299,9 +2393,16 @@ class BacktestService {
       });
 
       child.stderr.on('data', (chunk: Buffer) => {
-        if (stderrBytes < 65_536) {
-          stderrChunks.push(chunk);
-          stderrBytes += chunk.length;
+        stderrLineBuf += chunk.toString('utf-8');
+        const lines = stderrLineBuf.split(/\r?\n/);
+        stderrLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          handleStderrLine(line);
+        }
+        // Guard against unbounded single-line stderr without newlines
+        if (stderrLineBuf.length > 65_536) {
+          handleStderrLine(stderrLineBuf.slice(0, 65_536));
+          stderrLineBuf = '';
         }
       });
 
@@ -1327,6 +2428,21 @@ class BacktestService {
         settled = true;
         cleanupListeners();
 
+        if (stderrLineBuf) {
+          handleStderrLine(stderrLineBuf);
+          stderrLineBuf = '';
+        }
+
+        if (killedReason === 'shutdown') {
+          reject(
+            new BacktestHttpError(
+              503,
+              'Сервер перезапускается, расчёт бэктеста был остановлен. Повторите запуск через пару секунд.',
+              'SERVICE_SHUTTING_DOWN'
+            )
+          );
+          return;
+        }
         if (killedReason === 'abort') {
           reject(new BacktestHttpError(499, 'Запрос бэктеста отменён.', 'ABORTED'));
           return;
@@ -1416,4 +2532,4 @@ class BacktestService {
   }
 }
 
-export const backtestService = new BacktestService();
+export const backtestService = new BacktestService(undefined, backtestResultCache);

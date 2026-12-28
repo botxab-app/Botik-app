@@ -2,6 +2,7 @@ import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketp
 import {
   BacktestCandlePoint,
   BacktestCapabilities,
+  BacktestJobSnapshot,
   BacktestReport,
   BacktestRunRequest,
   SaveBacktestRequest,
@@ -770,6 +771,323 @@ export const botApiService = {
         return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
       }
       return { success: false, error: e?.message || 'Сетевая ошибка при запуске бэктеста' };
+    }
+  },
+
+  async enqueueBacktestJob(
+    payload: BacktestRunRequest,
+    signal?: AbortSignal
+  ): Promise<{ success: boolean; data?: BacktestJobSnapshot; error?: string; code?: string }> {
+    try {
+      const res = await fetch('/api/backtest/jobs', {
+        method: 'POST',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+        signal,
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          error: json?.error || `Ошибка сервера (${res.status})`,
+          code: json?.code,
+        };
+      }
+      return {
+        success: true,
+        data: json.data as BacktestJobSnapshot,
+      };
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+      }
+      return { success: false, error: e?.message || 'Сетевая ошибка при постановке бэктеста в очередь' };
+    }
+  },
+
+  async getBacktestJob(
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    success: boolean;
+    data?: BacktestJobSnapshot;
+    error?: string;
+    code?: string;
+    status?: number;
+  }> {
+    try {
+      const res = await fetch(`/api/backtest/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+        signal,
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          status: res.status,
+          error: json?.error || `Ошибка сервера (${res.status})`,
+          code: json?.code,
+        };
+      }
+      return {
+        success: true,
+        status: res.status,
+        data: json.data as BacktestJobSnapshot,
+      };
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+      }
+      return { success: false, error: e?.message || 'Сетевая ошибка при проверке статуса бэктеста' };
+    }
+  },
+
+  async cancelBacktestJob(
+    jobId: string
+  ): Promise<{ success: boolean; data?: BacktestJobSnapshot; error?: string }> {
+    try {
+      const res = await fetch(`/api/backtest/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          error: json?.error || `Ошибка сервера (${res.status})`,
+        };
+      }
+      return { success: true, data: json.data as BacktestJobSnapshot };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Ошибка отмены бэктеста' };
+    }
+  },
+
+  async runBacktestWithProgress(
+    payload: BacktestRunRequest,
+    options: {
+      signal?: AbortSignal;
+      onJobCreated?: (jobId: string) => void;
+      onProgress?: (snapshot: BacktestJobSnapshot) => void;
+      onStreamNotice?: (notice: string | null) => void;
+    } = {}
+  ): Promise<{ success: boolean; data?: BacktestReport; error?: string; code?: string }> {
+    const { signal, onJobCreated, onProgress, onStreamNotice } = options;
+
+    const enqueueRes = await this.enqueueBacktestJob(payload, signal);
+    if (!enqueueRes.success || !enqueueRes.data) {
+      return {
+        success: false,
+        error: enqueueRes.error || 'Не удалось поставить бэктест в очередь',
+        code: enqueueRes.code,
+      };
+    }
+
+    const initial = enqueueRes.data;
+    const jobId = initial.jobId;
+    onJobCreated?.(jobId);
+    onProgress?.(initial);
+
+    const resolveTerminalSnapshot = async (
+      snap: BacktestJobSnapshot
+    ): Promise<{ success: boolean; data?: BacktestReport; error?: string; code?: string } | null> => {
+      if (snap.status === 'completed') {
+        if (snap.report) {
+          return { success: true, data: snap.report };
+        }
+        const fullRes = await this.getBacktestJob(jobId, signal);
+        if (fullRes.success && fullRes.data?.report) {
+          return { success: true, data: fullRes.data.report };
+        }
+        return {
+          success: false,
+          error: fullRes.error || 'Отчёт бэктеста недоступен. Повторите запуск.',
+          code: fullRes.code,
+        };
+      }
+      if (snap.status === 'failed') {
+        return {
+          success: false,
+          error: snap.error || 'Ошибка выполнения исторического расчёта.',
+          code: snap.errorCode || 'ENGINE_FAILED',
+        };
+      }
+      if (snap.status === 'cancelled') {
+        return {
+          success: false,
+          error: snap.error || 'Расчёт бэктеста отменён',
+          code: 'ABORTED',
+        };
+      }
+      return null;
+    };
+
+    const initialTerminal = await resolveTerminalSnapshot(initial);
+    if (initialTerminal) {
+      return initialTerminal;
+    }
+
+    let cancelRequested = false;
+    const triggerRemoteCancel = () => {
+      if (cancelRequested) return;
+      cancelRequested = true;
+      void this.cancelBacktestJob(jobId);
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        triggerRemoteCancel();
+        return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+      }
+      signal.addEventListener('abort', triggerRemoteCancel, { once: true });
+    }
+
+    const sleepWithAbort = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+    try {
+      // Primary path: authenticated SSE stream via fetch() (no token in query string)
+      try {
+        const streamRes = await fetch(`/api/backtest/jobs/${encodeURIComponent(jobId)}/stream`, {
+          method: 'GET',
+          headers: {
+            ...getClientAuthHeaders(),
+            Accept: 'text/event-stream',
+          },
+          credentials: 'include',
+          signal,
+        });
+
+        if (streamRes.status === 404) {
+          return {
+            success: false,
+            error: 'Задача бэктеста не найдена (возможно, сервер был перезапущен). Повторите запуск.',
+            code: 'JOB_NOT_FOUND',
+          };
+        }
+
+        if (streamRes.ok && streamRes.body) {
+          const reader = streamRes.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop() ?? '';
+
+            for (const frame of frames) {
+              if (!frame.trim()) continue;
+              const dataLines: string[] = [];
+              for (const line of frame.split(/\r?\n/)) {
+                if (line.startsWith('data:')) {
+                  dataLines.push(line.slice(5).trimStart());
+                }
+              }
+              if (dataLines.length === 0) continue;
+              const rawData = dataLines.join('\n');
+              let snap: BacktestJobSnapshot | null = null;
+              try {
+                snap = JSON.parse(rawData) as BacktestJobSnapshot;
+              } catch {
+                snap = null;
+              }
+              if (!snap || typeof snap !== 'object') continue;
+              onStreamNotice?.(null);
+              onProgress?.(snap);
+              const terminal = await resolveTerminalSnapshot(snap);
+              if (terminal) {
+                try {
+                  await reader.cancel();
+                } catch {
+                  // ignore
+                }
+                return terminal;
+              }
+            }
+          }
+        }
+      } catch (e: any) {
+        if (signal?.aborted || e?.name === 'AbortError') {
+          return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+        }
+        // Fall through to resilient polling fallback below
+      }
+
+      if (signal?.aborted) {
+        return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+      }
+
+      // Fallback path: poll GET /api/backtest/jobs/:id if SSE stream disconnected early
+      onStreamNotice?.('Соединение с потоком прогресса прервано — опрашиваем статус расчёта...');
+      let consecutiveErrors = 0;
+
+      for (let attempt = 0; attempt < 360; attempt++) {
+        if (signal?.aborted) {
+          return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+        }
+        const pollRes = await this.getBacktestJob(jobId, signal);
+        if (pollRes.code === 'ABORTED' || signal?.aborted) {
+          return { success: false, error: 'Расчёт бэктеста отменён', code: 'ABORTED' };
+        }
+        if (pollRes.status === 404 || pollRes.code === 'JOB_NOT_FOUND') {
+          return {
+            success: false,
+            error: 'Задача бэктеста не найдена (возможно, сервер был перезапущен). Повторите запуск.',
+            code: 'JOB_NOT_FOUND',
+          };
+        }
+        if (pollRes.success && pollRes.data) {
+          consecutiveErrors = 0;
+          onProgress?.(pollRes.data);
+          const terminal = await resolveTerminalSnapshot(pollRes.data);
+          if (terminal) {
+            onStreamNotice?.(null);
+            return terminal;
+          }
+        } else {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 6) {
+            return {
+              success: false,
+              error: pollRes.error || 'Потеряна связь с сервером во время бэктеста.',
+              code: pollRes.code,
+            };
+          }
+        }
+        await sleepWithAbort(1200);
+      }
+
+      return {
+        success: false,
+        error: 'Превышено время ожидания статуса бэктеста.',
+        code: 'TIMEOUT',
+      };
+    } finally {
+      onStreamNotice?.(null);
+      if (signal) {
+        signal.removeEventListener('abort', triggerRemoteCancel);
+      }
     }
   },
 

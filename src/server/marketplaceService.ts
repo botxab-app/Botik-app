@@ -6,10 +6,15 @@ import { bonusService } from './bonusService';
 import { botProcessManager } from './botProcessManager';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { backtestStore } from './backtestStore';
-import { SavedBacktestRecord } from '../types/backtest';
+import { SavedBacktestMeta, SavedBacktestRecord } from '../types/backtest';
 import { PresetConfig, PublicMarketplacePreset, VerifiedBacktestSummary } from '../types/bot';
 
-function buildVerifiedBacktestSummary(rec: SavedBacktestRecord): VerifiedBacktestSummary {
+function buildVerifiedBacktestSummary(
+  rec: Pick<
+    SavedBacktestMeta,
+    'id' | 'title' | 'ticker' | 'strategy' | 'timeframe' | 'mode' | 'startDate' | 'endDate' | 'summary'
+  >
+): VerifiedBacktestSummary {
   return {
     backtestId: rec.id,
     title: rec.title,
@@ -610,6 +615,28 @@ class MarketplaceService {
             this.cache.set(mktId, rec);
             this.upsertPostgres(rec).catch(() => {});
             cacheChanged = true;
+
+            // In PG-only BacktestStore mode (no RAM cache), hydrate verified backtest metadata asynchronously
+            if (!ownedBt && preset.verifiedBacktestId) {
+              const targetBtId = preset.verifiedBacktestId;
+              const targetUserId = u.id;
+              void backtestStore
+                .getMetaIfOwned(targetBtId, targetUserId)
+                .then((btMeta) => {
+                  if (!btMeta) return;
+                  const existingRec = this.cache.get(mktId);
+                  if (!existingRec) return;
+                  existingRec.presetConfig = {
+                    ...existingRec.presetConfig,
+                    verifiedBacktestId: btMeta.id,
+                    verifiedBacktestSummary: buildVerifiedBacktestSummary(btMeta),
+                  };
+                  existingRec.updatedAt = new Date().toISOString();
+                  this.cache.set(mktId, existingRec);
+                  this.upsertPostgres(existingRec).catch(() => {});
+                })
+                .catch(() => {});
+            }
           }
 
           return preset;
@@ -711,23 +738,23 @@ class MarketplaceService {
       typeof preset.verifiedBacktestId === 'string' ? preset.verifiedBacktestId.trim() : '';
 
     if (requestedBtId) {
-      const btRec = await backtestStore.getRecordByIdRaw(requestedBtId);
-      if (!btRec) {
+      const btMeta = await backtestStore.getMetaByIdRaw(requestedBtId);
+      if (!btMeta) {
         return {
           success: false,
           status: 404,
           error: 'Выбранный сохранённый бэктест не найден. Выберите другой отчёт или снимите привязку.'
         };
       }
-      if (btRec.userId !== userId) {
+      if (btMeta.userId !== userId) {
         return {
           success: false,
           status: 403,
           error: 'Доступ запрещён: к шаблону можно прикрепить только собственный бэктест.'
         };
       }
-      verifiedBacktestId = btRec.id;
-      verifiedBacktestSummary = buildVerifiedBacktestSummary(btRec);
+      verifiedBacktestId = btMeta.id;
+      verifiedBacktestSummary = buildVerifiedBacktestSummary(btMeta);
     }
 
     const cleanPrice = Math.max(0, Math.round(Number(priceBonus) || 0));

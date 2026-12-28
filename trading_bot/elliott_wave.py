@@ -1570,6 +1570,7 @@ class ElliottWaveTracker:
         self._last_signal_bar_key: Optional[str] = None
         self._last_signal_value: Optional[str] = None
         self._last_status: Dict[str, Any] = self._empty_status()
+        self._last_eval_fingerprint: Optional[Tuple[Any, ...]] = None
 
     def _empty_status(self) -> Dict[str, Any]:
         return {
@@ -1596,6 +1597,7 @@ class ElliottWaveTracker:
         self._last_signal_bar_key = None
         self._last_signal_value = None
         self._last_status = self._empty_status()
+        self._last_eval_fingerprint = None
 
     def get_status(self) -> Dict[str, Any]:
         return dict(self._last_status)
@@ -1605,14 +1607,25 @@ class ElliottWaveTracker:
         Анализирует массив свечей из CandleStore и возвращает сигнал и детальную волновую разметку.
         """
         valid = valid_indicator_candles(candles)
-        if closed_only and len(valid) > 15:
-            eval_candles = valid
-        else:
-            eval_candles = valid
+        eval_candles = valid
 
         if len(eval_candles) < max(10, self.pivot_bars * 3):
+            self._last_eval_fingerprint = None
             self._last_status = self._empty_status()
             return self.get_status()
+
+        # Точный слепок валидных OHLCV: при повторном вызове на неизменённой серии
+        # пропускаем тяжёлый проход пивотов и всех 7 чек-листов (с сохранением дедупликации сигнала).
+        fingerprint = tuple(
+            (c.get("time"), c.get("open"), c.get("high"), c.get("low"), c.get("close"))
+            for c in eval_candles
+        )
+        if self._last_eval_fingerprint is not None and fingerprint == self._last_eval_fingerprint:
+            if self._last_status.get("signal") is not None:
+                self._last_status = dict(self._last_status)
+                self._last_status["signal"] = None
+            return self.get_status()
+        self._last_eval_fingerprint = fingerprint
 
         macd_data = calculate_macd_series(eval_candles, fast=self.macd_fast, slow=self.macd_slow, signal=self.macd_signal)
         macd_line_series = macd_data.get("macd") or []

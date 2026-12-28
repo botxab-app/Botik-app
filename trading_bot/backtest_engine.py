@@ -19,13 +19,15 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import ctypes
 import json
 import logging
 import os
+import signal
 import sys
 import time as time_module
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     from .adapters.backtest_adapter import (
@@ -951,9 +953,17 @@ def run_backtest(
         broker_profile = "bcs"
 
     # 1. Загрузка/подготовка исторических данных (до включения виртуальных часов)
+    t_data_start = _REAL_TIME_FN()
     if dataset is None:
         if progress_cb:
             progress_cb("Загрузка исторических рыночных данных", 5)
+
+        def _data_progress_cb(stage: str, pct: int) -> None:
+            if progress_cb:
+                clamped = max(0, min(100, int(pct)))
+                mapped = 5 + int(round(clamped * 0.40))
+                progress_cb(stage, mapped)
+
         default_warmup = 600
         provider = BacktestDataProvider(
             cache_dir=cache_dir,
@@ -968,7 +978,7 @@ def run_backtest(
             warmup_bars=int(_pick(cfg, "warmup_bars", "warmupBars", default=default_warmup)),
             class_code=class_code,
             use_cache=_to_bool(_pick(cfg, "use_cache", "useCache", default=True), True),
-            progress_cb=progress_cb,
+            progress_cb=_data_progress_cb if progress_cb else None,
         )
 
     fb_step_raw = _pick(cfg, "fallback_step_price", "fallbackStepPrice", "step_price", "stepPrice", default=None)
@@ -1030,6 +1040,8 @@ def run_backtest(
         )
         if dataset.ticks_source == "none":
             dataset.ticks_source = "synthetic_from_m1"
+
+    data_load_ms = int(round((_REAL_TIME_FN() - t_data_start) * 1000))
 
     # 2. Капитал, комиссия и параметры биржевой симуляции
     wallet_e = float(_pick(cfg, "E", "wallet", "budget", default=50000.0))
@@ -1115,9 +1127,10 @@ def run_backtest(
     adapter.record_equity_point(mark_price=init_ref_price)
 
     if progress_cb:
-        progress_cb("Запуск симуляции стратегии на истории", 80)
+        progress_cb("Запуск симуляции стратегии на истории", 50)
 
     # 3. Запуск выбранного робота под виртуальным временем SimulatedClockContext
+    t_sim_start = _REAL_TIME_FN()
     max_step_reached = 0
     budget_exhausted_events = 0
     was_budget_exhausted = False
@@ -1334,7 +1347,12 @@ def run_backtest(
                     return sb_msk.replace(hour=23, minute=49, second=59, microsecond=0).astimezone(timezone.utc)
                 return bucket_dt_utc(sb_open, sub_mins) + timedelta(minutes=sub_mins)
 
-            for main_bar in dataset.tf_candles:
+            total_main_bars = len(dataset.tf_candles)
+            tf_prog_stride = max(1, total_main_bars // 25) if total_main_bars else 1
+            for main_idx, main_bar in enumerate(dataset.tf_candles):
+                if progress_cb and (main_idx + 1) % tf_prog_stride == 0:
+                    sim_pct = 50 + int(((main_idx + 1) / float(total_main_bars)) * 45)
+                    progress_cb(f"Симуляция по свечам ({main_idx + 1}/{total_main_bars})", min(95, sim_pct))
                 main_time_key = str(main_bar.get("time") or "")
                 sub_bars = sub_map.get(main_time_key) or []
                 main_high = float(main_bar["high"])
@@ -1543,7 +1561,12 @@ def run_backtest(
                 _track_exp_transition(main_eval_dt, main_close)
 
         elif mode == "m1_fast":
-            for bar in dataset.m1_candles:
+            total_m1_bars = len(dataset.m1_candles)
+            m1_prog_stride = max(1, total_m1_bars // 25) if total_m1_bars else 1
+            for bar_idx, bar in enumerate(dataset.m1_candles):
+                if progress_cb and (bar_idx + 1) % m1_prog_stride == 0:
+                    sim_pct = 50 + int(((bar_idx + 1) / float(total_m1_bars)) * 45)
+                    progress_cb(f"Симуляция M1 ({bar_idx + 1}/{total_m1_bars})", min(95, sim_pct))
                 bar_dt = parse_utc_datetime(bar.get("time")) or clock.now_utc()
                 _track_exp_transition(bar_dt, float(bar["close"]))
                 waypoints = adapter.intrabar_waypoints_m1(bar)
@@ -1578,7 +1601,12 @@ def run_backtest(
             last_eval_price = 0.0
             step_move_trigger = max(dataset.ticker_info.price_step * 2.0, start_price * 0.0005)
 
-            for tick in dataset.ticks:
+            total_ticks = len(dataset.ticks)
+            tick_prog_stride = max(1, total_ticks // 25) if total_ticks else 1
+            for tick_idx, tick in enumerate(dataset.ticks):
+                if progress_cb and (tick_idx + 1) % tick_prog_stride == 0:
+                    sim_pct = 50 + int(((tick_idx + 1) / float(total_ticks)) * 45)
+                    progress_cb(f"Симуляция тиков ({tick_idx + 1}/{total_ticks})", min(95, sim_pct))
                 tick_dt = datetime.fromtimestamp(tick.ts_ms / 1000.0, tz=timezone.utc)
                 _track_exp_transition(tick_dt, float(tick.price))
 
@@ -1626,6 +1654,9 @@ def run_backtest(
                 )
 
     # 4. Финализация метрик и отчёта
+    simulation_ms = int(round((_REAL_TIME_FN() - t_sim_start) * 1000))
+    if progress_cb:
+        progress_cb("Формирование отчёта и графиков", 96)
     primary_bars = dataset.tf_candles if (mode == "tf_closed" and dataset.tf_candles) else dataset.m1_candles
     first_price = float(primary_bars[0]["open"])
     last_bar = primary_bars[-1]
@@ -1925,6 +1956,8 @@ def run_backtest(
         "commission_info": commission_info,
         "warnings": warnings,
         "elapsed_ms": elapsed_ms,
+        "data_load_ms": data_load_ms,
+        "simulation_ms": simulation_ms,
         "dataset": dataset.summary(),
         "summary": summary,
         "trades": closed_trades,
@@ -1959,6 +1992,177 @@ def _configure_stdio_for_json_cli() -> None:
         root_lg.addHandler(handler)
 
 
+def _parse_cpu_affinity_spec(spec: str) -> Set[int]:
+    """Парсит список ядер CPU в формате '2,3' или '0,2-4' в множество индексов."""
+    result: Set[int] = set()
+    raw = str(spec or "").strip()
+    if not raw:
+        return result
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                continue
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if 0 <= lo <= hi <= 1024 and (hi - lo) <= 256:
+                result.update(range(lo, hi + 1))
+        elif token.isdigit():
+            val = int(token)
+            if 0 <= val <= 1024:
+                result.add(val)
+    return result
+
+
+def _apply_linux_process_guards(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """
+    Включает самозащиту дочернего процесса бэктеста на Linux VPS (PM2):
+      1. prctl(PR_SET_PDEATHSIG, SIGTERM) + проверка BACKTEST_PARENT_PID: процесс
+         завершится, даже если родительский Node.js получит SIGKILL.
+      2. Повышение /proc/self/oom_score_adj до 1000 (без root): при нехватке RAM
+         OOM Killer всегда выберет бэктест раньше PostgreSQL и боевых шардов robot_host.py.
+      3. Опциональный CPU affinity (BACKTEST_CPU_AFFINITY) — пересечение с доступными ядрами.
+      4. Консервативный RLIMIT_CPU (BACKTEST_RLIMIT_CPU_SEC) и opt-in RLIMIT_AS (BACKTEST_RLIMIT_AS_MB).
+
+    Вызывается только из CLI main(), чтобы импорт модуля в тестах не менял процесс-вызывающий.
+    """
+    src_env = os.environ if env is None else env
+    status: Dict[str, Any] = {
+        "platform": sys.platform,
+        "pdeathsig_set": False,
+        "orphan_detected": False,
+        "oom_score_adj": None,
+        "affinity": None,
+        "rlimit_cpu": None,
+        "rlimit_as_mb": None,
+    }
+
+    if not sys.platform.startswith("linux"):
+        return status
+
+    # 1. SIGTERM handler -> корректный SystemExit(143) с выполнением finally-блоков
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (OSError, ValueError):
+        pass
+
+    # 2. prctl(PR_SET_PDEATHSIG, SIGTERM) — ядро Linux пошлёт SIGTERM при гибели родителя
+    PR_SET_PDEATHSIG = 1
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0) == 0:
+            status["pdeathsig_set"] = True
+    except Exception:
+        pass
+
+    # Проверка гонки: если родитель успел умереть между fork() и prctl(), ppid уже сменился
+    raw_expected_ppid = str(src_env.get("BACKTEST_PARENT_PID", "")).strip()
+    if raw_expected_ppid.isdigit():
+        expected_ppid = int(raw_expected_ppid)
+        if expected_ppid > 0 and os.getppid() != expected_ppid:
+            status["orphan_detected"] = True
+            raise SystemExit(143)
+
+    # 3. OOM score adj: разрешено повышать до 1000 без прав root
+    raw_oom = str(src_env.get("BACKTEST_OOM_SCORE_ADJ", "1000")).strip().lower()
+    if raw_oom not in ("", "off", "none", "false", "disabled"):
+        try:
+            oom_val = max(0, min(1000, int(raw_oom)))
+            with open("/proc/self/oom_score_adj", "w", encoding="ascii") as f:
+                f.write(f"{oom_val}\n")
+            status["oom_score_adj"] = oom_val
+        except (OSError, ValueError):
+            pass
+
+    # 4. Опциональный CPU affinity (если задан через env)
+    raw_affinity = str(src_env.get("BACKTEST_CPU_AFFINITY", "")).strip()
+    if raw_affinity and hasattr(os, "sched_setaffinity") and hasattr(os, "sched_getaffinity"):
+        try:
+            requested = _parse_cpu_affinity_spec(raw_affinity)
+            if requested:
+                allowed = set(os.sched_getaffinity(0))
+                target = requested & allowed
+                if target:
+                    os.sched_setaffinity(0, target)
+                    status["affinity"] = sorted(target)
+        except (OSError, ValueError):
+            pass
+
+    # 5. Консервативные resource.setrlimit (CPU всегда при заданном env, AS — только opt-in)
+    try:
+        import resource
+
+        raw_cpu = str(src_env.get("BACKTEST_RLIMIT_CPU_SEC", "")).strip()
+        if raw_cpu.isdigit():
+            cpu_soft = max(5, min(3600, int(raw_cpu)))
+            _cur_soft, cur_hard = resource.getrlimit(resource.RLIMIT_CPU)
+            if cur_hard != resource.RLIM_INFINITY:
+                cpu_soft = min(cpu_soft, cur_hard)
+                cpu_hard = min(cur_hard, cpu_soft + 5)
+            else:
+                cpu_hard = cpu_soft + 5
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_soft, cpu_hard))
+            status["rlimit_cpu"] = (cpu_soft, cpu_hard)
+
+        raw_as_mb = str(src_env.get("BACKTEST_RLIMIT_AS_MB", "")).strip()
+        if raw_as_mb.isdigit():
+            as_mb = int(raw_as_mb)
+            if as_mb >= 512:
+                as_bytes = as_mb * 1024 * 1024
+                _cur_soft, cur_hard = resource.getrlimit(resource.RLIMIT_AS)
+                if cur_hard != resource.RLIM_INFINITY:
+                    as_bytes = min(as_bytes, cur_hard)
+                    as_hard = cur_hard
+                else:
+                    as_hard = as_bytes
+                resource.setrlimit(resource.RLIMIT_AS, (as_bytes, as_hard))
+                status["rlimit_as_mb"] = int(as_bytes // (1024 * 1024))
+    except Exception:
+        pass
+
+    return status
+
+
+def _make_cli_progress_cb(min_interval_sec: float = 0.5) -> Callable[[str, int], None]:
+    last_emit_ts = 0.0
+    last_pct = -1
+    last_stage = ""
+
+    def _emit(stage: str, percent: int) -> None:
+        nonlocal last_emit_ts, last_pct, last_stage
+        now_ts = _REAL_TIME_FN()
+        pct = max(0, min(100, int(percent)))
+        stage_str = str(stage or "").strip()
+        is_first = last_emit_ts == 0.0
+        is_final = pct >= 100
+        if not is_first and not is_final:
+            if (now_ts - last_emit_ts) < min_interval_sec:
+                return
+            if pct == last_pct and stage_str == last_stage:
+                return
+        last_emit_ts = now_ts
+        last_pct = pct
+        last_stage = stage_str
+        try:
+            sys.stderr.write(
+                json.dumps(
+                    {"type": "progress", "stage": stage_str, "percent": pct},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    return _emit
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Botik Historical Backtest Runner")
     parser.add_argument("--config-json", type=str, default="", help="JSON строка с параметрами бэктеста")
@@ -1969,6 +2173,7 @@ def main() -> int:
     real_stdout = sys.stdout
     sys.stdout = sys.stderr
     _configure_stdio_for_json_cli()
+    _apply_linux_process_guards()
 
     try:
         if args.config_json:
@@ -1982,7 +2187,8 @@ def main() -> int:
                 raise ValueError("Не передана конфигурация бэктеста (--config-json, --config-file или stdin).")
             cfg = json.loads(raw_stdin)
 
-        report = run_backtest(cfg)
+        cli_progress_cb = _make_cli_progress_cb(0.5) if args.json else None
+        report = run_backtest(cfg, progress_cb=cli_progress_cb)
         _configure_stdio_for_json_cli()
         real_stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
         real_stdout.flush()

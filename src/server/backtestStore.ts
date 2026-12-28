@@ -300,7 +300,46 @@ function buildDefaultTitle(
   return `${ticker} • ${stratLabel} (${timeframe}) • ${sign}${pnl.toFixed(2)}%`;
 }
 
-function toMeta(rec: SavedBacktestRecord, callerUserId?: string): SavedBacktestMeta {
+type SavedBacktestMetaInternal = Omit<SavedBacktestRecord, 'report'>;
+
+const SAVED_BACKTEST_META_COLUMNS = `
+  id, share_token, user_id, author_name, title, strategy, mode, ticker, timeframe,
+  start_date, end_date, is_public, include_config, params, summary, dataset,
+  views_count, created_at, updated_at
+`;
+
+function rowToMetaInternal(r: any): SavedBacktestMetaInternal {
+  return {
+    id: r.id,
+    shareToken: r.share_token,
+    userId: r.user_id,
+    authorName: r.author_name || 'Трейдер',
+    title: r.title,
+    strategy: r.strategy,
+    mode: r.mode,
+    ticker: r.ticker,
+    timeframe: r.timeframe,
+    startDate: r.start_date,
+    endDate: r.end_date,
+    isPublic: Boolean(r.is_public),
+    includeConfig: r.include_config !== false,
+    params: typeof r.params === 'object' && r.params ? r.params : {},
+    summary: typeof r.summary === 'object' && r.summary ? r.summary : {},
+    dataset: typeof r.dataset === 'object' && r.dataset ? r.dataset : {},
+    viewsCount: parseInt(r.views_count, 10) || 0,
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function rowToFullRecord(r: any): SavedBacktestRecord {
+  return {
+    ...rowToMetaInternal(r),
+    report: typeof r.report === 'object' && r.report ? r.report : ({} as BacktestReport),
+  };
+}
+
+function toMeta(rec: SavedBacktestMetaInternal, callerUserId?: string): SavedBacktestMeta {
   const isOwner = Boolean(callerUserId && rec.userId === callerUserId);
   return {
     id: rec.id,
@@ -326,52 +365,52 @@ function toMeta(rec: SavedBacktestRecord, callerUserId?: string): SavedBacktestM
   };
 }
 
-class BacktestStore {
-  private readonly filePath: string;
-  private readonly cache = new Map<string, SavedBacktestRecord>();
-  private pgSyncPromise: Promise<void> | null = null;
+export interface BacktestStoreDeps {
+  stateDir?: string;
+  isPostgresActive?: () => boolean;
+  queryFn?: <T = any>(text: string, params?: any[]) => Promise<{ rows: T[] }>;
+}
 
-  constructor() {
-    const stateDir = path.join(process.cwd(), 'state');
-    if (!fs.existsSync(stateDir)) {
+export class BacktestStore {
+  private readonly filePath: string;
+  private readonly isPostgresActiveFn: () => boolean;
+  private readonly queryFn: <T = any>(text: string, params?: any[]) => Promise<{ rows: T[] }>;
+
+  // Local-only fallback store (NEVER populated or written to disk when PostgreSQL is active)
+  private readonly cache = new Map<string, SavedBacktestRecord>();
+  private diskLoaded = false;
+  private pgMigrationPromise: Promise<void> | null = null;
+
+  constructor(deps?: BacktestStoreDeps) {
+    const stateDir = deps?.stateDir || path.join(process.cwd(), 'state');
+    this.isPostgresActiveFn = deps?.isPostgresActive || isPostgresConfigured;
+    this.queryFn = deps?.queryFn || query;
+    this.filePath = path.join(stateDir, 'saved_backtests.json');
+
+    // Only touch local state dir & JSON file when running without PostgreSQL
+    if (!this.usePostgres()) {
+      this.ensureStateDir(stateDir);
+      this.ensureLocalLoaded();
+    }
+  }
+
+  private usePostgres(): boolean {
+    return this.isPostgresActiveFn();
+  }
+
+  private ensureStateDir(dirPath: string): void {
+    if (!fs.existsSync(dirPath)) {
       try {
-        fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
       } catch {
         // ignore mkdir race
       }
     }
-    this.filePath = path.join(stateDir, 'saved_backtests.json');
-    this.loadFromDisk();
-
-    if (isPostgresConfigured()) {
-      this.pgSyncPromise = this.syncFromPostgres().catch((err) => {
-        console.warn('[BacktestStore] PG initial sync warning:', err?.message || err);
-      });
-    }
   }
 
-  private async ensureSynced(): Promise<void> {
-    if (this.pgSyncPromise) {
-      await this.pgSyncPromise;
-    }
-  }
-
-  private atomicWriteJson(targetPath: string, data: unknown): void {
-    const tempPath = `${targetPath}.tmp.${Date.now()}.${crypto.randomBytes(3).toString('hex')}`;
-    try {
-      fs.writeFileSync(tempPath, JSON.stringify(data), { encoding: 'utf-8', mode: 0o600 });
-      fs.renameSync(tempPath, targetPath);
-    } catch (err: any) {
-      try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-      } catch {
-        // ignore cleanup error
-      }
-      console.error('[BacktestStore] Failed to write saved_backtests.json:', err?.message || err);
-    }
-  }
-
-  private loadFromDisk(): void {
+  private ensureLocalLoaded(): void {
+    if (this.diskLoaded) return;
+    this.diskLoaded = true;
     try {
       if (!fs.existsSync(this.filePath)) return;
       const raw = fs.readFileSync(this.filePath, 'utf-8');
@@ -387,98 +426,113 @@ class BacktestStore {
     }
   }
 
+  /**
+   * One-time safe migration from legacy `saved_backtests.json` into an empty PostgreSQL table.
+   * Never populates RAM cache and never rewrites `saved_backtests.json`.
+   */
+  private async ensurePgReady(): Promise<void> {
+    if (!this.usePostgres()) return;
+    if (this.pgMigrationPromise) {
+      await this.pgMigrationPromise;
+      return;
+    }
+
+    this.pgMigrationPromise = (async () => {
+      if (!fs.existsSync(this.filePath)) return;
+      try {
+        const existing = await this.queryFn<{ one: number }>(
+          `SELECT 1 AS one FROM saved_backtests LIMIT 1`
+        );
+        if (existing.rows.length > 0) return;
+
+        const raw = fs.readFileSync(this.filePath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || parsed.length === 0) return;
+
+        for (const item of parsed) {
+          if (item && typeof item.id === 'string' && typeof item.shareToken === 'string') {
+            await this.insertPostgresRecord(item as SavedBacktestRecord);
+          }
+        }
+      } catch (err: any) {
+        console.warn('[BacktestStore] PG legacy migration skipped:', err?.message || err);
+      }
+    })();
+
+    await this.pgMigrationPromise;
+  }
+
+  private atomicWriteJson(targetPath: string, data: unknown): void {
+    this.ensureStateDir(path.dirname(targetPath));
+    const tempPath = `${targetPath}.tmp.${Date.now()}.${crypto.randomBytes(3).toString('hex')}`;
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(data), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tempPath, targetPath);
+    } catch (err: any) {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // ignore cleanup error
+      }
+      console.error('[BacktestStore] Failed to write saved_backtests.json:', err?.message || err);
+    }
+  }
+
   private saveToDisk(): void {
     this.atomicWriteJson(this.filePath, Array.from(this.cache.values()));
   }
 
-  private async syncFromPostgres(): Promise<void> {
-    if (!isPostgresConfigured()) return;
-    try {
-      const res = await query<any>(`SELECT * FROM saved_backtests ORDER BY created_at DESC`);
-      if (res.rows.length === 0 && this.cache.size > 0) {
-        for (const rec of Array.from(this.cache.values())) {
-          await this.upsertPostgres(rec);
-        }
-        return;
-      }
-
-      for (const r of res.rows) {
-        const rec: SavedBacktestRecord = {
-          id: r.id,
-          shareToken: r.share_token,
-          userId: r.user_id,
-          authorName: r.author_name || 'Трейдер',
-          title: r.title,
-          strategy: r.strategy,
-          mode: r.mode,
-          ticker: r.ticker,
-          timeframe: r.timeframe,
-          startDate: r.start_date,
-          endDate: r.end_date,
-          isPublic: Boolean(r.is_public),
-          includeConfig: r.include_config !== false,
-          params: typeof r.params === 'object' && r.params ? r.params : {},
-          summary: typeof r.summary === 'object' && r.summary ? r.summary : {},
-          dataset: typeof r.dataset === 'object' && r.dataset ? r.dataset : {},
-          report: typeof r.report === 'object' && r.report ? r.report : {},
-          viewsCount: parseInt(r.views_count, 10) || 0,
-          createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
-        };
-        this.cache.set(rec.id, rec);
-      }
-      this.saveToDisk();
-    } catch (err: any) {
-      console.warn('[BacktestStore] syncFromPostgres error:', err?.message || err);
-    }
+  private async insertPostgresRecord(rec: SavedBacktestRecord): Promise<void> {
+    await this.queryFn(
+      `INSERT INTO saved_backtests (
+        id, share_token, user_id, author_name, title, strategy, mode, ticker, timeframe,
+        start_date, end_date, is_public, include_config, params, summary, dataset, report,
+        views_count, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+      ON CONFLICT (id) DO NOTHING`,
+      [
+        rec.id,
+        rec.shareToken,
+        rec.userId,
+        rec.authorName,
+        rec.title,
+        rec.strategy,
+        rec.mode,
+        rec.ticker,
+        rec.timeframe,
+        rec.startDate,
+        rec.endDate,
+        rec.isPublic,
+        rec.includeConfig,
+        JSON.stringify(rec.params),
+        JSON.stringify(rec.summary),
+        JSON.stringify(rec.dataset),
+        JSON.stringify(rec.report),
+        rec.viewsCount,
+        rec.createdAt,
+        rec.updatedAt,
+      ]
+    );
   }
 
-  private async upsertPostgres(rec: SavedBacktestRecord): Promise<void> {
-    if (!isPostgresConfigured()) return;
-    try {
-      await query(
-        `INSERT INTO saved_backtests (
-          id, share_token, user_id, author_name, title, strategy, mode, ticker, timeframe,
-          start_date, end_date, is_public, include_config, params, summary, dataset, report,
-          views_count, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-        ON CONFLICT (id) DO UPDATE SET
-          author_name = EXCLUDED.author_name,
-          title = EXCLUDED.title,
-          is_public = EXCLUDED.is_public,
-          include_config = EXCLUDED.include_config,
-          views_count = EXCLUDED.views_count,
-          updated_at = EXCLUDED.updated_at`,
-        [
-          rec.id,
-          rec.shareToken,
-          rec.userId,
-          rec.authorName,
-          rec.title,
-          rec.strategy,
-          rec.mode,
-          rec.ticker,
-          rec.timeframe,
-          rec.startDate,
-          rec.endDate,
-          rec.isPublic,
-          rec.includeConfig,
-          JSON.stringify(rec.params),
-          JSON.stringify(rec.summary),
-          JSON.stringify(rec.dataset),
-          JSON.stringify(rec.report),
-          rec.viewsCount,
-          rec.createdAt,
-          rec.updatedAt,
-        ]
-      );
-    } catch (err: any) {
-      console.error('[BacktestStore] upsertPostgres error:', err?.message || err);
-    }
+  public getMemoryCacheSize(): number {
+    return this.cache.size;
   }
 
   public async listByUser(userId: string): Promise<SavedBacktestMeta[]> {
-    await this.ensureSynced();
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}
+         FROM saved_backtests
+         WHERE user_id = $1
+         ORDER BY created_at DESC`,
+        [userId]
+      );
+      return res.rows.map((r) => toMeta(rowToMetaInternal(r), userId));
+    }
+
+    this.ensureLocalLoaded();
     return Array.from(this.cache.values())
       .filter((r) => r.userId === userId)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -489,8 +543,6 @@ class BacktestStore {
     rawBody: unknown,
     callerUser: StoredUser
   ): Promise<SavedBacktestRecord> {
-    await this.ensureSynced();
-
     if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
       throw new BacktestHttpError(400, 'Тело запроса должно быть JSON-объектом.', 'INVALID_BODY');
     }
@@ -538,8 +590,20 @@ class BacktestStore {
       );
     }
 
-    const userExisting = Array.from(this.cache.values()).filter((r) => r.userId === callerUser.id);
-    if (userExisting.length >= MAX_SAVED_PER_USER) {
+    let existingCount = 0;
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const cntRes = await this.queryFn<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM saved_backtests WHERE user_id = $1`,
+        [callerUser.id]
+      );
+      existingCount = Number(cntRes.rows[0]?.cnt ?? 0);
+    } else {
+      this.ensureLocalLoaded();
+      existingCount = Array.from(this.cache.values()).filter((r) => r.userId === callerUser.id).length;
+    }
+
+    if (existingCount >= MAX_SAVED_PER_USER) {
       throw new BacktestHttpError(
         400,
         `Достигнут лимит в ${MAX_SAVED_PER_USER} сохранённых бэктестов. Удалите старые записи в истории.`,
@@ -584,9 +648,12 @@ class BacktestStore {
       updatedAt: now,
     };
 
-    this.cache.set(rec.id, rec);
-    this.saveToDisk();
-    await this.upsertPostgres(rec);
+    if (this.usePostgres()) {
+      await this.insertPostgresRecord(rec);
+    } else {
+      this.cache.set(rec.id, rec);
+      this.saveToDisk();
+    }
 
     return {
       ...rec,
@@ -595,13 +662,28 @@ class BacktestStore {
   }
 
   public async getByIdForUser(id: string, callerUser: StoredUser): Promise<SavedBacktestRecord> {
-    await this.ensureSynced();
-
     if (!isValidIdentifier(id)) {
       throw new BacktestHttpError(400, 'Некорректный идентификатор бэктеста.', 'INVALID_ID');
     }
 
-    const rec = this.cache.get(id.trim());
+    const cleanId = id.trim();
+    let rec: SavedBacktestRecord | null = null;
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}, report
+         FROM saved_backtests
+         WHERE id = $1
+         LIMIT 1`,
+        [cleanId]
+      );
+      rec = res.rows[0] ? rowToFullRecord(res.rows[0]) : null;
+    } else {
+      this.ensureLocalLoaded();
+      rec = this.cache.get(cleanId) || null;
+    }
+
     if (!rec) {
       throw new BacktestHttpError(404, 'Сохранённый бэктест не найден.', 'NOT_FOUND');
     }
@@ -625,8 +707,6 @@ class BacktestStore {
     callerUser: StoredUser,
     rawPatch: unknown
   ): Promise<SavedBacktestMeta> {
-    await this.ensureSynced();
-
     if (!isValidIdentifier(id)) {
       throw new BacktestHttpError(400, 'Некорректный идентификатор бэктеста.', 'INVALID_ID');
     }
@@ -635,7 +715,66 @@ class BacktestStore {
       throw new BacktestHttpError(400, 'Некорректные параметры обновления.', 'INVALID_BODY');
     }
 
-    const rec = this.cache.get(id.trim());
+    const cleanId = id.trim();
+    const patch = rawPatch as UpdateBacktestShareRequest;
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const existingRes = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}
+         FROM saved_backtests
+         WHERE id = $1
+         LIMIT 1`,
+        [cleanId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new BacktestHttpError(404, 'Сохранённый бэктест не найден.', 'NOT_FOUND');
+      }
+
+      const meta = rowToMetaInternal(existingRes.rows[0]);
+      if (meta.userId !== callerUser.id && callerUser.role !== 'admin') {
+        throw new BacktestHttpError(
+          403,
+          'Доступ запрещён: управлять настройками доступа может только автор.',
+          'FORBIDDEN_BACKTEST_ACCESS'
+        );
+      }
+
+      const nextIsPublic = typeof patch.isPublic === 'boolean' ? patch.isPublic : meta.isPublic;
+      const nextIncludeConfig =
+        typeof patch.includeConfig === 'boolean' ? patch.includeConfig : meta.includeConfig;
+      let nextTitle = meta.title;
+      if (typeof patch.title === 'string') {
+        const cleanTitle = patch.title.trim().slice(0, 120);
+        if (cleanTitle) {
+          nextTitle = cleanTitle;
+        }
+      }
+      const nextUpdatedAt = new Date().toISOString();
+
+      const updatedRes = await this.queryFn<any>(
+        `UPDATE saved_backtests
+         SET title = $1, is_public = $2, include_config = $3, updated_at = $4
+         WHERE id = $5
+         RETURNING ${SAVED_BACKTEST_META_COLUMNS}`,
+        [nextTitle, nextIsPublic, nextIncludeConfig, nextUpdatedAt, cleanId]
+      );
+
+      const updatedMeta = updatedRes.rows[0]
+        ? rowToMetaInternal(updatedRes.rows[0])
+        : {
+            ...meta,
+            title: nextTitle,
+            isPublic: nextIsPublic,
+            includeConfig: nextIncludeConfig,
+            updatedAt: nextUpdatedAt,
+          };
+
+      return toMeta(updatedMeta, callerUser.id);
+    }
+
+    this.ensureLocalLoaded();
+    const rec = this.cache.get(cleanId);
     if (!rec) {
       throw new BacktestHttpError(404, 'Сохранённый бэктест не найден.', 'NOT_FOUND');
     }
@@ -648,7 +787,6 @@ class BacktestStore {
       );
     }
 
-    const patch = rawPatch as UpdateBacktestShareRequest;
     if (typeof patch.isPublic === 'boolean') {
       rec.isPublic = patch.isPublic;
     }
@@ -665,19 +803,40 @@ class BacktestStore {
 
     this.cache.set(rec.id, rec);
     this.saveToDisk();
-    await this.upsertPostgres(rec);
 
     return toMeta(rec, callerUser.id);
   }
 
   public async deleteById(id: string, callerUser: StoredUser): Promise<void> {
-    await this.ensureSynced();
-
     if (!isValidIdentifier(id)) {
       throw new BacktestHttpError(400, 'Некорректный идентификатор бэктеста.', 'INVALID_ID');
     }
 
-    const rec = this.cache.get(id.trim());
+    const cleanId = id.trim();
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const existingRes = await this.queryFn<{ id: string; user_id: string }>(
+        `SELECT id, user_id FROM saved_backtests WHERE id = $1 LIMIT 1`,
+        [cleanId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new BacktestHttpError(404, 'Сохранённый бэктест не найден.', 'NOT_FOUND');
+      }
+      if (existingRes.rows[0].user_id !== callerUser.id && callerUser.role !== 'admin') {
+        throw new BacktestHttpError(
+          403,
+          'Доступ запрещён: можно удалять только собственные бэктесты.',
+          'FORBIDDEN_BACKTEST_ACCESS'
+        );
+      }
+
+      await this.queryFn(`DELETE FROM saved_backtests WHERE id = $1`, [cleanId]);
+      return;
+    }
+
+    this.ensureLocalLoaded();
+    const rec = this.cache.get(cleanId);
     if (!rec) {
       throw new BacktestHttpError(404, 'Сохранённый бэктест не найден.', 'NOT_FOUND');
     }
@@ -692,28 +851,34 @@ class BacktestStore {
 
     this.cache.delete(rec.id);
     this.saveToDisk();
-
-    if (isPostgresConfigured()) {
-      try {
-        await query(`DELETE FROM saved_backtests WHERE id = $1`, [rec.id]);
-      } catch (err: any) {
-        console.error('[BacktestStore] PG delete error:', err?.message || err);
-      }
-    }
   }
 
   public async getSharedByToken(
     shareToken: string,
     callerUserId?: string
   ): Promise<SavedBacktestRecord> {
-    await this.ensureSynced();
-
     if (!isValidIdentifier(shareToken)) {
       throw new BacktestHttpError(400, 'Некорректная ссылка на бэктест.', 'INVALID_SHARE_TOKEN');
     }
 
     const token = shareToken.trim();
-    const rec = Array.from(this.cache.values()).find((r) => r.shareToken === token);
+    let rec: SavedBacktestRecord | null = null;
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}, report
+         FROM saved_backtests
+         WHERE share_token = $1
+         LIMIT 1`,
+        [token]
+      );
+      rec = res.rows[0] ? rowToFullRecord(res.rows[0]) : null;
+    } else {
+      this.ensureLocalLoaded();
+      rec = Array.from(this.cache.values()).find((r) => r.shareToken === token) || null;
+    }
+
     if (!rec) {
       throw new BacktestHttpError(404, 'Общий бэктест не найден или был удалён.', 'SHARED_NOT_FOUND');
     }
@@ -727,16 +892,29 @@ class BacktestStore {
       );
     }
 
-    // Increment public view counter for non-owners
+    // Increment public view counter atomically for non-owners
     if (!isOwner) {
-      rec.viewsCount = (rec.viewsCount || 0) + 1;
-      this.cache.set(rec.id, rec);
-      this.saveToDisk();
-      if (isPostgresConfigured()) {
-        query(`UPDATE saved_backtests SET views_count = $1 WHERE id = $2`, [
-          rec.viewsCount,
-          rec.id,
-        ]).catch(() => {});
+      if (this.usePostgres()) {
+        try {
+          const incRes = await this.queryFn<{ views_count: number }>(
+            `UPDATE saved_backtests
+             SET views_count = views_count + 1
+             WHERE id = $1
+             RETURNING views_count`,
+            [rec.id]
+          );
+          if (incRes.rows[0] && typeof incRes.rows[0].views_count === 'number') {
+            rec.viewsCount = incRes.rows[0].views_count;
+          } else {
+            rec.viewsCount = (rec.viewsCount || 0) + 1;
+          }
+        } catch {
+          rec.viewsCount = (rec.viewsCount || 0) + 1;
+        }
+      } else {
+        rec.viewsCount = (rec.viewsCount || 0) + 1;
+        this.cache.set(rec.id, rec);
+        this.saveToDisk();
       }
     }
 
@@ -755,12 +933,77 @@ class BacktestStore {
   }
 
   public async getRecordByIdRaw(id: string): Promise<SavedBacktestRecord | null> {
-    await this.ensureSynced();
     if (!isValidIdentifier(id)) return null;
-    return this.cache.get(id.trim()) || null;
+    const cleanId = id.trim();
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}, report
+         FROM saved_backtests
+         WHERE id = $1
+         LIMIT 1`,
+        [cleanId]
+      );
+      return res.rows[0] ? rowToFullRecord(res.rows[0]) : null;
+    }
+
+    this.ensureLocalLoaded();
+    return this.cache.get(cleanId) || null;
+  }
+
+  public async getMetaByIdRaw(id: string): Promise<SavedBacktestMetaInternal | null> {
+    if (!isValidIdentifier(id)) return null;
+    const cleanId = id.trim();
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}
+         FROM saved_backtests
+         WHERE id = $1
+         LIMIT 1`,
+        [cleanId]
+      );
+      return res.rows[0] ? rowToMetaInternal(res.rows[0]) : null;
+    }
+
+    this.ensureLocalLoaded();
+    const rec = this.cache.get(cleanId);
+    if (!rec) return null;
+    const { report: _omit, ...meta } = rec;
+    return meta;
+  }
+
+  public async getMetaIfOwned(
+    id: string,
+    ownerUserId: string
+  ): Promise<SavedBacktestMetaInternal | null> {
+    if (!isValidIdentifier(id) || !ownerUserId) return null;
+    const cleanId = id.trim();
+
+    if (this.usePostgres()) {
+      await this.ensurePgReady();
+      const res = await this.queryFn<any>(
+        `SELECT ${SAVED_BACKTEST_META_COLUMNS}
+         FROM saved_backtests
+         WHERE id = $1 AND user_id = $2
+         LIMIT 1`,
+        [cleanId, ownerUserId]
+      );
+      return res.rows[0] ? rowToMetaInternal(res.rows[0]) : null;
+    }
+
+    this.ensureLocalLoaded();
+    const rec = this.cache.get(cleanId);
+    if (!rec || rec.userId !== ownerUserId) return null;
+    const { report: _omit, ...meta } = rec;
+    return meta;
   }
 
   public getRecordIfOwnedSync(id: string, ownerUserId: string): SavedBacktestRecord | null {
+    if (this.usePostgres()) return null;
+    this.ensureLocalLoaded();
     if (!isValidIdentifier(id) || !ownerUserId) return null;
     const rec = this.cache.get(id.trim());
     if (!rec || rec.userId !== ownerUserId) return null;

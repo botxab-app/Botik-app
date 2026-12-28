@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily MOEX Popular Tickers Candle Preload (06:30 MSK)
+
+[Timer]
+# 06:30 MSK (UTC+3) = 03:30 UTC — до открытия утренней сессии Мосбиржи
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=120
+Persistent=true
+Unit=botik-moex-preloader.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=BOTIK MOEX Popular Tickers Candle Preloader
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Отредактируйте пути и пользователя под вашу VPS перед установкой:
+WorkingDirectory=/opt/botik
+EnvironmentFile=-/opt/botik/.env
+ExecStart=/usr/bin/python3 -m trading_bot.moex_preloader --json
+
+# Работает внутри того же низкоприоритетного slice, что и бэктесты — никогда не мешает боевым ботам
+Slice=botik-backtest.slice
+Nice=15
+IOSchedulingClass=idle
+OOMScoreAdjust=1000
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal

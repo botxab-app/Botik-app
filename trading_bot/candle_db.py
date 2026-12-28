@@ -66,9 +66,10 @@ def _iso_to_utc_dt(raw: Any) -> Optional[datetime]:
 class MarketCandleDatabase:
     """
     Потокобезопасный менеджер общей базы данных свечей.
-    При наличии PostgreSQL (DATABASE_URL + psycopg2) синхронно пишет/читает из PostgreSQL,
-    а также поддерживает локальную SQL-базу SQLite (bot_data/market_candles.sqlite)
-    с идентичной схемой таблиц.
+    При наличии PostgreSQL (DATABASE_URL + psycopg2) использует PostgreSQL как
+    единственный источник истины (без дублирующих записей и чтений в SQLite).
+    При отсутствии PostgreSQL прозрачно работает с локальной SQLite-базой
+    (bot_data/market_candles.sqlite) с идентичной схемой таблиц.
     """
 
     def __init__(
@@ -81,6 +82,28 @@ class MarketCandleDatabase:
         self._lock = threading.RLock()
         self._sqlite_initialized = False
         self._pg_initialized = False
+        self._pg_available: Optional[bool] = None
+        self._pg_retry_after: float = 0.0
+
+    def uses_postgres(self) -> bool:
+        """
+        Возвращает True, если PostgreSQL настроен и активен как основное хранилище.
+        Используется загрузчиком данных для отключения дублирующих .json.gz и SQLite записей.
+        """
+        if self._pg_available is True:
+            return True
+        if not HAS_PSYCOPG2 or not self.database_url:
+            return False
+        if self._pg_available is False and time_module.monotonic() < self._pg_retry_after:
+            return False
+        conn = self._get_pg_conn()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return True
+        return False
 
     def _get_sqlite_conn(self) -> sqlite3.Connection:
         os.makedirs(os.path.dirname(os.path.abspath(self.sqlite_path)), exist_ok=True)
@@ -134,6 +157,8 @@ class MarketCandleDatabase:
     def _get_pg_conn(self):
         if not HAS_PSYCOPG2 or not self.database_url:
             return None
+        if self._pg_available is False and time_module.monotonic() < self._pg_retry_after:
+            return None
         try:
             conn = psycopg2.connect(self.database_url, connect_timeout=5)
             if not self._pg_initialized:
@@ -171,8 +196,12 @@ class MarketCandleDatabase:
                     )
                 conn.commit()
                 self._pg_initialized = True
+            self._pg_available = True
+            self._pg_retry_after = 0.0
             return conn
         except Exception as e:
+            self._pg_available = False
+            self._pg_retry_after = time_module.monotonic() + 30.0
             logger.debug(f"[CandleDB] PostgreSQL недоступен, используем SQLite: {e}")
             return None
 
@@ -202,6 +231,7 @@ class MarketCandleDatabase:
         with self._lock:
             pg_conn = self._get_pg_conn()
             if pg_conn is not None:
+                pg_ok = False
                 try:
                     with pg_conn.cursor() as cur:
                         cur.execute(
@@ -216,15 +246,18 @@ class MarketCandleDatabase:
                         for msk_d, upd_ts in cur.fetchall():
                             if msk_d < today_str or (now_ts - int(upd_ts or 0)) <= today_ttl_sec:
                                 covered.add(str(msk_d))
-                    pg_conn.close()
-                    if covered:
-                        return covered
+                    pg_ok = True
                 except Exception as e:
                     logger.debug(f"[CandleDB] Ошибка чтения покрытия из PG: {e}")
+                finally:
                     try:
                         pg_conn.close()
                     except Exception:
                         pass
+                # При активном PostgreSQL всегда возвращаем его ответ (включая пустое множество),
+                # не обращаясь к локальному SQLite.
+                if pg_ok:
+                    return covered
 
             try:
                 conn = self._get_sqlite_conn()
@@ -356,7 +389,98 @@ class MarketCandleDatabase:
             )
 
         with self._lock:
-            # 1. Запись в локальную SQLite базу
+            # 1. При активном PostgreSQL пишем ТОЛЬКО в PostgreSQL (единый источник истины, без SQLite dual-write)
+            pg_conn = self._get_pg_conn()
+            if pg_conn is not None:
+                pg_written = False
+                try:
+                    with pg_conn.cursor() as cur:
+                        pg_ext = getattr(psycopg2, "extensions", None) if psycopg2 is not None else None
+                        use_execute_values = (
+                            HAS_PSYCOPG2
+                            and psycopg2 is not None
+                            and hasattr(psycopg2, "extras")
+                            and pg_ext is not None
+                            and isinstance(pg_conn, pg_ext.connection)
+                        )
+                        if candle_rows:
+                            if use_execute_values:
+                                psycopg2.extras.execute_values(
+                                    cur,
+                                    """
+                                    INSERT INTO market_candles (
+                                        ticker, class_code, timeframe, open_time, open_ts_ms,
+                                        open, high, low, close, volume
+                                    ) VALUES %s
+                                    ON CONFLICT (ticker, class_code, timeframe, open_time) DO UPDATE SET
+                                        open_ts_ms = EXCLUDED.open_ts_ms,
+                                        open = EXCLUDED.open,
+                                        high = EXCLUDED.high,
+                                        low = EXCLUDED.low,
+                                        close = EXCLUDED.close,
+                                        volume = EXCLUDED.volume,
+                                        updated_at = NOW()
+                                    """,
+                                    candle_rows,
+                                )
+                            else:
+                                cur.executemany(
+                                    """
+                                    INSERT INTO market_candles (
+                                        ticker, class_code, timeframe, open_time, open_ts_ms,
+                                        open, high, low, close, volume
+                                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                    ON CONFLICT (ticker, class_code, timeframe, open_time) DO UPDATE SET
+                                        open_ts_ms = EXCLUDED.open_ts_ms,
+                                        open = EXCLUDED.open,
+                                        high = EXCLUDED.high,
+                                        low = EXCLUDED.low,
+                                        close = EXCLUDED.close,
+                                        volume = EXCLUDED.volume,
+                                        updated_at = NOW()
+                                    """,
+                                    candle_rows,
+                                )
+                        if coverage_rows:
+                            if use_execute_values:
+                                psycopg2.extras.execute_values(
+                                    cur,
+                                    """
+                                    INSERT INTO market_candle_coverage (
+                                        ticker, class_code, timeframe, msk_date, candles_count, updated_at_ts
+                                    ) VALUES %s
+                                    ON CONFLICT (ticker, class_code, timeframe, msk_date) DO UPDATE SET
+                                        candles_count = EXCLUDED.candles_count,
+                                        updated_at_ts = EXCLUDED.updated_at_ts
+                                    """,
+                                    coverage_rows,
+                                )
+                            else:
+                                cur.executemany(
+                                    """
+                                    INSERT INTO market_candle_coverage (
+                                        ticker, class_code, timeframe, msk_date, candles_count, updated_at_ts
+                                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                                    ON CONFLICT (ticker, class_code, timeframe, msk_date) DO UPDATE SET
+                                        candles_count = EXCLUDED.candles_count,
+                                        updated_at_ts = EXCLUDED.updated_at_ts
+                                    """,
+                                    coverage_rows,
+                                )
+                    pg_conn.commit()
+                    pg_written = True
+                except Exception as e:
+                    logger.debug(f"[CandleDB] Ошибка записи свечей в PostgreSQL: {e}")
+                finally:
+                    try:
+                        pg_conn.close()
+                    except Exception:
+                        pass
+
+                if pg_written:
+                    return len(candle_rows)
+
+            # 2. Fallback: локальная SQLite база (только если PostgreSQL не настроен или недоступен)
             try:
                 conn = self._get_sqlite_conn()
                 try:
@@ -396,52 +520,6 @@ class MarketCandleDatabase:
             except Exception as e:
                 logger.debug(f"[CandleDB] Ошибка записи свечей в SQLite: {e}")
 
-            # 2. Запись в PostgreSQL (если настроен и доступен psycopg2)
-            pg_conn = self._get_pg_conn()
-            if pg_conn is not None:
-                try:
-                    with pg_conn.cursor() as cur:
-                        if candle_rows:
-                            psycopg2.extras.execute_values(
-                                cur,
-                                """
-                                INSERT INTO market_candles (
-                                    ticker, class_code, timeframe, open_time, open_ts_ms,
-                                    open, high, low, close, volume
-                                ) VALUES %s
-                                ON CONFLICT (ticker, class_code, timeframe, open_time) DO UPDATE SET
-                                    open_ts_ms = EXCLUDED.open_ts_ms,
-                                    open = EXCLUDED.open,
-                                    high = EXCLUDED.high,
-                                    low = EXCLUDED.low,
-                                    close = EXCLUDED.close,
-                                    volume = EXCLUDED.volume,
-                                    updated_at = NOW()
-                                """,
-                                candle_rows,
-                            )
-                        if coverage_rows:
-                            psycopg2.extras.execute_values(
-                                cur,
-                                """
-                                INSERT INTO market_candle_coverage (
-                                    ticker, class_code, timeframe, msk_date, candles_count, updated_at_ts
-                                ) VALUES %s
-                                ON CONFLICT (ticker, class_code, timeframe, msk_date) DO UPDATE SET
-                                    candles_count = EXCLUDED.candles_count,
-                                    updated_at_ts = EXCLUDED.updated_at_ts
-                                """,
-                                coverage_rows,
-                            )
-                    pg_conn.commit()
-                except Exception as e:
-                    logger.debug(f"[CandleDB] Ошибка записи свечей в PostgreSQL: {e}")
-                finally:
-                    try:
-                        pg_conn.close()
-                    except Exception:
-                        pass
-
         return len(candle_rows)
 
     def load_candles_range(
@@ -473,6 +551,7 @@ class MarketCandleDatabase:
         with self._lock:
             pg_conn = self._get_pg_conn()
             if pg_conn is not None:
+                pg_ok = False
                 try:
                     with pg_conn.cursor() as cur:
                         cur.execute(
@@ -497,15 +576,17 @@ class MarketCandleDatabase:
                                     "volume": int(v_v),
                                 }
                             )
-                    pg_conn.close()
-                    if out:
-                        return out
+                    pg_ok = True
                 except Exception as e:
                     logger.debug(f"[CandleDB] Ошибка чтения свечей из PG: {e}")
+                finally:
                     try:
                         pg_conn.close()
                     except Exception:
                         pass
+                # При активном PostgreSQL возвращаем результат напрямую без fallback в SQLite
+                if pg_ok:
+                    return out
 
             try:
                 conn = self._get_sqlite_conn()

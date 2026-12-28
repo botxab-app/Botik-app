@@ -311,6 +311,23 @@ export async function initPostgresSchema(): Promise<boolean> {
         updated_at_ts BIGINT NOT NULL,
         PRIMARY KEY (ticker, class_code, timeframe, msk_date)
       );
+
+      CREATE TABLE IF NOT EXISTS backtest_result_cache (
+        cache_key VARCHAR(64) PRIMARY KEY,
+        engine_version VARCHAR(64) NOT NULL,
+        ticker VARCHAR(32) NOT NULL,
+        strategy VARCHAR(32) NOT NULL,
+        mode VARCHAR(32) NOT NULL,
+        start_date VARCHAR(32) NOT NULL,
+        end_date VARCHAR(32) NOT NULL,
+        user_scope VARCHAR(160) NOT NULL DEFAULT 'public',
+        report_gzip BYTEA NOT NULL,
+        size_bytes INT NOT NULL DEFAULT 0,
+        hit_count INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_accessed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL
+      );
     `);
 
     // 2. Create indexes
@@ -333,6 +350,8 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_saved_backtests_created_at ON saved_backtests(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_market_candles_lookup ON market_candles(ticker, class_code, timeframe, open_ts_ms);
       CREATE INDEX IF NOT EXISTS idx_market_candle_coverage_lookup ON market_candle_coverage(ticker, class_code, timeframe, msk_date);
+      CREATE INDEX IF NOT EXISTS idx_backtest_result_cache_expires ON backtest_result_cache(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_backtest_result_cache_lru ON backtest_result_cache(last_accessed_at);
     `);
 
     isConnected = true;

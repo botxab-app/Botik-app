@@ -27,6 +27,7 @@ import {
 import { BotConfig, SUPPORTED_BROKERS } from '../../types/bot';
 import {
   BacktestCapabilities,
+  BacktestJobSnapshot,
   BacktestModeId,
   BacktestReport,
   BacktestRunRequest,
@@ -285,6 +286,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [jobProgress, setJobProgress] = useState<BacktestJobSnapshot | null>(null);
+  const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<BacktestReport | null>(null);
   const [lastRunParams, setLastRunParams] = useState<BacktestRunRequest | null>(null);
@@ -319,6 +322,7 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const [showPngCardModal, setShowPngCardModal] = useState<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     onSavedCountChange?.(savedList.length);
@@ -453,14 +457,36 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
     setCommissionPct(resolveDefaultCommissionPct(capabilities, broker, isFuturesBot));
   }, [isPageMode, isOpen, isFuturesBot]);
 
-  // Abort in-flight request if modal closes
+  // Abort in-flight request and cancel queued/running job if modal closes
   useEffect(() => {
-    if (!isOpen && abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
+    if (!isOpen && (abortRef.current || activeJobIdRef.current)) {
+      if (activeJobIdRef.current) {
+        void botApiService.cancelBacktestJob(activeJobIdRef.current);
+        activeJobIdRef.current = null;
+      }
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
       setIsRunning(false);
+      setJobProgress(null);
+      setStreamNotice(null);
     }
   }, [isOpen]);
+
+  // Ensure remote job is cancelled if component unmounts mid-run
+  useEffect(() => {
+    return () => {
+      if (activeJobIdRef.current) {
+        void botApiService.cancelBacktestJob(activeJobIdRef.current);
+        activeJobIdRef.current = null;
+      }
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, []);
 
   // Live elapsed timer while running
   useEffect(() => {
@@ -555,22 +581,32 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   };
 
   const handleCancelRun = () => {
+    const jobIdToCancel = activeJobIdRef.current;
+    activeJobIdRef.current = null;
+    if (jobIdToCancel) {
+      void botApiService.cancelBacktestJob(jobIdToCancel);
+    }
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
     setIsRunning(false);
+    setJobProgress(null);
+    setStreamNotice(null);
   };
 
   const handleRunBacktest = async () => {
     if (isRunning) return;
     setErrorMsg(null);
+    setJobProgress(null);
+    setStreamNotice(null);
 
     if (abortRef.current) {
       abortRef.current.abort();
     }
     const ac = new AbortController();
     abortRef.current = ac;
+    activeJobIdRef.current = null;
     setIsRunning(true);
 
     const parsedMaxC = Number(maxContracts);
@@ -694,11 +730,31 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
         : {}),
     };
 
-    const res = await botApiService.runBacktest(payload, ac.signal);
+    const res = await botApiService.runBacktestWithProgress(payload, {
+      signal: ac.signal,
+      onJobCreated: (jobId) => {
+        if (abortRef.current === ac) {
+          activeJobIdRef.current = jobId;
+        }
+      },
+      onProgress: (snap) => {
+        if (abortRef.current === ac) {
+          setJobProgress(snap);
+        }
+      },
+      onStreamNotice: (notice) => {
+        if (abortRef.current === ac) {
+          setStreamNotice(notice);
+        }
+      },
+    });
     if (abortRef.current === ac) {
       abortRef.current = null;
+      activeJobIdRef.current = null;
     }
     setIsRunning(false);
+    setJobProgress(null);
+    setStreamNotice(null);
 
     if (!res.success || !res.data) {
       if (res.code !== 'ABORTED') {
@@ -1647,7 +1703,11 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                       className="w-full py-2 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <X className="w-4 h-4" />
-                      <span>Отменить ({elapsedSec.toFixed(1)}с)</span>
+                      <span>
+                        {jobProgress?.status === 'queued'
+                          ? `Отменить из очереди (${elapsedSec.toFixed(1)}с)`
+                          : `Отменить (${elapsedSec.toFixed(1)}с)`}
+                      </span>
                     </button>
                   ) : (
                     <button
@@ -1865,21 +1925,95 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
             </div>
           </div>
 
-          {/* LOADING STATE */}
-          {isRunning && (
-            <div className="p-8 rounded-xl border border-gray-200 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 flex flex-col items-center justify-center text-center gap-3">
-              <Loader2 className="w-8 h-8 text-indigo-600 dark:text-indigo-400 animate-spin" />
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-gray-900 dark:text-white">
-                  Выполняется симуляция на истории MOEX ({elapsedSec.toFixed(1)} с)
+          {/* LOADING / QUEUE PROGRESS STATE */}
+          {isRunning && (() => {
+            const isQueued = jobProgress?.status === 'queued';
+            const laneLabel =
+              jobProgress?.lane === 'heavy'
+                ? 'Тяжёлая очередь'
+                : jobProgress?.lane === 'fast'
+                  ? 'Быстрая очередь'
+                  : null;
+            const progressPct = Math.max(0, Math.min(100, Math.round(jobProgress?.percent ?? 0)));
+            const stageLabel = isQueued
+              ? `В очереди · позиция #${jobProgress?.queuePosition ?? 1}`
+              : jobProgress?.stage || 'Запуск симуляции на истории MOEX...';
+
+            return (
+              <div className="p-6 sm:p-8 rounded-xl border border-gray-200 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 flex flex-col items-center justify-center text-center gap-4">
+                <div className="flex items-center gap-2.5">
+                  {isQueued ? (
+                    <Clock className="w-7 h-7 text-amber-500 dark:text-amber-400 animate-pulse" />
+                  ) : (
+                    <Loader2 className="w-7 h-7 text-indigo-600 dark:text-indigo-400 animate-spin" />
+                  )}
+                  {laneLabel && (
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
+                        jobProgress?.lane === 'heavy'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                          : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800/60'
+                      }`}
+                    >
+                      {laneLabel}
+                    </span>
+                  )}
                 </div>
-                <p className="text-xs text-gray-500 dark:text-slate-400 max-w-md">
-                  Загружаются свечи/сделки за период {startDate} — {endDate} и прогоняется алгоритм{' '}
-                  {strategy === 'futures' ? 'Futures (FORTS)' : strategy === 'multik' ? 'Multik' : 'Antigeil'}. При первом обращении загрузка может занять до 15 секунд, последующие запуски используют кэш.
-                </p>
+
+                <div className="space-y-1 max-w-md w-full">
+                  <div className="text-sm font-semibold text-gray-900 dark:text-white">
+                    {stageLabel}{' '}
+                    <span className="font-mono tabular-nums text-gray-500 dark:text-slate-400">
+                      ({elapsedSec.toFixed(1)} с)
+                    </span>
+                  </div>
+
+                  {isQueued ? (
+                    <p className="text-xs text-gray-500 dark:text-slate-400">
+                      {jobProgress && jobProgress.queuedAhead > 0
+                        ? `Перед вами ещё ${jobProgress.queuedAhead} расчёт(а). Расчёт начнётся автоматически, как только освободится слот.`
+                        : 'Ваш расчёт следующий в очереди — ожидаем освобождение слота.'}
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-gray-500 dark:text-slate-400">
+                        <span>Прогресс расчёта</span>
+                        <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                          {progressPct}%
+                        </span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-gray-200 dark:bg-slate-700 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-indigo-600 dark:bg-indigo-500 transition-all duration-300"
+                          style={{ width: `${Math.max(progressPct, 3)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <p className="text-xs text-gray-500 dark:text-slate-400 pt-1">
+                    Период {startDate} — {endDate} · стратегия{' '}
+                    {strategy === 'futures' ? 'Futures (FORTS)' : strategy === 'multik' ? 'Multik' : 'Antigeil'}.
+                  </p>
+
+                  {streamNotice && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400 pt-1">
+                      {streamNotice}
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleCancelRun}
+                  className="px-3.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>{isQueued ? 'Убрать из очереди' : 'Остановить расчёт'}</span>
+                </button>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* ERROR STATE */}
           {!isRunning && errorMsg && (

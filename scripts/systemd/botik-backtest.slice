@@ -1,0 +1,35 @@
+# Botik Backtest Resource Isolation Slice (systemd / cgroup v2)
+#
+# Ограничивает СУММАРНОЕ потребление CPU, RAM и диска ВСЕМИ одновременно
+# запущенными бэктестами, чтобы они не мешали PostgreSQL, Nginx, Node.js
+# и боевым торговым шардам robot_host.py на одном Linux VPS под PM2.
+#
+# Размещение:
+#   - Для PM2 от обычного пользователя (рекомендуется):
+#       ~/.config/systemd/user/botik-backtest.slice
+#   - Для PM2 от root:
+#       /etc/systemd/system/botik-backtest.slice
+#
+# См. пошаговую инструкцию в scripts/systemd/README-backtest-isolation.md
+
+[Unit]
+Description=Botik Backtest Workers Resource Slice
+Before=slices.target
+
+[Slice]
+# Суммарная квота CPU на ВСЕ бэктесты (подберите под ваш VPS: ~50-60% всех vCPU).
+# Например: для 4 vCPU -> 200%, для 6 vCPU -> 300%, для 8 vCPU -> 450%.
+CPUQuota=200%
+
+# Низкий вес CPU относительно боевых ботов и PostgreSQL (обычный вес = 100)
+CPUWeight=30
+
+# Мягкий и жёсткий лимит RAM на ВСЕ бэктесты суммарно (подберите под объём RAM VPS).
+MemoryHigh=1536M
+MemoryMax=2G
+
+# Низкий приоритет дискового I/O, чтобы чтение/кэш свечей не тормозили PostgreSQL (обычный = 100)
+IOWeight=50
+
+# Опционально: ограничить бэктесты конкретными ядрами (например, оставить ядра 0-1 для БД и шардов)
+# AllowedCPUs=2-3

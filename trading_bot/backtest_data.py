@@ -13,7 +13,9 @@ trading_bot/backtest_data.py
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import gzip
+import hashlib
 import json
 import os
 import threading
@@ -21,6 +23,11 @@ import time as time_module
 from dataclasses import dataclass, field, asdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows fallback
 
 try:
     from .http_client import requests
@@ -629,29 +636,42 @@ class BacktestDataCache:
                         pass
         return None
 
-    def save_m1_day(self, ticker: str, msk_day: str, candles: List[Dict[str, Any]], class_code: str = "TQBR") -> None:
+    def save_m1_day(
+        self,
+        ticker: str,
+        msk_day: str,
+        candles: List[Dict[str, Any]],
+        class_code: str = "TQBR",
+        write_db: bool = True,
+    ) -> None:
         board = "SPBFUT" if is_futures_class_code(class_code) else (str(class_code or "TQBR").strip().upper() or "TQBR")
-        path = self._m1_path(ticker, msk_day, class_code=board)
-        with self._lock:
+        pg_active = hasattr(self.db, "uses_postgres") and self.db.uses_postgres()
+
+        # При активном PostgreSQL отключаем дублирующую запись дневных .json.gz файлов на диск
+        if not pg_active:
+            path = self._m1_path(ticker, msk_day, class_code=board)
+            with self._lock:
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    tmp = f"{path}.{os.getpid()}.tmp"
+                    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+                        json.dump(candles, f, ensure_ascii=False)
+                    os.replace(tmp, path)
+                except Exception as e:
+                    logger.debug(f"[BacktestCache] Не удалось сохранить M1 {ticker}/{msk_day}: {e}")
+
+        if write_db:
             try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = f"{path}.{os.getpid()}.tmp"
-                with gzip.open(tmp, "wt", encoding="utf-8") as f:
-                    json.dump(candles, f, ensure_ascii=False)
-                os.replace(tmp, path)
-            except Exception as e:
-                logger.debug(f"[BacktestCache] Не удалось сохранить M1 {ticker}/{msk_day}: {e}")
-        try:
-            d_obj = date.fromisoformat(msk_day)
-            self.db.save_candles_and_coverage(
-                ticker=ticker,
-                timeframe="M1",
-                candles=candles,
-                covered_dates=[d_obj],
-                class_code=board,
-            )
-        except Exception:
-            pass
+                d_obj = date.fromisoformat(msk_day)
+                self.db.save_candles_and_coverage(
+                    ticker=ticker,
+                    timeframe="M1",
+                    candles=candles,
+                    covered_dates=[d_obj],
+                    class_code=board,
+                )
+            except Exception:
+                pass
 
     def load_ticks_day(self, ticker: str, msk_day: str, ignore_ttl: bool = False, class_code: str = "TQBR") -> Optional[List[BacktestTick]]:
         path = self._ticks_path(ticker, msk_day, class_code=class_code)
@@ -703,6 +723,9 @@ class BacktestDataProvider:
     FORTS_BASE = "https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud"
     ALOR_BASE = "https://api.alor.ru"
 
+    _thread_locks_guard = threading.Lock()
+    _thread_locks: Dict[str, threading.Lock] = {}
+
     def __init__(
         self,
         cache_dir: str = DEFAULT_CACHE_DIR,
@@ -715,6 +738,106 @@ class BacktestDataProvider:
         self._custom_http_session = http_session is not None
         self.session = http_session if http_session is not None else requests.Session()
         self.alor_jwt_token = (alor_jwt_token or "").strip() or None
+
+    @classmethod
+    def _get_thread_lock(cls, lock_key: str) -> threading.Lock:
+        with cls._thread_locks_guard:
+            lk = cls._thread_locks.get(lock_key)
+            if lk is None:
+                if len(cls._thread_locks) > 512:
+                    cls._thread_locks.clear()
+                lk = threading.Lock()
+                cls._thread_locks[lock_key] = lk
+            return lk
+
+    @staticmethod
+    def _advisory_lock_key_int64(lock_key: str) -> int:
+        digest = hashlib.sha256(lock_key.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big", signed=True)
+
+    @contextmanager
+    def _cross_process_download_lock(self, lock_key: str):
+        """
+        Межпроцессная блокировка single-flight для докачки данных из MOEX ISS:
+          1) Если доступен PostgreSQL — использует pg_advisory_lock(bigint).
+          2) Иначе (локальный SQLite/файлы) — использует fcntl.flock по безопасному SHA-256 lock-файлу.
+        Всегда дополнительно сериализует потоки внутри текущего процесса.
+        """
+        thread_lock = self._get_thread_lock(lock_key)
+        with thread_lock:
+            pg_conn = None
+            adv_key = self._advisory_lock_key_int64(lock_key)
+            if hasattr(self.db, "_get_pg_conn"):
+                try:
+                    pg_conn = self.db._get_pg_conn()
+                except Exception:
+                    pg_conn = None
+
+            if pg_conn is not None:
+                locked = False
+                try:
+                    with pg_conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_lock(%s)", (adv_key,))
+                    pg_conn.commit()
+                    locked = True
+                except Exception as e:
+                    logger.debug(f"[BacktestData] pg_advisory_lock fallback ({lock_key}): {e}")
+                    try:
+                        pg_conn.close()
+                    except Exception:
+                        pass
+                    pg_conn = None
+
+                if pg_conn is not None and locked:
+                    try:
+                        yield
+                    finally:
+                        try:
+                            with pg_conn.cursor() as cur:
+                                cur.execute("SELECT pg_advisory_unlock(%s)", (adv_key,))
+                            pg_conn.commit()
+                        except Exception:
+                            pass
+                        try:
+                            pg_conn.close()
+                        except Exception:
+                            pass
+                    return
+
+            # Fallback: POSIX file lock under cache_dir/.locks/<sha256>.lock
+            if fcntl is not None:
+                lock_file = None
+                try:
+                    locks_dir = os.path.join(self.cache.cache_dir, ".locks")
+                    os.makedirs(locks_dir, exist_ok=True)
+                    digest_hex = hashlib.sha256(lock_key.encode("utf-8")).hexdigest()[:24]
+                    lock_path = os.path.join(locks_dir, f"{digest_hex}.lock")
+                    lock_file = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                except Exception as e:
+                    logger.debug(f"[BacktestData] fcntl.flock skipped ({lock_key}): {e}")
+                    if lock_file is not None:
+                        try:
+                            lock_file.close()
+                        except Exception:
+                            pass
+                        lock_file = None
+
+                if lock_file is not None:
+                    try:
+                        yield
+                    finally:
+                        try:
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        except Exception:
+                            pass
+                        try:
+                            lock_file.close()
+                        except Exception:
+                            pass
+                    return
+
+            yield
 
     @staticmethod
     def _normalize_board_code(class_code: Optional[str]) -> str:
@@ -753,75 +876,81 @@ class BacktestDataProvider:
             if not is_fut or (cached.step_price and cached.step_price > 0):
                 return cached
 
-        url = self._build_security_url(clean, class_code=board)
-        params = {"iss.meta": "off", "iss.only": "securities,marketdata" if is_fut else "securities"}
-        try:
-            resp = self.session.get(url, params=params, timeout=6)
-            if resp.status_code == 200:
-                data = resp.json()
-                sec = data.get("securities", {})
-                rows = sec.get("data", [])
-                cols = sec.get("columns", [])
-                if rows and cols:
-                    row = dict(zip(cols, rows[0]))
-                    if is_fut:
-                        raw_step = float(row.get("MINSTEP") or 0.0)
-                        min_step = raw_step if raw_step > 0 else 1.0
-                        raw_step_price = float(row.get("STEPPRICE") or 0.0)
-                        step_price: Optional[float] = raw_step_price if raw_step_price > 0 else None
-                        raw_dec = row.get("DECIMALS")
-                        decimals = int(raw_dec) if raw_dec is not None else self._infer_decimals_from_step(min_step, 0)
-                        raw_im = float(row.get("INITIALMARGIN") or 0.0)
-                        im_buy = raw_im if raw_im > 0 else None
-                        im_sell = raw_im if raw_im > 0 else None
-                        exp_raw = str(row.get("LASTTRADEDATE") or row.get("MATDATE") or "").strip() or None
-                        asset_raw = str(row.get("ASSETCODE") or "").strip().upper() or None
-                        info = TickerInfo(
-                            ticker=clean,
-                            lot_size=1,
-                            price_step=min_step,
-                            price_scale=max(0, decimals),
-                            can_short=True,
-                            class_code="SPBFUT",
-                            settle_code="T0",
-                            name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
-                            step_price=step_price,
-                            initial_margin_buy=im_buy,
-                            initial_margin_sell=im_sell,
-                            expiration_date=exp_raw,
-                            basic_asset=asset_raw,
-                        )
-                    else:
-                        info = TickerInfo(
-                            ticker=clean,
-                            lot_size=max(1, int(row.get("LOTSIZE") or 1)),
-                            price_step=float(row.get("MINSTEP") or 0.01),
-                            price_scale=int(row.get("DECIMALS") if row.get("DECIMALS") is not None else 2),
-                            can_short=True,
-                            class_code=board,
-                            name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
-                        )
-                    self.cache.save_ticker_info(info)
-                    return info
-        except Exception as e:
-            logger.debug(f"[BacktestData] Ошибка загрузки спецификации {clean} ({board}): {e}")
+        with self._cross_process_download_lock(f"meta:{board}:{clean}"):
+            cached = self.cache.load_ticker_info(clean, class_code=board)
+            if cached is not None:
+                if not is_fut or (cached.step_price and cached.step_price > 0):
+                    return cached
 
-        if is_fut:
-            expired_info = self._fetch_expired_forts_ticker_info(clean)
-            if expired_info is not None:
-                self.cache.save_ticker_info(expired_info)
-                return expired_info
-            return TickerInfo(
-                ticker=clean,
-                lot_size=1,
-                price_step=1.0,
-                price_scale=0,
-                can_short=True,
-                class_code="SPBFUT",
-                settle_code="T0",
-                step_price=None,
-            )
-        return TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code=board)
+            url = self._build_security_url(clean, class_code=board)
+            params = {"iss.meta": "off", "iss.only": "securities,marketdata" if is_fut else "securities"}
+            try:
+                resp = self.session.get(url, params=params, timeout=6)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    sec = data.get("securities", {})
+                    rows = sec.get("data", [])
+                    cols = sec.get("columns", [])
+                    if rows and cols:
+                        row = dict(zip(cols, rows[0]))
+                        if is_fut:
+                            raw_step = float(row.get("MINSTEP") or 0.0)
+                            min_step = raw_step if raw_step > 0 else 1.0
+                            raw_step_price = float(row.get("STEPPRICE") or 0.0)
+                            step_price: Optional[float] = raw_step_price if raw_step_price > 0 else None
+                            raw_dec = row.get("DECIMALS")
+                            decimals = int(raw_dec) if raw_dec is not None else self._infer_decimals_from_step(min_step, 0)
+                            raw_im = float(row.get("INITIALMARGIN") or 0.0)
+                            im_buy = raw_im if raw_im > 0 else None
+                            im_sell = raw_im if raw_im > 0 else None
+                            exp_raw = str(row.get("LASTTRADEDATE") or row.get("MATDATE") or "").strip() or None
+                            asset_raw = str(row.get("ASSETCODE") or "").strip().upper() or None
+                            info = TickerInfo(
+                                ticker=clean,
+                                lot_size=1,
+                                price_step=min_step,
+                                price_scale=max(0, decimals),
+                                can_short=True,
+                                class_code="SPBFUT",
+                                settle_code="T0",
+                                name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
+                                step_price=step_price,
+                                initial_margin_buy=im_buy,
+                                initial_margin_sell=im_sell,
+                                expiration_date=exp_raw,
+                                basic_asset=asset_raw,
+                            )
+                        else:
+                            info = TickerInfo(
+                                ticker=clean,
+                                lot_size=max(1, int(row.get("LOTSIZE") or 1)),
+                                price_step=float(row.get("MINSTEP") or 0.01),
+                                price_scale=int(row.get("DECIMALS") if row.get("DECIMALS") is not None else 2),
+                                can_short=True,
+                                class_code=board,
+                                name=str(row.get("SHORTNAME") or row.get("SECNAME") or clean),
+                            )
+                        self.cache.save_ticker_info(info)
+                        return info
+            except Exception as e:
+                logger.debug(f"[BacktestData] Ошибка загрузки спецификации {clean} ({board}): {e}")
+
+            if is_fut:
+                expired_info = self._fetch_expired_forts_ticker_info(clean)
+                if expired_info is not None:
+                    self.cache.save_ticker_info(expired_info)
+                    return expired_info
+                return TickerInfo(
+                    ticker=clean,
+                    lot_size=1,
+                    price_step=1.0,
+                    price_scale=0,
+                    can_short=True,
+                    class_code="SPBFUT",
+                    settle_code="T0",
+                    step_price=None,
+                )
+            return TickerInfo(ticker=clean, lot_size=1, price_step=0.01, price_scale=2, class_code=board)
 
     def _fetch_expired_forts_ticker_info(self, clean_ticker: str) -> Optional[TickerInfo]:
         """Fallback-запрос спецификации экспирированного фьючерса через общий /iss/securities/{SECID}.json."""
@@ -1042,8 +1171,11 @@ class BacktestDataProvider:
             total_days = max(0, (eff_end_day - start_msk_day).days + 1)
             return filtered, {"db_days_hit": 0, "db_days_miss": total_days}
 
-        # Для M1 дополнительно проверяем существующие локальные .json.gz файлы и мигрируем их в общую БД
-        if source_tf == "M1":
+        pg_active = hasattr(self.db, "uses_postgres") and self.db.uses_postgres()
+
+        # Для локального SQLite-режима проверяем существующие .json.gz файлы и мигрируем их в БД;
+        # при активном PostgreSQL БД является единым источником истины без сканирования диска.
+        if source_tf == "M1" and not pg_active:
             pre_spans, _, _ = self.db.compute_missing_date_spans(
                 ticker=clean,
                 timeframe="M1",
@@ -1141,85 +1273,144 @@ class BacktestDataProvider:
             class_code=board,
         )
 
-        # 2. Если есть недостающие интервалы — докачиваем ТОЛЬКО их из MOEX ISS
+        # 2. Если есть недостающие интервалы — сериализуем докачку между процессами (pg_advisory_lock / flock)
+        #    и перепроверяем покрытие внутри блокировки, чтобы исключить дублирование запросов к MOEX ISS.
         if missing_spans:
-            # Разбиваем широкие интервалы на чанки оптимальной длины
-            chunks_to_fetch: List[Tuple[date, date]] = []
-            for sp_s, sp_e in missing_spans:
-                c_s = sp_s
-                while c_s <= sp_e:
-                    c_e = min(sp_e, c_s + timedelta(days=max_chunk_days - 1))
-                    chunks_to_fetch.append((c_s, c_e))
-                    c_s = c_e + timedelta(days=1)
-
-            def _fetch_one_chunk(chunk_pair: Tuple[date, date]) -> Tuple[date, date, List[Dict[str, Any]]]:
-                ch_s, ch_e = chunk_pair
-                sess = self.session if self._custom_http_session else requests.Session()
-                fetched_list = self._fetch_moex_candles_range(
-                    clean,
-                    from_msk_date=ch_s.isoformat(),
-                    till_msk_date=ch_e.isoformat(),
-                    iss_interval=iss_interval,
-                    class_code=board,
-                    http_session=sess,
-                )
-                return ch_s, ch_e, fetched_list
-
-            fetched_chunks: List[Tuple[date, date, List[Dict[str, Any]]]] = []
-            if len(chunks_to_fetch) == 1 or self._custom_http_session:
-                for cp in chunks_to_fetch:
-                    fetched_chunks.append(_fetch_one_chunk(cp))
-            else:
-                max_workers = min(4, len(chunks_to_fetch))
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = [pool.submit(_fetch_one_chunk, cp) for cp in chunks_to_fetch]
-                    for fut in as_completed(futures):
-                        fetched_chunks.append(fut.result())
-                fetched_chunks.sort(key=lambda item: item[0])
-
-            for ch_s, ch_e, raw_chunk_bars in fetched_chunks:
-                covered_days_list: List[date] = []
-                d_iter = ch_s
-                while d_iter <= ch_e:
-                    covered_days_list.append(d_iter)
-                    d_iter += timedelta(days=1)
-
-                # Сохраняем нативный ТФ MOEX ISS в общую БД
-                self.db.save_candles_and_coverage(
+            with self._cross_process_download_lock(f"candles:{board}:{clean}:{source_tf}"):
+                # Перепроверяем покрытие в БД: параллельный процесс мог уже докачать эти же даты
+                missing_spans, db_hits, db_misses = self.db.compute_missing_date_spans(
                     ticker=clean,
-                    timeframe=source_tf,
-                    candles=raw_chunk_bars,
-                    covered_dates=covered_days_list,
+                    timeframe=canon_tf,
+                    start_msk_date=start_msk_day,
+                    end_msk_date=eff_end_day,
                     class_code=board,
                 )
 
-                # Если запрошен производный ТФ (например, H4 из H1, M30 из M10, M5/M15 из M1) — агрегируем и тоже сохраняем в БД
-                if canon_tf != source_tf:
-                    agg_bars = aggregate_candles(raw_chunk_bars, tf_mins)
-                    self.db.save_candles_and_coverage(
+                # Если запрошен производный ТФ (M5/M15/M30/H4), проверяем не появился ли source_tf за время ожидания
+                if missing_spans and canon_tf != source_tf:
+                    for sp_s, sp_e in list(missing_spans):
+                        src_missing, _, _ = self.db.compute_missing_date_spans(
+                            ticker=clean,
+                            timeframe=source_tf,
+                            start_msk_date=sp_s,
+                            end_msk_date=sp_e,
+                            class_code=board,
+                        )
+                        if not src_missing:
+                            covered_days_agg: List[date] = []
+                            d_it = sp_s
+                            while d_it <= sp_e:
+                                covered_days_agg.append(d_it)
+                                d_it += timedelta(days=1)
+                            range_start_utc = datetime(
+                                sp_s.year, sp_s.month, sp_s.day, 0, 0, 0, tzinfo=MSK_TZ
+                            ).astimezone(timezone.utc)
+                            range_end_utc = datetime(
+                                sp_e.year, sp_e.month, sp_e.day, 23, 59, 59, tzinfo=MSK_TZ
+                            ).astimezone(timezone.utc)
+                            src_bars = self.db.load_candles_range(
+                                ticker=clean,
+                                timeframe=source_tf,
+                                start_dt_utc=range_start_utc,
+                                end_dt_utc=range_end_utc,
+                                class_code=board,
+                            )
+                            agg_bars = aggregate_candles(src_bars, tf_mins)
+                            self.db.save_candles_and_coverage(
+                                ticker=clean,
+                                timeframe=canon_tf,
+                                candles=agg_bars,
+                                covered_dates=covered_days_agg,
+                                class_code=board,
+                            )
+                    missing_spans, db_hits, db_misses = self.db.compute_missing_date_spans(
                         ticker=clean,
                         timeframe=canon_tf,
-                        candles=agg_bars,
-                        covered_dates=covered_days_list,
+                        start_msk_date=start_msk_day,
+                        end_msk_date=eff_end_day,
                         class_code=board,
                     )
 
-                # Для M1 также поддерживаем обратную совместимость с дневными .json.gz файлами
-                if source_tf == "M1":
-                    by_msk_day: Dict[str, List[Dict[str, Any]]] = {}
-                    for bar in raw_chunk_bars:
-                        dt_u = parse_utc_datetime(bar.get("time"))
-                        if dt_u is not None:
-                            d_k = dt_u.astimezone(MSK_TZ).strftime("%Y-%m-%d")
-                            by_msk_day.setdefault(d_k, []).append(bar)
-                    for d_obj in covered_days_list:
-                        d_k = d_obj.isoformat()
-                        self.cache.save_m1_day(
+                if missing_spans:
+                    # Разбиваем широкие интервалы на чанки оптимальной длины
+                    chunks_to_fetch: List[Tuple[date, date]] = []
+                    for sp_s, sp_e in missing_spans:
+                        c_s = sp_s
+                        while c_s <= sp_e:
+                            c_e = min(sp_e, c_s + timedelta(days=max_chunk_days - 1))
+                            chunks_to_fetch.append((c_s, c_e))
+                            c_s = c_e + timedelta(days=1)
+
+                    def _fetch_one_chunk(chunk_pair: Tuple[date, date]) -> Tuple[date, date, List[Dict[str, Any]]]:
+                        ch_s, ch_e = chunk_pair
+                        sess = self.session if self._custom_http_session else requests.Session()
+                        fetched_list = self._fetch_moex_candles_range(
                             clean,
-                            d_k,
-                            valid_indicator_candles(by_msk_day.get(d_k, [])),
+                            from_msk_date=ch_s.isoformat(),
+                            till_msk_date=ch_e.isoformat(),
+                            iss_interval=iss_interval,
+                            class_code=board,
+                            http_session=sess,
+                        )
+                        return ch_s, ch_e, fetched_list
+
+                    fetched_chunks: List[Tuple[date, date, List[Dict[str, Any]]]] = []
+                    if len(chunks_to_fetch) == 1 or self._custom_http_session:
+                        for cp in chunks_to_fetch:
+                            fetched_chunks.append(_fetch_one_chunk(cp))
+                    else:
+                        max_workers = min(4, len(chunks_to_fetch))
+                        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                            futures = [pool.submit(_fetch_one_chunk, cp) for cp in chunks_to_fetch]
+                            for fut in as_completed(futures):
+                                fetched_chunks.append(fut.result())
+                        fetched_chunks.sort(key=lambda item: item[0])
+
+                    for ch_s, ch_e, raw_chunk_bars in fetched_chunks:
+                        covered_days_list: List[date] = []
+                        d_iter = ch_s
+                        while d_iter <= ch_e:
+                            covered_days_list.append(d_iter)
+                            d_iter += timedelta(days=1)
+
+                        # Сохраняем нативный ТФ MOEX ISS в общую БД
+                        self.db.save_candles_and_coverage(
+                            ticker=clean,
+                            timeframe=source_tf,
+                            candles=raw_chunk_bars,
+                            covered_dates=covered_days_list,
                             class_code=board,
                         )
+
+                        # Если запрошен производный ТФ (например, H4 из H1, M30 из M10, M5/M15 из M1) — агрегируем и тоже сохраняем в БД
+                        if canon_tf != source_tf:
+                            agg_bars = aggregate_candles(raw_chunk_bars, tf_mins)
+                            self.db.save_candles_and_coverage(
+                                ticker=clean,
+                                timeframe=canon_tf,
+                                candles=agg_bars,
+                                covered_dates=covered_days_list,
+                                class_code=board,
+                            )
+
+                        # Для локального SQLite-режима сохраняем дневные .json.gz файлы (без повторной записи в БД);
+                        # при активном PostgreSQL .json.gz дублирование отключено.
+                        if source_tf == "M1" and not pg_active:
+                            by_msk_day: Dict[str, List[Dict[str, Any]]] = {}
+                            for bar in raw_chunk_bars:
+                                dt_u = parse_utc_datetime(bar.get("time"))
+                                if dt_u is not None:
+                                    d_k = dt_u.astimezone(MSK_TZ).strftime("%Y-%m-%d")
+                                    by_msk_day.setdefault(d_k, []).append(bar)
+                            for d_obj in covered_days_list:
+                                d_k = d_obj.isoformat()
+                                self.cache.save_m1_day(
+                                    clean,
+                                    d_k,
+                                    valid_indicator_candles(by_msk_day.get(d_k, [])),
+                                    class_code=board,
+                                    write_db=False,
+                                )
 
         # 3. Загружаем полный готовый ряд из общей БД
         db_candles = self.db.load_candles_range(

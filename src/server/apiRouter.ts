@@ -4110,6 +4110,209 @@ apiRouter.post('/backtest/run', async (req: Request, res: Response) => {
   }
 });
 
+// 2a. Enqueue an asynchronous backtest job (two-lane fair queue + result cache + single-flight)
+apiRouter.post('/backtest/jobs', async (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для запуска исторического бэктеста'
+    });
+  }
+
+  try {
+    const snapshot = await backtestService.enqueueBacktestJob(req.body, caller.user);
+    return res.status(202).json({
+      success: true,
+      data: snapshot
+    });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка постановки бэктеста в очередь'
+    });
+  }
+});
+
+// 2b. Poll backtest job status/result (owner or admin only)
+apiRouter.get('/backtest/jobs/:id', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для просмотра статуса бэктеста'
+    });
+  }
+
+  try {
+    const snapshot = backtestService.getJobSnapshot(req.params.id, caller.user);
+    return res.json({
+      success: true,
+      data: snapshot
+    });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка получения статуса бэктеста'
+    });
+  }
+});
+
+// 2c. SSE progress stream for a backtest job (header/cookie auth, owner or admin only)
+apiRouter.get('/backtest/jobs/:id/stream', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для подписки на прогресс бэктеста'
+    });
+  }
+
+  let closed = false;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  let unsubscribe = () => {};
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    unsubscribe();
+  };
+
+  const writeSseEvent = (event: string, payload: unknown) => {
+    if (closed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  let subscription: ReturnType<typeof backtestService.subscribeToJob>;
+  try {
+    subscription = backtestService.subscribeToJob(
+      req.params.id,
+      caller.user,
+      (event, snapshot) => {
+        writeSseEvent(event, snapshot);
+        if (event === 'completed' || event === 'failed' || event === 'cancelled') {
+          cleanup();
+          if (!res.writableEnded) {
+            res.end();
+          }
+        }
+      }
+    );
+    unsubscribe = subscription.unsubscribe;
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка подписки на прогресс бэктеста'
+    });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  writeSseEvent(subscription.initialEvent, subscription.snapshot);
+
+  const terminal =
+    subscription.snapshot.status === 'completed' ||
+    subscription.snapshot.status === 'failed' ||
+    subscription.snapshot.status === 'cancelled';
+
+  if (terminal) {
+    cleanup();
+    if (!res.writableEnded) {
+      res.end();
+    }
+    return;
+  }
+
+  heartbeatTimer = setInterval(() => {
+    if (closed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+    res.write(': ping\n\n');
+  }, 15_000);
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
+
+  res.on('close', cleanup);
+});
+
+// 2d. Cancel a queued or running backtest job (owner or admin only)
+apiRouter.delete('/backtest/jobs/:id', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({
+      success: false,
+      error: 'Требуется авторизация для отмены бэктеста'
+    });
+  }
+
+  try {
+    const snapshot = backtestService.cancelBacktestJob(req.params.id, caller.user);
+    return res.json({
+      success: true,
+      data: snapshot
+    });
+  } catch (err: any) {
+    if (err instanceof BacktestHttpError) {
+      return res.status(err.status).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка отмены бэктеста'
+    });
+  }
+});
+
+// 2e. Admin-only queue and timing metrics for backtest engine
+apiRouter.get('/backtest/metrics', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    res.json({
+      success: true,
+      data: backtestService.getMetrics()
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Ошибка получения метрик очереди бэктестов'
+    });
+  }
+});
+
 // 3. List user's saved backtests (metadata + summary only)
 apiRouter.get('/backtests/saved', async (req: Request, res: Response) => {
   const caller = resolveCallerUser(req);

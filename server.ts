@@ -17,6 +17,7 @@ import { apiRouter } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
+import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
 import { dailyDigestService } from './src/server/notifications/dailyDigestService.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
@@ -159,6 +160,45 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);
   });
+
+  // Graceful shutdown for PM2 restarts (SIGINT/SIGTERM):
+  // Cleanly terminates only active backtest children; live sharded trading bots (robot_host.py) remain untouched.
+  let shuttingDown = false;
+  const handleShutdownSignal = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const activeBacktests = backtestService.getActiveProcessCount();
+    console.log(
+      `[Botik Server] Received ${signal}: stopping ${activeBacktests} active backtest(s) and closing HTTP server...`
+    );
+
+    const forceExitTimer = setTimeout(() => {
+      console.warn('[Botik Server] Graceful shutdown deadline reached; forcing exit.');
+      process.exit(0);
+    }, 4500);
+    if (typeof forceExitTimer.unref === 'function') {
+      forceExitTimer.unref();
+    }
+
+    try {
+      httpServer.close();
+    } catch {
+      // ignore if server is not yet listening
+    }
+
+    backtestService
+      .shutdown(3000)
+      .catch((err: any) => {
+        console.warn('[Botik Server] Backtest shutdown error:', err?.message || err);
+      })
+      .finally(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      });
+  };
+
+  process.on('SIGINT', () => handleShutdownSignal('SIGINT'));
+  process.on('SIGTERM', () => handleShutdownSignal('SIGTERM'));
 }
 
 startServer();

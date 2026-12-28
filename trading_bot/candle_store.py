@@ -7,6 +7,8 @@ trading_bot/candle_store.py
 """
 
 import threading
+from collections import OrderedDict
+from operator import itemgetter
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timezone, timedelta
 
@@ -462,11 +464,11 @@ class CandleStore:
 # ======================================================================
 
 def calculate_sma(candles: List[Dict], period: int) -> Optional[float]:
-    """SMA: rolling(window=period).mean() — быстрое вычисление последнего значения O(1)."""
+    """SMA: rolling(window=period).mean() — последнее значение. Читаются только последние period свечей
+    (раньше строился список цен всех ~600 свечей на каждом тике); порядок суммирования тот же — результат идентичен."""
     if len(candles) < period:
         return None
-    closes = [float(c["close"]) for c in candles]
-    return sum(closes[-period:]) / period
+    return sum([float(c["close"]) for c in candles[-period:]]) / period
 
 
 def calculate_sma_series(candles: List[Dict], period: int) -> List[Optional[float]]:
@@ -489,7 +491,121 @@ def _extract_macd_closes(candles: List[Dict]) -> List[float]:
     return [float(c["close"]) for c in candles if c.get("close") is not None]
 
 
+# ----------------------------------------------------------------------
+# Кеш «префикса» для MACD и RSI.
+#
+# На каждом тике меняется только цена последней (формирующейся) свечи, а остальные ~600 свечей окна
+# те же. Раньше MACD и RSI каждый раз пересчитывались по всему окну: в бэктесте это ~75% времени
+# прогона, в боевом шарде — основная работа на тик. Теперь состояние рекуррентных формул после
+# предпоследней свечи кешируется, а на тике применяется один шаг для последней свечи.
+#
+# Результат бит-в-бит совпадает с полным пересчётом: те же операции с плавающей точкой в том же
+# порядке. Кеш используется, только если цены всех свечей, кроме последней, совпадают с
+# закешированными (сравнение кортежей — в C, быстро). Любая правка истории, сдвиг окна или новая
+# свеча дают промах и полный пересчёт, как раньше.
+# ----------------------------------------------------------------------
+_CS_CLOSE = itemgetter("close")
+_PREFIX_CACHE: "OrderedDict[Any, Any]" = OrderedDict()
+# LRU: для каждого ряда нужна только последняя запись (MACD + RSI), 1024 хватает на ~500 роботов в шарде
+_PREFIX_CACHE_MAX = 1024
+_PREFIX_LOCK = threading.Lock()
+
+
+def _prefix_cache_get(key: Any, prefix_closes: tuple) -> Any:
+    with _PREFIX_LOCK:
+        hit = _PREFIX_CACHE.get(key)
+        if hit is None:
+            return None
+        _PREFIX_CACHE.move_to_end(key)
+    if hit[0] == prefix_closes:
+        return hit[1]
+    return None
+
+
+def _prefix_cache_put(key: Any, prefix_closes: tuple, state: Any) -> None:
+    with _PREFIX_LOCK:
+        _PREFIX_CACHE[key] = (prefix_closes, state)
+        _PREFIX_CACHE.move_to_end(key)
+        while len(_PREFIX_CACHE) > _PREFIX_CACHE_MAX:
+            _PREFIX_CACHE.popitem(last=False)
+
+
+def _series_key(kind: str, params: tuple, candles: List[Dict], n: int) -> tuple:
+    # Ключ отделяет ряды разных роботов/тикеров в одном процессе; точность обеспечивает сравнение цен префикса
+    first = candles[0]
+    prev = candles[n - 2]
+    return (kind, params, n, first.get("time"), prev.get("time"), first.get("close"), prev.get("close"))
+
+
 def calculate_macd_indicator(
+    candles: List[Dict],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> Dict[str, Optional[float]]:
+    """MACD с кешем префикса (см. выше). Формула и результат — как у _calculate_macd_indicator_full."""
+    n = len(candles)
+    fast_i = max(1, int(fast or 12))
+    slow_i = max(fast_i + 1, int(slow or 26))
+    sig_i = max(1, int(signal or 9))
+    # Нужен префикс, в котором уже есть сигнальная линия; иначе — полный расчёт
+    if n < slow_i + sig_i + 2:
+        return _calculate_macd_indicator_full(candles, fast, slow, signal)
+    try:
+        raw = tuple(map(_CS_CLOSE, candles))
+    except (KeyError, TypeError):
+        return _calculate_macd_indicator_full(candles, fast, slow, signal)
+    if None in raw:
+        return _calculate_macd_indicator_full(candles, fast, slow, signal)
+    key = _series_key("macd", (fast_i, slow_i, sig_i), candles, n)
+    prefix = raw[:-1]
+    state = _prefix_cache_get(key, prefix)
+    if state is None:
+        state = _macd_prefix_state([float(x) for x in prefix], fast_i, slow_i, sig_i)
+        _prefix_cache_put(key, prefix, state)
+    ema_f, ema_s, sig, hist_tail = state
+    k_fast = 2.0 / (fast_i + 1.0)
+    k_slow = 2.0 / (slow_i + 1.0)
+    k_sig = 2.0 / (sig_i + 1.0)
+    val = float(raw[-1])
+    ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+    ema_s = val * k_slow + ema_s * (1.0 - k_slow)
+    m = ema_f - ema_s
+    sig = m * k_sig + sig * (1.0 - k_sig)
+    curr_macd = float(m)
+    curr_sig = float(sig)
+    hist_series = hist_tail + [float(m - sig)]
+    return {
+        "macd_line": curr_macd,
+        "signal_line": curr_sig,
+        "histogram": float(curr_macd - curr_sig),
+        "histogram_series": hist_series[-100:],
+    }
+
+
+def _macd_prefix_state(closes: List[float], fast: int, slow: int, signal: int):
+    """Состояние после последней цены closes: (ema_fast, ema_slow, signal, хвост гистограммы до 99 точек)."""
+    k_fast = 2.0 / (fast + 1.0)
+    k_slow = 2.0 / (slow + 1.0)
+    k_sig = 2.0 / (signal + 1.0)
+    ema_f = sum(closes[:fast]) / float(fast)
+    for val in closes[fast:slow]:
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+    ema_s = sum(closes[:slow]) / float(slow)
+    macd_series: List[float] = [ema_f - ema_s]
+    for val in closes[slow:]:
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+        ema_s = val * k_slow + ema_s * (1.0 - k_slow)
+        macd_series.append(ema_f - ema_s)
+    sig = sum(macd_series[:signal]) / float(signal)
+    hist_series: List[float] = [float(macd_series[signal - 1] - sig)]
+    for m in macd_series[signal:]:
+        sig = m * k_sig + sig * (1.0 - k_sig)
+        hist_series.append(float(m - sig))
+    return (ema_f, ema_s, sig, hist_series[-99:])
+
+
+def _calculate_macd_indicator_full(
     candles: List[Dict],
     fast: int = 12,
     slow: int = 26,
@@ -556,8 +672,45 @@ def calculate_macd_indicator(
     }
 
 
-
 def calculate_rsi_indicator(candles: List[Dict], period: int = 14) -> Optional[float]:
+    """RSI Уайлдера с кешем префикса (см. выше). Результат — как у _calculate_rsi_indicator_full."""
+    n = len(candles)
+    if period < 1 or n < period + 3:
+        return _calculate_rsi_indicator_full(candles, period)
+    try:
+        raw = tuple(map(_CS_CLOSE, candles))
+    except (KeyError, TypeError):
+        return _calculate_rsi_indicator_full(candles, period)
+    if None in raw:
+        return _calculate_rsi_indicator_full(candles, period)
+    key = _series_key("rsi", (period,), candles, n)
+    prefix = raw[:-1]
+    state = _prefix_cache_get(key, prefix)
+    if state is None:
+        closes = [float(x) for x in prefix]
+        deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+        avg_gain = sum(max(d, 0.0) for d in deltas[:period]) / period
+        avg_loss = sum(max(-d, 0.0) for d in deltas[:period]) / period
+        for d in deltas[period:]:
+            g = max(d, 0.0)
+            l = max(-d, 0.0)
+            avg_gain = (avg_gain * (period - 1) + g) / period
+            avg_loss = (avg_loss * (period - 1) + l) / period
+        state = (avg_gain, avg_loss, closes[-1])
+        _prefix_cache_put(key, prefix, state)
+    avg_gain, avg_loss, prev_close = state
+    d = float(raw[-1]) - prev_close
+    g = max(d, 0.0)
+    l = max(-d, 0.0)
+    avg_gain = (avg_gain * (period - 1) + g) / period
+    avg_loss = (avg_loss * (period - 1) + l) / period
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return float(100.0 - (100.0 / (1.0 + rs)))
+
+
+def _calculate_rsi_indicator_full(candles: List[Dict], period: int = 14) -> Optional[float]:
     """
     RSI: стандартное экспоненциальное сглаживание Уайлдера (Wilder's RSI).
     Точно соответствует индикатору RSI в TradingView и мобильных терминалах брокеров.
@@ -588,7 +741,38 @@ def calculate_rsi_indicator(candles: List[Dict], period: int = 14) -> Optional[f
     return float(100.0 - (100.0 / (1.0 + rs)))
 
 
-def calculate_macd_series(
+# ----------------------------------------------------------------------
+# Инкрементальный кеш серий для MACD (Elliott Wave) и TEMA.
+#
+# При шаговом прогоне бэктеста (или при каждом закрытии нового бара) серия
+# закрытых свечей растёт на 1 бар: raw[:-1] == cached_raw, либо обновляется
+# только последний формирующийся бар: raw[:-1] == cached_raw[:-1].
+# Кешируя состояние рекуррентных EMA на предпоследней и последней свечах,
+# мы выполняем O(1) операций на бар вместо O(N), сохраняя бит-в-бит
+# идентичные операции с плавающей точкой и порядок вычислений.
+# ----------------------------------------------------------------------
+_SERIES_CACHE: "OrderedDict[Any, Any]" = OrderedDict()
+_SERIES_CACHE_MAX = 256
+_SERIES_LOCK = threading.Lock()
+
+
+def _series_cache_get(key: Any) -> Any:
+    with _SERIES_LOCK:
+        hit = _SERIES_CACHE.get(key)
+        if hit is not None:
+            _SERIES_CACHE.move_to_end(key)
+        return hit
+
+
+def _series_cache_put(key: Any, value: Any) -> None:
+    with _SERIES_LOCK:
+        _SERIES_CACHE[key] = value
+        _SERIES_CACHE.move_to_end(key)
+        while len(_SERIES_CACHE) > _SERIES_CACHE_MAX:
+            _SERIES_CACHE.popitem(last=False)
+
+
+def _calculate_macd_series_full(
     candles: List[Dict],
     fast: int = 12,
     slow: int = 26,
@@ -648,6 +832,139 @@ def calculate_macd_series(
     return {"macd": macd_out, "macd_signal": signal_out, "macd_hist": hist_out}
 
 
+def calculate_macd_series(
+    candles: List[Dict],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> Dict[str, List[Optional[float]]]:
+    """
+    Классический ряд MACD с инкрементальным кешем префикса.
+    Результат бит-в-бит совпадает с _calculate_macd_series_full.
+    """
+    n = len(candles)
+    fast_i = max(1, int(fast or 12))
+    slow_i = max(fast_i + 1, int(slow or 26))
+    sig_i = max(1, int(signal or 9))
+    min_cached_len = slow_i + sig_i + 1
+
+    if n < min_cached_len:
+        return _calculate_macd_series_full(candles, fast_i, slow_i, sig_i)
+
+    try:
+        raw = tuple(map(_CS_CLOSE, candles))
+    except (KeyError, TypeError):
+        return _calculate_macd_series_full(candles, fast_i, slow_i, sig_i)
+    if None in raw:
+        return _calculate_macd_series_full(candles, fast_i, slow_i, sig_i)
+
+    cache_key = ("macd_series", fast_i, slow_i, sig_i, candles[0].get("time"), raw[0])
+    k_fast = 2.0 / (fast_i + 1.0)
+    k_slow = 2.0 / (slow_i + 1.0)
+    k_sig = 2.0 / (sig_i + 1.0)
+
+    cached = _series_cache_get(cache_key)
+    if cached is not None:
+        c_raw, ema_f, ema_s, sig, prev_ema_f, prev_ema_s, prev_sig, m_out, s_out, h_out = cached
+        c_len = len(c_raw)
+        if n == c_len and raw == c_raw:
+            return {"macd": list(m_out), "macd_signal": list(s_out), "macd_hist": list(h_out)}
+
+        if n == c_len + 1 and raw[:-1] == c_raw:
+            val = float(raw[-1])
+            new_ef = val * k_fast + ema_f * (1.0 - k_fast)
+            new_es = val * k_slow + ema_s * (1.0 - k_slow)
+            new_m = float(new_ef - new_es)
+            new_sig = new_m * k_sig + sig * (1.0 - k_sig)
+            new_m_out = list(m_out)
+            new_s_out = list(s_out)
+            new_h_out = list(h_out)
+            new_m_out.append(new_m)
+            new_s_out.append(float(new_sig))
+            new_h_out.append(float(new_m - new_sig))
+            _series_cache_put(
+                cache_key,
+                (raw, new_ef, new_es, new_sig, ema_f, ema_s, sig, new_m_out, new_s_out, new_h_out),
+            )
+            return {
+                "macd": list(new_m_out),
+                "macd_signal": list(new_s_out),
+                "macd_hist": list(new_h_out),
+            }
+
+        if n == c_len and raw[:-1] == c_raw[:-1]:
+            val = float(raw[-1])
+            new_ef = val * k_fast + prev_ema_f * (1.0 - k_fast)
+            new_es = val * k_slow + prev_ema_s * (1.0 - k_slow)
+            new_m = float(new_ef - new_es)
+            new_sig = new_m * k_sig + prev_sig * (1.0 - k_sig)
+            new_m_out = list(m_out)
+            new_s_out = list(s_out)
+            new_h_out = list(h_out)
+            new_m_out[-1] = new_m
+            new_s_out[-1] = float(new_sig)
+            new_h_out[-1] = float(new_m - new_sig)
+            _series_cache_put(
+                cache_key,
+                (raw, new_ef, new_es, new_sig, prev_ema_f, prev_ema_s, prev_sig, new_m_out, new_s_out, new_h_out),
+            )
+            return {
+                "macd": list(new_m_out),
+                "macd_signal": list(new_s_out),
+                "macd_hist": list(new_h_out),
+            }
+
+    # Полный расчёт с сохранением рекуррентного состояния последних двух баров
+    closes = [float(x) for x in raw]
+    macd_out: List[Optional[float]] = [None] * n
+    signal_out: List[Optional[float]] = [None] * n
+    hist_out: List[Optional[float]] = [None] * n
+
+    ema_f = sum(closes[:fast_i]) / float(fast_i)
+    for val in closes[fast_i:slow_i]:
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+
+    ema_s = sum(closes[:slow_i]) / float(slow_i)
+
+    first_macd = float(ema_f - ema_s)
+    macd_out[slow_i - 1] = first_macd
+    macd_series: List[float] = [first_macd]
+
+    prev_ema_f = ema_f
+    prev_ema_s = ema_s
+    for idx in range(slow_i, n):
+        if idx == n - 1:
+            prev_ema_f = ema_f
+            prev_ema_s = ema_s
+        val = closes[idx]
+        ema_f = val * k_fast + ema_f * (1.0 - k_fast)
+        ema_s = val * k_slow + ema_s * (1.0 - k_slow)
+        m = float(ema_f - ema_s)
+        macd_out[idx] = m
+        macd_series.append(m)
+
+    sig = sum(macd_series[:sig_i]) / float(sig_i)
+    c_idx = slow_i - 1 + (sig_i - 1)
+    signal_out[c_idx] = float(sig)
+    hist_out[c_idx] = float(macd_series[sig_i - 1] - sig)
+    prev_sig = sig
+    ms_len = len(macd_series)
+    for j in range(sig_i, ms_len):
+        if j == ms_len - 1:
+            prev_sig = sig
+        m = macd_series[j]
+        sig = m * k_sig + sig * (1.0 - k_sig)
+        c_idx = slow_i - 1 + j
+        signal_out[c_idx] = float(sig)
+        hist_out[c_idx] = float(m - sig)
+
+    _series_cache_put(
+        cache_key,
+        (raw, ema_f, ema_s, sig, prev_ema_f, prev_ema_s, prev_sig, macd_out, signal_out, hist_out),
+    )
+    return {"macd": list(macd_out), "macd_signal": list(signal_out), "macd_hist": list(hist_out)}
+
+
 def calculate_rsi_series(candles: List[Dict], period: int = 14) -> List[Optional[float]]:
     """
     Классический ряд Wilder's RSI по всей серии свечей.
@@ -685,7 +1002,7 @@ def calculate_rsi_series(candles: List[Dict], period: int = 14) -> List[Optional
     return result
 
 
-def calculate_tema_series(candles: List[Dict], period: int = 9) -> List[Optional[float]]:
+def _calculate_tema_series_full(candles: List[Dict], period: int = 9) -> List[Optional[float]]:
     """
     Тройное экспоненциальное скользящее среднее (TEMA по Патрику Маллою):
       EMA1 = EMA(close, period)  (инициализация через SMA первых period свечей, индекс period - 1)
@@ -738,6 +1055,92 @@ def calculate_tema_series(candles: List[Dict], period: int = 9) -> List[Optional
     return result
 
 
+def calculate_tema_series(candles: List[Dict], period: int = 9) -> List[Optional[float]]:
+    """
+    TEMA с инкрементальным кешем префикса (O(1) на новый закрытый бар при шаговом прогоне).
+    Результат бит-в-бит совпадает с _calculate_tema_series_full.
+    """
+    n = len(candles)
+    p = max(1, int(period if period is not None else 9))
+    min_cached_len = 3 * p - 1  # минимум 2 рассчитанные точки TEMA для prev/curr состояния
+
+    if p == 1 or n < min_cached_len:
+        return _calculate_tema_series_full(candles, p)
+
+    try:
+        raw = tuple(map(_CS_CLOSE, candles))
+    except (KeyError, TypeError):
+        return _calculate_tema_series_full(candles, p)
+    if None in raw:
+        return _calculate_tema_series_full(candles, p)
+
+    cache_key = ("tema_series", p, candles[0].get("time"), raw[0])
+    k = 2.0 / (p + 1.0)
+    one_minus_k = 1.0 - k
+
+    cached = _series_cache_get(cache_key)
+    if cached is not None:
+        c_raw, e1, e2, e3, prev_e1, prev_e2, prev_e3, res_out = cached
+        c_len = len(c_raw)
+        if n == c_len and raw == c_raw:
+            return list(res_out)
+
+        if n == c_len + 1 and raw[:-1] == c_raw:
+            c_val = float(raw[-1])
+            new_e1 = c_val * k + e1 * one_minus_k
+            new_e2 = float(new_e1) * k + e2 * one_minus_k
+            new_e3 = float(new_e2) * k + e3 * one_minus_k
+            new_tema = float(3.0 * float(new_e1) - 3.0 * float(new_e2) + new_e3)
+            new_res = list(res_out)
+            new_res.append(new_tema)
+            _series_cache_put(cache_key, (raw, new_e1, new_e2, new_e3, e1, e2, e3, new_res))
+            return list(new_res)
+
+        if n == c_len and raw[:-1] == c_raw[:-1]:
+            c_val = float(raw[-1])
+            new_e1 = c_val * k + prev_e1 * one_minus_k
+            new_e2 = float(new_e1) * k + prev_e2 * one_minus_k
+            new_e3 = float(new_e2) * k + prev_e3 * one_minus_k
+            new_tema = float(3.0 * float(new_e1) - 3.0 * float(new_e2) + new_e3)
+            new_res = list(res_out)
+            new_res[-1] = new_tema
+            _series_cache_put(cache_key, (raw, new_e1, new_e2, new_e3, prev_e1, prev_e2, prev_e3, new_res))
+            return list(new_res)
+
+    closes = [float(x) for x in raw]
+    result: List[Optional[float]] = [None] * n
+
+    ema1_list: List[Optional[float]] = [None] * n
+    e1 = sum(closes[:p]) / float(p)
+    ema1_list[p - 1] = e1
+    for i in range(p, n):
+        e1 = closes[i] * k + e1 * one_minus_k
+        ema1_list[i] = e1
+
+    ema2_start = 2 * p - 2
+    ema2_list: List[Optional[float]] = [None] * n
+    e2 = sum(float(ema1_list[j]) for j in range(p - 1, ema2_start + 1)) / float(p)
+    ema2_list[ema2_start] = e2
+    for i in range(ema2_start + 1, n):
+        e2 = float(ema1_list[i]) * k + e2 * one_minus_k
+        ema2_list[i] = e2
+
+    ema3_start = 3 * p - 3
+    e3 = sum(float(ema2_list[j]) for j in range(ema2_start, ema3_start + 1)) / float(p)
+    result[ema3_start] = float(3.0 * float(ema1_list[ema3_start]) - 3.0 * float(ema2_list[ema3_start]) + e3)
+    prev_e3 = e3
+    for i in range(ema3_start + 1, n):
+        if i == n - 1:
+            prev_e3 = e3
+        e3 = float(ema2_list[i]) * k + e3 * one_minus_k
+        result[i] = float(3.0 * float(ema1_list[i]) - 3.0 * float(ema2_list[i]) + e3)
+
+    prev_e1 = float(ema1_list[n - 2])
+    prev_e2 = float(ema2_list[n - 2])
+    _series_cache_put(cache_key, (raw, float(ema1_list[n - 1]), float(ema2_list[n - 1]), e3, prev_e1, prev_e2, prev_e3, result))
+    return list(result)
+
+
 def calculate_tema_indicator(candles: List[Dict], period: int = 9) -> Dict[str, Any]:
     """Возвращает последнее и предыдущее значения TEMA, а также валидный ряд значений."""
     series = calculate_tema_series(candles, period=period)
@@ -750,6 +1153,7 @@ def calculate_tema_indicator(candles: List[Dict], period: int = 9) -> Dict[str, 
         "series": series,
         "valid_series": valid_vals,
     }
+
 
 
 
