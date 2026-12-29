@@ -2,21 +2,55 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-// AES-256-GCM authenticated encryption service for sensitive data (API tokens, broker secrets)
+// AES-256-GCM authenticated encryption & HKDF-SHA256 domain-separated key management
+// Supports zero-downtime key rotation via APP_SECRET_KEY_PREVIOUS
 const STATE_DIR = path.resolve(process.cwd(), 'state');
 const KEY_FILE = path.join(STATE_DIR, '.master.key');
 
+const HKDF_SALT = Buffer.from('botik-fintech-kdf-salt-2026', 'utf-8');
+const INFO_BROKER_ENC = Buffer.from('botik:broker-token-encryption:v2', 'utf-8');
+const INFO_SESSION_SIGN = Buffer.from('botik:session-hmac-signing:v2', 'utf-8');
+const INFO_AUDIT_HMAC = Buffer.from('botik:audit-log-hmac:v1', 'utf-8');
+
 let masterKey: Buffer | null = null;
+let cachedEnvSecret: string | null = null;
+
+/**
+ * Resolves configured session TTL (default 7 days; bounded between 1 hour and 30 days)
+ */
+export function getSessionTtlMs(): number {
+  const rawHours = Number(process.env.SESSION_TTL_HOURS);
+  const hours = Number.isFinite(rawHours) && rawHours >= 1 && rawHours <= 720 ? rawHours : 168; // 7 days
+  return Math.round(hours * 60 * 60 * 1000);
+}
+
+export function getSessionTtlSeconds(): number {
+  return Math.floor(getSessionTtlMs() / 1000);
+}
+
+function deriveDomainKey(rootKey: Buffer, info: Buffer): Buffer {
+  return Buffer.from(crypto.hkdfSync('sha256', rootKey, HKDF_SALT, info, 32));
+}
+
+function getPreviousMasterKey(): Buffer | null {
+  const prevSecret = (process.env.APP_SECRET_KEY_PREVIOUS || '').trim();
+  if (prevSecret.length < 32) return null;
+  return crypto.createHash('sha256').update(prevSecret).digest();
+}
 
 function ensureMasterKey(): Buffer {
-  if (masterKey) return masterKey;
-
   const isProd = process.env.NODE_ENV === 'production';
-  const secretKey = process.env.APP_SECRET_KEY;
+  const secretKey = (process.env.APP_SECRET_KEY || '').trim();
+
+  // Invalidate cached key if APP_SECRET_KEY changed at runtime (e.g. rotation / tests)
+  if (masterKey && secretKey.length >= 32 && cachedEnvSecret !== secretKey) {
+    masterKey = null;
+  }
+  if (masterKey) return masterKey;
 
   // 1. Fail-Fast check: In production, APP_SECRET_KEY must be provided and >= 32 chars
   if (isProd) {
-    if (!secretKey || secretKey.trim().length < 32) {
+    if (!secretKey || secretKey.length < 32) {
       const errorMsg =
         '[CryptoService FATAL] Переменная окружения APP_SECRET_KEY не задана или содержит менее 32 символов в Production режиме!\n' +
         'Автоматическая генерация .master.key на диске в stateless/ephemeral контейнере запрещена, ' +
@@ -28,8 +62,9 @@ function ensureMasterKey(): Buffer {
   }
 
   // 2. Check environment variable first (Highest security: zero disk footprint)
-  if (secretKey && secretKey.trim().length >= 32) {
-    masterKey = crypto.createHash('sha256').update(secretKey.trim()).digest();
+  if (secretKey && secretKey.length >= 32) {
+    masterKey = crypto.createHash('sha256').update(secretKey).digest();
+    cachedEnvSecret = secretKey;
     // Security: If environment key is configured, remove any legacy key file from disk
     try {
       if (fs.existsSync(KEY_FILE)) {
@@ -41,29 +76,34 @@ function ensureMasterKey(): Buffer {
 
   // 3. Read or generate local persistent master key file (strictly allowed ONLY in dev / test)
   try {
-    if (!fs.existsSync(STATE_DIR)) {
-      fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    const stateDir = path.resolve(process.cwd(), 'state');
+    const keyFile = path.join(stateDir, '.master.key');
+    if (!fs.existsSync(stateDir)) {
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     }
-    try { fs.chmodSync(STATE_DIR, 0o700); } catch (_) {}
+    try { fs.chmodSync(stateDir, 0o700); } catch (_) {}
 
-    if (fs.existsSync(KEY_FILE)) {
-      const hex = fs.readFileSync(KEY_FILE, 'utf-8').trim();
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf-8').trim();
       if (hex.length === 64) {
         masterKey = Buffer.from(hex, 'hex');
-        try { fs.chmodSync(KEY_FILE, 0o600); } catch (_) {}
+        cachedEnvSecret = null;
+        try { fs.chmodSync(keyFile, 0o600); } catch (_) {}
         return masterKey;
       }
     }
 
     // Generate fresh 256-bit key for local development
     const newKey = crypto.randomBytes(32);
-    fs.writeFileSync(KEY_FILE, newKey.toString('hex'), { mode: 0o600, encoding: 'utf-8' });
-    try { fs.chmodSync(KEY_FILE, 0o600); } catch (_) {}
+    fs.writeFileSync(keyFile, newKey.toString('hex'), { mode: 0o600, encoding: 'utf-8' });
+    try { fs.chmodSync(keyFile, 0o600); } catch (_) {}
     masterKey = newKey;
+    cachedEnvSecret = null;
     return masterKey;
   } catch (err) {
     console.warn('[CryptoService] Fallback to process memory key due to FS restriction:', err);
     masterKey = crypto.randomBytes(32);
+    cachedEnvSecret = null;
     return masterKey;
   }
 }
@@ -73,20 +113,40 @@ function ensureMasterKey(): Buffer {
  */
 export const getMasterKey = ensureMasterKey;
 
+export function getEncryptionKey(): Buffer {
+  return deriveDomainKey(ensureMasterKey(), INFO_BROKER_ENC);
+}
+
+export function getSessionSigningKey(): Buffer {
+  return deriveDomainKey(ensureMasterKey(), INFO_SESSION_SIGN);
+}
+
+export function getAuditLogHmacKey(): Buffer {
+  return deriveDomainKey(ensureMasterKey(), INFO_AUDIT_HMAC);
+}
+
 export function isUsingEnvMasterKey(): boolean {
   return Boolean(process.env.APP_SECRET_KEY && process.env.APP_SECRET_KEY.trim().length >= 32);
 }
 
 /**
- * Format of encrypted payload: "enc:v1:<iv_hex>:<authTag_hex>:<ciphertext_hex>"
+ * Checks whether a string is already an encrypted payload (v1 or v2)
+ */
+export function isEncryptedPayload(value: string | null | undefined): boolean {
+  if (!value || typeof value !== 'string') return false;
+  return value.startsWith('enc:v2:') || value.startsWith('enc:v1:');
+}
+
+/**
+ * Format of v2 encrypted payload (HKDF-derived domain key):
+ * "enc:v2:<iv_hex>:<authTag_hex>:<ciphertext_hex>"
  */
 export function encryptSensitive(plaintext: string | null | undefined): string | null {
   if (!plaintext || typeof plaintext !== 'string') return null;
-  // If already encrypted, return as is
-  if (plaintext.startsWith('enc:v1:')) return plaintext;
+  if (isEncryptedPayload(plaintext)) return plaintext;
 
   try {
-    const key = ensureMasterKey();
+    const key = getEncryptionKey();
     const iv = crypto.randomBytes(12); // 96-bit standard IV for AES-GCM
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
 
@@ -94,31 +154,18 @@ export function encryptSensitive(plaintext: string | null | undefined): string |
     encrypted += cipher.final('hex');
 
     const authTag = cipher.getAuthTag().toString('hex');
-    return `enc:v1:${iv.toString('hex')}:${authTag}:${encrypted}`;
-  } catch (err) {
-    console.error('[CryptoService] Encryption error:', err);
-    return plaintext; // Safe fallback to avoid breaking bot operations
+    return `enc:v2:${iv.toString('hex')}:${authTag}:${encrypted}`;
+  } catch (err: any) {
+    console.error('[CryptoService] Encryption error (fail-closed):', err?.message || err);
+    throw new Error(`[CryptoService] Encryption failed: ${err?.message || 'unknown error'}`);
   }
 }
 
-/**
- * Decrypts data. Transparently handles plaintext for backwards compatibility.
- */
-export function decryptSensitive(payload: string | null | undefined): string | null {
-  if (!payload || typeof payload !== 'string') return null;
-  if (!payload.startsWith('enc:v1:')) {
-    // Backwards compatible: unencrypted legacy value
-    return payload;
-  }
-
+function tryAesGcmDecrypt(key: Buffer, ivHex: string, authTagHex: string, ciphertextHex: string): string | null {
   try {
-    const parts = payload.split(':');
-    if (parts.length !== 5) return payload;
-
-    const [, , ivHex, authTagHex, ciphertextHex] = parts;
-    const key = ensureMasterKey();
     const iv = Buffer.from(ivHex, 'hex');
     const authTag = Buffer.from(authTagHex, 'hex');
+    if (iv.length !== 12 || authTag.length !== 16) return null;
 
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(authTag);
@@ -126,10 +173,60 @@ export function decryptSensitive(payload: string | null | undefined): string | n
     let decrypted = decipher.update(ciphertextHex, 'hex', 'utf-8');
     decrypted += decipher.final('utf-8');
     return decrypted;
-  } catch (err) {
-    console.error('[CryptoService] Decryption failed or payload tampered:', err);
+  } catch {
     return null;
   }
+}
+
+/**
+ * Decrypts enc:v2: (HKDF domain key) and legacy enc:v1: (raw master key) payloads.
+ * Supports zero-downtime key rotation via APP_SECRET_KEY_PREVIOUS.
+ * Returns null (fail-closed) on tampered or undecryptable enc:v* payloads.
+ */
+export function decryptSensitive(payload: string | null | undefined): string | null {
+  if (!payload || typeof payload !== 'string') return null;
+  if (!isEncryptedPayload(payload)) {
+    // Backwards compatible: unencrypted legacy value
+    return payload;
+  }
+
+  const parts = payload.split(':');
+  if (parts.length !== 5) return null;
+
+  const [, version, ivHex, authTagHex, ciphertextHex] = parts;
+  const primaryRoot = ensureMasterKey();
+  const prevRoot = getPreviousMasterKey();
+
+  const candidateKeys: Buffer[] =
+    version === 'v2'
+      ? [
+          deriveDomainKey(primaryRoot, INFO_BROKER_ENC),
+          ...(prevRoot ? [deriveDomainKey(prevRoot, INFO_BROKER_ENC)] : []),
+        ]
+      : [
+          primaryRoot,
+          ...(prevRoot ? [prevRoot] : []),
+        ];
+
+  for (const candidateKey of candidateKeys) {
+    const plain = tryAesGcmDecrypt(candidateKey, ivHex, authTagHex, ciphertextHex);
+    if (plain !== null) {
+      return plain;
+    }
+  }
+
+  console.error(`[CryptoService] Decryption failed or payload tampered (${version})`);
+  return null;
+}
+
+/**
+ * Re-encrypts legacy enc:v1: or previous-key payloads under the current v2 HKDF encryption key.
+ */
+export function reencryptSensitive(payload: string | null | undefined): string | null {
+  if (!payload || typeof payload !== 'string') return null;
+  const plain = decryptSensitive(payload);
+  if (plain === null) return null;
+  return encryptSensitive(plain);
 }
 
 /**
@@ -146,43 +243,92 @@ export function maskToken(token: string | null | undefined): string {
 }
 
 /**
- * Sign session token with HMAC SHA-256 to prevent user impersonation
+ * Sign session token with HKDF-derived HMAC-SHA256 signing key (v2 format: "v2.<body_b64url>.<hmac_b64url>")
  */
 export function signSessionToken(userId: string, email: string, role: string, tokenVersion: number = 0): string {
-  const key = ensureMasterKey();
+  const key = getSessionSigningKey();
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + getSessionTtlMs();
   const payload = {
+    v: 2,
     userId,
     email,
     role,
     tokenVersion,
-    issuedAt: Date.now(),
+    issuedAt,
+    expiresAt,
   };
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const hmac = crypto.createHmac('sha256', key).update(body).digest('base64url');
-  return `${body}.${hmac}`;
+  const hmac = crypto.createHmac('sha256', key).update(`v2.${body}`).digest('base64url');
+  return `v2.${body}.${hmac}`;
+}
+
+function timingSafeBase64Equal(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf-8');
+  const bufB = Buffer.from(b, 'utf-8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
- * Verifies signed session token. Returns null if invalid or tampered.
+ * Verifies signed session token (supports v2 HKDF-signed tokens, legacy v1 tokens, and APP_SECRET_KEY_PREVIOUS rotation).
+ * Returns null if invalid, expired, or tampered.
  */
-export function verifySessionToken(token: string | null | undefined): { userId: string; email: string; role: string; tokenVersion: number } | null {
+export function verifySessionToken(
+  token: string | null | undefined
+): { userId: string; email: string; role: string; tokenVersion: number } | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
-  if (parts.length !== 2) return null;
+  const primaryRoot = ensureMasterKey();
+  const prevRoot = getPreviousMasterKey();
 
-  const [body, receivedHmac] = parts;
   try {
-    const key = ensureMasterKey();
-    const expectedHmac = crypto.createHmac('sha256', key).update(body).digest('base64url');
+    let body = '';
+    let verified = false;
 
-    // Constant-time comparison to avoid timing attacks
-    if (!crypto.timingSafeEqual(Buffer.from(receivedHmac), Buffer.from(expectedHmac))) {
+    if (parts.length === 3 && parts[0] === 'v2') {
+      const [, b, receivedHmac] = parts;
+      body = b;
+      const keys = [
+        deriveDomainKey(primaryRoot, INFO_SESSION_SIGN),
+        ...(prevRoot ? [deriveDomainKey(prevRoot, INFO_SESSION_SIGN)] : []),
+      ];
+      for (const k of keys) {
+        const expected = crypto.createHmac('sha256', k).update(`v2.${body}`).digest('base64url');
+        if (timingSafeBase64Equal(receivedHmac, expected)) {
+          verified = true;
+          break;
+        }
+      }
+    } else if (parts.length === 2) {
+      // Legacy v1 token verification (raw master key)
+      const [b, receivedHmac] = parts;
+      body = b;
+      const keys = [primaryRoot, ...(prevRoot ? [prevRoot] : [])];
+      for (const k of keys) {
+        const expected = crypto.createHmac('sha256', k).update(body).digest('base64url');
+        if (timingSafeBase64Equal(receivedHmac, expected)) {
+          verified = true;
+          break;
+        }
+      }
+    } else {
       return null;
     }
 
+    if (!verified) return null;
+
     const json = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8'));
-    // Sessions valid for 30 days
-    if (Date.now() - json.issuedAt > 30 * 24 * 60 * 60 * 1000) {
+    if (!json || typeof json.userId !== 'string' || typeof json.issuedAt !== 'number') {
+      return null;
+    }
+
+    const now = Date.now();
+    const maxAgeMs = getSessionTtlMs();
+    if (typeof json.expiresAt === 'number') {
+      if (now > json.expiresAt) return null;
+    }
+    if (now - json.issuedAt > maxAgeMs) {
       return null;
     }
 
@@ -195,4 +341,12 @@ export function verifySessionToken(token: string | null | undefined): { userId: 
   } catch {
     return null;
   }
+}
+
+/**
+ * Resets cached master key (intended for automated security rotation tests).
+ */
+export function _resetCryptoCacheForTesting(): void {
+  masterKey = null;
+  cachedEnvSecret = null;
 }

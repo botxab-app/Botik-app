@@ -5,8 +5,15 @@ dist
 *.log
 logs/*
 !logs/.gitkeep
+.env
 .env*
 !.env.example
+state/
+state/*
 bot_data/
+bot_data/*
+long_bot_config.json
+*.key
+.playwright-cli/
 __pycache__/
 *.pyc

@@ -137,8 +137,8 @@ export const authService = {
     if (!emailRegex.test(email)) {
       return { success: false, error: 'Некорректный формат email (пример: user@mail.ru)' };
     }
-    if (!password || password.length < 5) {
-      return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
+    if (!password || password.length < 10) {
+      return { success: false, error: 'Пароль должен содержать минимум 10 символов' };
     }
 
     try {
@@ -200,8 +200,8 @@ export const authService = {
     if (!emailRegex.test(email)) {
       return { success: false, error: 'Некорректный формат email' };
     }
-    if (!password || password.length < 5) {
-      return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
+    if (!password || password.length < 10) {
+      return { success: false, error: 'Пароль должен содержать минимум 10 символов' };
     }
 
     try {
@@ -417,8 +417,8 @@ export const authService = {
     const cleanCode = code.trim();
     const cleanPassword = newPassword.trim();
 
-    if (cleanPassword.length < 5) {
-      return { success: false, error: 'Пароль должен содержать минимум 5 символов' };
+    if (cleanPassword.length < 10) {
+      return { success: false, error: 'Пароль должен содержать минимум 10 символов' };
     }
 
     try {

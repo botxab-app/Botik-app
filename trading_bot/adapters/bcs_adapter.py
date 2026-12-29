@@ -217,9 +217,9 @@ class BcsAdapter(BaseExchangeAdapter):
         self._broker_id = "bcs"
         self._broker_name = "БКС Мир Инвестиций (Trade API)"
         token = (refresh_token or "").strip()
-        if token.startswith("enc:v1:"):
+        if token.startswith(("enc:v1:", "enc:v2:")):
             env_tok = os.environ.get("BCS_TOKEN") or os.environ.get("TOKEN") or os.environ.get("REFRESH_TOKEN") or ""
-            if env_tok and not env_tok.startswith("enc:v1:"):
+            if env_tok and not env_tok.startswith(("enc:v1:", "enc:v2:")):
                 token = env_tok.strip()
             else:
                 token = ""
@@ -524,9 +524,9 @@ class BcsAdapter(BaseExchangeAdapter):
         return self._broker_name
 
     def authenticate(self) -> bool:
-        if not self.refresh_token or self.refresh_token.startswith("enc:v1:"):
+        if not self.refresh_token or self.refresh_token.startswith(("enc:v1:", "enc:v2:")):
             env_tok = os.environ.get("BCS_TOKEN") or os.environ.get("TOKEN") or os.environ.get("REFRESH_TOKEN") or ""
-            if env_tok and not env_tok.startswith("enc:v1:"):
+            if env_tok and not env_tok.startswith(("enc:v1:", "enc:v2:")):
                 self.refresh_token = env_tok.strip()
             else:
                 return False

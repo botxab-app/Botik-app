@@ -157,7 +157,11 @@ class AlorStreamSubscriber:
                 self._jwt_connected_time = time.time()
                 logger.info(f"🌐 [Алор Stream] Подключение к {self.WS_URL}...")
 
-                ssl_opts = {"cert_reqs": ssl.CERT_NONE}
+                try:
+                    from .tls_utils import get_broker_ws_sslopt
+                except ImportError:
+                    from tls_utils import get_broker_ws_sslopt
+                ssl_opts = get_broker_ws_sslopt("alor")
                 ws = websocket.WebSocket(sslopt=ssl_opts)
                 ws.settimeout(15.0)
                 ws.connect(self.WS_URL, timeout=10)

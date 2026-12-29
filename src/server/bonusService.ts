@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { query, isPostgresConfigured } from './db';
+import { query, withTransaction, isPostgresConfigured } from './db';
 import { userStore } from './userStore';
 import { 
   BonusActivityCode, 
@@ -24,6 +24,28 @@ class BonusService {
   private transactionsFilePath: string;
   private activitiesCache: Map<string, StoredActivityRecord> = new Map();
   private transactionsCache: BonusTransaction[] = [];
+  private processedIdempotencyKeys: Map<string, number> = new Map();
+  private userLocks: Map<string, Promise<void>> = new Map();
+
+  private async withUserLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const key = String(userId || '').trim() || 'anonymous';
+    const prev = this.userLocks.get(key) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current, () => current);
+    this.userLocks.set(key, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.userLocks.get(key) === tail) {
+        this.userLocks.delete(key);
+      }
+    }
+  }
 
   constructor() {
     const stateDir = path.join(process.cwd(), 'state');
@@ -71,6 +93,12 @@ class BonusService {
         const list: BonusTransaction[] = JSON.parse(raw);
         if (Array.isArray(list)) {
           this.transactionsCache = list;
+          for (const tx of list) {
+            const idem = tx?.metadata?.idempotencyKey;
+            if (typeof idem === 'string' && idem.trim()) {
+              this.processedIdempotencyKeys.set(idem.trim(), Number(tx.balanceAfter) || 0);
+            }
+          }
         }
       }
     } catch (e) {
@@ -109,11 +137,19 @@ class BonusService {
   }
 
   /**
-   * Awards bonus points for completing a specified activity (Idempotent: executes only once per activity)
+   * Awards bonus points for completing a specified activity (Idempotent & atomic: executes only once per activity)
    */
   public async awardActivity(
-    userId: string, 
-    activityCode: BonusActivityCode, 
+    userId: string,
+    activityCode: BonusActivityCode,
+    metadata?: Record<string, any>
+  ): Promise<{ awarded: boolean; points: number; newBalance: number; message: string }> {
+    return this.withUserLock(userId, () => this.awardActivityUnlocked(userId, activityCode, metadata));
+  }
+
+  private async awardActivityUnlocked(
+    userId: string,
+    activityCode: BonusActivityCode,
     metadata?: Record<string, any>
   ): Promise<{ awarded: boolean; points: number; newBalance: number; message: string }> {
     const user = userStore.findById(userId);
@@ -126,53 +162,108 @@ class BonusService {
       return { awarded: false, points: 0, newBalance: user.bonusBalance || 0, message: 'Неизвестная активность' };
     }
 
-    // 1. Check idempotency: already awarded?
-    const alreadyDone = await this.isActivityCompleted(userId, activityCode);
-    if (alreadyDone) {
-      return { 
-        awarded: false, 
-        points: 0, 
-        newBalance: user.bonusBalance || 0, 
-        message: 'Баллы за это задание уже были начислены ранее' 
-      };
-    }
-
     const now = new Date().toISOString();
     const points = activityDef.rewardPoints;
-    const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
-    const newBalance = Math.round((currentBalance + points) * 100) / 100;
+    const idempotencyKey = `activity:${userId}:${activityCode}`;
+    const txId = `tx-bonus-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const txMetadata = { ...(metadata || {}), idempotencyKey };
+    let newBalance = 0;
 
-    // 2. Mark activity as completed
+    if (isPostgresConfigured()) {
+      const pgResult = await withTransaction(async (client) => {
+        const actInsert = await client.query(
+          `INSERT INTO user_bonus_activities (user_id, activity_code, reward_amount, completed, completed_at)
+           VALUES ($1, $2, $3, true, $4)
+           ON CONFLICT (user_id, activity_code) DO NOTHING
+           RETURNING activity_code`,
+          [userId, activityCode, points, now]
+        );
+        if ((actInsert.rowCount || 0) === 0) {
+          const balRes = await client.query<{ bonus_balance: string }>(
+            `SELECT bonus_balance FROM users WHERE id = $1`,
+            [userId]
+          );
+          return {
+            awarded: false,
+            balanceAfter: balRes.rows[0] ? Math.round(Number(balRes.rows[0].bonus_balance) * 100) / 100 : (user.bonusBalance || 0),
+          };
+        }
+
+        const updRes = await client.query<{ bonus_balance: string }>(
+          `UPDATE users SET bonus_balance = bonus_balance + $1, updated_at = NOW()
+           WHERE id = $2
+           RETURNING bonus_balance`,
+          [points, userId]
+        );
+        if ((updRes.rowCount || 0) === 0) {
+          throw new Error('Пользователь не найден в БД');
+        }
+        const updatedBalance = Math.round(Number(updRes.rows[0].bonus_balance) * 100) / 100;
+
+        await client.query(
+          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, idempotency_key, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            txId,
+            userId,
+            points,
+            updatedBalance,
+            'credit',
+            `onboarding_${activityCode.toLowerCase()}`,
+            `Награда за задание: «${activityDef.title}» (+${points})`,
+            JSON.stringify(txMetadata),
+            idempotencyKey,
+            now,
+          ]
+        );
+
+        return { awarded: true, balanceAfter: updatedBalance };
+      });
+
+      if (!pgResult.awarded) {
+        this.activitiesCache.set(`${userId}:${activityCode}`, {
+          userId,
+          activityCode,
+          rewardAmount: points,
+          completed: true,
+          completedAt: now,
+        });
+        return {
+          awarded: false,
+          points: 0,
+          newBalance: pgResult.balanceAfter,
+          message: 'Баллы за это задание уже были начислены ранее',
+        };
+      }
+
+      newBalance = pgResult.balanceAfter;
+      userStore.updateUserBonusBalance(userId, newBalance, { skipPostgresSync: true });
+    } else {
+      const mem = this.activitiesCache.get(`${userId}:${activityCode}`);
+      if (mem && mem.completed) {
+        return {
+          awarded: false,
+          points: 0,
+          newBalance: user.bonusBalance || 0,
+          message: 'Баллы за это задание уже были начислены ранее',
+        };
+      }
+      const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
+      newBalance = Math.round((currentBalance + points) * 100) / 100;
+      userStore.updateUserBonusBalance(userId, newBalance);
+    }
+
+    // Update local caches & JSON snapshots
     const actRecord: StoredActivityRecord = {
       userId,
       activityCode,
       rewardAmount: points,
       completed: true,
-      completedAt: now
+      completedAt: now,
     };
     this.activitiesCache.set(`${userId}:${activityCode}`, actRecord);
     this.saveActivitiesJson();
 
-    if (isPostgresConfigured()) {
-      try {
-        await query(
-          `INSERT INTO user_bonus_activities (user_id, activity_code, reward_amount, completed, completed_at)
-           VALUES ($1, $2, $3, true, $4)
-           ON CONFLICT (user_id, activity_code) DO UPDATE SET
-             completed = true,
-             completed_at = EXCLUDED.completed_at`,
-          [userId, activityCode, points, now]
-        );
-      } catch (err: any) {
-        console.error(`[BonusService] PG activity insert error:`, err.message);
-      }
-    }
-
-    // 3. Update user's aggregated bonus balance
-    userStore.updateUserBonusBalance(userId, newBalance);
-
-    // 4. Create ledger audit transaction record
-    const txId = `tx-bonus-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const tx: BonusTransaction = {
       id: txId,
       userId,
@@ -181,27 +272,15 @@ class BonusService {
       type: 'credit',
       category: `onboarding_${activityCode.toLowerCase()}`,
       description: `Награда за задание: «${activityDef.title}» (+${points})`,
-      metadata: metadata || {},
-      createdAt: now
+      metadata: txMetadata,
+      createdAt: now,
     };
-
+    this.processedIdempotencyKeys.set(idempotencyKey, newBalance);
     this.transactionsCache.unshift(tx);
     if (this.transactionsCache.length > 5000) {
       this.transactionsCache = this.transactionsCache.slice(0, 5000);
     }
     this.saveTransactionsJson();
-
-    if (isPostgresConfigured()) {
-      try {
-        await query(
-          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [tx.id, tx.userId, tx.amount, tx.balanceAfter, tx.type, tx.category, tx.description, JSON.stringify(tx.metadata || {}), tx.createdAt]
-        );
-      } catch (err: any) {
-        console.error(`[BonusService] PG transaction insert error:`, err.message);
-      }
-    }
 
     console.log(`[BonusService] Awarded ${points} points to ${user.email} for ${activityCode}. New balance: ${newBalance}`);
 
@@ -209,48 +288,135 @@ class BonusService {
       awarded: true,
       points,
       newBalance,
-      message: `Вам начислено +${points} бонусных баллов за: «${activityDef.title}»!`
+      message: `Вам начислено +${points} бонусных баллов за: «${activityDef.title}»!`,
     };
   }
 
   /**
-   * Spends bonus points from the user wallet with strict validation and audit logging
+   * Spends bonus points from the user wallet with atomic balance check, mutex serialization, and optional idempotencyKey
    */
   public async spendBonusPoints(
     userId: string,
     amount: number,
     category: string,
     description: string,
-    metadata?: Record<string, any>
-  ): Promise<{ success: boolean; balanceAfter: number; error?: string }> {
+    metadata?: Record<string, any>,
+    idempotencyKey?: string
+  ): Promise<{ success: boolean; balanceAfter: number; deduplicated?: boolean; error?: string }> {
+    return this.withUserLock(userId, () =>
+      this.spendBonusPointsUnlocked(userId, amount, category, description, metadata, idempotencyKey)
+    );
+  }
+
+  private async spendBonusPointsUnlocked(
+    userId: string,
+    amount: number,
+    category: string,
+    description: string,
+    metadata?: Record<string, any>,
+    idempotencyKey?: string
+  ): Promise<{ success: boolean; balanceAfter: number; deduplicated?: boolean; error?: string }> {
     const user = userStore.findById(userId);
     if (!user) {
       return { success: false, balanceAfter: 0, error: 'Пользователь не найден' };
     }
 
+    const cleanIdem = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
     const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
-    const cleanAmount = Math.round(amount * 100) / 100;
+    const cleanAmount = Math.round(Number(amount) * 100) / 100;
 
-    if (cleanAmount <= 0) {
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
       return { success: false, balanceAfter: currentBalance, error: 'Сумма списания должна быть больше нуля' };
     }
 
-    if (currentBalance < cleanAmount) {
-      return { 
-        success: false, 
-        balanceAfter: currentBalance, 
-        error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${cleanAmount})` 
-      };
+    const now = new Date().toISOString();
+    const txId = `tx-spend-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const txMetadata = cleanIdem ? { ...(metadata || {}), idempotencyKey: cleanIdem } : (metadata || {});
+    let newBalance = currentBalance;
+
+    if (isPostgresConfigured()) {
+      const pgResult = await withTransaction(async (client) => {
+        if (cleanIdem) {
+          const dup = await client.query<{ balance_after: string }>(
+            `SELECT balance_after FROM bonus_transactions WHERE idempotency_key = $1 LIMIT 1`,
+            [cleanIdem]
+          );
+          if (dup.rows.length > 0) {
+            return {
+              success: true,
+              deduplicated: true,
+              balanceAfter: Math.round(Number(dup.rows[0].balance_after) * 100) / 100,
+            };
+          }
+        }
+
+        const updRes = await client.query<{ bonus_balance: string }>(
+          `UPDATE users SET bonus_balance = bonus_balance - $1, updated_at = NOW()
+           WHERE id = $2 AND bonus_balance >= $1
+           RETURNING bonus_balance`,
+          [cleanAmount, userId]
+        );
+
+        if ((updRes.rowCount || 0) === 0) {
+          const balRes = await client.query<{ bonus_balance: string }>(
+            `SELECT bonus_balance FROM users WHERE id = $1`,
+            [userId]
+          );
+          const dbBal = balRes.rows[0] ? Math.round(Number(balRes.rows[0].bonus_balance) * 100) / 100 : 0;
+          return {
+            success: false,
+            balanceAfter: dbBal,
+            error: `Недостаточно баллов на балансе (доступно: ${dbBal}, требуется: ${cleanAmount})`,
+          };
+        }
+
+        const updatedBalance = Math.round(Number(updRes.rows[0].bonus_balance) * 100) / 100;
+        await client.query(
+          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, idempotency_key, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            txId,
+            userId,
+            -cleanAmount,
+            updatedBalance,
+            'debit',
+            category,
+            description,
+            JSON.stringify(txMetadata),
+            cleanIdem || null,
+            now,
+          ]
+        );
+        return { success: true, deduplicated: false, balanceAfter: updatedBalance };
+      });
+
+      if (!pgResult.success) {
+        return { success: false, balanceAfter: pgResult.balanceAfter, error: pgResult.error };
+      }
+      if (pgResult.deduplicated) {
+        return { success: true, balanceAfter: pgResult.balanceAfter, deduplicated: true };
+      }
+      newBalance = pgResult.balanceAfter;
+      userStore.updateUserBonusBalance(userId, newBalance, { skipPostgresSync: true });
+    } else {
+      if (cleanIdem && this.processedIdempotencyKeys.has(cleanIdem)) {
+        return {
+          success: true,
+          balanceAfter: this.processedIdempotencyKeys.get(cleanIdem) ?? currentBalance,
+          deduplicated: true,
+        };
+      }
+      if (currentBalance < cleanAmount) {
+        return {
+          success: false,
+          balanceAfter: currentBalance,
+          error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${cleanAmount})`,
+        };
+      }
+      newBalance = Math.round((currentBalance - cleanAmount) * 100) / 100;
+      userStore.updateUserBonusBalance(userId, newBalance);
     }
 
-    const newBalance = Math.round((currentBalance - cleanAmount) * 100) / 100;
-    const now = new Date().toISOString();
-
-    // 1. Update user bonus balance
-    userStore.updateUserBonusBalance(userId, newBalance);
-
-    // 2. Insert debit transaction
-    const txId = `tx-spend-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const tx: BonusTransaction = {
       id: txId,
       userId,
@@ -259,61 +425,130 @@ class BonusService {
       type: 'debit',
       category,
       description,
-      metadata: metadata || {},
-      createdAt: now
+      metadata: txMetadata,
+      createdAt: now,
     };
-
-    this.transactionsCache.unshift(tx);
-    this.saveTransactionsJson();
-
-    if (isPostgresConfigured()) {
-      try {
-        await query(
-          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [tx.id, tx.userId, tx.amount, tx.balanceAfter, tx.type, tx.category, tx.description, JSON.stringify(tx.metadata || {}), tx.createdAt]
-        );
-      } catch (err: any) {
-        console.error(`[BonusService] PG debit transaction insert error:`, err.message);
-      }
+    if (cleanIdem) {
+      this.processedIdempotencyKeys.set(cleanIdem, newBalance);
     }
+    this.transactionsCache.unshift(tx);
+    if (this.transactionsCache.length > 5000) {
+      this.transactionsCache = this.transactionsCache.slice(0, 5000);
+    }
+    this.saveTransactionsJson();
 
     console.log(`[BonusService] Deducted ${cleanAmount} points from ${user.email} (${category}). New balance: ${newBalance}`);
 
     return {
       success: true,
-      balanceAfter: newBalance
+      balanceAfter: newBalance,
     };
   }
 
   /**
-   * Credits bonus points to a user's wallet (e.g. from selling a preset on the Marketplace)
+   * Credits bonus points to a user's wallet atomically with optional idempotencyKey
    */
   public async creditBonusPoints(
     userId: string,
     amount: number,
     category: string,
     description: string,
-    metadata?: Record<string, any>
-  ): Promise<{ success: boolean; balanceAfter: number; error?: string }> {
+    metadata?: Record<string, any>,
+    idempotencyKey?: string
+  ): Promise<{ success: boolean; balanceAfter: number; deduplicated?: boolean; error?: string }> {
+    return this.withUserLock(userId, () =>
+      this.creditBonusPointsUnlocked(userId, amount, category, description, metadata, idempotencyKey)
+    );
+  }
+
+  private async creditBonusPointsUnlocked(
+    userId: string,
+    amount: number,
+    category: string,
+    description: string,
+    metadata?: Record<string, any>,
+    idempotencyKey?: string
+  ): Promise<{ success: boolean; balanceAfter: number; deduplicated?: boolean; error?: string }> {
     const user = userStore.findById(userId);
     if (!user) {
       return { success: false, balanceAfter: 0, error: 'Пользователь не найден' };
     }
 
+    const cleanIdem = typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : undefined;
     const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
-    const cleanAmount = Math.round(amount * 100) / 100;
+    const cleanAmount = Math.round(Number(amount) * 100) / 100;
 
-    if (cleanAmount <= 0) {
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
       return { success: false, balanceAfter: currentBalance, error: 'Сумма начисления должна быть больше нуля' };
     }
 
-    const newBalance = Math.round((currentBalance + cleanAmount) * 100) / 100;
     const now = new Date().toISOString();
-
-    userStore.updateUserBonusBalance(userId, newBalance);
-
     const txId = `tx-credit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const txMetadata = cleanIdem ? { ...(metadata || {}), idempotencyKey: cleanIdem } : (metadata || {});
+    let newBalance = currentBalance;
+
+    if (isPostgresConfigured()) {
+      const pgResult = await withTransaction(async (client) => {
+        if (cleanIdem) {
+          const dup = await client.query<{ balance_after: string }>(
+            `SELECT balance_after FROM bonus_transactions WHERE idempotency_key = $1 LIMIT 1`,
+            [cleanIdem]
+          );
+          if (dup.rows.length > 0) {
+            return {
+              deduplicated: true,
+              balanceAfter: Math.round(Number(dup.rows[0].balance_after) * 100) / 100,
+            };
+          }
+        }
+
+        const updRes = await client.query<{ bonus_balance: string }>(
+          `UPDATE users SET bonus_balance = bonus_balance + $1, updated_at = NOW()
+           WHERE id = $2
+           RETURNING bonus_balance`,
+          [cleanAmount, userId]
+        );
+        if ((updRes.rowCount || 0) === 0) {
+          throw new Error('Пользователь не найден в БД');
+        }
+        const updatedBalance = Math.round(Number(updRes.rows[0].bonus_balance) * 100) / 100;
+
+        await client.query(
+          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, idempotency_key, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            txId,
+            userId,
+            cleanAmount,
+            updatedBalance,
+            'credit',
+            category,
+            description,
+            JSON.stringify(txMetadata),
+            cleanIdem || null,
+            now,
+          ]
+        );
+        return { deduplicated: false, balanceAfter: updatedBalance };
+      });
+
+      if (pgResult.deduplicated) {
+        return { success: true, balanceAfter: pgResult.balanceAfter, deduplicated: true };
+      }
+      newBalance = pgResult.balanceAfter;
+      userStore.updateUserBonusBalance(userId, newBalance, { skipPostgresSync: true });
+    } else {
+      if (cleanIdem && this.processedIdempotencyKeys.has(cleanIdem)) {
+        return {
+          success: true,
+          balanceAfter: this.processedIdempotencyKeys.get(cleanIdem) ?? currentBalance,
+          deduplicated: true,
+        };
+      }
+      newBalance = Math.round((currentBalance + cleanAmount) * 100) / 100;
+      userStore.updateUserBonusBalance(userId, newBalance);
+    }
+
     const tx: BonusTransaction = {
       id: txId,
       userId,
@@ -322,33 +557,23 @@ class BonusService {
       type: 'credit',
       category,
       description,
-      metadata: metadata || {},
-      createdAt: now
+      metadata: txMetadata,
+      createdAt: now,
     };
-
+    if (cleanIdem) {
+      this.processedIdempotencyKeys.set(cleanIdem, newBalance);
+    }
     this.transactionsCache.unshift(tx);
     if (this.transactionsCache.length > 5000) {
       this.transactionsCache = this.transactionsCache.slice(0, 5000);
     }
     this.saveTransactionsJson();
 
-    if (isPostgresConfigured()) {
-      try {
-        await query(
-          `INSERT INTO bonus_transactions (id, user_id, amount, balance_after, type, category, description, metadata, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [tx.id, tx.userId, tx.amount, tx.balanceAfter, tx.type, tx.category, tx.description, JSON.stringify(tx.metadata || {}), tx.createdAt]
-        );
-      } catch (err: any) {
-        console.error(`[BonusService] PG credit transaction insert error:`, err.message);
-      }
-    }
-
     console.log(`[BonusService] Credited +${cleanAmount} points to ${user.email} (${category}). New balance: ${newBalance}`);
 
     return {
       success: true,
-      balanceAfter: newBalance
+      balanceAfter: newBalance,
     };
   }
 
@@ -493,6 +718,7 @@ class BonusService {
 
   /**
    * Redeems bonus points to activate or extend a subscription plan (Plus or PRO)
+   * Serialized per user so concurrent redemption requests cannot double-spend or stack unintended promo discounts.
    */
   public async redeemTariff(
     userId: string,
@@ -508,58 +734,60 @@ class BonusService {
     message: string;
     error?: string;
   }> {
-    const user = userStore.findById(userId);
-    if (!user) {
-      return { success: false, balanceAfter: 0, message: '', error: 'Пользователь не найден' };
-    }
+    return this.withUserLock(userId, async () => {
+      const user = userStore.findById(userId);
+      if (!user) {
+        return { success: false, balanceAfter: 0, message: '', error: 'Пользователь не найден' };
+      }
 
-    const requiredPoints = this.getRequiredPointsForTariff(user.role, targetRole);
-    const effectiveCost = (typeof pointsToSpend === 'number' && pointsToSpend >= requiredPoints)
-      ? pointsToSpend
-      : requiredPoints;
+      const requiredPoints = this.getRequiredPointsForTariff(user.role, targetRole);
+      const effectiveCost = (typeof pointsToSpend === 'number' && pointsToSpend >= requiredPoints)
+        ? pointsToSpend
+        : requiredPoints;
 
-    const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
-    if (currentBalance < effectiveCost) {
-      const missingPoints = Math.ceil(effectiveCost - currentBalance);
-      return { 
-        success: false, 
-        balanceAfter: currentBalance, 
+      const currentBalance = typeof user.bonusBalance === 'number' ? user.bonusBalance : 0;
+      if (currentBalance < effectiveCost) {
+        const missingPoints = Math.ceil(effectiveCost - currentBalance);
+        return {
+          success: false,
+          balanceAfter: currentBalance,
+          requiredPoints: effectiveCost,
+          missingPoints,
+          message: '',
+          error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${effectiveCost}). Пополните баланс на недостающую сумму: ${missingPoints} ₽.`,
+        };
+      }
+
+      const planName = targetRole === 'pro' ? 'PRO' : 'Plus (Расширенный)';
+      const spendRes = await this.spendBonusPointsUnlocked(
+        userId,
+        effectiveCost,
+        'tariff_redemption',
+        `Активация тарифа «${planName}» на 30 дней за баллы (-${effectiveCost})`,
+        { targetRole, planName, welcomeDiscount: targetRole === 'plus' && effectiveCost === 250 }
+      );
+
+      if (!spendRes.success) {
+        return { success: false, balanceAfter: spendRes.balanceAfter, message: '', error: spendRes.error };
+      }
+
+      // Upgrade user role and activate 30-day subscription if not already admin
+      let updatedExpiresAt: string | null = null;
+      if (user.role !== 'admin') {
+        const updatedUser = userStore.activateOrExtendSubscription(userId, targetRole, 30);
+        updatedExpiresAt = updatedUser.planExpiresAt || null;
+      }
+
+      return {
+        success: true,
+        newRole: user.role === 'admin' ? 'admin' : targetRole,
+        planExpiresAt: updatedExpiresAt,
+        balanceAfter: spendRes.balanceAfter,
         requiredPoints: effectiveCost,
-        missingPoints,
-        message: '', 
-        error: `Недостаточно баллов на балансе (доступно: ${currentBalance}, требуется: ${effectiveCost}). Пополните баланс на недостающую сумму: ${missingPoints} ₽.` 
+        missingPoints: 0,
+        message: `Поздравляем! Тариф «${planName}» успешно подключен на 30 дней. Списано ${effectiveCost} баллов.`,
       };
-    }
-
-    const planName = targetRole === 'pro' ? 'PRO' : 'Plus (Расширенный)';
-    const spendRes = await this.spendBonusPoints(
-      userId,
-      effectiveCost,
-      'tariff_redemption',
-      `Активация тарифа «${planName}» на 30 дней за баллы (-${effectiveCost})`,
-      { targetRole, planName, welcomeDiscount: targetRole === 'plus' && effectiveCost === 250 }
-    );
-
-    if (!spendRes.success) {
-      return { success: false, balanceAfter: currentBalance, message: '', error: spendRes.error };
-    }
-
-    // Upgrade user role and activate 30-day subscription if not already admin
-    let updatedExpiresAt: string | null = null;
-    if (user.role !== 'admin') {
-      const updatedUser = userStore.activateOrExtendSubscription(userId, targetRole, 30);
-      updatedExpiresAt = updatedUser.planExpiresAt || null;
-    }
-
-    return {
-      success: true,
-      newRole: user.role === 'admin' ? 'admin' : targetRole,
-      planExpiresAt: updatedExpiresAt,
-      balanceAfter: spendRes.balanceAfter,
-      requiredPoints: effectiveCost,
-      missingPoints: 0,
-      message: `Поздравляем! Тариф «${planName}» успешно подключен на 30 дней. Списано ${effectiveCost} баллов.`
-    };
+    });
   }
 }
 

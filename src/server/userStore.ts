@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
-import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+import crypto from 'crypto';
+import { encryptSensitive, decryptSensitive, maskToken, isEncryptedPayload } from './cryptoService';
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 
@@ -90,134 +91,49 @@ export const INITIAL_USER_BOTS = [
     createdAt: '2026-01-15T10:00:00.000Z',
     updatedAt: '2026-01-15T10:00:00.000Z',
     autoRestart: true,
-  },
-  {
-    id: 'bot-1793299744152',
-    name: 'Робот DELI (iКаршеринг)',
-    ticker: 'DELI',
-    broker: 'finam',
-    accountId: '2093429',
-    botType: 'antigeil',
-    E: 1000,
-    P: 1.5,
-    Z: 0.5,
-    C: 0.8,
-    orderType: 'market',
-    color: '#38bdf8',
-    notes: 'Робот Antigeil по акциям Делимобиль (iКаршеринг) на Финам',
-    createdAt: '2026-10-29T18:49:05.000Z',
-    updatedAt: '2026-11-05T18:20:05.000Z',
-    autoRestart: true,
-    state: {
-      cycles_completed: 11,
-      total_realized_profit: 20.28,
-      position_open: true,
-      current_step: 2,
-      current_quantity: 9,
-      average_price: 45.41,
-      last_trade_price: 44.45,
-      last_trade_quantity: 2,
-      last_trade_at: '2026-11-06T08:35:01.000Z',
-      last_order_id: '86360397555',
-      last_price: 44.40,
-      take_profit_price: 45.64,
-      next_drop_price: 43.78,
-      current_invested: 408.69,
-      updated_at: '2026-11-06T08:35:01.000Z',
-    },
-  },
-  {
-    id: 'bot-1793299612345',
-    name: 'Робот GLRX (ГЛОРАКС)',
-    ticker: 'GLRX',
-    broker: 'bcs',
-    botType: 'antigeil',
-    E: 1000,
-    P: 2.0,
-    Z: 1.0,
-    C: 0.8,
-    orderType: 'market',
-    color: '#8b5cf6',
-    notes: 'Робот Antigeil по акциям ГЛОРАКС на БКС',
-    createdAt: '2026-10-30T10:00:00.000Z',
-    updatedAt: '2026-11-05T18:00:00.000Z',
-    autoRestart: true,
-    state: {
-      cycles_completed: 1,
-      total_realized_profit: 4.15,
-      position_open: true,
-      current_step: 1,
-      current_quantity: 9,
-      average_price: 38.23,
-      last_trade_price: 37.755,
-      last_trade_quantity: 4,
-      last_trade_at: '2026-11-04T12:00:00.000Z',
-      last_price: 37.46,
-      take_profit_price: 38.61,
-      next_drop_price: 37.46,
-      current_invested: 344.07,
-      updated_at: '2026-11-06T08:35:01.000Z',
-    },
-  },
-  {
-    id: 'bot-1793299506288',
-    name: 'Робот RAGR (Русагро)',
-    ticker: 'RAGR',
-    broker: 'tinkoff',
-    botType: 'antigeil',
-    E: 1000,
-    P: 1.5,
-    Z: 0.5,
-    C: 0.8,
-    orderType: 'market',
-    color: '#f59e0b',
-    notes: 'Робот Antigeil по акциям Русагро на Т-Банк',
-    createdAt: '2026-10-29T18:45:00.000Z',
-    updatedAt: '2026-11-05T18:00:00.000Z',
-    autoRestart: true,
-    state: {
-      cycles_completed: 4,
-      total_realized_profit: 9.45,
-      position_open: true,
-      current_step: 4,
-      current_quantity: 8,
-      average_price: 72.7713,
-      last_trade_price: 69.70,
-      last_trade_quantity: 1,
-      last_trade_at: '2026-11-05T06:10:15.000Z',
-      last_price: 70.98,
-      take_profit_price: 73.14,
-      next_drop_price: 68.65,
-      current_invested: 582,
-      updated_at: '2026-11-05T18:00:00.000Z',
-    },
-  },
-  {
-    id: 'bot-1793299506289',
-    name: 'Робот SGZH (Сегежа)',
-    ticker: 'SGZH',
-    broker: 'tinkoff',
-    botType: 'multik',
-    E: 0,
-    orderType: 'market',
-    color: '#64748b',
-    notes: 'Робот Multik по акциям Сегежа на Т-Банк',
-    createdAt: '2026-10-29T18:45:00.000Z',
-    updatedAt: '2026-11-05T18:00:00.000Z',
-    autoRestart: false,
-    state: {
-      cycles_completed: 0,
-      total_realized_profit: 0,
-      position_open: false,
-      current_step: 0,
-      current_quantity: 0,
-      average_price: 0,
-      current_invested: 0,
-      status: 'stopped',
-      updated_at: '2026-11-05T18:00:00.000Z',
-    },
   }
 ];
+
+export class BotIdValidationError extends Error {
+  public readonly status = 400;
+}
+
+/**
+ * Exact allowlist of administrator emails configured via ADMIN_EMAILS env var (comma-separated).
+ * Never matches prefixes like "admin@*" and never hardcodes personal emails in source code.
+ */
+export function getConfiguredAdminEmails(): Set<string> {
+  const raw = process.env.ADMIN_EMAILS || '';
+  const list = raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.includes('@'));
+  return new Set(list);
+}
+
+export function isConfiguredAdminEmail(email: string): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return false;
+  return getConfiguredAdminEmails().has(clean);
+}
+
+export const MIN_PASSWORD_LENGTH = 10;
+
+function cloneDefaultNotificationPreferences(): UserNotificationPreferences {
+  return {
+    telegram: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.telegram,
+      categories: { ...DEFAULT_NOTIFICATION_PREFERENCES.telegram.categories },
+    },
+    email: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.email,
+      categories: { ...DEFAULT_NOTIFICATION_PREFERENCES.email.categories },
+    },
+    inApp: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.inApp,
+    },
+  };
+}
 
 /**
  * Generates a salted bcrypt hash for a plaintext password
@@ -228,7 +144,8 @@ export function hashPassword(password: string): string {
 }
 
 /**
- * Validates plaintext password against stored hash with fallback support for legacy plaintext
+ * Validates plaintext password strictly against a bcrypt hash ($2a$ / $2b$ / $2y$).
+ * Legacy unhashed plaintext entries are rejected to prevent accidental plaintext credential acceptance.
  */
 export function verifyPassword(password: string, storedHash: string): boolean {
   if (!storedHash || !password) return false;
@@ -240,8 +157,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
       return false;
     }
   }
-  // Fallback for legacy un-hashed entries
-  return storedHash === password;
+  return false;
 }
 
 const DEFAULT_USERS: StoredUser[] = [
@@ -249,19 +165,6 @@ const DEFAULT_USERS: StoredUser[] = [
     id: 'user-admin-1',
     email: 'admin@botik.online',
     name: 'Главный Администратор',
-    passwordHash: hashPassword('admin1234'),
-    createdAt: '2026-01-01T00:00:00.000Z',
-    role: 'admin',
-    demoBalance: 500000,
-    bcsConnected: true,
-    bots: INITIAL_USER_BOTS,
-    globalRefreshToken: '',
-    tokenVersion: 0,
-  },
-  {
-    id: 'user-admin-kravkin',
-    email: 'kravkin3@gmail.com',
-    name: 'Администратор (Kravkin)',
     passwordHash: hashPassword('admin1234'),
     createdAt: '2026-01-01T00:00:00.000Z',
     role: 'admin',
@@ -450,7 +353,7 @@ class UserStore {
             updated = true;
           }
           // Auto-migration: encrypt any existing unencrypted tokens
-          if (u.globalRefreshToken && !u.globalRefreshToken.startsWith('enc:v1:')) {
+          if (u.globalRefreshToken && !isEncryptedPayload(u.globalRefreshToken)) {
             console.log(`[UserStore] Encrypting legacy plaintext broker token for ${u.email}...`);
             const encrypted = encryptSensitive(u.globalRefreshToken);
             if (encrypted) {
@@ -465,27 +368,29 @@ class UserStore {
           }
         }
 
-        // Ensure admin accounts exist
-        const hasAdminOnline = users.some((u) => u.email.toLowerCase() === 'admin@botik.online');
-        if (!hasAdminOnline) {
-          users.unshift(DEFAULT_USERS[0]);
-          updated = true;
+        // Promote explicitly configured ADMIN_EMAILS from environment (no hardcoded personal emails)
+        const configuredAdmins = getConfiguredAdminEmails();
+        if (configuredAdmins.size > 0) {
+          for (const u of users) {
+            if (configuredAdmins.has(u.email.toLowerCase()) && u.role !== 'admin') {
+              u.role = 'admin';
+              updated = true;
+            }
+          }
         }
 
-        const kravkinUser = users.find((u) => u.email.toLowerCase() === 'kravkin3@gmail.com');
-        if (!kravkinUser) {
-          users.unshift(DEFAULT_USERS[1]);
-          updated = true;
-        } else {
-          if (kravkinUser.role !== 'admin') {
-            kravkinUser.role = 'admin';
+        // Only ensure default dev admin account exists outside production
+        if (process.env.NODE_ENV !== 'production') {
+          const hasAdminOnline = users.some((u) => u.email.toLowerCase() === 'admin@botik.online');
+          if (!hasAdminOnline) {
+            users.unshift(DEFAULT_USERS[0]);
             updated = true;
           }
         }
 
         if (updated) {
           this.saveUsers(users);
-          console.log('[UserStore] Successfully verified and updated admin accounts and passwords.');
+          console.log('[UserStore] Successfully verified and updated accounts and passwords.');
         }
       }
     } catch (e: any) {
@@ -842,7 +747,31 @@ class UserStore {
             parsedNotificationPrefs = mem.notificationPreferences;
           }
           if (!parsedNotificationPrefs) {
-            parsedNotificationPrefs = { ...DEFAULT_NOTIFICATION_PREFERENCES };
+            parsedNotificationPrefs = cloneDefaultNotificationPreferences();
+          } else {
+            const basePrefs = cloneDefaultNotificationPreferences();
+            parsedNotificationPrefs = {
+              telegram: {
+                ...basePrefs.telegram,
+                ...(parsedNotificationPrefs.telegram || {}),
+                categories: {
+                  ...basePrefs.telegram.categories,
+                  ...(parsedNotificationPrefs.telegram?.categories || {}),
+                },
+              },
+              email: {
+                ...basePrefs.email,
+                ...(parsedNotificationPrefs.email || {}),
+                categories: {
+                  ...basePrefs.email.categories,
+                  ...(parsedNotificationPrefs.email?.categories || {}),
+                },
+              },
+              inApp: {
+                ...basePrefs.inApp,
+                ...(parsedNotificationPrefs.inApp || {}),
+              },
+            };
           }
 
           const telegramChatId = row.telegram_chat_id || mem?.telegramChatId || parsedNotificationPrefs?.telegram?.chatId || undefined;
@@ -1176,7 +1105,8 @@ class UserStore {
            ticker = EXCLUDED.ticker,
            config = EXCLUDED.config,
            ${stateUpdateSql}
-           updated_at = EXCLUDED.updated_at`,
+           updated_at = EXCLUDED.updated_at
+         WHERE bots.user_id = EXCLUDED.user_id`,
         [
           botId,
           userId,
@@ -1247,13 +1177,13 @@ class UserStore {
     let finalPasswordHash = params.passwordHash;
     if (!finalPasswordHash) {
       const cleanPassword = (params.password || '').trim();
-      if (cleanPassword.length < 5) {
-        throw new Error('Пароль должен содержать минимум 5 символов');
+      if (cleanPassword.length < MIN_PASSWORD_LENGTH) {
+        throw new Error(`Пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
       }
       finalPasswordHash = hashPassword(cleanPassword);
     }
 
-    const isAdminEmail = cleanEmail === 'kravkin3@gmail.com' || cleanEmail.startsWith('admin@');
+    const isAdminEmail = isConfiguredAdminEmail(cleanEmail);
 
     const newUser: StoredUser = {
       id: `user-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -2009,13 +1939,15 @@ class UserStore {
    * Always clears bot.log and legacy logs/bot_<id>.log.
    */
   public resetBotStateAndLogsOnConfigChange(botId: string, identityChanged: boolean): Record<string, any> {
-    const workdir = path.join(process.cwd(), 'bot_data', botId);
+    // id очищается так же, как в botProcessManager.getBotWorkdir: старые записи могли содержать «..» и «/»
+    const safeId = String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_') || '_';
+    const workdir = path.join(process.cwd(), 'bot_data', safeId);
     const statePath = path.join(workdir, 'state.json');
 
     // 1. Always clear disk log files on any trading config change
     const logFiles = [
       path.join(workdir, 'bot.log'),
-      path.join(process.cwd(), 'logs', `bot_${botId}.log`),
+      path.join(process.cwd(), 'logs', `bot_${safeId}.log`),
     ];
     for (const lp of logFiles) {
       try {
@@ -2094,7 +2026,7 @@ class UserStore {
       path.join(workdir, 'daily_loss_limit_state.json'),
       path.join(workdir, 'total_pnl_state.json'),
       path.join(workdir, 'position_risk_state.json'),
-      path.join(process.cwd(), 'state', `bot_${botId}_state.json`),
+      path.join(process.cwd(), 'state', `bot_${safeId}_state.json`),
     ];
     for (const sf of stateFilesToRemove) {
       try {
@@ -2106,6 +2038,40 @@ class UserStore {
 
     console.log(`[UserStore] Config changed for ${botId} (identityChanged=${identityChanged}): state.json, aux states & logs cleared.`);
     return {};
+  }
+
+  /**
+   * Проверка идентификаторов роботов перед сохранением.
+   *
+   * Идентификатор задаёт клиент, а по нему строятся пути (bot_data/<id>/bot.log, state.json) и
+   * проверяется владение (`user.bots.some(b => b.id === id)`). Раньше можно было:
+   *  - взять id чужого робота (виден, например, в fullPreset купленного шаблона) — и проверка владения
+   *    проходила: чтение журналов/состояния чужого робота, его остановка, перезапись config в PG
+   *    (`ON CONFLICT (id) DO UPDATE` без проверки user_id);
+   *  - задать id вида `x/../<id>` (в URL как %2F) — обход пути в bot_data/ и logs/.
+   * Уже существующие роботы пользователя не проверяются на формат, чтобы не сломать старые данные.
+   */
+  public static readonly BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+  public validateBotIdsForUser(userId: string, botIds: string[]): string | null {
+    const users = this.getUsers();
+    const owner = users.find((u) => u.id === userId || u.email.toLowerCase() === String(userId || '').trim().toLowerCase());
+    if (!owner) return 'Пользователь не найден';
+    const own = new Set((Array.isArray(owner.bots) ? owner.bots : []).map((b: any) => String(b?.id || '')));
+    for (const raw of botIds) {
+      const id = String(raw || '');
+      if (!id || own.has(id)) continue;
+      if (!UserStore.BOT_ID_RE.test(id) || id.includes('..')) {
+        return `Недопустимый идентификатор робота: допускаются латинские буквы, цифры, точка, дефис и подчёркивание (до 100 символов)`;
+      }
+      const foreign = users.find(
+        (u) => u.id !== owner.id && Array.isArray(u.bots) && u.bots.some((b: any) => String(b?.id || '') === id)
+      );
+      if (foreign) {
+        return 'Идентификатор робота уже занят. Создайте робота заново.';
+      }
+    }
+    return null;
   }
 
   public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; settingsChanged?: boolean; error?: string } {
@@ -2124,7 +2090,11 @@ class UserStore {
       return { success: false, error: 'Некорректная конфигурация робота', bots: users[idx].bots || [] };
     }
 
-    const botId = String(botConfig.id || `bot-${Date.now()}`);
+    const botId = String(botConfig.id || `bot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+    const botIdError = this.validateBotIdsForUser(users[idx].id, [botId]);
+    if (botIdError) {
+      return { success: false, error: botIdError, bots: users[idx].bots || [] };
+    }
     const currentBots: any[] = Array.isArray(users[idx].bots) ? [...users[idx].bots] : [];
 
     const existingIdx = currentBots.findIndex((b) => b.id === botId);
@@ -2297,6 +2267,13 @@ class UserStore {
     const changedBotIds = new Set<string>();
 
     if (Array.isArray(data.bots)) {
+      const botIdError = this.validateBotIdsForUser(
+        users[idx].id,
+        data.bots.filter((b: any) => b && typeof b === 'object').map((b: any) => String(b.id || ''))
+      );
+      if (botIdError) {
+        throw new BotIdValidationError(botIdError);
+      }
       const existingBotsList: any[] = Array.isArray(users[idx].bots) ? users[idx].bots : [];
       users[idx].bots = data.bots.map((b: any) => {
         if (!b || typeof b !== 'object') return b;
@@ -2427,7 +2404,11 @@ class UserStore {
   /**
    * Updates user's bonus balance atomically
    */
-  public updateUserBonusBalance(identifier: string, newBalance: number): number {
+  public updateUserBonusBalance(
+    identifier: string,
+    newBalance: number,
+    options?: { skipPostgresSync?: boolean }
+  ): number {
     const users = this.getUsers();
     const clean = (identifier || '').trim().toLowerCase();
     const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === clean);
@@ -2436,21 +2417,38 @@ class UserStore {
     const rounded = Math.round(newBalance * 100) / 100;
     users[idx].bonusBalance = rounded;
     this.saveUsers(users);
-    this.syncUserToPostgres(users[idx]).catch((err) => {
-      console.error(`[UserStore] Error syncing bonus balance for user ${users[idx].id}:`, err.message);
-    });
+    if (!options?.skipPostgresSync) {
+      this.syncUserToPostgres(users[idx]).catch((err) => {
+        console.error(`[UserStore] Error syncing bonus balance for user ${users[idx].id}:`, err.message);
+      });
+    }
     return rounded;
   }
 
   public getUserNotificationPreferences(identifier: string): UserNotificationPreferences {
     const user = this.findByEmailOrId(identifier);
+    const defaults = cloneDefaultNotificationPreferences();
     if (!user || !user.notificationPreferences) {
-      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+      return defaults;
     }
     return {
-      telegram: { ...DEFAULT_NOTIFICATION_PREFERENCES.telegram, ...user.notificationPreferences.telegram },
-      email: { ...DEFAULT_NOTIFICATION_PREFERENCES.email, ...user.notificationPreferences.email },
-      inApp: { ...DEFAULT_NOTIFICATION_PREFERENCES.inApp, ...user.notificationPreferences.inApp },
+      telegram: {
+        ...defaults.telegram,
+        ...user.notificationPreferences.telegram,
+        categories: {
+          ...defaults.telegram.categories,
+          ...(user.notificationPreferences.telegram?.categories || {}),
+        },
+      },
+      email: {
+        ...defaults.email,
+        ...user.notificationPreferences.email,
+        categories: {
+          ...defaults.email.categories,
+          ...(user.notificationPreferences.email?.categories || {}),
+        },
+      },
+      inApp: { ...defaults.inApp, ...user.notificationPreferences.inApp },
     };
   }
 
@@ -2458,29 +2456,35 @@ class UserStore {
     const users = this.getUsers();
     const idx = users.findIndex((u) => u.id === identifier || u.email.toLowerCase() === identifier.trim().toLowerCase());
     if (idx === -1) {
-      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+      return cloneDefaultNotificationPreferences();
     }
 
-    const current = users[idx].notificationPreferences || { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    const current = users[idx].notificationPreferences || cloneDefaultNotificationPreferences();
+    const defaults = cloneDefaultNotificationPreferences();
     const merged: UserNotificationPreferences = {
       telegram: {
-        ...current.telegram,
+        ...defaults.telegram,
+        ...(current.telegram || {}),
         ...(updates.telegram || {}),
         categories: {
-          ...current.telegram.categories,
+          ...defaults.telegram.categories,
+          ...(current.telegram?.categories || {}),
           ...(updates.telegram?.categories || {}),
         },
       },
       email: {
-        ...current.email,
+        ...defaults.email,
+        ...(current.email || {}),
         ...(updates.email || {}),
         categories: {
-          ...current.email.categories,
+          ...defaults.email.categories,
+          ...(current.email?.categories || {}),
           ...(updates.email?.categories || {}),
         },
       },
       inApp: {
-        ...current.inApp,
+        ...defaults.inApp,
+        ...(current.inApp || {}),
         ...(updates.inApp || {}),
       },
     };
@@ -2500,14 +2504,33 @@ class UserStore {
     if (username) {
       users[idx].telegramUsername = username;
     }
-    if (!users[idx].notificationPreferences) {
-      users[idx].notificationPreferences = { ...DEFAULT_NOTIFICATION_PREFERENCES };
-    }
-    users[idx].notificationPreferences!.telegram.enabled = true;
-    users[idx].notificationPreferences!.telegram.chatId = chatId;
-    if (username) {
-      users[idx].notificationPreferences!.telegram.username = username;
-    }
+    const basePrefs = users[idx].notificationPreferences || cloneDefaultNotificationPreferences();
+    const defaults = cloneDefaultNotificationPreferences();
+    users[idx].notificationPreferences = {
+      telegram: {
+        ...defaults.telegram,
+        ...(basePrefs.telegram || {}),
+        enabled: true,
+        chatId,
+        ...(username ? { username } : {}),
+        categories: {
+          ...defaults.telegram.categories,
+          ...(basePrefs.telegram?.categories || {}),
+        },
+      },
+      email: {
+        ...defaults.email,
+        ...(basePrefs.email || {}),
+        categories: {
+          ...defaults.email.categories,
+          ...(basePrefs.email?.categories || {}),
+        },
+      },
+      inApp: {
+        ...defaults.inApp,
+        ...(basePrefs.inApp || {}),
+      },
+    };
 
     this.saveUsers(users);
     this.syncUserToPostgres(users[idx]).catch(() => {});
@@ -2792,8 +2815,8 @@ class UserStore {
     const cleanEmail = email.trim().toLowerCase();
     const cleanPassword = newPassword.trim();
 
-    if (cleanPassword.length < 5) {
-      throw new Error('Пароль должен содержать минимум 5 символов');
+    if (cleanPassword.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
     }
 
     const users = this.getUsers();
@@ -2837,8 +2860,8 @@ class UserStore {
       throw new Error('Неверный текущий пароль');
     }
     const cleanNew = newPassword.trim();
-    if (cleanNew.length < 5) {
-      throw new Error('Новый пароль должен содержать минимум 5 символов');
+    if (cleanNew.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Новый пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
     }
     users[index].passwordHash = hashPassword(cleanNew);
     // Instant session revocation across all devices
@@ -2872,8 +2895,8 @@ class UserStore {
     const cleanName = params.name.trim() || cleanEmail.split('@')[0];
     const cleanPassword = params.password.trim();
 
-    if (cleanPassword.length < 5) {
-      throw new Error('Пароль должен содержать минимум 5 символов');
+    if (cleanPassword.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
     }
 
     const existing = this.findByEmail(cleanEmail);
@@ -2881,7 +2904,7 @@ class UserStore {
       throw new Error('Пользователь с таким email уже зарегистрирован.');
     }
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
 
     // Store securely hashed password even in pending registration on disk
@@ -2898,7 +2921,7 @@ class UserStore {
 
     this.savePendingRegistrations();
 
-    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk), code: ${code}`);
+    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk)`);
     return { code, expiresAt };
   }
 
@@ -2920,7 +2943,7 @@ class UserStore {
       return null;
     }
 
-    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const newCode = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = Date.now() + 15 * 60 * 1000;
 
     record.code = newCode;
@@ -2982,7 +3005,7 @@ class UserStore {
    */
   public createVerificationCode(email: string, type: 'reset_password' | 'verify_email' = 'reset_password'): { code: string; expiresAt: number } {
     const cleanEmail = email.trim().toLowerCase();
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
 
     const key = `${cleanEmail}:${type}`;
@@ -2997,7 +3020,7 @@ class UserStore {
 
     this.saveVerificationCodes();
 
-    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}): ${code} (persisted to disk)`);
+    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}) (persisted to disk)`);
     return { code, expiresAt };
   }
 

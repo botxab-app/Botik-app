@@ -163,12 +163,9 @@ class NotificationService {
     onNotification: (notification: NotificationHistoryItem) => void,
     onConnected?: () => void
   ): () => void {
-    const sessionToken = authService.getSessionToken();
-    const url = sessionToken 
-      ? `/api/notifications/stream?sessionToken=${encodeURIComponent(sessionToken)}` 
-      : '/api/notifications/stream';
-
-    const eventSource = new EventSource(url);
+    // Security: Never pass session tokens in URL query strings (prevents leakage into access logs/history).
+    // HttpOnly botik_session cookie is sent automatically on same-origin EventSource requests.
+    const eventSource = new EventSource('/api/notifications/stream', { withCredentials: true });
 
     eventSource.onmessage = (event) => {
       try {

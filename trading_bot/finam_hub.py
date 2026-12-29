@@ -1327,7 +1327,11 @@ class FinamAccountHub:
             "User-Agent": "Botik-Trade/1.0",
         }
 
-        ssl_opts = {"cert_reqs": ssl.CERT_NONE}
+        try:
+            from .tls_utils import get_broker_ws_sslopt
+        except ImportError:
+            from tls_utils import get_broker_ws_sslopt
+        ssl_opts = get_broker_ws_sslopt("finam")
         ws = websocket.WebSocket(sslopt=ssl_opts)
         ws.settimeout(0.25)
         ws.connect(self.WS_URL, header=headers, timeout=10)

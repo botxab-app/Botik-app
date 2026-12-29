@@ -153,7 +153,7 @@ export function computeClientKey(params: {
   const accountId = (params.accountId || '').trim();
   const keyId = (params.keyId || '').trim();
   const tokHash = params.token
-    ? crypto.createHash('sha1').update(params.token, 'utf-8').digest('hex').slice(0, 10)
+    ? crypto.createHash('sha256').update(params.token, 'utf-8').digest('hex').slice(0, 12)
     : 'notok';
   const acctPart = accountId || keyId || tokHash;
   return `${userId}:${broker}:${acctPart}`;
@@ -557,6 +557,7 @@ class ShardHostManager {
     const safeEnvKeys = [
       'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP',
       'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+      'BROKER_CA_BUNDLE', 'ALLOW_INSECURE_BROKER_TLS',
       // какие хабы включать и read-only токен котировок Т-Банка (раньше не передавался в шард вовсе)
       'BOT_HUBS', 'TBANK_MD_TOKEN', 'BOT_MAX_RESTARTS_PER_HOUR',
     ];

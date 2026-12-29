@@ -1,5 +1,7 @@
-finam-sdk>=2.19.0
-grpcio>=1.60.0
-protobuf>=4.25.0
-requests>=2.31.0
-websocket-client>=1.7.0
+# Pinned upper-bounded Python dependencies for trading runtime (Phase 0 Hardening)
+finam-sdk>=2.19.0,<3.0.0
+grpcio>=1.60.0,<2.0.0
+protobuf>=4.25.0,<6.0.0
+requests>=2.32.4,<3.0.0
+websocket-client>=1.8.0,<2.0.0
+certifi>=2024.8.30

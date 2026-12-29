@@ -375,7 +375,7 @@ def emit_trading_event(bot_id: str = "", category: str = "trades", severity: str
             import os
             import sys
             port = os.environ.get("PORT", "3000")
-            secret = os.environ.get("INTERNAL_API_SECRET", "botik_local_secret_2026")
+            secret = os.environ.get("INTERNAL_API_SECRET", "")
             payload = {
                 "botId": effective_bot_id,
                 "userId": effective_user_id or None,

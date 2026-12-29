@@ -31,11 +31,14 @@ RUN npm ci --include=dev
 # Копируем все исходники проекта
 COPY . .
 
-# Создаем директории для логов и состояния роботов
-RUN mkdir -p logs state
+# Создаем директории для логов, состояния и данных роботов с правами non-root пользователя node
+RUN mkdir -p logs state bot_data certs && chown -R node:node /app
 
-# Собираем клиентский бандл (Vite)
-RUN npm run build
+# Собираем клиентский бандл (Vite) и очищаем кэш npm
+RUN npm run build && npm cache clean --force && chown -R node:node /app/dist
+
+# Переключаемся на непривилегированного пользователя (FinTech container hardening)
+USER node
 
 # Порт приложения
 EXPOSE 3000

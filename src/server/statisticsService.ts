@@ -818,9 +818,9 @@ class StatisticsService {
       }
 
       if (!owner) {
-        owner = allUsers.find((u) => u.email.toLowerCase() === 'kravkin3@gmail.com') || allUsers[0] || null;
+        console.warn(`[StatisticsService] Dropping trade event: no owner resolved for bot ${botId}`);
+        return;
       }
-      if (!owner) return;
 
       const botType: 'antigeil' | 'multik' | 'futures' =
         botConfig?.botType === 'futures' || String(rawEvent.botName || '').toLowerCase().includes('futures')
@@ -1332,14 +1332,16 @@ class StatisticsService {
         }
 
         // 2c. Parse bot log files for historical trade lines if any exist
+        const safeTickerLc = String(ticker || '').toLowerCase().replace(/[^a-z0-9._-]/g, '_').replace(/\.\.+/g, '_');
+        const safeBotIdForLog = String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_');
         const candidateLogPaths = [
           path.join(workdir, 'bot.log'),
-          path.join(workdir, `long_bot_${ticker.toLowerCase()}.log`),
-          path.join(workdir, `multik_${ticker.toLowerCase()}.log`),
-          path.join(workdir, `futures_${ticker.toLowerCase()}.log`),
+          path.join(workdir, `long_bot_${safeTickerLc}.log`),
+          path.join(workdir, `multik_${safeTickerLc}.log`),
+          path.join(workdir, `futures_${safeTickerLc}.log`),
           path.join(workdir, 'long_bot.log'),
-          path.join(process.cwd(), 'logs', `bot_${botId}.log`),
-          path.join(process.cwd(), 'logs', `long_bot_${ticker.toLowerCase()}.log`),
+          path.join(process.cwd(), 'logs', `bot_${safeBotIdForLog}.log`),
+          path.join(process.cwd(), 'logs', `long_bot_${safeTickerLc}.log`),
         ];
         if (ticker === 'RAGR') {
           candidateLogPaths.push(

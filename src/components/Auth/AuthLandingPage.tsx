@@ -135,8 +135,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
   const getPasswordStrength = (pwd: string = password) => {
     if (!pwd) return { level: 0, text: 'Не указан', color: 'bg-gray-700' };
-    if (pwd.length < 5) return { level: 1, text: 'Слабый', color: 'bg-rose-500' };
-    if (pwd.length < 8) return { level: 2, text: 'Хороший', color: 'bg-amber-500' };
+    if (pwd.length < 10) return { level: 1, text: 'Слабый (мин. 10)', color: 'bg-rose-500' };
+    if (pwd.length < 14) return { level: 2, text: 'Хороший', color: 'bg-amber-500' };
     return { level: 3, text: 'Надежный', color: 'bg-emerald-500' };
   };
 
@@ -207,8 +207,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
 
-    if (password.length < 4) {
-      setErrorMessage('Пароль должен содержать минимум 4 символа');
+    if (password.length < 10) {
+      setErrorMessage('Пароль должен содержать минимум 10 символов');
       return;
     }
 
@@ -276,8 +276,8 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       setErrorMessage('Введите корректный адрес электронной почты');
       return;
     }
-    if (password.length < 5) {
-      setErrorMessage('Пароль должен содержать минимум 5 символов');
+    if (password.length < 10) {
+      setErrorMessage('Пароль должен содержать минимум 10 символов');
       return;
     }
     if (password !== confirmPassword) {

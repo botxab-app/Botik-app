@@ -13,7 +13,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { apiRouter } from './src/server/apiRouter.js';
+import { apiRouter, getClientIp } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
@@ -46,16 +46,30 @@ const CSP_POLICY = [
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
   res.setHeader('Content-Security-Policy', CSP_POLICY);
+  const isHttps =
+    isProd ||
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+// Route-specific large payload parsers (banners, avatar uploads, saved backtest snapshots)
+app.use('/api/admin/banners', express.json({ limit: '15mb' }));
+app.use('/api/banners', express.json({ limit: '15mb' }));
+app.use('/api/user/profile', express.json({ limit: '10mb' }));
+app.use('/api/backtests', express.json({ limit: '15mb' }));
+
+// Global conservative body limits for all other endpoints
+app.use(express.json({ limit: '512kb' }));
+app.use(express.urlencoded({ extended: true, limit: '512kb' }));
 
 // API Routes
 app.use('/api', apiRouter);
@@ -138,11 +152,7 @@ async function startServer() {
     // SPA fallback to index.html
     app.get('*', (req, res) => {
       try {
-        const rawIp =
-          (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-          (req.headers['x-real-ip'] as string) ||
-          req.socket.remoteAddress ||
-          '';
+        const rawIp = getClientIp(req);
         const userAgent = req.headers['user-agent'] || '';
         const referrer = (req.headers['referer'] as string) || '';
         analyticsStore.recordHit({

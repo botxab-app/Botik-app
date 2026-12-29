@@ -5,6 +5,7 @@ import { query, isPostgresConfigured } from './db';
 import { bonusService } from './bonusService';
 import { userStore } from './userStore';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
+import { auditLogService } from './auditLogService';
 import { RobokassaOrderItem } from '../types/bonus';
 
 const ALLOWED_HASH_ALGOS = new Set(['md5', 'ripemd160', 'sha1', 'sha256', 'sha384', 'sha512']);
@@ -33,7 +34,27 @@ export interface RobokassaRuntimeConfig {
 class RobokassaService {
   private ordersFilePath: string;
   private ordersCache: Map<number, RobokassaOrderItem> = new Map();
+  private orderLocks: Map<number, Promise<void>> = new Map();
   private lastInvId = 100000;
+
+  private async withOrderLock<T>(invId: number, fn: () => Promise<T>): Promise<T> {
+    const prev = this.orderLocks.get(invId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current, () => current);
+    this.orderLocks.set(invId, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.orderLocks.get(invId) === tail) {
+        this.orderLocks.delete(invId);
+      }
+    }
+  }
 
   constructor() {
     const stateDir = path.join(process.cwd(), 'state');
@@ -48,7 +69,7 @@ class RobokassaService {
 
   public getRuntimeConfig(): RobokassaRuntimeConfig {
     const merchantLogin = (process.env.ROBOKASSA_LOGIN || '').trim();
-    const isTestRaw = (process.env.ROBOKASSA_IS_TEST ?? '1').trim().toLowerCase();
+    const isTestRaw = (process.env.ROBOKASSA_IS_TEST ?? '0').trim().toLowerCase();
     const isTest = isTestRaw === '1' || isTestRaw === 'true' || isTestRaw === 'yes';
 
     const rawAlgo = (process.env.ROBOKASSA_HASH_ALGO || 'sha512').trim().toLowerCase();
@@ -365,6 +386,11 @@ class RobokassaService {
             createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
             paidAt: r.paid_at ? new Date(r.paid_at).toISOString() : undefined
           };
+          // Пока шёл запрос к PG, параллельный вызов (ResultURL и проверка статуса из браузера) мог уже
+          // положить этот заказ в кеш. Возвращаем ОДИН объект на счёт — иначе оба вызова видели
+          // status='pending' на разных объектах и баллы зачислялись дважды.
+          const raced = this.ordersCache.get(item.invId);
+          if (raced) return raced;
           this.ordersCache.set(item.invId, item);
           return item;
         }
@@ -425,90 +451,117 @@ class RobokassaService {
     planActivated?: boolean;
     activatedPlanName?: string;
   }> {
-    if (order.status === 'paid') {
-      const user = userStore.findById(order.userId);
-      return {
-        alreadyPaid: true,
-        order,
-        newBalance: user?.bonusBalance || 0
-      };
-    }
-
-    const now = new Date().toISOString();
-    order.status = 'paid';
-    order.paidAt = now;
-    this.ordersCache.set(order.invId, order);
-    this.saveOrdersJson();
-
-    if (isPostgresConfigured()) {
-      try {
-        await query(
-          `UPDATE robokassa_orders SET status = 'paid', paid_at = $1 WHERE inv_id = $2`,
-          [now, order.invId]
-        );
-      } catch (err: any) {
-        console.error('[RobokassaService] PG update order paid error:', err?.message);
+    return this.withOrderLock(order.invId, async () => {
+      const latestOrder = this.ordersCache.get(order.invId) || order;
+      if (latestOrder.status === 'paid') {
+        const user = userStore.findById(latestOrder.userId);
+        return {
+          alreadyPaid: true,
+          order: latestOrder,
+          newBalance: user?.bonusBalance || 0
+        };
       }
-    }
 
-    // Credit bonus points to user's wallet
-    const creditRes = await bonusService.creditBonusPoints(
-      order.userId,
-      order.pointsToCredit,
-      'robokassa_topup',
-      `Пополнение баланса через Робокассу (Счёт №${order.invId}, +${order.pointsToCredit} баллов)`,
-      {
-        invId: order.invId,
-        amountRub: order.amountRub,
-        isTest: order.isTest,
-        targetPlan: order.targetPlan
-      }
-    );
+      const now = new Date().toISOString();
 
-    let finalBalance = creditRes.balanceAfter;
-    let planActivated = false;
-    let activatedPlanName: string | undefined;
-
-    // If the user initiated top-up specifically to connect a subscription (Plus or PRO),
-    // check if their balance now covers the subscription and auto-activate it!
-    if (order.targetPlan === 'plus' || order.targetPlan === 'pro') {
-      const redeemRes = await bonusService.redeemTariff(order.userId, order.targetPlan);
-      if (redeemRes.success) {
-        finalBalance = redeemRes.balanceAfter;
-        planActivated = true;
-        activatedPlanName = order.targetPlan === 'pro' ? 'PRO' : 'Plus (Расширенный)';
-      }
-    }
-
-    // Dispatch notification to user
-    try {
-      await notificationDispatcher.emitEvent({
-        botId: 'system',
-        userId: order.userId,
-        category: 'system',
-        severity: 'info',
-        title: planActivated
-          ? `Баланс пополнен и подключен тариф ${activatedPlanName}!`
-          : `Бонусный кошелек пополнен (+${order.pointsToCredit} баллов)`,
-        message: planActivated
-          ? `Оплата по счёту №${order.invId} (${order.amountRub} ₽) успешно получена. Начислено +${order.pointsToCredit} баллов и автоматически подключена подписка «${activatedPlanName}» на 30 дней!`
-          : `Оплата через Робокассу по счёту №${order.invId} на сумму ${order.amountRub} ₽ успешно зачислена. Ваш баланс: ${finalBalance} баллов.`,
-        details: {
-          'Номер счёта': String(order.invId),
-          'Сумма': `${order.amountRub} ₽`,
-          'Начислено': `+${order.pointsToCredit} баллов`,
-          'Текущий баланс': `${finalBalance} баллов`
+      if (isPostgresConfigured()) {
+        try {
+          // Атомарно: только если заказ ещё не оплачен. Защищает от двойного зачисления, если запросы
+          // обработали разные процессы Node (или объект заказа в памяти устарел).
+          const upd = await query<any>(
+            `UPDATE robokassa_orders SET status = 'paid', paid_at = $1 WHERE inv_id = $2 AND status <> 'paid' RETURNING inv_id`,
+            [now, latestOrder.invId]
+          );
+          const rowExists = await query<any>(`SELECT 1 FROM robokassa_orders WHERE inv_id = $1`, [latestOrder.invId]);
+          if (rowExists.rows.length > 0 && upd.rows.length === 0) {
+            latestOrder.status = 'paid';
+            const user = userStore.findById(latestOrder.userId);
+            return { alreadyPaid: true, order: latestOrder, newBalance: user?.bonusBalance || 0 };
+          }
+        } catch (err: any) {
+          console.error('[RobokassaService] PG update order paid error:', err?.message);
         }
-      });
-    } catch (_) {}
+      }
 
-    return {
-      alreadyPaid: false,
-      order,
-      newBalance: finalBalance,
-      planActivated,
-      activatedPlanName
-    };
+      latestOrder.status = 'paid';
+      latestOrder.paidAt = now;
+      this.ordersCache.set(latestOrder.invId, latestOrder);
+      this.saveOrdersJson();
+
+      // Credit bonus points to user's wallet with deterministic idempotency key
+      const creditRes = await bonusService.creditBonusPoints(
+        latestOrder.userId,
+        latestOrder.pointsToCredit,
+        'robokassa_topup',
+        `Пополнение баланса через Робокассу (Счёт №${latestOrder.invId}, +${latestOrder.pointsToCredit} баллов)`,
+        {
+          invId: latestOrder.invId,
+          amountRub: latestOrder.amountRub,
+          isTest: latestOrder.isTest,
+          targetPlan: latestOrder.targetPlan
+        },
+        `robokassa_topup:${latestOrder.invId}`
+      );
+
+      let finalBalance = creditRes.balanceAfter;
+      let planActivated = false;
+      let activatedPlanName: string | undefined;
+
+      // If the user initiated top-up specifically to connect a subscription (Plus or PRO),
+      // check if their balance now covers the subscription and auto-activate it!
+      if (!creditRes.deduplicated && (latestOrder.targetPlan === 'plus' || latestOrder.targetPlan === 'pro')) {
+        const redeemRes = await bonusService.redeemTariff(latestOrder.userId, latestOrder.targetPlan);
+        if (redeemRes.success) {
+          finalBalance = redeemRes.balanceAfter;
+          planActivated = true;
+          activatedPlanName = latestOrder.targetPlan === 'pro' ? 'PRO' : 'Plus (Расширенный)';
+        }
+      }
+
+      auditLogService.record({
+        action: 'robokassa.payment_confirmed',
+        actorUserId: latestOrder.userId,
+        targetId: String(latestOrder.invId),
+        outcome: 'success',
+        metadata: {
+          amountRub: latestOrder.amountRub,
+          pointsToCredit: latestOrder.pointsToCredit,
+          isTest: latestOrder.isTest,
+          planActivated,
+          deduplicated: Boolean(creditRes.deduplicated),
+        },
+      });
+
+      // Dispatch notification to user
+      try {
+        await notificationDispatcher.emitEvent({
+          botId: 'system',
+          userId: latestOrder.userId,
+          category: 'system',
+          severity: 'info',
+          title: planActivated
+            ? `Баланс пополнен и подключен тариф ${activatedPlanName}!`
+            : `Бонусный кошелек пополнен (+${latestOrder.pointsToCredit} баллов)`,
+          message: planActivated
+            ? `Оплата по счёту №${latestOrder.invId} (${latestOrder.amountRub} ₽) успешно получена. Начислено +${latestOrder.pointsToCredit} баллов и автоматически подключена подписка «${activatedPlanName}» на 30 дней!`
+            : `Оплата через Робокассу по счёту №${latestOrder.invId} на сумму ${latestOrder.amountRub} ₽ успешно зачислена. Ваш баланс: ${finalBalance} баллов.`,
+          details: {
+            'Номер счёта': String(latestOrder.invId),
+            'Сумма': `${latestOrder.amountRub} ₽`,
+            'Начислено': `+${latestOrder.pointsToCredit} баллов`,
+            'Текущий баланс': `${finalBalance} баллов`
+          }
+        });
+      } catch (_) {}
+
+      return {
+        alreadyPaid: false,
+        order: latestOrder,
+        newBalance: finalBalance,
+        planActivated,
+        activatedPlanName
+      };
+    });
   }
 
   /**
@@ -620,7 +673,11 @@ class RobokassaService {
         url.searchParams.set('IsTest', '1');
       }
 
-      const response = await fetch(url.toString(), { method: 'GET' });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      const response = await fetch(url.toString(), { method: 'GET', signal: controller.signal }).finally(() =>
+        clearTimeout(timeout)
+      );
       const xmlText = await response.text();
 
       // Parse <Result><Code>0</Code></Result> and <State><Code>100</Code></State>

@@ -148,12 +148,6 @@ export class NotificationDispatcher {
     }
 
     if (!user) {
-      // Fallback: If no user found, match master admin or primary user
-      const users = userStore.getUsers();
-      user = users.find((u) => u.email.toLowerCase() === 'kravkin3@gmail.com') || users[0] || null;
-    }
-
-    if (!user) {
       console.warn(`[NotificationDispatcher] Dropping event: no recipient user found for bot ${event.botId}`);
       return;
     }
@@ -197,8 +191,8 @@ export class NotificationDispatcher {
       this.dispatchInApp(userId, event);
     }
 
-    // 4. Dispatch Telegram
-    const tgChatId = user.telegramChatId || prefs.telegram?.chatId || (process.env.TELEGRAM_CHAT_ID ? process.env.TELEGRAM_CHAT_ID.trim() : undefined);
+    // 4. Dispatch Telegram (strictly per-user chatId — never fall back to global TELEGRAM_CHAT_ID)
+    const tgChatId = (user.telegramChatId || prefs.telegram?.chatId || '').trim() || undefined;
     const isTgEnabled = prefs.telegram?.enabled !== false;
     const isCategoryAllowedInTg = prefs.telegram?.categories 
       ? prefs.telegram.categories[event.category] !== false 

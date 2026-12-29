@@ -94,6 +94,27 @@ function buildSmoothSparkline(targetPnl: number, realSeries?: number[]): number[
 class MarketplaceService {
   private filePath: string;
   private cache: Map<string, MarketplacePresetRecord> = new Map();
+  private presetLocks: Map<string, Promise<void>> = new Map();
+
+  private async withPresetLock<T>(marketplaceId: string, fn: () => Promise<T>): Promise<T> {
+    const key = String(marketplaceId || '').trim() || 'default';
+    const prev = this.presetLocks.get(key) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current, () => current);
+    this.presetLocks.set(key, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.presetLocks.get(key) === tail) {
+        this.presetLocks.delete(key);
+      }
+    }
+  }
 
   constructor() {
     const stateDir = path.join(process.cwd(), 'state');
@@ -698,7 +719,16 @@ class MarketplaceService {
           ? { verifiedBacktest: cfg.verifiedBacktestSummary }
           : {}),
         // SECURITY: Only attach secret strategy parameters if purchased or owned by author!
-        ...(isPurchased ? { fullPreset: { ...cfg, authorAvatar: resolvedAvatar } } : {})
+        // sourceBotId (id робота автора) покупателю не нужен: по нему раньше можно было «присвоить» чужого
+        // робота (создать своего с тем же id) и читать его журналы/останавливать его.
+        ...(isPurchased
+          ? {
+              fullPreset: (() => {
+                const { sourceBotId: _omitSourceBotId, ...rest } = cfg as any;
+                return isAuthor ? { ...cfg, authorAvatar: resolvedAvatar } : { ...rest, authorAvatar: resolvedAvatar };
+              })()
+            }
+          : {})
       };
 
       return pub;
@@ -755,6 +785,19 @@ class MarketplaceService {
       }
       verifiedBacktestId = btMeta.id;
       verifiedBacktestSummary = buildVerifiedBacktestSummary(btMeta);
+    }
+
+    // Источник метрик должен быть роботом самого автора. Раньше sourceBotId не проверялся: можно было
+    // опубликовать шаблон с реальной доходностью чужого робота (и прочитать его state.json).
+    if (preset.sourceBotId) {
+      const ownsSource = Array.isArray(user.bots) && user.bots.some((b: any) => b && String(b.id) === String(preset.sourceBotId));
+      if (!ownsSource) {
+        return {
+          success: false,
+          status: 403,
+          error: 'Доступ запрещён: в шаблон можно передать метрики только своего робота.'
+        };
+      }
     }
 
     const cleanPrice = Math.max(0, Math.round(Number(priceBonus) || 0));
@@ -838,7 +881,8 @@ class MarketplaceService {
   }
 
   /**
-   * Purchases/copies a Marketplace preset using bonus points, credits the seller, and adds to buyer's customPresets
+   * Purchases/copies a Marketplace preset using bonus points, credits the seller, and adds to buyer's customPresets.
+   * Serialized per preset with deterministic idempotency keys so concurrent requests cannot double-spend or double-credit.
    */
   public async buyPreset(
     buyerUserId: string,
@@ -851,134 +895,145 @@ class MarketplaceService {
     message?: string;
     error?: string;
   }> {
-    const buyer = userStore.findById(buyerUserId);
-    if (!buyer) {
-      return { success: false, error: 'Необходима авторизация для копирования шаблона' };
-    }
+    return this.withPresetLock(marketplaceId, async () => {
+      const buyer = userStore.findById(buyerUserId);
+      if (!buyer) {
+        return { success: false, error: 'Необходима авторизация для копирования шаблона' };
+      }
 
-    const rec = this.cache.get(marketplaceId);
-    if (!rec) {
-      return { success: false, error: 'Шаблон не найден в Маркетплейсе' };
-    }
+      const rec = this.cache.get(marketplaceId);
+      if (!rec) {
+        return { success: false, error: 'Шаблон не найден в Маркетплейсе' };
+      }
 
-    const isAuthor = rec.authorId === buyerUserId;
-    const alreadyPurchased = isAuthor || rec.purchasedBy.includes(buyerUserId);
+      const isAuthor = rec.authorId === buyerUserId;
+      const alreadyPurchased = isAuthor || rec.purchasedBy.includes(buyerUserId);
 
-    if (alreadyPurchased) {
-      return {
-        success: true,
-        alreadyOwned: true,
-        preset: rec.presetConfig,
-        balanceAfter: buyer.bonusBalance || 0,
-        message: 'Этот шаблон уже доступен в вашей коллекции. Открываем настройки в Мастере!'
-      };
-    }
-
-    const price = Math.max(0, Number(rec.priceBonus) || 0);
-
-    // 1. Spend buyer's bonus points if price > 0
-    let balanceAfter = buyer.bonusBalance || 0;
-    if (price > 0) {
-      const spendRes = await bonusService.spendBonusPoints(
-        buyerUserId,
-        price,
-        'marketplace_purchase',
-        `Покупка шаблона «${rec.presetConfig.name}» (${rec.presetConfig.ticker || 'MOEX'}) в Маркетплейсе`,
-        {
-          marketplaceId: rec.id,
-          presetName: rec.presetConfig.name,
-          authorId: rec.authorId,
-          authorName: rec.authorName
-        }
-      );
-
-      if (!spendRes.success) {
+      if (alreadyPurchased) {
+        const { sourceBotId: _hiddenSourceBotId, ...ownedPresetView } = rec.presetConfig as any;
         return {
-          success: false,
-          balanceAfter: spendRes.balanceAfter,
-          error: spendRes.error || `Недостаточно бонусов для покупки (требуется ${price})`
+          success: true,
+          alreadyOwned: true,
+          preset: isAuthor ? rec.presetConfig : ownedPresetView,
+          balanceAfter: buyer.bonusBalance || 0,
+          message: 'Этот шаблон уже доступен в вашей коллекции. Открываем настройки в Мастере!'
         };
       }
-      balanceAfter = spendRes.balanceAfter;
 
-      // 2. Credit seller's bonus wallet (100% of price goes to creator)
-      const seller = userStore.findById(rec.authorId);
-      if (seller && seller.id !== buyerUserId) {
-        await bonusService.creditBonusPoints(
-          seller.id,
+      const price = Math.max(0, Number(rec.priceBonus) || 0);
+
+      // 1. Spend buyer's bonus points if price > 0 (idempotent per buyer+preset)
+      let balanceAfter = buyer.bonusBalance || 0;
+      if (price > 0) {
+        const buyIdemKey = `mkt_buy:${rec.id}:${buyerUserId}`;
+        const spendRes = await bonusService.spendBonusPoints(
+          buyerUserId,
           price,
-          'marketplace_sale',
-          `Продажа вашего шаблона «${rec.presetConfig.name}» участнику ${buyer.name} (+${price})`,
+          'marketplace_purchase',
+          `Покупка шаблона «${rec.presetConfig.name}» (${rec.presetConfig.ticker || 'MOEX'}) в Маркетплейсе`,
           {
             marketplaceId: rec.id,
             presetName: rec.presetConfig.name,
-            buyerId: buyerUserId,
-            buyerName: buyer.name
-          }
+            authorId: rec.authorId,
+            authorName: rec.authorName
+          },
+          buyIdemKey
         );
 
-        // Send notification to seller
-        notificationDispatcher.emitEvent({
-          botId: `mkt-${rec.id}`,
-          userId: seller.id,
-          botName: rec.presetConfig.name,
-          ticker: rec.presetConfig.ticker || 'SBER',
-          category: 'system',
-          severity: 'info',
-          title: `💎 Ваш шаблон «${rec.presetConfig.name}» купили!`,
-          message: `Участник скопировал вашу стратегию в Маркетплейсе. Вам начислено +${price} бонусных баллов!`,
-          details: {
-            'Шаблон': rec.presetConfig.name,
-            'Тикер': rec.presetConfig.ticker || 'SBER',
-            'Начислено': `+${price} бонусов`,
-            'Всего покупок': String(rec.purchasesCount + 1)
+        if (!spendRes.success) {
+          return {
+            success: false,
+            balanceAfter: spendRes.balanceAfter,
+            error: spendRes.error || `Недостаточно бонусов для покупки (требуется ${price})`
+          };
+        }
+        balanceAfter = spendRes.balanceAfter;
+
+        // 2. Credit seller's bonus wallet (100% of price goes to creator, idempotent per buyer+preset)
+        const seller = userStore.findById(rec.authorId);
+        if (seller && seller.id !== buyerUserId) {
+          const saleIdemKey = `mkt_sale:${rec.id}:${buyerUserId}`;
+          const creditRes = await bonusService.creditBonusPoints(
+            seller.id,
+            price,
+            'marketplace_sale',
+            `Продажа вашего шаблона «${rec.presetConfig.name}» участнику ${buyer.name} (+${price})`,
+            {
+              marketplaceId: rec.id,
+              presetName: rec.presetConfig.name,
+              buyerId: buyerUserId,
+              buyerName: buyer.name
+            },
+            saleIdemKey
+          );
+
+          if (!creditRes.deduplicated) {
+            notificationDispatcher.emitEvent({
+              botId: `mkt-${rec.id}`,
+              userId: seller.id,
+              botName: rec.presetConfig.name,
+              ticker: rec.presetConfig.ticker || 'SBER',
+              category: 'system',
+              severity: 'info',
+              title: `💎 Ваш шаблон «${rec.presetConfig.name}» купили!`,
+              message: `Участник скопировал вашу стратегию в Маркетплейсе. Вам начислено +${price} бонусных баллов!`,
+              details: {
+                'Шаблон': rec.presetConfig.name,
+                'Тикер': rec.presetConfig.ticker || 'SBER',
+                'Начислено': `+${price} бонусов`,
+                'Всего покупок': String(rec.purchasesCount + 1)
+              }
+            }).catch(() => {});
           }
-        }).catch(() => {});
+        }
       }
-    }
 
-    // 3. Record purchase and increment counter
-    rec.purchasedBy.push(buyerUserId);
-    rec.purchasesCount = (rec.purchasesCount || 0) + 1;
-    rec.updatedAt = new Date().toISOString();
-    this.cache.set(rec.id, rec);
-    this.saveToDisk();
-    await this.upsertPostgres(rec);
+      // 3. Record purchase and increment counter (deduplicated)
+      if (!rec.purchasedBy.includes(buyerUserId)) {
+        rec.purchasedBy.push(buyerUserId);
+        rec.purchasesCount = (rec.purchasesCount || 0) + 1;
+        rec.updatedAt = new Date().toISOString();
+        this.cache.set(rec.id, rec);
+        this.saveToDisk();
+        await this.upsertPostgres(rec);
+      }
 
-    // 4. Add unlocked preset to buyer's customPresets (explicitly resetting marketplace publication flags)
-    const authorUser = userStore.findById(rec.authorId);
-    const { marketplaceId: _ignoredMktId, ...cleanPresetConfig } = rec.presetConfig;
-    const unlockedCopy: PresetConfig = {
-      ...cleanPresetConfig,
-      id: `purchased-${rec.id}-${Date.now()}`,
-      isCustom: true,
-      isMarketplace: false,
-      purchasedFromId: rec.id,
-      authorId: rec.authorId,
-      authorName: authorUser?.name || rec.authorName,
-      authorAvatar: authorUser?.avatar || rec.presetConfig.authorAvatar,
-      pnlPct: rec.pnlPct,
-      tradesCount: rec.tradesCount,
-      cyclesCompleted: rec.cyclesCompleted,
-      purchasesCount: rec.purchasesCount,
-      createdAt: new Date().toISOString()
-    };
+      // 4. Add unlocked preset to buyer's customPresets (explicitly resetting marketplace publication flags)
+      const freshBuyer = userStore.findById(buyerUserId) || buyer;
+      const authorUser = userStore.findById(rec.authorId);
+      const { marketplaceId: _ignoredMktId, sourceBotId: _ignoredSourceBotId, ...cleanPresetConfig } = rec.presetConfig as any;
+      const unlockedCopy: PresetConfig = {
+        ...cleanPresetConfig,
+        id: `purchased-${rec.id}-${Date.now()}`,
+        isCustom: true,
+        isMarketplace: false,
+        purchasedFromId: rec.id,
+        authorId: rec.authorId,
+        authorName: authorUser?.name || rec.authorName,
+        authorAvatar: authorUser?.avatar || rec.presetConfig.authorAvatar,
+        pnlPct: rec.pnlPct,
+        tradesCount: rec.tradesCount,
+        cyclesCompleted: rec.cyclesCompleted,
+        purchasesCount: rec.purchasesCount,
+        createdAt: new Date().toISOString()
+      };
 
-    const buyerPresets = Array.isArray(buyer.customPresets) ? [...buyer.customPresets] : [];
-    const alreadyInCustom = buyerPresets.some((p: any) => p.purchasedFromId === rec.id || p.marketplaceId === rec.id);
-    if (!alreadyInCustom) {
-      buyerPresets.unshift(unlockedCopy);
-      userStore.saveUserData(buyerUserId, { customPresets: buyerPresets });
-    }
+      const buyerPresets = Array.isArray(freshBuyer.customPresets) ? [...freshBuyer.customPresets] : [];
+      const alreadyInCustom = buyerPresets.some((p: any) => p.purchasedFromId === rec.id || p.marketplaceId === rec.id);
+      if (!alreadyInCustom) {
+        buyerPresets.unshift(unlockedCopy);
+        userStore.saveUserData(buyerUserId, { customPresets: buyerPresets });
+      }
 
-    return {
-      success: true,
-      preset: unlockedCopy,
-      balanceAfter,
-      message: price > 0
-        ? `Шаблон «${rec.presetConfig.name}» успешно разблокирован за ${price} бонусов и добавлен в «Мои шаблоны»!`
-        : `Шаблон «${rec.presetConfig.name}» успешно скопирован в «Мои шаблоны»!`
-    };
+      return {
+        success: true,
+        preset: unlockedCopy,
+        balanceAfter,
+        message: price > 0
+          ? `Шаблон «${rec.presetConfig.name}» успешно разблокирован за ${price} бонусов и добавлен в «Мои шаблоны»!`
+          : `Шаблон «${rec.presetConfig.name}» успешно скопирован в «Мои шаблоны»!`
+      };
+    });
   }
 
   /**

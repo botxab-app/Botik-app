@@ -155,6 +155,14 @@ interface CrashStat {
   timer?: NodeJS.Timeout;
 }
 
+/**
+ * Имя файла для устаревших путей logs/bot_<id>.log и state/bot_<id>_state.json: без разделителей
+ * каталогов и «..», чтобы id вида `x/../../trading_bot` не выводил за пределы logs/ и state/.
+ */
+function legacySafeBotId(botId: string): string {
+  return String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_');
+}
+
 class BotProcessManager {
   private processes: Map<string, ProcessItem> = new Map();
   private crashStats: Map<string, CrashStat> = new Map();
@@ -365,11 +373,11 @@ class BotProcessManager {
    * Возвращает актуальный путь к файлу состояния робота (с приоритетом workdir)
    */
   public getBotStatePath(botId: string): string {
-    const workdirState = path.join(process.cwd(), 'bot_data', botId, 'state.json');
+    const workdirState = path.join(this.getBotWorkdir(botId), 'state.json');
     if (fs.existsSync(workdirState)) {
       return workdirState;
     }
-    const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
+    const legacyState = path.join(process.cwd(), 'state', `bot_${legacySafeBotId(botId)}_state.json`);
     if (fs.existsSync(legacyState)) {
       return legacyState;
     }
@@ -380,11 +388,11 @@ class BotProcessManager {
    * Возвращает актуальный путь к файлу логов робота (с приоритетом workdir)
    */
   public getBotLogPath(botId: string): string {
-    const workdirLog = path.join(process.cwd(), 'bot_data', botId, 'bot.log');
+    const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
     if (fs.existsSync(workdirLog)) {
       return workdirLog;
     }
-    const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
     if (fs.existsSync(legacyLog)) {
       return legacyLog;
     }
@@ -430,7 +438,9 @@ class BotProcessManager {
 
     // 4. Удаляем изолированную рабочую директорию бота на диске bot_data/<botId> со всеми файлами
     try {
-      const workdir = path.join(process.cwd(), 'bot_data', botId);
+      // getBotWorkdir() очищает id и проверяет, что путь внутри bot_data/. Раньше id ".." превращал
+      // удаление робота в rm -rf каталога проекта.
+      const workdir = this.getBotWorkdir(botId);
       if (fs.existsSync(workdir)) {
         fs.rmSync(workdir, { recursive: true, force: true });
       }
@@ -440,14 +450,14 @@ class BotProcessManager {
 
     // 5. Удаляем устаревшие архивные файлы (если существовали)
     try {
-      const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
+      const legacyState = path.join(process.cwd(), 'state', `bot_${legacySafeBotId(botId)}_state.json`);
       if (fs.existsSync(legacyState)) {
         fs.unlinkSync(legacyState);
       }
     } catch (_) {}
 
     try {
-      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+      const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
       if (fs.existsSync(legacyLog)) {
         fs.unlinkSync(legacyLog);
       }
@@ -557,6 +567,35 @@ class BotProcessManager {
             }
           }
         } catch (_) {}
+      }
+    }
+
+    // ИЗОЛЯЦИЯ ПОЛЬЗОВАТЕЛЕЙ. Ниже — общие источники токена: переменные окружения сервера,
+    // общий long_bot_config.json (его перезаписывает любой пользователь через /config/sync) и перебор
+    // ВСЕХ пользователей в state/users.json. Раньше робот пользователя без своего ключа молча получал
+    // отсюда токен ДРУГОГО человека (администратора или первого пользователя с токеном) и торговал на
+    // чужом брокерском счёте. Теперь общие источники доступны только роботам администратора или при явном
+    // ALLOW_SHARED_TOKEN_FALLBACK=true (однопользовательская установка).
+    {
+      const sharedAllowed = (process.env.ALLOW_SHARED_TOKEN_FALLBACK || '').trim().toLowerCase() === 'true';
+      let ownerRole = '';
+      let ownerKnown = false;
+      const ownerById = userId ? userStore.findById(userId) : null;
+      if (ownerById) {
+        ownerKnown = true;
+        ownerRole = String(ownerById.role || '');
+      } else if (botId) {
+        const ownerByBot = userStore
+          .getUsers()
+          .find((u) => Array.isArray(u.bots) && u.bots.some((b: any) => b && b.id === botId));
+        if (ownerByBot) {
+          ownerKnown = true;
+          ownerRole = String(ownerByBot.role || '');
+        }
+      }
+      const isAdminOwner = ownerKnown && ownerRole === 'admin';
+      if (!sharedAllowed && !isAdminOwner) {
+        return '';
       }
     }
 
@@ -1039,7 +1078,7 @@ class BotProcessManager {
       const formattedLog = `${timestamp} | ${level.toUpperCase().padEnd(8)} | ServerSupervisor | ${cleanedLine}\n`;
       const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
       fs.appendFileSync(workdirLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
-      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+      const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
       fs.appendFileSync(legacyLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
     } catch (_) {}
   }
@@ -1219,24 +1258,33 @@ class BotProcessManager {
       if (!effectiveToken) {
         effectiveToken = this.getAvailableToken(botId, broker, ownerId, config.keyId);
       }
+      if (!effectiveToken && String(broker || '').toLowerCase() !== 'paper') {
+        return {
+          success: false,
+          message: 'Не задан ключ API брокера для этого робота. Добавьте ключ в профиле (раздел «Ключи брокеров») и запустите робота снова.'
+        };
+      }
 
-      // Изолированная запись токена в bot_data/<id>/.secrets.json (права 0600)
+      // Изолированная запись ТОЛЬКО зашифрованного токена в bot_data/<id>/.secrets.json (права 0600).
+      // Открытый токен передаётся процессу робота исключительно через память (IPC шарда / env дочернего процесса)
+      // и никогда не записывается в открытом виде на диск.
       if (effectiveToken) {
         try {
           const secretsPath = this.getBotSecretsPath(botId);
           const brokerKey = `${broker}_token`;
-          const encryptedVal = encryptSensitive(effectiveToken) || effectiveToken;
+          const encryptedVal = encryptSensitive(effectiveToken);
+          if (!encryptedVal) {
+            throw new Error('Failed to encrypt broker token for .secrets.json');
+          }
           const secretsPayload: Record<string, any> = {
             [brokerKey]: encryptedVal,
             token: encryptedVal,
-            raw_token: effectiveToken,
             broker: broker,
             accountId: effectiveAccountId || config.brokerAccountId || '',
             updatedAt: new Date().toISOString()
           };
           if (broker === 'bcs') {
             secretsPayload.bcs_refresh_token = encryptedVal;
-            secretsPayload.bcs_raw_token = effectiveToken;
           }
           fs.writeFileSync(
             secretsPath,
@@ -1294,7 +1342,7 @@ class BotProcessManager {
             id: botId,
             broker,
             brokerAccountId: activeAccountId,
-            userId: ownerId || (config as any).userId || 'user-admin-kravkin',
+            userId: ownerId || (config as any).userId || '',
           },
           token: effectiveToken,
           workdir,
@@ -1509,11 +1557,12 @@ class BotProcessManager {
       // Whitelist only necessary runtime system variables, strip sensitive platform secrets (APP_SECRET_KEY, SMTP_*).
       const safeEnvKeys = [
         'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SHELL', 'SYSTEMROOT', 'TEMP', 'TMP',
-        'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'
+        'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+        'BROKER_CA_BUNDLE', 'ALLOW_INSECURE_BROKER_TLS'
       ];
       const currentPort = process.env.PORT || '3000';
       const internalSecret = getInternalApiSecret();
-      const ownerUserId = (config as any).userId || (config as any).ownerId || 'user-admin-kravkin';
+      const ownerUserId = (config as any).userId || (config as any).ownerId || '';
       const rootDir = process.cwd();
       const pythonPaths = [rootDir, path.join(rootDir, 'trading_bot')];
       if (process.env.PYTHONPATH) {
@@ -2223,7 +2272,7 @@ class BotProcessManager {
         fs.writeFileSync(workdirLog, '', { encoding: 'utf-8', mode: 0o600 });
       } catch (_) {}
     }
-    const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
+    const logPath = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
     if (fs.existsSync(logPath)) {
       try {
         fs.writeFileSync(logPath, '', { encoding: 'utf-8', mode: 0o600 });

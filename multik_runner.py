@@ -90,7 +90,7 @@ def main():
     # Determine broker and token: CLI flag > .secrets.json > env
     broker = args.broker.strip().lower()
     token = args.token.strip()
-    if token.startswith("enc:v1:"):
+    if token.startswith(("enc:v1:", "enc:v2:")):
         token = ""
 
     if not token:
@@ -109,7 +109,7 @@ def main():
             except Exception:
                 pass
 
-    if token.startswith("enc:v1:"):
+    if token.startswith(("enc:v1:", "enc:v2:")):
         # Если в .secrets.json зашифрованная строка Node.js (AES-GCM) — сбрасываем и берем открытый токен из env
         token = ""
 
@@ -123,7 +123,7 @@ def main():
         }
         for env_var in env_map.get(broker, ["TOKEN"]):
             val = os.environ.get(env_var, "").strip()
-            if val and not val.startswith("enc:v1:"):
+            if val and not val.startswith(("enc:v1:", "enc:v2:")):
                 token = val
                 break
 

@@ -2,6 +2,35 @@ import nodemailer from 'nodemailer';
 import fs from 'fs';
 import path from 'path';
 
+/**
+ * Экранирование пользовательских данных в HTML-письмах. Без него имя из публичной формы
+ * (/auth/send-verification-email, /feedback), название робота или шаблона из маркетплейса
+ * вставлялись в письмо платформы как HTML — готовый фишинг со ссылками от имени BOTIK.
+ */
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeSafeHttpUrl(rawUrl?: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+
 export interface EmailSendResult {
   success: boolean;
   messageId?: string;
@@ -17,7 +46,7 @@ export interface EmailSendResult {
 }
 
 class EmailService {
-  private transporter: nodemailer.Transporter | null = null;
+  private transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
   private lastConfigSignature = '';
 
   /**
@@ -36,7 +65,7 @@ class EmailService {
       defaultFrom = `BOTIK Platform <${user}>`;
     }
     const from = process.env.SMTP_FROM || defaultFrom;
-    const ignoreTls = process.env.SMTP_IGNORE_TLS !== 'false';
+    const ignoreTls = (process.env.SMTP_IGNORE_TLS || '').trim().toLowerCase() === 'true';
 
     return {
       host,
@@ -49,7 +78,7 @@ class EmailService {
     };
   }
 
-  private getTransporter(): nodemailer.Transporter {
+  private getTransporter(): ReturnType<typeof nodemailer.createTransport> {
     const cfg = this.getConfig();
     const signature = `${cfg.host}:${cfg.port}:${cfg.secure}:${cfg.user}:${cfg.from}:${cfg.ignoreTls}`;
 
@@ -105,7 +134,7 @@ class EmailService {
    */
   public async sendVerificationCode(to: string, code: string, name?: string): Promise<EmailSendResult> {
     const cleanTo = to.trim().toLowerCase();
-    const recipientName = name?.trim() || 'Трейдер';
+    const recipientName = String(name || '').trim().slice(0, 80) || 'Трейдер';
 
     const subject = `Код подтверждения регистрации в BOTIK: ${code}`;
     const htmlContent = `
@@ -140,7 +169,7 @@ class EmailService {
       <div class="subtitle">Интеллектуальная торговая платформа и роботы БКС</div>
     </div>
     <div class="content">
-      <div class="greeting">Здравствуйте, ${recipientName}!</div>
+      <div class="greeting">Здравствуйте, ${escapeHtml(recipientName)}!</div>
       <p class="text">
         Благодарим за интерес к платформе BOTIK. Для завершения регистрации и активации вашего личного кабинета, пожалуйста, введите следующий код подтверждения:
       </p>
@@ -225,21 +254,24 @@ class EmailService {
     systemDiagnostics?: any;
   }): Promise<EmailSendResult> {
     const cleanUserEmail = params.userEmail.trim().toLowerCase();
-    const senderName = params.userName?.trim() || 'Пользователь BOTIK';
-    const category = params.category?.trim() || 'Общий вопрос / Помощь';
-    const sub = params.subject?.trim() || 'Обращение в службу поддержки';
+    const senderNameRaw = String(params.userName || '').trim().slice(0, 120) || 'Пользователь BOTIK';
+    const categoryRaw = String(params.category || '').trim().slice(0, 120) || 'Общий вопрос / Помощь';
+    const subRaw = String(params.subject || '').trim().slice(0, 200) || 'Обращение в службу поддержки';
+    const senderName = escapeHtml(senderNameRaw);
+    const category = escapeHtml(categoryRaw);
+    const sub = escapeHtml(subRaw);
     const targetEmail = process.env.FEEDBACK_EMAIL || 'info@ralys.ru';
 
-    const emailSubject = `[BOTIK Помощь] ${category}: ${sub}`;
+    const emailSubject = `[BOTIK Помощь] ${categoryRaw}: ${subRaw}`.replace(/[\r\n]+/g, ' ');
 
     // Format safe diagnostics block (without secrets)
     let diagHtml = '';
     let diagText = '';
     if (params.systemDiagnostics) {
-      const diagJson = JSON.stringify(params.systemDiagnostics, null, 2);
+      const diagJson = JSON.stringify(params.systemDiagnostics, null, 2).slice(0, 20000);
       diagHtml = `
       <div style="margin-top: 24px; padding: 16px; background-color: #070d1f; border-radius: 8px; border: 1px solid #1e3a6a; font-family: monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; word-break: break-all;">
-        <strong style="color: #38bdf8;">Диагностическая информация клиента:</strong><br>${diagJson}
+        <strong style="color: #38bdf8;">Диагностическая информация клиента:</strong><br>${escapeHtml(diagJson)}
       </div>`;
       diagText = `\n\nДиагностическая информация:\n${diagJson}`;
     }
@@ -284,19 +316,19 @@ class EmailService {
     <div class="content">
       <div class="meta-box">
         <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Отправитель:</span> <strong style="color: #fff;">${senderName}</strong></div>
-        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Email для ответа:</span> <a href="mailto:${cleanUserEmail}" style="color: #38bdf8; text-decoration: underline;">${cleanUserEmail}</a></div>
+        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Email для ответа:</span> <a href="mailto:${escapeHtml(cleanUserEmail)}" style="color: #38bdf8; text-decoration: underline;">${escapeHtml(cleanUserEmail)}</a></div>
         <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Тема:</span> <strong style="color: #fff;">${sub}</strong></div>
         <div><span style="color: #94a3b8;">Дата:</span> <span style="color: #cbd5e1;">${new Date().toLocaleString('ru-RU')}</span></div>
       </div>
 
       <div style="font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: #38bdf8; margin-bottom: 8px;">Текст сообщения:</div>
-      <div class="message-box">${params.message.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
+      <div class="message-box">${escapeHtml(params.message).replace(/\n/g, '<br>')}</div>
 
       ${diagHtml}
     </div>
     <div class="footer">
       Для ответа пользователю нажмите <strong>«Ответить» (Reply)</strong> в вашем почтовом клиенте.<br>
-      Письмо автоматически уйдет на <strong>${cleanUserEmail}</strong>.
+      Письмо автоматически уйдет на <strong>${escapeHtml(cleanUserEmail)}</strong>.
     </div>
   </div>
 </body>
@@ -364,21 +396,23 @@ ${params.message}
     actionText?: string;
   }): Promise<EmailSendResult> {
     const cleanTo = params.to.trim().toLowerCase();
-    const recipientName = params.userName?.trim() || 'Трейдер';
-    const sub = params.subject?.trim() || 'Уведомление от платформы BOTIK';
+    const recipientName = String(params.userName || '').trim().slice(0, 120) || 'Трейдер';
+    const subRaw = (String(params.subject || '').trim().slice(0, 200) || 'Уведомление от платформы BOTIK').replace(/[\r\n]+/g, ' ');
+    const sub = escapeHtml(subRaw);
 
-    // Format paragraphs into clean HTML
-    const formattedHtmlBody = params.messageText
+    // Format paragraphs into clean HTML (escape HTML BEFORE replacing newlines with <br>)
+    const formattedHtmlBody = String(params.messageText || '')
       .split('\n\n')
-      .map(p => `<p style="font-size: 15px; line-height: 1.6; color: #cbd5e1; margin-bottom: 16px;">${p.replace(/\n/g, '<br>').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`)
+      .map(p => `<p style="font-size: 15px; line-height: 1.6; color: #cbd5e1; margin-bottom: 16px;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
       .join('');
 
     let actionBtnHtml = '';
-    if (params.actionUrl) {
-      const btnText = params.actionText?.trim() || 'Перейти в личный кабинет';
+    const safeActionUrl = sanitizeSafeHttpUrl(params.actionUrl);
+    if (safeActionUrl) {
+      const btnText = escapeHtml(String(params.actionText || '').trim().slice(0, 100) || 'Перейти в личный кабинет');
       actionBtnHtml = `
       <div style="text-align: center; margin: 30px 0 20px;">
-        <a href="${params.actionUrl}" style="display: inline-block; background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); color: #ffffff; text-decoration: none; font-weight: 700; font-size: 15px; padding: 14px 28px; border-radius: 10px; box-shadow: 0 4px 15px rgba(2, 132, 199, 0.4);">
+        <a href="${escapeHtml(safeActionUrl)}" style="display: inline-block; background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); color: #ffffff; text-decoration: none; font-weight: 700; font-size: 15px; padding: 14px 28px; border-radius: 10px; box-shadow: 0 4px 15px rgba(2, 132, 199, 0.4);">
           ${btnText}
         </a>
       </div>`;
@@ -411,7 +445,7 @@ ${params.message}
       <div class="subtitle">Интеллектуальная торговая платформа и торговые роботы БКС</div>
     </div>
     <div class="content">
-      <div class="greeting">Здравствуйте, ${recipientName}!</div>
+      <div class="greeting">Здравствуйте, ${escapeHtml(recipientName)}!</div>
       ${formattedHtmlBody}
       ${actionBtnHtml}
     </div>
@@ -424,11 +458,11 @@ ${params.message}
 </html>
 `;
 
-    const textContent = `Здравствуйте, ${recipientName}!\n\n${params.messageText}\n\n${params.actionUrl ? `Ссылка: ${params.actionUrl}\n\n` : ''}Команда BOTIK (info@ralys.ru)`;
+    const textContent = `Здравствуйте, ${recipientName}!\n\n${params.messageText}\n\n${safeActionUrl ? `Ссылка: ${safeActionUrl}\n\n` : ''}Команда BOTIK (info@ralys.ru)`;
 
     return this.sendMail({
       to: cleanTo,
-      subject: sub,
+      subject: subRaw,
       text: textContent,
       html: htmlContent,
     });
@@ -457,7 +491,7 @@ ${params.message}
     if (details && typeof details === 'object' && Object.keys(details).length > 0) {
       const rows = Object.entries(details)
         .filter(([k, v]) => v !== undefined && v !== null && k !== 'password' && k !== 'token')
-        .map(([k, v]) => `<tr><td style="padding: 6px 12px; color: #94a3b8; font-size: 13px; border-bottom: 1px solid #1e293b;">${k}</td><td style="padding: 6px 12px; color: #ffffff; font-weight: 600; font-size: 13px; border-bottom: 1px solid #1e293b; text-align: right;">${v}</td></tr>`)
+        .map(([k, v]) => `<tr><td style="padding: 6px 12px; color: #94a3b8; font-size: 13px; border-bottom: 1px solid #1e293b;">${escapeHtml(k)}</td><td style="padding: 6px 12px; color: #ffffff; font-weight: 600; font-size: 13px; border-bottom: 1px solid #1e293b; text-align: right;">${escapeHtml(v)}</td></tr>`)
         .join('');
       if (rows) {
         detailsHtml = `<table style="width: 100%; margin-top: 16px; border-collapse: collapse; background-color: #0f172a; border-radius: 8px; overflow: hidden;">${rows}</table>`;
@@ -469,7 +503,7 @@ ${params.message}
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <title>${title}</title>
+  <title>${escapeHtml(title)}</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc;">
   <div style="max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
@@ -487,11 +521,11 @@ ${params.message}
       </table>
     </div>
     <div style="padding: 28px 32px 36px;">
-      <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${recipientName}!</div>
-      <h2 style="font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 16px 0;">${title}</h2>
-      ${botName ? `<div style="background-color: #1e293b; padding: 8px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;">🤖 Робот: <b>${botName}</b> ${ticker ? `(${ticker})` : ''}</div>` : ''}
+      <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${escapeHtml(recipientName)}!</div>
+      <h2 style="font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 16px 0;">${escapeHtml(title)}</h2>
+      ${botName ? `<div style="background-color: #1e293b; padding: 8px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;">🤖 Робот: <b>${escapeHtml(botName)}</b> ${ticker ? `(${escapeHtml(ticker)})` : ''}</div>` : ''}
       <div style="font-size: 15px; line-height: 1.6; color: #e2e8f0; background: #0b1329; padding: 16px; border-radius: 10px; border-left: 4px solid ${badgeColor};">
-        ${message.replace(/\n/g, '<br>')}
+        ${escapeHtml(message).replace(/\n/g, '<br>')}
       </div>
       ${detailsHtml}
       <div style="margin-top: 24px; text-align: center;">

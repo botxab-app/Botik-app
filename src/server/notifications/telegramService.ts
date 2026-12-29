@@ -133,6 +133,12 @@ export class TelegramService {
 
     if (!chatId || !text) return { handled: false };
 
+    const escHtml = (value: unknown): string =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
     // Check for bind token in any format:
     // 1) /start bind_<token>
     // 2) Multiline: /start\nbind_<token>
@@ -145,7 +151,7 @@ export class TelegramService {
 
       if (res.success) {
         const welcome = `🎉 <b>BOTIK Platform: Telegram успешно подключен!</b>\n\n` +
-          `Здравствуйте, <b>${username || 'Трейдер'}</b>!\n` +
+          `Здравствуйте, <b>${escHtml(username || 'Трейдер')}</b>!\n` +
           `Ваш Telegram-аккаунт успешно привязан к личному кабинету.\n\n` +
           `✅ <b>Вы будете оперативно получать:</b>\n` +
           `• 🎯 Исполнение тейк-профитов и закрытие торговых циклов\n` +
@@ -160,8 +166,8 @@ export class TelegramService {
         const existingUser = userStore.findUserByTelegramChatId(chatId);
         if (existingUser) {
           const alreadyBoundMsg = `🎉 <b>BOTIK Platform: Telegram уже подключен!</b>\n\n` +
-            `Здравствуйте, <b>${username || existingUser.name || 'Трейдер'}</b>!\n` +
-            `Ваш Telegram-аккаунт уже успешно привязан к личному кабинету (<b>${existingUser.email}</b>).\n\n` +
+            `Здравствуйте, <b>${escHtml(username || existingUser.name || 'Трейдер')}</b>!\n` +
+            `Ваш Telegram-аккаунт уже успешно привязан к личному кабинету (<b>${escHtml(existingUser.email)}</b>).\n\n` +
             `✅ <b>Оповещения активны и готовы к работе:</b>\n` +
             `• 🎯 Исполнение тейк-профитов и закрытие торговых циклов\n` +
             `• 📈 Открытие позиций и шаги сетки\n` +
@@ -172,7 +178,7 @@ export class TelegramService {
           return { handled: true, reply: 'Already bound' };
         }
 
-        const failMsg = `⚠️ <b>Ошибка привязки аккаунта:</b>\n${res.error || 'Токен не найден'}\n\nПожалуйста, перейдите в профиль на платформе и нажмите «Подключить Telegram» повторно.`;
+        const failMsg = `⚠️ <b>Ошибка привязки аккаунта:</b>\n${escHtml(res.error || 'Токен не найден')}\n\nПожалуйста, перейдите в профиль на платформе и нажмите «Подключить Telegram» повторно.`;
         await this.sendMessage(chatId, failMsg, 'HTML');
         return { handled: true, reply: res.error };
       }
@@ -183,8 +189,8 @@ export class TelegramService {
       const existingUser = userStore.findUserByTelegramChatId(chatId);
       if (existingUser) {
         const alreadyBoundMsg = `🎉 <b>BOTIK Platform: Telegram подключен!</b>\n\n` +
-          `Здравствуйте, <b>${username || existingUser.name || 'Трейдер'}</b>!\n` +
-          `Ваш аккаунт привязан к <b>${existingUser.email}</b>. Оповещения активны.`;
+          `Здравствуйте, <b>${escHtml(username || existingUser.name || 'Трейдер')}</b>!\n` +
+          `Ваш аккаунт привязан к <b>${escHtml(existingUser.email)}</b>. Оповещения активны.`;
         await this.sendMessage(chatId, alreadyBoundMsg, 'HTML');
         return { handled: true, reply: 'Already bound' };
       }
@@ -203,7 +209,7 @@ export class TelegramService {
       const user = userStore.findUserByTelegramChatId(chatId);
       if (user) {
         const statusMsg = `✅ <b>Статус подключения:</b> Активен\n` +
-          `👤 <b>Пользователь:</b> ${user.name} (${user.email})\n` +
+          `👤 <b>Пользователь:</b> ${escHtml(user.name)} (${escHtml(user.email)})\n` +
           `🤖 <b>Ботов на аккаунте:</b> ${Array.isArray(user.bots) ? user.bots.length : 0}\n` +
           `🔔 <b>Уведомления:</b> Включены в настройках профиля.`;
         await this.sendMessage(chatId, statusMsg, 'HTML');

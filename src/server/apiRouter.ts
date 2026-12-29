@@ -2,12 +2,13 @@ import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { botProcessManager } from './botProcessManager';
 import { shardHostManager, verifyInternalApiSecret } from './shardHostManager';
-import { userStore } from './userStore';
+import { userStore, BotIdValidationError, MIN_PASSWORD_LENGTH, hashPassword } from './userStore';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
-import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+import { signSessionToken, verifySessionToken, getSessionTtlSeconds, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { telegramService } from './notifications/telegramService';
 import { bonusService } from './bonusService';
@@ -18,17 +19,86 @@ import { bannerService } from './bannerService';
 import { robokassaService } from './robokassaService';
 import { backtestService, BacktestHttpError } from './backtestService';
 import { backtestStore } from './backtestStore';
+import { auditLogService } from './auditLogService';
 
 export const apiRouter = express.Router();
 
-apiRouter.use(express.json({ limit: '15mb' }));
-apiRouter.use(express.urlencoded({ extended: true, limit: '15mb' }));
+// Route-specific large payload parsers (base64 banners, avatars, saved backtest snapshots)
+apiRouter.use('/admin/banners', express.json({ limit: '15mb' }));
+apiRouter.use('/banners', express.json({ limit: '15mb' }));
+apiRouter.use('/user/profile', express.json({ limit: '10mb' }));
+apiRouter.use('/backtests', express.json({ limit: '15mb' }));
+
+// Global conservative default body limit for all remaining API endpoints
+apiRouter.use(express.json({ limit: '512kb' }));
+apiRouter.use(express.urlencoded({ extended: true, limit: '512kb' }));
 
 // --- Security: In-memory Rate Limiting for Auth Endpoints ---
 const authRateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
+/**
+ * IP клиента для лимитов и журналов.
+ *
+ * Раньше брался ПЕРВЫЙ адрес из X-Forwarded-For — его задаёт сам клиент, поэтому любой обходил лимит
+ * попыток входа, подставляя случайный заголовок. Nginx (`proxy_add_x_forwarded_for`) ДОПИСЫВАЕТ реальный
+ * адрес клиента в КОНЕЦ списка, поэтому доверяем только последним TRUST_PROXY_HOPS адресам (по умолчанию 1)
+ * и только если соединение пришло от самого прокси (loopback / частная сеть). Прямое соединение из
+ * интернета — только адрес сокета, заголовок игнорируется.
+ */
+function isTrustedProxyAddress(addr: string): boolean {
+  const a = (addr || '').replace(/^::ffff:/, '');
+  return (
+    a === '127.0.0.1' ||
+    a === '::1' ||
+    a.startsWith('10.') ||
+    a.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(a)
+  );
+}
+
+export function getClientIp(req: Request): string {
+  const socketAddr = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  if (!isTrustedProxyAddress(socketAddr)) {
+    return socketAddr || 'unknown';
+  }
+  const hops = Math.max(1, parseInt(process.env.TRUST_PROXY_HOPS || '1', 10) || 1);
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (xff.length === 0) {
+    const realIp = String(req.headers['x-real-ip'] || '').trim();
+    return realIp || socketAddr || 'unknown';
+  }
+  // Последний адрес добавлен ближайшим доверенным прокси; при цепочке из N прокси — N-й с конца
+  return xff[Math.max(0, xff.length - hops)] || socketAddr || 'unknown';
+}
+
+/**
+ * Лимит по произвольному ключу (email, действие и т.п.) — дополняет лимит по IP, чтобы перебор
+ * с разных адресов по одному аккаунту тоже упирался в ограничение.
+ */
+const keyRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+function checkKeyRateLimit(key: string, maxAttempts: number, windowMs: number): boolean {
+  const now = Date.now();
+  const record = keyRateLimitMap.get(key);
+  if (!record || now > record.resetAt) {
+    keyRateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (record.count >= maxAttempts) return false;
+  record.count += 1;
+  return true;
+}
+
+const KNOWN_DEFAULT_PASSWORDS = new Set(['admin1234', 'demo1234', 'plus1234', 'bcs1234']);
+function isKnownDefaultPassword(password: string): boolean {
+  if ((process.env.ALLOW_DEFAULT_PASSWORDS || '').trim().toLowerCase() === 'true') return false;
+  return KNOWN_DEFAULT_PASSWORDS.has(String(password || ''));
+}
+
 function checkAuthRateLimit(req: Request, res: Response, maxAttempts = 10, windowMs = 60000): boolean {
-  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+  const ip = getClientIp(req);
   const now = Date.now();
   const record = authRateLimitMap.get(ip);
 
@@ -55,20 +125,23 @@ const cleanupTimer = setInterval(() => {
   for (const [k, v] of authRateLimitMap.entries()) {
     if (now > v.resetAt) authRateLimitMap.delete(k);
   }
+  for (const [k, v] of keyRateLimitMap.entries()) {
+    if (now > v.resetAt) keyRateLimitMap.delete(k);
+  }
 }, 300000);
 if (typeof cleanupTimer.unref === 'function') {
   cleanupTimer.unref();
 }
 
 /**
- * Extracts and verifies caller identity using HMAC session token or fallback to headers/query
+ * Extracts and verifies caller identity strictly from Authorization Bearer header, x-session-token header, or HttpOnly cookie.
+ * Query-string sessionToken is intentionally rejected to prevent token leakage into server access logs and browser history.
  */
 function resolveCallerUser(req: Request): { user: any | null; isCryptographicallyVerified: boolean } {
-  // 1. Check Bearer token, x-session-token, query param, or HttpOnly cookie
   const authHeader = req.headers['authorization'];
   let sessionToken = (authHeader && authHeader.startsWith('Bearer '))
     ? authHeader.slice(7).trim()
-    : (req.headers['x-session-token'] as string) || (req.query.sessionToken as string);
+    : (req.headers['x-session-token'] as string) || '';
 
   if (!sessionToken && req.headers.cookie) {
     const match = req.headers.cookie.match(/(?:^|;\s*)botik_session=([^;]+)/);
@@ -108,12 +181,13 @@ function resolveCallerUser(req: Request): { user: any | null; isCryptographicall
 }
 
 /**
- * Sets cryptographically signed session in HttpOnly, SameSite cookie
+ * Sets cryptographically signed session in HttpOnly, SameSite cookie (default 7-day TTL)
  */
 function setSessionCookie(res: Response, sessionToken: string): void {
   const isProd = process.env.NODE_ENV === 'production';
   const secureFlag = isProd ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureFlag}`);
+  const maxAgeSec = getSessionTtlSeconds();
+  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`);
 }
 
 function clearSessionCookie(res: Response): void {
@@ -123,58 +197,87 @@ function clearSessionCookie(res: Response): void {
 }
 
 // OWASP Security headers for all API routes
-apiRouter.use((_req: Request, res: Response, next) => {
+apiRouter.use((req: Request, res: Response, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const isHttps =
+    process.env.NODE_ENV === 'production' ||
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
-// --- OWASP CSRF Protection: Same-Origin Guard (Sec-Fetch-Site & Origin validation) ---
+const CSRF_EXEMPT_PATHS = new Set([
+  '/notifications/telegram/webhook',
+  '/robokassa/result',
+  '/robokassa/success',
+  '/robokassa/fail',
+]);
+
+function buildAllowedCsrfHosts(req: Request): Set<string> {
+  const hostHeader = String(req.headers['host'] || '').split(',')[0].trim().toLowerCase();
+  const socketAddr = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  // Trust X-Forwarded-Host strictly when the TCP connection comes from a trusted reverse proxy
+  const forwardedHostHeader = isTrustedProxyAddress(socketAddr)
+    ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase()
+    : '';
+
+  const allowedHosts = new Set(
+    [
+      hostHeader,
+      hostHeader.split(':')[0],
+      forwardedHostHeader,
+      forwardedHostHeader.split(':')[0],
+    ].filter(Boolean)
+  );
+
+  if (allowedHosts.has('localhost') || allowedHosts.has('127.0.0.1') || allowedHosts.has('0.0.0.0')) {
+    allowedHosts.add('localhost');
+    allowedHosts.add('127.0.0.1');
+  }
+
+  return allowedHosts;
+}
+
+// --- OWASP CSRF Protection: Strict Same-Origin Guard (Sec-Fetch-Site, Origin & Referer validation) ---
 // Protects all mutating endpoints (POST, PUT, DELETE, PATCH) including trading operations from CSRF attacks.
 apiRouter.use((req: Request, res: Response, next) => {
   const method = req.method.toUpperCase();
-  // Safe read-only HTTP methods, internal daemon calls, and telegram webhook are exempt from CSRF checks
-  if (['GET', 'HEAD', 'OPTIONS'].includes(method) || req.path.startsWith('/internal/') || req.path === '/notifications/telegram/webhook') {
+  // Safe read-only HTTP methods, internal daemon calls, Telegram webhook, and Robokassa server/redirect callbacks are exempt
+  if (
+    ['GET', 'HEAD', 'OPTIONS'].includes(method) ||
+    req.path.startsWith('/internal/') ||
+    CSRF_EXEMPT_PATHS.has(req.path)
+  ) {
     return next();
   }
 
   // 1. Check Sec-Fetch-Site (W3C Fetch Metadata):
   // Modern browsers set this header automatically and untamperably by client JS.
-  // Allowed values for legitimate intra-app requests: 'same-origin', 'same-site', 'none'
-  const secFetchSite = req.headers['sec-fetch-site'];
-  if (secFetchSite && typeof secFetchSite === 'string') {
-    const site = secFetchSite.toLowerCase().trim();
-    if (site === 'cross-site') {
-      return res.status(403).json({
-        success: false,
-        error: 'Доступ заблокирован (CSRF / Cross-Site Request Forbidden): запрос со стороннего источника отклонен.'
-      });
-    }
+  // Reject both 'cross-site' AND 'same-site' (sibling subdomains could otherwise mount CSRF).
+  const secFetchSiteRaw = req.headers['sec-fetch-site'];
+  const secFetchSite = typeof secFetchSiteRaw === 'string' ? secFetchSiteRaw.toLowerCase().trim() : '';
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return res.status(403).json({
+      success: false,
+      error: 'Доступ заблокирован (CSRF / Cross-Origin Request Forbidden): запрос с внешнего или стороннего поддомена отклонен.'
+    });
   }
 
   // 2. Check Origin header if present:
-  const originHeader = req.headers['origin'];
-  if (originHeader && typeof originHeader === 'string') {
+  const originRaw = req.headers['origin'];
+  const originHeader = typeof originRaw === 'string' ? originRaw.trim() : '';
+  if (originHeader) {
     try {
       const originUrl = new URL(originHeader);
       const originHost = originUrl.host.toLowerCase();
       const originHostname = originUrl.hostname.toLowerCase();
-
-      const hostHeader = (req.headers['host'] || '').split(',')[0].trim().toLowerCase();
-      const forwardedHostHeader = ((req.headers['x-forwarded-host'] as string) || '').split(',')[0].trim().toLowerCase();
-
-      const allowedHosts = new Set([
-        hostHeader,
-        hostHeader.split(':')[0],
-        forwardedHostHeader,
-        forwardedHostHeader.split(':')[0],
-      ].filter(Boolean));
-
-      if (allowedHosts.has('localhost') || allowedHosts.has('127.0.0.1') || allowedHosts.has('0.0.0.0')) {
-        allowedHosts.add('localhost');
-        allowedHosts.add('127.0.0.1');
-      }
+      const allowedHosts = buildAllowedCsrfHosts(req);
 
       if (!allowedHosts.has(originHost) && !allowedHosts.has(originHostname)) {
         return res.status(403).json({
@@ -191,27 +294,14 @@ apiRouter.use((req: Request, res: Response, next) => {
   }
 
   // 3. Fallback: If Origin is not present, check Referer header if available
-  const refererHeader = req.headers['referer'];
-  if (!originHeader && refererHeader && typeof refererHeader === 'string') {
+  const refererRaw = req.headers['referer'];
+  const refererHeader = typeof refererRaw === 'string' ? refererRaw.trim() : '';
+  if (!originHeader && refererHeader) {
     try {
       const refererUrl = new URL(refererHeader);
       const refererHost = refererUrl.host.toLowerCase();
       const refererHostname = refererUrl.hostname.toLowerCase();
-
-      const hostHeader = (req.headers['host'] || '').split(',')[0].trim().toLowerCase();
-      const forwardedHostHeader = ((req.headers['x-forwarded-host'] as string) || '').split(',')[0].trim().toLowerCase();
-
-      const allowedHosts = new Set([
-        hostHeader,
-        hostHeader.split(':')[0],
-        forwardedHostHeader,
-        forwardedHostHeader.split(':')[0],
-      ].filter(Boolean));
-
-      if (allowedHosts.has('localhost') || allowedHosts.has('127.0.0.1') || allowedHosts.has('0.0.0.0')) {
-        allowedHosts.add('localhost');
-        allowedHosts.add('127.0.0.1');
-      }
+      const allowedHosts = buildAllowedCsrfHosts(req);
 
       if (!allowedHosts.has(refererHost) && !allowedHosts.has(refererHostname)) {
         return res.status(403).json({
@@ -225,6 +315,21 @@ apiRouter.use((req: Request, res: Response, next) => {
         error: 'Доступ заблокирован: некорректный заголовок Referer.'
       });
     }
+  }
+
+  // 4. Fail-closed for cookie-authenticated mutating requests:
+  // If authenticated via HttpOnly session cookie (without explicit Bearer/x-session-token header),
+  // require at least one browser origin signal (Origin, Referer, or Sec-Fetch-Site: same-origin/none).
+  const hasSessionCookie = typeof req.headers.cookie === 'string' && /(?:^|;\s*)botik_session=/.test(req.headers.cookie);
+  const hasExplicitTokenHeader =
+    (typeof req.headers['authorization'] === 'string' && req.headers['authorization'].startsWith('Bearer ')) ||
+    Boolean(req.headers['x-session-token']);
+
+  if (hasSessionCookie && !hasExplicitTokenHeader && !secFetchSite && !originHeader && !refererHeader) {
+    return res.status(403).json({
+      success: false,
+      error: 'Доступ заблокирован (CSRF): для сессионных cookie-запросов требуется заголовок Origin, Referer или Sec-Fetch-Site.'
+    });
   }
 
   next();
@@ -787,31 +892,53 @@ apiRouter.get('/moex/ticker/:ticker', async (req: Request, res: Response) => {
 });
 
 // MOEX: Batch quotes for multiple tickers (?tickers=SBER,SiM6&classCodes=SBER:TQBR,SiM6:SPBFUT)
+const MAX_MOEX_QUOTES_TICKERS = 30;
 apiRouter.get('/moex/quotes', async (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  if (!checkKeyRateLimit(`moex_quotes:${clientIp}`, 60, 60000)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Превышен лимит запросов котировок MOEX. Повторите попытку через минуту.'
+    });
+  }
   try {
     const tickersParam = req.query.tickers as string;
     if (!tickersParam) {
       return res.json({ success: true, data: {} });
     }
 
+    const rawTickers = Array.from(
+      new Set(
+        tickersParam
+          .split(',')
+          .map((t) => sanitizeMoexTicker(t))
+          .filter((t) => Boolean(t) && /^[A-Z0-9._-]{1,20}$/.test(t))
+      )
+    );
+    if (rawTickers.length > MAX_MOEX_QUOTES_TICKERS) {
+      return res.status(400).json({
+        success: false,
+        error: `Слишком много тикеров в одном запросе (максимум ${MAX_MOEX_QUOTES_TICKERS}).`
+      });
+    }
+
     const classCodeByTicker: Record<string, string> = {};
     const classCodesParam = typeof req.query.classCodes === 'string' ? req.query.classCodes : '';
     if (classCodesParam) {
-      for (const pair of classCodesParam.split(',')) {
+      for (const pair of classCodesParam.split(',').slice(0, MAX_MOEX_QUOTES_TICKERS)) {
         const [rawT, rawCc] = pair.split(':');
         const t = sanitizeMoexTicker(rawT || '');
         const cc = String(rawCc || '').trim().toUpperCase();
-        if (t && cc) {
+        if (t && cc && /^[A-Z0-9_]{2,16}$/.test(cc)) {
           classCodeByTicker[t] = cc;
         }
       }
     }
 
-    const tickers = tickersParam.split(',').map((t) => sanitizeMoexTicker(t)).filter(Boolean);
     const results: Record<string, any> = {};
 
     await Promise.all(
-      tickers.map(async (t) => {
+      rawTickers.map(async (t) => {
         try {
           const info = await fetchMoexTickerDirect(t, classCodeByTicker[t]);
           if (info) {
@@ -1009,8 +1136,20 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
 });
 
 // 2.1 Internal bot state sync (Python -> PostgreSQL)
+/**
+ * Внутренние маршруты Node <-> Python. Только по общему секрету X-Internal-Secret.
+ * Доверять адресу 127.0.0.1 нельзя: за Nginx на том же сервере ВСЕ внешние запросы приходят с loopback,
+ * а X-Forwarded-For подделывается клиентом.
+ */
+function requireInternalSecret(req: Request, res: Response): boolean {
+  if (verifyInternalApiSecret(req.headers['x-internal-secret'])) return true;
+  res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
+  return false;
+}
+
 apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) => {
   try {
+    if (!requireInternalSecret(req, res)) return;
     const botId = req.params.id;
     const state = req.body;
     if (!botId || !state || typeof state !== 'object') {
@@ -1039,8 +1178,13 @@ apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) =
     await userStore.updateBotStateInPostgres(botId, state);
 
     // Also mirror to isolated workdir state.json as local buffer
-    const workdir = path.join(process.cwd(), 'bot_data', botId);
-    if (fs.existsSync(workdir)) {
+    let workdir = '';
+    try {
+      workdir = botProcessManager.getBotWorkdir(botId);
+    } catch (_) {
+      workdir = '';
+    }
+    if (workdir && fs.existsSync(workdir)) {
       try {
         fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
       } catch (_) {}
@@ -1054,6 +1198,7 @@ apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) =
 
 apiRouter.get('/internal/bots/:id/state', async (req: Request, res: Response) => {
   try {
+    if (!requireInternalSecret(req, res)) return;
     const botId = req.params.id;
     const state = await userStore.getBotStateFromPostgres(botId);
     if (state) {
@@ -1100,7 +1245,7 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       if (userBot?.botType) botType = userBot.botType;
     }
     if (!botType) {
-      const botCfgPath = path.join(process.cwd(), 'bot_data', botId, 'config.json');
+      const botCfgPath = path.join(botProcessManager.getBotWorkdir(botId), 'config.json');
       if (fs.existsSync(botCfgPath)) {
         try {
           const cfg = JSON.parse(fs.readFileSync(botCfgPath, 'utf-8'));
@@ -1187,6 +1332,15 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
     });
     if (result.success && user?.id) {
       bonusService.awardActivity(user.id, 'FIRST_BOT_LAUNCH').catch(() => {});
+      auditLogService.record({
+        action: 'bot.started',
+        actorUserId: user.id,
+        actorEmail: user.email,
+        targetId: botId,
+        ip: getClientIp(req),
+        outcome: 'success',
+        metadata: { ticker: resolvedTicker, broker: body.broker || savedBot?.broker || 'bcs' },
+      });
     }
     res.json(result);
   } catch (err: any) {
@@ -1219,6 +1373,14 @@ apiRouter.post('/bots/:id/stop', async (req: Request, res: Response) => {
     }
 
     const result = await botProcessManager.stopBot(botId);
+    auditLogService.record({
+      action: 'bot.stopped',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: botId,
+      ip: getClientIp(req),
+      outcome: result.success ? 'success' : 'failure',
+    });
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
@@ -1395,7 +1557,7 @@ apiRouter.get('/bots/:id/logs/download', (req: Request, res: Response) => {
     }
 
     const content = botProcessManager.getFullLogContent(botId);
-    const filename = `bot_${botId}_full.log`;
+    const filename = `bot_${String(botId).replace(/[^a-zA-Z0-9._-]/g, '_')}_full.log`;
 
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -1447,7 +1609,11 @@ apiRouter.post('/config/sync', (req: Request, res: Response) => {
 
     const configData = req.body;
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
-    writeSecureJsonSync(configPath, configData);
+    // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
+    // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
+    if (caller.user && caller.user.role === 'admin') {
+      writeSecureJsonSync(configPath, configData);
+    }
     
     // Also if userId is attached, save to that user (strictly scoped to caller unless admin)
     const targetUserId = (caller.user.role === 'admin' && configData && configData.userId)
@@ -1471,7 +1637,7 @@ apiRouter.post('/config/sync', (req: Request, res: Response) => {
 
     res.json({ success: true, message: 'Файл long_bot_config.json сохранен на диске' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err instanceof BotIdValidationError ? 400 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1599,7 +1765,11 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
           token: encryptedToken
         }))
       };
-      writeSecureJsonSync(configPath, payload);
+      // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
+      // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
+      if (caller.user && caller.user.role === 'admin') {
+        writeSecureJsonSync(configPath, payload);
+      }
     }
 
     const safeMasked = maskToken(updated.globalRefreshToken);
@@ -1613,7 +1783,7 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
       user: userStore.sanitize(updated)
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err instanceof BotIdValidationError ? 400 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1661,7 +1831,11 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
           token: encryptedToken
         }))
       };
-      writeSecureJsonSync(configPath, payload);
+      // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
+      // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
+      if (caller.user && caller.user.role === 'admin') {
+        writeSecureJsonSync(configPath, payload);
+      }
     }
 
     res.json({
@@ -1732,7 +1906,11 @@ apiRouter.delete('/user/bots/:id', async (req: Request, res: Response) => {
         token: encryptedToken
       }))
     };
-    writeSecureJsonSync(configPath, payload);
+    // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
+    // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
+    if (caller.user && caller.user.role === 'admin') {
+      writeSecureJsonSync(configPath, payload);
+    }
 
     res.json({
       success: true,
@@ -1818,6 +1996,15 @@ apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
     }
 
     bonusService.awardActivity(userId, 'CONNECT_BROKER').catch(() => {});
+    auditLogService.record({
+      action: 'broker.key.saved',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: result.key?.id || userId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { broker: broker.toLowerCase(), targetUserId: userId },
+    });
 
     res.json({
       success: true,
@@ -1850,6 +2037,16 @@ apiRouter.delete('/user/broker-keys/:id', (req: Request, res: Response) => {
     if (!result.success) {
       return res.status(400).json(result);
     }
+
+    auditLogService.record({
+      action: 'broker.key.deleted',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: keyId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { targetUserId: userId },
+    });
 
     res.json({
       success: true,
@@ -1934,6 +2131,25 @@ apiRouter.get('/config/read', (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Требуется авторизация' });
     }
 
+    // Общий файл мог быть записан ДРУГИМ пользователем (его роботы, счета, email). Обычному пользователю
+    // отдаём только его собственные данные; содержимое общего файла видит лишь администратор.
+    if (caller.user.role !== 'admin') {
+      const own = userStore.findById(caller.user.id) || caller.user;
+      const ownMasked = maskToken(userStore.getDecryptedToken(own.id) || '');
+      return res.json({
+        success: true,
+        data: {
+          refresh_token: ownMasked,
+          userId: own.id,
+          userEmail: own.email,
+          bots: (Array.isArray(own.bots) ? own.bots : []).map((b: any) => {
+            const { token: _t, refreshToken: _r, ...rest } = b || {};
+            return { ...rest, token: ownMasked };
+          })
+        }
+      });
+    }
+
     const configPath = path.join(process.cwd(), 'long_bot_config.json');
     if (fs.existsSync(configPath)) {
       const data = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -1989,11 +2205,17 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return res.status(400).json({ success: false, error: 'Введите корректный адрес электронной почты' });
     }
-    if (!password || typeof password !== 'string' || password.trim().length < 5) {
-      return res.status(400).json({ success: false, error: 'Пароль должен быть не менее 5 символов' });
+    if (!password || typeof password !== 'string' || password.trim().length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ success: false, error: `Пароль должен быть не менее ${MIN_PASSWORD_LENGTH} символов` });
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`reg_req:${cleanEmail}`, 5, 15 * 60000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много запросов регистрации для этого email. Подождите 15 минут.'
+      });
+    }
     const existing = userStore.findByEmail(cleanEmail);
     if (existing) {
       return res.status(409).json({
@@ -2021,8 +2243,6 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
       expiresMinutes: 15,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
-      smtpError: emailResult.error,
-      configUsed: emailResult.configUsed,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка при оформлении заявки на регистрацию' });
@@ -2076,6 +2296,12 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`resend_code:${cleanEmail}`, 3, 15 * 60000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Письмо уже отправлялось несколько раз. Подождите 15 минут перед повторной отправкой.'
+      });
+    }
     const resent = userStore.resendRegistrationCode(cleanEmail);
 
     if (!resent) {
@@ -2094,16 +2320,23 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
       expiresMinutes: 15,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
-      smtpError: emailResult.error,
-      configUsed: emailResult.configUsed,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка при повторной отправке кода' });
   }
 });
 
-// 12d. Direct Register fallback (for backward compatibility / quick registration)
+// 12d. Direct Register fallback (disabled in production & by default — use /auth/register-request + /auth/register-verify)
 apiRouter.post('/auth/register', (req: Request, res: Response) => {
+  const directRegisterAllowed =
+    process.env.NODE_ENV !== 'production' &&
+    (process.env.ALLOW_DIRECT_REGISTER || '').trim().toLowerCase() === 'true';
+  if (!directRegisterAllowed) {
+    return res.status(403).json({
+      success: false,
+      error: 'Прямая регистрация без подтверждения email отключена. Используйте пошаговую регистрацию с кодом подтверждения.'
+    });
+  }
   if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email, password, name } = req.body || {};
@@ -2111,8 +2344,8 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return res.status(400).json({ success: false, error: 'Введите корректный адрес электронной почты' });
     }
-    if (!password || typeof password !== 'string' || password.trim().length < 5) {
-      return res.status(400).json({ success: false, error: 'Пароль должен быть не менее 5 символов' });
+    if (!password || typeof password !== 'string' || password.trim().length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ success: false, error: `Пароль должен быть не менее ${MIN_PASSWORD_LENGTH} символов` });
     }
 
     const existing = userStore.findByEmail(email);
@@ -2157,34 +2390,61 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Введите пароль' });
     }
 
-    const user = userStore.findByEmail(email);
-    if (!user) {
-      return res.status(404).json({
+    const emailKey = `login:${email.trim().toLowerCase()}`;
+    // Лимит на аккаунт: перебор пароля с разных IP тоже упирается в ограничение
+    if (!checkKeyRateLimit(emailKey, 10, 15 * 60 * 1000)) {
+      return res.status(429).json({
         success: false,
-        error: 'Пользователь с таким email не найден. Проверьте адрес или зарегистрируйтесь.'
+        error: 'Слишком много попыток входа в этот аккаунт. Подождите 15 минут или восстановите пароль.'
       });
     }
 
-    if (!userStore.verifyPassword(password.trim(), user.passwordHash)) {
+    const user = userStore.findByEmail(email);
+    // Одинаковый ответ для «нет такого email» и «неверный пароль» — иначе по ответу можно выяснить,
+    // какие email зарегистрированы на платформе.
+    if (!user || !userStore.verifyPassword(password.trim(), user.passwordHash)) {
+      auditLogService.record({
+        action: 'auth.login.failed',
+        actorUserId: user?.id,
+        actorEmail: email.trim().toLowerCase(),
+        ip: getClientIp(req),
+        outcome: 'failure',
+      });
       return res.status(401).json({
         success: false,
-        error: 'Неверный пароль. Попробуйте еще раз.'
+        error: 'Неверный email или пароль.'
       });
     }
 
-    // Auto-upgrade legacy plaintext password if encountered
-    if (!user.passwordHash.startsWith('$2')) {
-      try {
-        userStore.updatePassword(user.email, password.trim());
-      } catch (err) {
-        console.warn('[UserStore] Failed to migrate legacy password hash:', err);
-      }
+    // Встроенные пароли из исходного кода (admin1234 и т.п.) известны всем, у кого есть код.
+    // Вход с ними запрещён — пароль нужно сменить через «Забыли пароль».
+    if (isKnownDefaultPassword(password.trim())) {
+      auditLogService.record({
+        action: 'auth.login.default_password_blocked',
+        actorUserId: user.id,
+        actorEmail: user.email,
+        ip: getClientIp(req),
+        outcome: 'denied',
+      });
+      return res.status(403).json({
+        success: false,
+        error: 'Для этого аккаунта установлен стандартный пароль из поставки. Вход с ним запрещён: восстановите пароль через «Забыли пароль».'
+      });
     }
 
     const freshUser = userStore.findById(user.id) || user;
     const userData = userStore.getUserData(freshUser.id);
     const sessionToken = signSessionToken(freshUser.id, freshUser.email, freshUser.role, freshUser.tokenVersion || 0);
     setSessionCookie(res, sessionToken);
+
+    auditLogService.record({
+      action: 'auth.login.success',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { role: freshUser.role },
+    });
 
     res.json({
       success: true,
@@ -2202,13 +2462,23 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
 // 14. Quick Demo User
 apiRouter.post('/auth/demo', (req: Request, res: Response) => {
+  // Демо-вход выдаёт ЛЮБОМУ посетителю сессию одного общего аккаунта с тарифом PRO: каждый может
+  // добавить туда ключ брокера, запускать роботов, менять пароль и видеть действия других посетителей.
+  // В production выключен, пока владелец явно не включит ENABLE_DEMO_LOGIN=true.
+  const demoEnabled =
+    process.env.NODE_ENV !== 'production' ||
+    (process.env.ENABLE_DEMO_LOGIN || '').trim().toLowerCase() === 'true';
+  if (!demoEnabled) {
+    return res.status(403).json({ success: false, error: 'Демо-доступ отключён администратором платформы.' });
+  }
+  if (!checkAuthRateLimit(req, res, 10, 60000)) return;
   try {
     let demoUser = userStore.findByEmail('trader@botik.ru');
     if (!demoUser) {
       demoUser = userStore.createUser({
         email: 'trader@botik.ru',
         name: 'Александр Трейдер',
-        password: 'demo1234'
+        passwordHash: hashPassword('demo1234')
       });
     }
 
@@ -2237,10 +2507,40 @@ apiRouter.post('/auth/logout', (req: Request, res: Response) => {
     const caller = resolveCallerUser(req);
     if (caller.user) {
       userStore.incrementTokenVersion(caller.user.id);
+      auditLogService.record({
+        action: 'auth.logout',
+        actorUserId: caller.user.id,
+        actorEmail: caller.user.email,
+        ip: getClientIp(req),
+        outcome: 'success',
+      });
     }
   } catch (_) {}
   clearSessionCookie(res);
   res.json({ success: true, message: 'Сессия успешно завершена' });
+});
+
+// 14b2. Explicit Panic Revocation: Logout from ALL devices immediately
+apiRouter.post('/auth/logout-all', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  const nextVersion = userStore.incrementTokenVersion(caller.user.id);
+  clearSessionCookie(res);
+  auditLogService.record({
+    action: 'auth.logout_all',
+    actorUserId: caller.user.id,
+    actorEmail: caller.user.email,
+    ip: getClientIp(req),
+    outcome: 'success',
+    metadata: { tokenVersion: nextVersion },
+  });
+  res.json({
+    success: true,
+    tokenVersion: nextVersion,
+    message: 'Все активные сессии на всех устройствах отозваны'
+  });
 });
 
 // 14c. Current Authenticated User (validated via HttpOnly cookie or signed token)
@@ -2275,6 +2575,7 @@ apiRouter.get('/auth/users', (req: Request, res: Response) => {
 
 // 16. Request Email Confirmation Code for Password Reset
 apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
@@ -2282,11 +2583,19 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`reset:${cleanEmail}`, 3, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, error: 'Код уже отправлялся несколько раз. Подождите 15 минут.' });
+    }
     const user = userStore.findByEmail(cleanEmail);
     if (!user) {
-      return res.status(404).json({
-        success: false,
-        error: 'Пользователь с таким email не найден в системе. Проверьте адрес или зарегистрируйтесь.'
+      // Тот же ответ, что и для существующего email: не раскрываем, кто зарегистрирован
+      return res.json({
+        success: true,
+        email: cleanEmail,
+        message: `Если аккаунт с адресом ${cleanEmail} существует, код подтверждения отправлен на него`,
+        expiresMinutes: 10,
+        simulated: false,
+        emailSent: true,
       });
     }
 
@@ -2299,13 +2608,11 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
       success: true,
       email: cleanEmail,
       message: emailResult.simulated
-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        ? `Внимание: почтовый сервер не смог отправить письмо. Попробуйте позже или обратитесь в поддержку.`
         : `Код подтверждения отправлен на ${cleanEmail}`,
       expiresMinutes: 10,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
-      smtpError: emailResult.error,
-      configUsed: emailResult.configUsed,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка отправки кода подтверждения' });
@@ -2314,6 +2621,7 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
 
 // 17. Verify Email Confirmation Code
 apiRouter.post('/auth/verify-code', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000)) return;
   try {
     const { email, code, type = 'reset_password' } = req.body || {};
 
@@ -2325,6 +2633,12 @@ apiRouter.post('/auth/verify-code', (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`verify_code:${cleanEmail}`, 10, 15 * 60000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много попыток проверки кода для этого email. Подождите 15 минут.'
+      });
+    }
     const isValid = userStore.verifyCode(cleanEmail, code.trim(), type);
 
     if (!isValid) {
@@ -2346,6 +2660,7 @@ apiRouter.post('/auth/verify-code', (req: Request, res: Response) => {
 
 // 18. Reset Password with Verified Code
 apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email, code, newPassword } = req.body || {};
 
@@ -2355,11 +2670,17 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
     if (!code || typeof code !== 'string') {
       return res.status(400).json({ success: false, error: 'Введите код подтверждения' });
     }
-    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 5) {
-      return res.status(400).json({ success: false, error: 'Новый пароль должен содержать минимум 5 символов' });
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ success: false, error: `Новый пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов` });
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`reset_password:${cleanEmail}`, 6, 15 * 60000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много попыток сброса пароля для этого email. Подождите 15 минут.'
+      });
+    }
     const isValid = userStore.consumeCode(cleanEmail, code.trim(), 'reset_password');
 
     if (!isValid) {
@@ -2370,6 +2691,13 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
     }
 
     const updatedUser = userStore.updatePassword(cleanEmail, newPassword.trim());
+    auditLogService.record({
+      action: 'auth.password.reset',
+      actorUserId: updatedUser.id,
+      actorEmail: updatedUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+    });
 
     res.json({
       success: true,
@@ -2383,6 +2711,7 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
 
 // 19. Send Email Verification Code (Registration / Profile verification)
 apiRouter.post('/auth/send-verification-email', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
   try {
     const { email, name } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
@@ -2390,6 +2719,9 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`verify:${cleanEmail}`, 3, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, error: 'Код уже отправлялся несколько раз. Подождите 15 минут.' });
+    }
     const { code } = userStore.createVerificationCode(cleanEmail, 'verify_email');
 
     const emailResult = await emailService.sendVerificationCode(cleanEmail, code, name);
@@ -2397,11 +2729,10 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
     res.json({
       success: true,
       message: emailResult.simulated
-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
+        ? `Внимание: почтовый сервер не смог отправить письмо. Попробуйте позже или обратитесь в поддержку.`
         : `Код подтверждения отправлен на ${cleanEmail}`,
       simulated: emailResult.simulated,
       emailSent: !emailResult.simulated,
-      smtpError: emailResult.error,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2410,6 +2741,7 @@ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Respon
 
 // 20. Email / SMTP Service Status & Diagnostics
 apiRouter.get('/email/config', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   const checkConnection = req.query.verify === 'true';
   const cfg = emailService.getConfig();
 
@@ -2447,13 +2779,14 @@ apiRouter.get('/email/config', async (req: Request, res: Response) => {
 
 // 21. Email Direct Test Endpoint (to test real email delivery)
 apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   try {
     const { to } = req.body || {};
     if (!to || typeof to !== 'string' || !to.includes('@')) {
       return res.status(400).json({ success: false, error: 'Укажите email адрес получателя' });
     }
 
-    const testCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const testCode = crypto.randomInt(100000, 1000000).toString();
     const result = await emailService.sendVerificationCode(to.trim(), testCode, 'Тестовый получатель');
 
     res.json({
@@ -2468,6 +2801,7 @@ apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
 
 // 22. User Feedback / Support Request (dispatched to info@ralys.ru with direct user Reply-To)
 apiRouter.post('/feedback', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 3, 10 * 60 * 1000)) return;
   try {
     const { email, name, category, subject, message, systemDiagnostics } = req.body || {};
 
@@ -2556,6 +2890,14 @@ apiRouter.post('/user/change-password', (req: Request, res: Response) => {
       const newSessionToken = signSessionToken(updatedUser.id, updatedUser.email, updatedUser.role, updatedUser.tokenVersion || 0);
       setSessionCookie(res, newSessionToken);
     }
+    auditLogService.record({
+      action: 'auth.password.changed',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: targetUserId,
+      ip: getClientIp(req),
+      outcome: 'success',
+    });
 
     res.json({
       success: true,
@@ -2568,6 +2910,13 @@ apiRouter.post('/user/change-password', (req: Request, res: Response) => {
 
 // 25. BCS Gateway Ping Check
 apiRouter.get('/bcs/ping', async (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  if (!checkKeyRateLimit(`bcs_ping:${clientIp}`, 20, 60000)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Слишком много запросов проверки шлюза БКС. Повторите через минуту.'
+    });
+  }
   const startTime = Date.now();
   try {
     const bcsUrl = 'https://be.broker.ru';
@@ -2981,6 +3330,16 @@ apiRouter.post('/admin/users/:id/role', (req: Request, res: Response) => {
     }
     const days = typeof durationDays === 'number' && durationDays > 0 ? durationDays : 30;
     const updated = userStore.updateUserRole(userId, role, days);
+    const adminCaller = resolveCallerUser(req).user;
+    auditLogService.record({
+      action: 'admin.user_role_updated',
+      actorUserId: adminCaller?.id,
+      actorEmail: adminCaller?.email,
+      targetId: userId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { role, durationDays: days },
+    });
     res.json({ success: true, user: updated });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -3006,6 +3365,16 @@ apiRouter.post('/admin/users/:id/subscription', (req: Request, res: Response) =>
 
     const numDays = Math.max(1, Number(days) || 30);
     const updated = userStore.activateOrExtendSubscription(userId, targetRole, numDays);
+    const adminCaller = resolveCallerUser(req).user;
+    auditLogService.record({
+      action: 'admin.user_subscription_updated',
+      actorUserId: adminCaller?.id,
+      actorEmail: adminCaller?.email,
+      targetId: userId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { role: targetRole, days: numDays },
+    });
     res.json({
       success: true,
       user: userStore.sanitize(updated),
@@ -3028,6 +3397,16 @@ apiRouter.post('/admin/users/:id/balance', (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Укажите корректный баланс' });
     }
     const updated = userStore.updateUserBalance(userId, num);
+    const adminCaller = resolveCallerUser(req).user;
+    auditLogService.record({
+      action: 'admin.user_balance_updated',
+      actorUserId: adminCaller?.id,
+      actorEmail: adminCaller?.email,
+      targetId: userId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { balance: num },
+    });
     res.json({ success: true, user: updated });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -3055,7 +3434,40 @@ apiRouter.delete('/admin/users/:id', async (req: Request, res: Response) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Пользователь не найден' });
     }
+    const adminCaller = resolveCallerUser(req).user;
+    auditLogService.record({
+      action: 'admin.user_deleted',
+      actorUserId: adminCaller?.id,
+      actorEmail: adminCaller?.email,
+      targetId: userId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { deletedEmail: user?.email || '' },
+    });
     res.json({ success: true, message: 'Пользователь успешно удален' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 34b. Admin: Read Tamper-Evident Security & FinTech Audit Logs (+ optional HMAC chain verification)
+apiRouter.get('/admin/audit-logs', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+  try {
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+    const action = typeof req.query.action === 'string' ? req.query.action : undefined;
+    const actorUserId = typeof req.query.actorUserId === 'string' ? req.query.actorUserId : undefined;
+    const verify = String(req.query.verify || '').toLowerCase() === '1' || String(req.query.verify || '').toLowerCase() === 'true';
+
+    const logs = auditLogService.getRecentLogs({ limit, action, actorUserId });
+    const integrity = verify ? auditLogService.verifyChain() : undefined;
+
+    res.json({
+      success: true,
+      count: logs.length,
+      integrity,
+      logs,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -3099,7 +3511,7 @@ apiRouter.get('/admin/logs/download', (req: Request, res: Response) => {
     }
 
     const content = botProcessManager.getFullLogContent(botId);
-    const filename = `bot_${botId}_full.log`;
+    const filename = `bot_${String(botId).replace(/[^a-zA-Z0-9._-]/g, '_')}_full.log`;
 
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -3319,11 +3731,7 @@ apiRouter.post('/admin/broadcast/send', async (req: Request, res: Response) => {
 // 32. Visitor Analytics: Public beacon tracking endpoint
 apiRouter.post('/analytics/track', (req: Request, res: Response) => {
   try {
-    const rawIp =
-      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-      (req.headers['x-real-ip'] as string) ||
-      req.socket.remoteAddress ||
-      '';
+    const rawIp = getClientIp(req);
     const userAgent = req.headers['user-agent'] || '';
     const { path: visitPath, referrer } = req.body || {};
 
@@ -3461,10 +3869,16 @@ apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response
   if (!user) {
     return res.status(401).json({ success: false, error: 'Требуется авторизация' });
   }
+  const allowMockBind =
+    process.env.NODE_ENV !== 'production' &&
+    (user.role === 'admin' || (process.env.ALLOW_TELEGRAM_MOCK_BIND || '').trim().toLowerCase() === 'true');
+  if (!allowMockBind) {
+    return res.status(403).json({ success: false, error: 'Тестовая привязка Telegram отключена в текущем окружении' });
+  }
 
   try {
     const username = req.body.username ? (req.body.username.startsWith('@') ? req.body.username : `@${req.body.username}`) : '@trader_demo';
-    const fakeChatId = `mock_${Math.floor(10000000 + Math.random() * 90000000)}`;
+    const fakeChatId = `mock_${crypto.randomInt(10000000, 99999999)}`;
     userStore.bindTelegramToUser(user.id, fakeChatId, username);
     bonusService.awardActivity(user.id, 'LINK_TELEGRAM').catch(() => {});
     res.json({ success: true, message: 'Telegram подключен в тестовом режиме', username });
@@ -3475,6 +3889,24 @@ apiRouter.post('/notifications/telegram/mock-bind', (req: Request, res: Response
 
 // Incoming webhook for Telegram Bot updates (/start bind_...) (maintained for fallback)
 apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) => {
+  // Fail-closed: require TELEGRAM_WEBHOOK_SECRET unless explicitly disabled in non-production dev mode.
+  const expectedWebhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  const allowUnverifiedDev =
+    process.env.NODE_ENV !== 'production' &&
+    (process.env.ALLOW_UNVERIFIED_TELEGRAM_WEBHOOK || '').trim().toLowerCase() === 'true';
+
+  if (!expectedWebhookSecret) {
+    if (!allowUnverifiedDev) {
+      return res.status(403).json({ ok: false, error: 'Webhook secret not configured' });
+    }
+  } else {
+    const got = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+    const a = Buffer.from(got, 'utf-8');
+    const b = Buffer.from(expectedWebhookSecret, 'utf-8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(403).json({ ok: false });
+    }
+  }
   // CRITICAL: Respond to Telegram immediately with 200 OK to prevent connection timeouts
   res.status(200).json({ ok: true });
 
@@ -3492,6 +3924,7 @@ apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) 
 
 // Explicitly start Long Polling (getUpdates)
 apiRouter.post('/notifications/telegram/start-polling', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   try {
     await telegramService.startPolling();
     res.json({
@@ -3506,6 +3939,7 @@ apiRouter.post('/notifications/telegram/start-polling', async (req: Request, res
 
 // Delete webhook on Telegram servers to clear blocked pending webhooks
 apiRouter.post('/notifications/telegram/delete-webhook', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   try {
     const dropPending = req.body.dropPending === true;
     const ok = await telegramService.deleteWebhook(dropPending);
@@ -3520,6 +3954,7 @@ apiRouter.post('/notifications/telegram/delete-webhook', async (req: Request, re
 
 // Get current Telegram bot status and polling mode
 apiRouter.get('/notifications/telegram/status', (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
   res.json({
     success: true,
     data: telegramService.getBotInfo()
@@ -3736,6 +4171,15 @@ apiRouter.post('/bonus/redeem-tariff', async (req: Request, res: Response) => {
 
     const updatedUser = userStore.findById(caller.user.id);
     const status = await bonusService.getUserBonusStatus(caller.user.id);
+    auditLogService.record({
+      action: 'bonus.redeem_tariff',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: planId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { planId, requiredPoints: result.requiredPoints, balanceAfter: result.balanceAfter },
+    });
 
     res.json({
       success: true,
@@ -3809,25 +4253,38 @@ apiRouter.post('/bonus/verify-order', async (req: Request, res: Response) => {
     // First check real status via Robokassa OpStateExt XML WebService
     const verifyRes = await robokassaService.verifyOrderWithRobokassaApi(numInvId);
 
-    // If in test mode (IsTest=1) and user explicitly clicked test confirmation (useful when ResultURL in Robokassa cabinet points to another host)
-    if (!verifyRes.paid && simulateTestConfirm && rkCfg.isTest && order.isTest) {
-      const fulfilled = await robokassaService.fulfillPaidOrder(order);
-      const updatedUser = userStore.findById(caller.user.id);
-      const status = await bonusService.getUserBonusStatus(caller.user.id);
-      const recentOrders = await robokassaService.getUserOrders(caller.user.id, 10);
+    // Test confirmation is strictly restricted to non-production admin sessions when test mode is explicitly enabled
+    if (simulateTestConfirm) {
+      const canSimulateTestConfirm =
+        process.env.NODE_ENV !== 'production' &&
+        caller.user.role === 'admin' &&
+        rkCfg.isTest &&
+        order.isTest;
+      if (!canSimulateTestConfirm) {
+        return res.status(403).json({
+          success: false,
+          error: 'Тестовое самоподтверждение оплаты запрещено в текущем окружении'
+        });
+      }
+      if (!verifyRes.paid) {
+        const fulfilled = await robokassaService.fulfillPaidOrder(order);
+        const updatedUser = userStore.findById(caller.user.id);
+        const status = await bonusService.getUserBonusStatus(caller.user.id);
+        const recentOrders = await robokassaService.getUserOrders(caller.user.id, 10);
 
-      return res.json({
-        success: true,
-        paid: true,
-        order: fulfilled.order,
-        planActivated: fulfilled.planActivated,
-        activatedPlanName: fulfilled.activatedPlanName,
-        message: fulfilled.planActivated
-          ? `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов и подключен тариф «${fulfilled.activatedPlanName}».`
-          : `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов.`,
-        user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
-        walletStatus: { ...status, recentOrders }
-      });
+        return res.json({
+          success: true,
+          paid: true,
+          order: fulfilled.order,
+          planActivated: fulfilled.planActivated,
+          activatedPlanName: fulfilled.activatedPlanName,
+          message: fulfilled.planActivated
+            ? `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов и подключен тариф «${fulfilled.activatedPlanName}».`
+            : `Тестовая оплата счёта №${order.invId} подтверждена! Начислено +${order.pointsToCredit} баллов.`,
+          user: updatedUser ? userStore.sanitize(updatedUser) : undefined,
+          walletStatus: { ...status, recentOrders }
+        });
+      }
     }
 
     const updatedUser = userStore.findById(caller.user.id);
@@ -3896,15 +4353,9 @@ apiRouter.post('/robokassa/fail', handleRobokassaFailReturn);
 // Internal endpoint: called by autonomous Python bots to dispatch events safely
 apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
   try {
-    const rawIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || '';
-    const isLocal = rawIp.includes('127.0.0.1') || rawIp.includes('::1') || rawIp.includes('localhost') || !rawIp;
-
-    const secret = req.headers['x-internal-secret'];
-    const isSecretValid = verifyInternalApiSecret(secret);
-
-    if (!isLocal && !isSecretValid) {
-      return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
-    }
+    // Раньше запрос «с localhost» пропускался без секрета: адрес брался из X-Forwarded-For (подделывается)
+    // или был loopback за Nginx — любой мог слать пользователям поддельные уведомления от имени роботов.
+    if (!requireInternalSecret(req, res)) return;
 
     const event = req.body;
     if (!event || !event.botId || !event.category) {
@@ -4017,6 +4468,17 @@ apiRouter.post('/marketplace/buy/:id', async (req: Request, res: Response) => {
     }
 
     const updatedUser = userStore.findById(caller.user.id);
+    if (!result.alreadyOwned) {
+      auditLogService.record({
+        action: 'marketplace.purchase',
+        actorUserId: caller.user.id,
+        actorEmail: caller.user.email,
+        targetId: marketplaceId,
+        ip: getClientIp(req),
+        outcome: 'success',
+        metadata: { balanceAfter: result.balanceAfter },
+      });
+    }
     res.json({
       success: true,
       preset: result.preset,
@@ -4087,6 +4549,13 @@ apiRouter.get('/banners', (_req: Request, res: Response) => {
 
 // 2. Track click on a promo banner button
 apiRouter.post('/banners/:id/click', async (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  if (!checkKeyRateLimit(`banner_click:${clientIp}`, 30, 60000)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Слишком много запросов учета кликов. Повторите через минуту.'
+    });
+  }
   try {
     const clicksCount = await bannerService.registerClick(req.params.id);
     res.json({ success: true, clicksCount });

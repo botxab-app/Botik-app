@@ -1,5 +1,16 @@
 import 'dotenv/config';
+import fs from 'fs';
 import { Pool, PoolClient, QueryResult } from 'pg';
+
+export function buildPostgresSslConfig(): { rejectUnauthorized: boolean; ca?: string } | undefined {
+  if ((process.env.DATABASE_SSL || '').trim().toLowerCase() !== 'true') {
+    return undefined;
+  }
+  const rejectUnauthorized = (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase() !== 'false';
+  const caPath = (process.env.DATABASE_SSL_CA_PATH || '').trim();
+  const ca = caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath, 'utf-8') : undefined;
+  return ca ? { rejectUnauthorized, ca } : { rejectUnauthorized };
+}
 
 let pool: Pool | null = null;
 let isConnected = false;
@@ -25,6 +36,7 @@ export function getDbPool(): Pool | null {
 
   if (!pool) {
     const connectionString = process.env.DATABASE_URL;
+    const ssl = buildPostgresSslConfig();
     pool = new Pool(
       connectionString
         ? {
@@ -32,7 +44,7 @@ export function getDbPool(): Pool | null {
             max: 20,
             idleTimeoutMillis: 30000,
             connectionTimeoutMillis: 10000,
-            ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+            ssl,
           }
         : {
             host: process.env.PGHOST || 'localhost',
@@ -43,6 +55,7 @@ export function getDbPool(): Pool | null {
             max: 20,
             idleTimeoutMillis: 30000,
             connectionTimeoutMillis: 10000,
+            ssl,
           }
     );
 
@@ -161,8 +174,10 @@ export async function initPostgresSchema(): Promise<boolean> {
         category VARCHAR(64) NOT NULL,
         description TEXT NOT NULL,
         metadata JSONB DEFAULT '{}'::jsonb,
+        idempotency_key VARCHAR(160),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE bonus_transactions ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(160);
 
       CREATE TABLE IF NOT EXISTS user_bonus_activities (
         user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -328,6 +343,21 @@ export async function initPostgresSchema(): Promise<boolean> {
         last_accessed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         expires_at TIMESTAMPTZ NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id VARCHAR(128) PRIMARY KEY,
+        seq BIGINT NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        action VARCHAR(128) NOT NULL,
+        actor_user_id VARCHAR(128),
+        actor_email VARCHAR(255),
+        target_id VARCHAR(160),
+        ip VARCHAR(64),
+        outcome VARCHAR(24) NOT NULL DEFAULT 'success',
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        prev_hash VARCHAR(64) NOT NULL,
+        entry_hash VARCHAR(64) NOT NULL
+      );
     `);
 
     // 2. Create indexes
@@ -339,6 +369,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_pending_reg_expires ON pending_registrations (expires_at);
       CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id);
       CREATE INDEX IF NOT EXISTS idx_bonus_tx_created_at ON bonus_transactions(created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bonus_tx_idempotency ON bonus_transactions (idempotency_key) WHERE idempotency_key IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
       CREATE INDEX IF NOT EXISTS idx_marketplace_presets_created ON marketplace_presets(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_user_id ON bot_trades(user_id);
@@ -352,6 +383,9 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_market_candle_coverage_lookup ON market_candle_coverage(ticker, class_code, timeframe, msk_date);
       CREATE INDEX IF NOT EXISTS idx_backtest_result_cache_expires ON backtest_result_cache(expires_at);
       CREATE INDEX IF NOT EXISTS idx_backtest_result_cache_lru ON backtest_result_cache(last_accessed_at);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_user_id);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
     `);
 
     isConnected = true;

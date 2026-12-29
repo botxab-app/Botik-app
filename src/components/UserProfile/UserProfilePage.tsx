@@ -213,8 +213,8 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
     setPasswordSuccessMsg(null);
     setPasswordErrorMsg(null);
 
-    if (newPassword.length < 5) {
-      setPasswordErrorMsg('Новый пароль должен содержать минимум 5 символов');
+    if (newPassword.length < 10) {
+      setPasswordErrorMsg('Новый пароль должен содержать минимум 10 символов');
       return;
     }
 

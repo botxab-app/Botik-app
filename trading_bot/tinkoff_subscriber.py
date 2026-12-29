@@ -54,19 +54,14 @@ except ImportError:
 
 def create_tbank_ssl_context(verify: bool = True) -> ssl.SSLContext:
     """
-    Создает защищенный TLS-контекст (TLS 1.2+) для подключения к серверам tbank.ru.
-    При отсутствии сертификата НУЦ Минцифры РФ в системном хранилище контейнера
-    позволяет безопасно переключиться на резервный контекст.
+    Создает защищенный TLS-контекст (TLS 1.2+) для подключения к серверам tbank.ru
+    с обязательной проверкой сертификата (включая поддержку бандла НУЦ Минцифры через BROKER_CA_BUNDLE).
     """
-    if verify:
-        ctx = ssl.create_default_context()
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        return ctx
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    try:
+        from .tls_utils import create_broker_ssl_context
+    except ImportError:
+        from tls_utils import create_broker_ssl_context
+    return create_broker_ssl_context("tbank")
 
 
 class _PurePythonWebSocket:
@@ -500,13 +495,17 @@ class TinkoffStreamSubscriber:
                 "Authorization": f"Bearer {self.token}",
                 "x-app-name": "botik.martingale",
             }
+            try:
+                from .tls_utils import get_broker_ws_sslopt
+            except ImportError:
+                from tls_utils import get_broker_ws_sslopt
             if websocket is not None:
-                ws_obj = websocket.WebSocket(sslopt={"cert_reqs": ssl.CERT_NONE})
+                ws_obj = websocket.WebSocket(sslopt=get_broker_ws_sslopt("tbank"))
                 ws_obj.settimeout(15.0)
                 ws_obj.connect(ws_url, header=headers, subprotocols=["json", self.token], timeout=10)
             else:
                 ws_obj = _PurePythonWebSocket()
-                ws_obj.connect(ws_url, headers=headers, subprotocols=["json", self.token], timeout=15.0, verify_ssl=False)
+                ws_obj.connect(ws_url, headers=headers, subprotocols=["json", self.token], timeout=15.0, verify_ssl=True)
 
             ws_obj.send(json.dumps(sub_payload))
             logger.info(f"✅ [T-Bank {stream_label} WS] Резервный WebSocket подключен (активен мониторинг возврата на gRPC)")
@@ -869,8 +868,12 @@ class TinkoffStreamSubscriber:
                     "x-app-name": "botik.martingale",
                 }
 
+                try:
+                    from .tls_utils import get_broker_ws_sslopt
+                except ImportError:
+                    from tls_utils import get_broker_ws_sslopt
                 if websocket is not None:
-                    ssl_opts = {"cert_reqs": ssl.CERT_REQUIRED} if verify_ssl else {"cert_reqs": ssl.CERT_NONE}
+                    ssl_opts = get_broker_ws_sslopt("tbank")
                     ws = websocket.WebSocket(sslopt=ssl_opts)
                     ws.settimeout(15.0)
                     ws.connect(
@@ -886,7 +889,7 @@ class TinkoffStreamSubscriber:
                         headers=headers,
                         subprotocols=["json", self.token],
                         timeout=15.0,
-                        verify_ssl=verify_ssl,
+                        verify_ssl=True,
                     )
 
                 self._ws = ws
@@ -931,13 +934,12 @@ class TinkoffStreamSubscriber:
                     ws_connected_long = True
 
             except ssl.SSLCertVerificationError as ssl_err:
-                if verify_ssl:
-                    logger.warning(
-                        f"⚠️ [T-Bank Stream] Сертификат НУЦ Минцифры не найден в системном хранилище ({ssl_err}). "
-                        f"Повтор подключения с резервным профилем TLS..."
-                    )
-                    verify_ssl = False
-                    continue
+                logger.error(
+                    f"❌ [T-Bank Stream] Ошибка проверки TLS-сертификата ({ssl_err}). "
+                    f"Установите корневой сертификат НУЦ Минцифры и укажите BROKER_CA_BUNDLE (откат на CERT_NONE запрещён)."
+                )
+                fail_count += 1
+                url_idx += 1
             except Exception as conn_err:
                 if self._is_running:
                     now_e = time.time()

@@ -981,7 +981,7 @@ class LongBot:
             try:
                 import urllib.request
                 req_url = f"http://127.0.0.1:{self._get_internal_api_port()}/api/internal/bots/{self.bot_id}/state"
-                req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0'})
+                req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0', 'X-Internal-Secret': os.environ.get('INTERNAL_API_SECRET', '')})
                 with urllib.request.urlopen(req, timeout=1.5) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode('utf-8'))
@@ -3389,7 +3389,7 @@ class LongBot:
                     req = urllib.request.Request(
                         req_url,
                         data=req_data,
-                        headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0'}
+                        headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0', 'X-Internal-Secret': os.environ.get('INTERNAL_API_SECRET', '')}
                     )
                     with urllib.request.urlopen(req, timeout=1.0) as resp:
                         pass
@@ -3599,7 +3599,7 @@ def main():
         if not t or not isinstance(t, str):
             return False
         t = t.strip()
-        if not t or t.startswith("enc:v1:") or "••••" in t or "***" in t:
+        if not t or t.startswith(("enc:v1:", "enc:v2:")) or "••••" in t or "***" in t:
             return False
         return True
 
