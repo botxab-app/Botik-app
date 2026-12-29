@@ -1,0 +1,1369 @@
+diff -ruN /tmp/v3snap/Botik-app-main-full/.env.example fix/.env.example
+--- a/.env.example	2026-12-28 21:24:14.000000000 +0400
++++ b/.env.example	2026-12-28 23:57:17.504366178 +0400
+@@ -178,3 +178,17 @@
+ BACKTEST_PRELOAD_PAUSE_MS="250"
+ 
+ 
++
++# ===================== БЕЗОПАСНОСТЬ (28.12.2026) =====================
++# Сколько доверенных прокси стоит перед Node (Nginx = 1). IP клиента берётся из X-Forwarded-For
++# ТОЛЬКО если соединение пришло с loopback/частного адреса, и только последние TRUST_PROXY_HOPS адресов.
++TRUST_PROXY_HOPS=1
++# Демо-вход (общий аккаунт trader@botik.ru) в production выключен. Включать осознанно:
++# ENABLE_DEMO_LOGIN=true
++# Вход со встроенными паролями (admin1234, demo1234, plus1234, bcs1234) запрещён. Только для локальной разработки:
++# ALLOW_DEFAULT_PASSWORDS=true
++# Общие токены брокера (BCS_TOKEN/REFRESH_TOKEN/TINKOFF_TOKEN… из окружения, long_bot_config.json)
++# получают только роботы администратора. Для однопользовательской установки:
++# ALLOW_SHARED_TOKEN_FALLBACK=true
++# Секрет вебхука Telegram (передать тот же secret_token в setWebhook). Пусто — проверка отключена:
++# TELEGRAM_WEBHOOK_SECRET=
+diff -ruN /tmp/v3snap/Botik-app-main-full/martingale_v3.py fix/martingale_v3.py
+--- a/martingale_v3.py	2026-12-28 21:24:14.000000000 +0400
++++ b/martingale_v3.py	2026-12-28 23:45:08.687057352 +0400
+@@ -981,7 +981,7 @@
+             try:
+                 import urllib.request
+                 req_url = f"http://127.0.0.1:{self._get_internal_api_port()}/api/internal/bots/{self.bot_id}/state"
+-                req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0'})
++                req = urllib.request.Request(req_url, headers={'User-Agent': 'Botik-Process/1.0', 'X-Internal-Secret': os.environ.get('INTERNAL_API_SECRET', '')})
+                 with urllib.request.urlopen(req, timeout=1.5) as resp:
+                     if resp.status == 200:
+                         data = json.loads(resp.read().decode('utf-8'))
+@@ -3389,7 +3389,7 @@
+                     req = urllib.request.Request(
+                         req_url,
+                         data=req_data,
+-                        headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0'}
++                        headers={'Content-Type': 'application/json', 'User-Agent': 'Botik-Process/1.0', 'X-Internal-Secret': os.environ.get('INTERNAL_API_SECRET', '')}
+                     )
+                     with urllib.request.urlopen(req, timeout=1.0) as resp:
+                         pass
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/apiRouter.ts fix/src/server/apiRouter.ts
+--- a/src/server/apiRouter.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/apiRouter.ts	2026-12-28 23:51:24.328421527 +0400
+@@ -2,9 +2,10 @@
+ import fs from 'fs';
+ import path from 'path';
+ import os from 'os';
++import crypto from 'crypto';
+ import { botProcessManager } from './botProcessManager';
+ import { shardHostManager, verifyInternalApiSecret } from './shardHostManager';
+-import { userStore } from './userStore';
++import { userStore, BotIdValidationError } from './userStore';
+ import { emailService } from './emailService';
+ import { analyticsStore } from './analyticsStore';
+ import { signSessionToken, verifySessionToken, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+@@ -27,8 +28,69 @@
+ // --- Security: In-memory Rate Limiting for Auth Endpoints ---
+ const authRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+ 
++/**
++ * IP клиента для лимитов и журналов.
++ *
++ * Раньше брался ПЕРВЫЙ адрес из X-Forwarded-For — его задаёт сам клиент, поэтому любой обходил лимит
++ * попыток входа, подставляя случайный заголовок. Nginx (`proxy_add_x_forwarded_for`) ДОПИСЫВАЕТ реальный
++ * адрес клиента в КОНЕЦ списка, поэтому доверяем только последним TRUST_PROXY_HOPS адресам (по умолчанию 1)
++ * и только если соединение пришло от самого прокси (loopback / частная сеть). Прямое соединение из
++ * интернета — только адрес сокета, заголовок игнорируется.
++ */
++function isTrustedProxyAddress(addr: string): boolean {
++  const a = (addr || '').replace(/^::ffff:/, '');
++  return (
++    a === '127.0.0.1' ||
++    a === '::1' ||
++    a.startsWith('10.') ||
++    a.startsWith('192.168.') ||
++    /^172\.(1[6-9]|2\d|3[01])\./.test(a)
++  );
++}
++
++export function getClientIp(req: Request): string {
++  const socketAddr = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
++  if (!isTrustedProxyAddress(socketAddr)) {
++    return socketAddr || 'unknown';
++  }
++  const hops = Math.max(1, parseInt(process.env.TRUST_PROXY_HOPS || '1', 10) || 1);
++  const xff = String(req.headers['x-forwarded-for'] || '')
++    .split(',')
++    .map((s) => s.trim())
++    .filter(Boolean);
++  if (xff.length === 0) {
++    const realIp = String(req.headers['x-real-ip'] || '').trim();
++    return realIp || socketAddr || 'unknown';
++  }
++  // Последний адрес добавлен ближайшим доверенным прокси; при цепочке из N прокси — N-й с конца
++  return xff[Math.max(0, xff.length - hops)] || socketAddr || 'unknown';
++}
++
++/**
++ * Лимит по произвольному ключу (email, действие и т.п.) — дополняет лимит по IP, чтобы перебор
++ * с разных адресов по одному аккаунту тоже упирался в ограничение.
++ */
++const keyRateLimitMap = new Map<string, { count: number; resetAt: number }>();
++function checkKeyRateLimit(key: string, maxAttempts: number, windowMs: number): boolean {
++  const now = Date.now();
++  const record = keyRateLimitMap.get(key);
++  if (!record || now > record.resetAt) {
++    keyRateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
++    return true;
++  }
++  if (record.count >= maxAttempts) return false;
++  record.count += 1;
++  return true;
++}
++
++const KNOWN_DEFAULT_PASSWORDS = new Set(['admin1234', 'demo1234', 'plus1234', 'bcs1234']);
++function isKnownDefaultPassword(password: string): boolean {
++  if ((process.env.ALLOW_DEFAULT_PASSWORDS || '').trim().toLowerCase() === 'true') return false;
++  return KNOWN_DEFAULT_PASSWORDS.has(String(password || ''));
++}
++
+ function checkAuthRateLimit(req: Request, res: Response, maxAttempts = 10, windowMs = 60000): boolean {
+-  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
++  const ip = getClientIp(req);
+   const now = Date.now();
+   const record = authRateLimitMap.get(ip);
+ 
+@@ -55,6 +117,9 @@
+   for (const [k, v] of authRateLimitMap.entries()) {
+     if (now > v.resetAt) authRateLimitMap.delete(k);
+   }
++  for (const [k, v] of keyRateLimitMap.entries()) {
++    if (now > v.resetAt) keyRateLimitMap.delete(k);
++  }
+ }, 300000);
+ if (typeof cleanupTimer.unref === 'function') {
+   cleanupTimer.unref();
+@@ -1009,8 +1074,20 @@
+ });
+ 
+ // 2.1 Internal bot state sync (Python -> PostgreSQL)
++/**
++ * Внутренние маршруты Node <-> Python. Только по общему секрету X-Internal-Secret.
++ * Доверять адресу 127.0.0.1 нельзя: за Nginx на том же сервере ВСЕ внешние запросы приходят с loopback,
++ * а X-Forwarded-For подделывается клиентом.
++ */
++function requireInternalSecret(req: Request, res: Response): boolean {
++  if (verifyInternalApiSecret(req.headers['x-internal-secret'])) return true;
++  res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
++  return false;
++}
++
+ apiRouter.post('/internal/bots/:id/state', async (req: Request, res: Response) => {
+   try {
++    if (!requireInternalSecret(req, res)) return;
+     const botId = req.params.id;
+     const state = req.body;
+     if (!botId || !state || typeof state !== 'object') {
+@@ -1039,8 +1116,13 @@
+     await userStore.updateBotStateInPostgres(botId, state);
+ 
+     // Also mirror to isolated workdir state.json as local buffer
+-    const workdir = path.join(process.cwd(), 'bot_data', botId);
+-    if (fs.existsSync(workdir)) {
++    let workdir = '';
++    try {
++      workdir = botProcessManager.getBotWorkdir(botId);
++    } catch (_) {
++      workdir = '';
++    }
++    if (workdir && fs.existsSync(workdir)) {
+       try {
+         fs.writeFileSync(path.join(workdir, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
+       } catch (_) {}
+@@ -1054,6 +1136,7 @@
+ 
+ apiRouter.get('/internal/bots/:id/state', async (req: Request, res: Response) => {
+   try {
++    if (!requireInternalSecret(req, res)) return;
+     const botId = req.params.id;
+     const state = await userStore.getBotStateFromPostgres(botId);
+     if (state) {
+@@ -1100,7 +1183,7 @@
+       if (userBot?.botType) botType = userBot.botType;
+     }
+     if (!botType) {
+-      const botCfgPath = path.join(process.cwd(), 'bot_data', botId, 'config.json');
++      const botCfgPath = path.join(botProcessManager.getBotWorkdir(botId), 'config.json');
+       if (fs.existsSync(botCfgPath)) {
+         try {
+           const cfg = JSON.parse(fs.readFileSync(botCfgPath, 'utf-8'));
+@@ -1395,7 +1478,7 @@
+     }
+ 
+     const content = botProcessManager.getFullLogContent(botId);
+-    const filename = `bot_${botId}_full.log`;
++    const filename = `bot_${String(botId).replace(/[^a-zA-Z0-9._-]/g, '_')}_full.log`;
+ 
+     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+@@ -1447,7 +1530,11 @@
+ 
+     const configData = req.body;
+     const configPath = path.join(process.cwd(), 'long_bot_config.json');
+-    writeSecureJsonSync(configPath, configData);
++    // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
++    // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
++    if (caller.user && caller.user.role === 'admin') {
++      writeSecureJsonSync(configPath, configData);
++    }
+     
+     // Also if userId is attached, save to that user (strictly scoped to caller unless admin)
+     const targetUserId = (caller.user.role === 'admin' && configData && configData.userId)
+@@ -1471,7 +1558,7 @@
+ 
+     res.json({ success: true, message: 'Файл long_bot_config.json сохранен на диске' });
+   } catch (err: any) {
+-    res.status(500).json({ success: false, error: err.message });
++    res.status(err instanceof BotIdValidationError ? 400 : 500).json({ success: false, error: err.message });
+   }
+ });
+ 
+@@ -1599,7 +1686,11 @@
+           token: encryptedToken
+         }))
+       };
+-      writeSecureJsonSync(configPath, payload);
++      // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
++      // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
++      if (caller.user && caller.user.role === 'admin') {
++        writeSecureJsonSync(configPath, payload);
++      }
+     }
+ 
+     const safeMasked = maskToken(updated.globalRefreshToken);
+@@ -1613,7 +1704,7 @@
+       user: userStore.sanitize(updated)
+     });
+   } catch (err: any) {
+-    res.status(500).json({ success: false, error: err.message });
++    res.status(err instanceof BotIdValidationError ? 400 : 500).json({ success: false, error: err.message });
+   }
+ });
+ 
+@@ -1661,7 +1752,11 @@
+           token: encryptedToken
+         }))
+       };
+-      writeSecureJsonSync(configPath, payload);
++      // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
++      // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
++      if (caller.user && caller.user.role === 'admin') {
++        writeSecureJsonSync(configPath, payload);
++      }
+     }
+ 
+     res.json({
+@@ -1732,7 +1827,11 @@
+         token: encryptedToken
+       }))
+     };
+-    writeSecureJsonSync(configPath, payload);
++    // Общий long_bot_config.json (наследие однопользовательской версии) пишет только администратор:
++    // иначе любой пользователь перезаписывал его своими роботами и токеном, а /config/read отдавал его всем.
++    if (caller.user && caller.user.role === 'admin') {
++      writeSecureJsonSync(configPath, payload);
++    }
+ 
+     res.json({
+       success: true,
+@@ -1934,6 +2033,25 @@
+       return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+     }
+ 
++    // Общий файл мог быть записан ДРУГИМ пользователем (его роботы, счета, email). Обычному пользователю
++    // отдаём только его собственные данные; содержимое общего файла видит лишь администратор.
++    if (caller.user.role !== 'admin') {
++      const own = userStore.findById(caller.user.id) || caller.user;
++      const ownMasked = maskToken(userStore.getDecryptedToken(own.id) || '');
++      return res.json({
++        success: true,
++        data: {
++          refresh_token: ownMasked,
++          userId: own.id,
++          userEmail: own.email,
++          bots: (Array.isArray(own.bots) ? own.bots : []).map((b: any) => {
++            const { token: _t, refreshToken: _r, ...rest } = b || {};
++            return { ...rest, token: ownMasked };
++          })
++        }
++      });
++    }
++
+     const configPath = path.join(process.cwd(), 'long_bot_config.json');
+     if (fs.existsSync(configPath)) {
+       const data = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+@@ -2021,8 +2139,6 @@
+       expiresMinutes: 15,
+       simulated: emailResult.simulated,
+       emailSent: !emailResult.simulated,
+-      smtpError: emailResult.error,
+-      configUsed: emailResult.configUsed,
+     });
+   } catch (err: any) {
+     res.status(500).json({ success: false, error: err.message || 'Ошибка при оформлении заявки на регистрацию' });
+@@ -2094,8 +2210,6 @@
+       expiresMinutes: 15,
+       simulated: emailResult.simulated,
+       emailSent: !emailResult.simulated,
+-      smtpError: emailResult.error,
+-      configUsed: emailResult.configUsed,
+     });
+   } catch (err: any) {
+     res.status(500).json({ success: false, error: err.message || 'Ошибка при повторной отправке кода' });
+@@ -2157,18 +2271,31 @@
+       return res.status(400).json({ success: false, error: 'Введите пароль' });
+     }
+ 
+-    const user = userStore.findByEmail(email);
+-    if (!user) {
+-      return res.status(404).json({
++    const emailKey = `login:${email.trim().toLowerCase()}`;
++    // Лимит на аккаунт: перебор пароля с разных IP тоже упирается в ограничение
++    if (!checkKeyRateLimit(emailKey, 10, 15 * 60 * 1000)) {
++      return res.status(429).json({
+         success: false,
+-        error: 'Пользователь с таким email не найден. Проверьте адрес или зарегистрируйтесь.'
++        error: 'Слишком много попыток входа в этот аккаунт. Подождите 15 минут или восстановите пароль.'
+       });
+     }
+ 
+-    if (!userStore.verifyPassword(password.trim(), user.passwordHash)) {
++    const user = userStore.findByEmail(email);
++    // Одинаковый ответ для «нет такого email» и «неверный пароль» — иначе по ответу можно выяснить,
++    // какие email зарегистрированы на платформе.
++    if (!user || !userStore.verifyPassword(password.trim(), user.passwordHash)) {
+       return res.status(401).json({
+         success: false,
+-        error: 'Неверный пароль. Попробуйте еще раз.'
++        error: 'Неверный email или пароль.'
++      });
++    }
++
++    // Встроенные пароли из исходного кода (admin1234 и т.п.) известны всем, у кого есть код.
++    // Вход с ними запрещён — пароль нужно сменить через «Забыли пароль».
++    if (isKnownDefaultPassword(password.trim())) {
++      return res.status(403).json({
++        success: false,
++        error: 'Для этого аккаунта установлен стандартный пароль из поставки. Вход с ним запрещён: восстановите пароль через «Забыли пароль».'
+       });
+     }
+ 
+@@ -2202,6 +2329,16 @@
+ 
+ // 14. Quick Demo User
+ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
++  // Демо-вход выдаёт ЛЮБОМУ посетителю сессию одного общего аккаунта с тарифом PRO: каждый может
++  // добавить туда ключ брокера, запускать роботов, менять пароль и видеть действия других посетителей.
++  // В production выключен, пока владелец явно не включит ENABLE_DEMO_LOGIN=true.
++  const demoEnabled =
++    process.env.NODE_ENV !== 'production' ||
++    (process.env.ENABLE_DEMO_LOGIN || '').trim().toLowerCase() === 'true';
++  if (!demoEnabled) {
++    return res.status(403).json({ success: false, error: 'Демо-доступ отключён администратором платформы.' });
++  }
++  if (!checkAuthRateLimit(req, res, 10, 60000)) return;
+   try {
+     let demoUser = userStore.findByEmail('trader@botik.ru');
+     if (!demoUser) {
+@@ -2275,6 +2412,7 @@
+ 
+ // 16. Request Email Confirmation Code for Password Reset
+ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
++  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
+   try {
+     const { email } = req.body || {};
+     if (!email || typeof email !== 'string' || !email.includes('@')) {
+@@ -2282,11 +2420,19 @@
+     }
+ 
+     const cleanEmail = email.trim().toLowerCase();
++    if (!checkKeyRateLimit(`reset:${cleanEmail}`, 3, 15 * 60 * 1000)) {
++      return res.status(429).json({ success: false, error: 'Код уже отправлялся несколько раз. Подождите 15 минут.' });
++    }
+     const user = userStore.findByEmail(cleanEmail);
+     if (!user) {
+-      return res.status(404).json({
+-        success: false,
+-        error: 'Пользователь с таким email не найден в системе. Проверьте адрес или зарегистрируйтесь.'
++      // Тот же ответ, что и для существующего email: не раскрываем, кто зарегистрирован
++      return res.json({
++        success: true,
++        email: cleanEmail,
++        message: `Если аккаунт с адресом ${cleanEmail} существует, код подтверждения отправлен на него`,
++        expiresMinutes: 10,
++        simulated: false,
++        emailSent: true,
+       });
+     }
+ 
+@@ -2299,13 +2445,11 @@
+       success: true,
+       email: cleanEmail,
+       message: emailResult.simulated
+-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
++        ? `Внимание: почтовый сервер не смог отправить письмо. Попробуйте позже или обратитесь в поддержку.`
+         : `Код подтверждения отправлен на ${cleanEmail}`,
+       expiresMinutes: 10,
+       simulated: emailResult.simulated,
+       emailSent: !emailResult.simulated,
+-      smtpError: emailResult.error,
+-      configUsed: emailResult.configUsed,
+     });
+   } catch (err: any) {
+     res.status(500).json({ success: false, error: err.message || 'Ошибка отправки кода подтверждения' });
+@@ -2383,6 +2527,7 @@
+ 
+ // 19. Send Email Verification Code (Registration / Profile verification)
+ apiRouter.post('/auth/send-verification-email', async (req: Request, res: Response) => {
++  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
+   try {
+     const { email, name } = req.body || {};
+     if (!email || typeof email !== 'string' || !email.includes('@')) {
+@@ -2390,6 +2535,9 @@
+     }
+ 
+     const cleanEmail = email.trim().toLowerCase();
++    if (!checkKeyRateLimit(`verify:${cleanEmail}`, 3, 15 * 60 * 1000)) {
++      return res.status(429).json({ success: false, error: 'Код уже отправлялся несколько раз. Подождите 15 минут.' });
++    }
+     const { code } = userStore.createVerificationCode(cleanEmail, 'verify_email');
+ 
+     const emailResult = await emailService.sendVerificationCode(cleanEmail, code, name);
+@@ -2397,11 +2545,10 @@
+     res.json({
+       success: true,
+       message: emailResult.simulated
+-        ? `Внимание: почтовый сервер не смог отправить реальное письмо (${emailResult.error})`
++        ? `Внимание: почтовый сервер не смог отправить письмо. Попробуйте позже или обратитесь в поддержку.`
+         : `Код подтверждения отправлен на ${cleanEmail}`,
+       simulated: emailResult.simulated,
+       emailSent: !emailResult.simulated,
+-      smtpError: emailResult.error,
+     });
+   } catch (err: any) {
+     res.status(500).json({ success: false, error: err.message });
+@@ -2410,6 +2557,7 @@
+ 
+ // 20. Email / SMTP Service Status & Diagnostics
+ apiRouter.get('/email/config', async (req: Request, res: Response) => {
++  if (!verifyAdminAuth(req, res)) return;
+   const checkConnection = req.query.verify === 'true';
+   const cfg = emailService.getConfig();
+ 
+@@ -2447,13 +2595,14 @@
+ 
+ // 21. Email Direct Test Endpoint (to test real email delivery)
+ apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
++  if (!verifyAdminAuth(req, res)) return;
+   try {
+     const { to } = req.body || {};
+     if (!to || typeof to !== 'string' || !to.includes('@')) {
+       return res.status(400).json({ success: false, error: 'Укажите email адрес получателя' });
+     }
+ 
+-    const testCode = Math.floor(100000 + Math.random() * 900000).toString();
++    const testCode = crypto.randomInt(100000, 1000000).toString();
+     const result = await emailService.sendVerificationCode(to.trim(), testCode, 'Тестовый получатель');
+ 
+     res.json({
+@@ -2468,6 +2617,7 @@
+ 
+ // 22. User Feedback / Support Request (dispatched to info@ralys.ru with direct user Reply-To)
+ apiRouter.post('/feedback', async (req: Request, res: Response) => {
++  if (!checkAuthRateLimit(req, res, 3, 10 * 60 * 1000)) return;
+   try {
+     const { email, name, category, subject, message, systemDiagnostics } = req.body || {};
+ 
+@@ -3099,7 +3249,7 @@
+     }
+ 
+     const content = botProcessManager.getFullLogContent(botId);
+-    const filename = `bot_${botId}_full.log`;
++    const filename = `bot_${String(botId).replace(/[^a-zA-Z0-9._-]/g, '_')}_full.log`;
+ 
+     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+@@ -3475,6 +3625,17 @@
+ 
+ // Incoming webhook for Telegram Bot updates (/start bind_...) (maintained for fallback)
+ apiRouter.post('/notifications/telegram/webhook', (req: Request, res: Response) => {
++  // Без проверки любой мог присылать поддельные «обновления» Telegram. Telegram передаёт заданный при
++  // setWebhook secret_token в заголовке X-Telegram-Bot-Api-Secret-Token — сверяем его, если он настроен.
++  const expectedWebhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
++  if (expectedWebhookSecret) {
++    const got = String(req.headers['x-telegram-bot-api-secret-token'] || '');
++    const a = Buffer.from(got, 'utf-8');
++    const b = Buffer.from(expectedWebhookSecret, 'utf-8');
++    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
++      return res.status(403).json({ ok: false });
++    }
++  }
+   // CRITICAL: Respond to Telegram immediately with 200 OK to prevent connection timeouts
+   res.status(200).json({ ok: true });
+ 
+@@ -3492,6 +3653,7 @@
+ 
+ // Explicitly start Long Polling (getUpdates)
+ apiRouter.post('/notifications/telegram/start-polling', async (req: Request, res: Response) => {
++  if (!verifyAdminAuth(req, res)) return;
+   try {
+     await telegramService.startPolling();
+     res.json({
+@@ -3506,6 +3668,7 @@
+ 
+ // Delete webhook on Telegram servers to clear blocked pending webhooks
+ apiRouter.post('/notifications/telegram/delete-webhook', async (req: Request, res: Response) => {
++  if (!verifyAdminAuth(req, res)) return;
+   try {
+     const dropPending = req.body.dropPending === true;
+     const ok = await telegramService.deleteWebhook(dropPending);
+@@ -3520,6 +3683,7 @@
+ 
+ // Get current Telegram bot status and polling mode
+ apiRouter.get('/notifications/telegram/status', (req: Request, res: Response) => {
++  if (!verifyAdminAuth(req, res)) return;
+   res.json({
+     success: true,
+     data: telegramService.getBotInfo()
+@@ -3896,15 +4060,9 @@
+ // Internal endpoint: called by autonomous Python bots to dispatch events safely
+ apiRouter.post('/internal/bot-event', async (req: Request, res: Response) => {
+   try {
+-    const rawIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.socket.remoteAddress || '';
+-    const isLocal = rawIp.includes('127.0.0.1') || rawIp.includes('::1') || rawIp.includes('localhost') || !rawIp;
+-
+-    const secret = req.headers['x-internal-secret'];
+-    const isSecretValid = verifyInternalApiSecret(secret);
+-
+-    if (!isLocal && !isSecretValid) {
+-      return res.status(403).json({ success: false, error: 'Forbidden: internal API only' });
+-    }
++    // Раньше запрос «с localhost» пропускался без секрета: адрес брался из X-Forwarded-For (подделывается)
++    // или был loopback за Nginx — любой мог слать пользователям поддельные уведомления от имени роботов.
++    if (!requireInternalSecret(req, res)) return;
+ 
+     const event = req.body;
+     if (!event || !event.botId || !event.category) {
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/botProcessManager.ts fix/src/server/botProcessManager.ts
+--- a/src/server/botProcessManager.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/botProcessManager.ts	2026-12-28 23:47:19.659075443 +0400
+@@ -155,6 +155,14 @@
+   timer?: NodeJS.Timeout;
+ }
+ 
++/**
++ * Имя файла для устаревших путей logs/bot_<id>.log и state/bot_<id>_state.json: без разделителей
++ * каталогов и «..», чтобы id вида `x/../../trading_bot` не выводил за пределы logs/ и state/.
++ */
++function legacySafeBotId(botId: string): string {
++  return String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_');
++}
++
+ class BotProcessManager {
+   private processes: Map<string, ProcessItem> = new Map();
+   private crashStats: Map<string, CrashStat> = new Map();
+@@ -365,11 +373,11 @@
+    * Возвращает актуальный путь к файлу состояния робота (с приоритетом workdir)
+    */
+   public getBotStatePath(botId: string): string {
+-    const workdirState = path.join(process.cwd(), 'bot_data', botId, 'state.json');
++    const workdirState = path.join(this.getBotWorkdir(botId), 'state.json');
+     if (fs.existsSync(workdirState)) {
+       return workdirState;
+     }
+-    const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
++    const legacyState = path.join(process.cwd(), 'state', `bot_${legacySafeBotId(botId)}_state.json`);
+     if (fs.existsSync(legacyState)) {
+       return legacyState;
+     }
+@@ -380,11 +388,11 @@
+    * Возвращает актуальный путь к файлу логов робота (с приоритетом workdir)
+    */
+   public getBotLogPath(botId: string): string {
+-    const workdirLog = path.join(process.cwd(), 'bot_data', botId, 'bot.log');
++    const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
+     if (fs.existsSync(workdirLog)) {
+       return workdirLog;
+     }
+-    const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
++    const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
+     if (fs.existsSync(legacyLog)) {
+       return legacyLog;
+     }
+@@ -430,7 +438,9 @@
+ 
+     // 4. Удаляем изолированную рабочую директорию бота на диске bot_data/<botId> со всеми файлами
+     try {
+-      const workdir = path.join(process.cwd(), 'bot_data', botId);
++      // getBotWorkdir() очищает id и проверяет, что путь внутри bot_data/. Раньше id ".." превращал
++      // удаление робота в rm -rf каталога проекта.
++      const workdir = this.getBotWorkdir(botId);
+       if (fs.existsSync(workdir)) {
+         fs.rmSync(workdir, { recursive: true, force: true });
+       }
+@@ -440,14 +450,14 @@
+ 
+     // 5. Удаляем устаревшие архивные файлы (если существовали)
+     try {
+-      const legacyState = path.join(process.cwd(), 'state', `bot_${botId}_state.json`);
++      const legacyState = path.join(process.cwd(), 'state', `bot_${legacySafeBotId(botId)}_state.json`);
+       if (fs.existsSync(legacyState)) {
+         fs.unlinkSync(legacyState);
+       }
+     } catch (_) {}
+ 
+     try {
+-      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
++      const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
+       if (fs.existsSync(legacyLog)) {
+         fs.unlinkSync(legacyLog);
+       }
+@@ -560,6 +570,35 @@
+       }
+     }
+ 
++    // ИЗОЛЯЦИЯ ПОЛЬЗОВАТЕЛЕЙ. Ниже — общие источники токена: переменные окружения сервера,
++    // общий long_bot_config.json (его перезаписывает любой пользователь через /config/sync) и перебор
++    // ВСЕХ пользователей в state/users.json. Раньше робот пользователя без своего ключа молча получал
++    // отсюда токен ДРУГОГО человека (администратора или первого пользователя с токеном) и торговал на
++    // чужом брокерском счёте. Теперь общие источники доступны только роботам администратора или при явном
++    // ALLOW_SHARED_TOKEN_FALLBACK=true (однопользовательская установка).
++    {
++      const sharedAllowed = (process.env.ALLOW_SHARED_TOKEN_FALLBACK || '').trim().toLowerCase() === 'true';
++      let ownerRole = '';
++      let ownerKnown = false;
++      const ownerById = userId ? userStore.findById(userId) : null;
++      if (ownerById) {
++        ownerKnown = true;
++        ownerRole = String(ownerById.role || '');
++      } else if (botId) {
++        const ownerByBot = userStore
++          .getUsers()
++          .find((u) => Array.isArray(u.bots) && u.bots.some((b: any) => b && b.id === botId));
++        if (ownerByBot) {
++          ownerKnown = true;
++          ownerRole = String(ownerByBot.role || '');
++        }
++      }
++      const isAdminOwner = ownerKnown && ownerRole === 'admin';
++      if (!sharedAllowed && !isAdminOwner) {
++        return '';
++      }
++    }
++
+     // 1. Проверяем переменные окружения строго для выбранного брокера
+     if (normalizedBroker === 'tinkoff' || normalizedBroker === 'tbank') {
+       const t = process.env.TINKOFF_TOKEN || process.env.TBANK_TOKEN || process.env.T_TOKEN;
+@@ -1039,7 +1078,7 @@
+       const formattedLog = `${timestamp} | ${level.toUpperCase().padEnd(8)} | ServerSupervisor | ${cleanedLine}\n`;
+       const workdirLog = path.join(this.getBotWorkdir(botId), 'bot.log');
+       fs.appendFileSync(workdirLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
+-      const legacyLog = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
++      const legacyLog = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
+       fs.appendFileSync(legacyLog, formattedLog, { encoding: 'utf-8', mode: 0o600 });
+     } catch (_) {}
+   }
+@@ -1219,6 +1258,12 @@
+       if (!effectiveToken) {
+         effectiveToken = this.getAvailableToken(botId, broker, ownerId, config.keyId);
+       }
++      if (!effectiveToken && String(broker || '').toLowerCase() !== 'paper') {
++        return {
++          success: false,
++          message: 'Не задан ключ API брокера для этого робота. Добавьте ключ в профиле (раздел «Ключи брокеров») и запустите робота снова.'
++        };
++      }
+ 
+       // Изолированная запись токена в bot_data/<id>/.secrets.json (права 0600)
+       if (effectiveToken) {
+@@ -2223,7 +2268,7 @@
+         fs.writeFileSync(workdirLog, '', { encoding: 'utf-8', mode: 0o600 });
+       } catch (_) {}
+     }
+-    const logPath = path.join(process.cwd(), 'logs', `bot_${botId}.log`);
++    const logPath = path.join(process.cwd(), 'logs', `bot_${legacySafeBotId(botId)}.log`);
+     if (fs.existsSync(logPath)) {
+       try {
+         fs.writeFileSync(logPath, '', { encoding: 'utf-8', mode: 0o600 });
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/emailService.ts fix/src/server/emailService.ts
+--- a/src/server/emailService.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/emailService.ts	2026-12-28 23:49:48.212793657 +0400
+@@ -2,6 +2,21 @@
+ import fs from 'fs';
+ import path from 'path';
+ 
++/**
++ * Экранирование пользовательских данных в HTML-письмах. Без него имя из публичной формы
++ * (/auth/send-verification-email, /feedback), название робота или шаблона из маркетплейса
++ * вставлялись в письмо платформы как HTML — готовый фишинг со ссылками от имени BOTIK.
++ */
++export function escapeHtml(value: unknown): string {
++  return String(value ?? '')
++    .replace(/&/g, '&amp;')
++    .replace(/</g, '&lt;')
++    .replace(/>/g, '&gt;')
++    .replace(/"/g, '&quot;')
++    .replace(/'/g, '&#39;');
++}
++
++
+ export interface EmailSendResult {
+   success: boolean;
+   messageId?: string;
+@@ -105,7 +120,7 @@
+    */
+   public async sendVerificationCode(to: string, code: string, name?: string): Promise<EmailSendResult> {
+     const cleanTo = to.trim().toLowerCase();
+-    const recipientName = name?.trim() || 'Трейдер';
++    const recipientName = String(name || '').trim().slice(0, 80) || 'Трейдер';
+ 
+     const subject = `Код подтверждения регистрации в BOTIK: ${code}`;
+     const htmlContent = `
+@@ -140,7 +155,7 @@
+       <div class="subtitle">Интеллектуальная торговая платформа и роботы БКС</div>
+     </div>
+     <div class="content">
+-      <div class="greeting">Здравствуйте, ${recipientName}!</div>
++      <div class="greeting">Здравствуйте, ${escapeHtml(recipientName)}!</div>
+       <p class="text">
+         Благодарим за интерес к платформе BOTIK. Для завершения регистрации и активации вашего личного кабинета, пожалуйста, введите следующий код подтверждения:
+       </p>
+@@ -225,21 +240,24 @@
+     systemDiagnostics?: any;
+   }): Promise<EmailSendResult> {
+     const cleanUserEmail = params.userEmail.trim().toLowerCase();
+-    const senderName = params.userName?.trim() || 'Пользователь BOTIK';
+-    const category = params.category?.trim() || 'Общий вопрос / Помощь';
+-    const sub = params.subject?.trim() || 'Обращение в службу поддержки';
++    const senderNameRaw = String(params.userName || '').trim().slice(0, 120) || 'Пользователь BOTIK';
++    const categoryRaw = String(params.category || '').trim().slice(0, 120) || 'Общий вопрос / Помощь';
++    const subRaw = String(params.subject || '').trim().slice(0, 200) || 'Обращение в службу поддержки';
++    const senderName = escapeHtml(senderNameRaw);
++    const category = escapeHtml(categoryRaw);
++    const sub = escapeHtml(subRaw);
+     const targetEmail = process.env.FEEDBACK_EMAIL || 'info@ralys.ru';
+ 
+-    const emailSubject = `[BOTIK Помощь] ${category}: ${sub}`;
++    const emailSubject = `[BOTIK Помощь] ${categoryRaw}: ${subRaw}`.replace(/[\r\n]+/g, ' ');
+ 
+     // Format safe diagnostics block (without secrets)
+     let diagHtml = '';
+     let diagText = '';
+     if (params.systemDiagnostics) {
+-      const diagJson = JSON.stringify(params.systemDiagnostics, null, 2);
++      const diagJson = JSON.stringify(params.systemDiagnostics, null, 2).slice(0, 20000);
+       diagHtml = `
+       <div style="margin-top: 24px; padding: 16px; background-color: #070d1f; border-radius: 8px; border: 1px solid #1e3a6a; font-family: monospace; font-size: 12px; color: #94a3b8; white-space: pre-wrap; word-break: break-all;">
+-        <strong style="color: #38bdf8;">Диагностическая информация клиента:</strong><br>${diagJson}
++        <strong style="color: #38bdf8;">Диагностическая информация клиента:</strong><br>${escapeHtml(diagJson)}
+       </div>`;
+       diagText = `\n\nДиагностическая информация:\n${diagJson}`;
+     }
+@@ -284,19 +302,19 @@
+     <div class="content">
+       <div class="meta-box">
+         <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Отправитель:</span> <strong style="color: #fff;">${senderName}</strong></div>
+-        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Email для ответа:</span> <a href="mailto:${cleanUserEmail}" style="color: #38bdf8; text-decoration: underline;">${cleanUserEmail}</a></div>
++        <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Email для ответа:</span> <a href="mailto:${escapeHtml(cleanUserEmail)}" style="color: #38bdf8; text-decoration: underline;">${escapeHtml(cleanUserEmail)}</a></div>
+         <div style="margin-bottom: 6px;"><span style="color: #94a3b8;">Тема:</span> <strong style="color: #fff;">${sub}</strong></div>
+         <div><span style="color: #94a3b8;">Дата:</span> <span style="color: #cbd5e1;">${new Date().toLocaleString('ru-RU')}</span></div>
+       </div>
+ 
+       <div style="font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: #38bdf8; margin-bottom: 8px;">Текст сообщения:</div>
+-      <div class="message-box">${params.message.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>
++      <div class="message-box">${escapeHtml(params.message).replace(/\n/g, '<br>')}</div>
+ 
+       ${diagHtml}
+     </div>
+     <div class="footer">
+       Для ответа пользователю нажмите <strong>«Ответить» (Reply)</strong> в вашем почтовом клиенте.<br>
+-      Письмо автоматически уйдет на <strong>${cleanUserEmail}</strong>.
++      Письмо автоматически уйдет на <strong>${escapeHtml(cleanUserEmail)}</strong>.
+     </div>
+   </div>
+ </body>
+@@ -411,7 +429,7 @@
+       <div class="subtitle">Интеллектуальная торговая платформа и торговые роботы БКС</div>
+     </div>
+     <div class="content">
+-      <div class="greeting">Здравствуйте, ${recipientName}!</div>
++      <div class="greeting">Здравствуйте, ${escapeHtml(recipientName)}!</div>
+       ${formattedHtmlBody}
+       ${actionBtnHtml}
+     </div>
+@@ -457,7 +475,7 @@
+     if (details && typeof details === 'object' && Object.keys(details).length > 0) {
+       const rows = Object.entries(details)
+         .filter(([k, v]) => v !== undefined && v !== null && k !== 'password' && k !== 'token')
+-        .map(([k, v]) => `<tr><td style="padding: 6px 12px; color: #94a3b8; font-size: 13px; border-bottom: 1px solid #1e293b;">${k}</td><td style="padding: 6px 12px; color: #ffffff; font-weight: 600; font-size: 13px; border-bottom: 1px solid #1e293b; text-align: right;">${v}</td></tr>`)
++        .map(([k, v]) => `<tr><td style="padding: 6px 12px; color: #94a3b8; font-size: 13px; border-bottom: 1px solid #1e293b;">${escapeHtml(k)}</td><td style="padding: 6px 12px; color: #ffffff; font-weight: 600; font-size: 13px; border-bottom: 1px solid #1e293b; text-align: right;">${escapeHtml(v)}</td></tr>`)
+         .join('');
+       if (rows) {
+         detailsHtml = `<table style="width: 100%; margin-top: 16px; border-collapse: collapse; background-color: #0f172a; border-radius: 8px; overflow: hidden;">${rows}</table>`;
+@@ -469,7 +487,7 @@
+ <html lang="ru">
+ <head>
+   <meta charset="utf-8">
+-  <title>${title}</title>
++  <title>${escapeHtml(title)}</title>
+ </head>
+ <body style="margin: 0; padding: 0; background-color: #0b1329; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f8fafc;">
+   <div style="max-width: 600px; margin: 30px auto; background-color: #111e3b; border-radius: 16px; border: 1px solid #1e3a6a; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
+@@ -487,11 +505,11 @@
+       </table>
+     </div>
+     <div style="padding: 28px 32px 36px;">
+-      <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${recipientName}!</div>
+-      <h2 style="font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 16px 0;">${title}</h2>
+-      ${botName ? `<div style="background-color: #1e293b; padding: 8px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;">🤖 Робот: <b>${botName}</b> ${ticker ? `(${ticker})` : ''}</div>` : ''}
++      <div style="font-size: 14px; color: #94a3b8; margin-bottom: 8px;">Здравствуйте, ${escapeHtml(recipientName)}!</div>
++      <h2 style="font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 16px 0;">${escapeHtml(title)}</h2>
++      ${botName ? `<div style="background-color: #1e293b; padding: 8px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;">🤖 Робот: <b>${escapeHtml(botName)}</b> ${ticker ? `(${escapeHtml(ticker)})` : ''}</div>` : ''}
+       <div style="font-size: 15px; line-height: 1.6; color: #e2e8f0; background: #0b1329; padding: 16px; border-radius: 10px; border-left: 4px solid ${badgeColor};">
+-        ${message.replace(/\n/g, '<br>')}
++        ${escapeHtml(message).replace(/\n/g, '<br>')}
+       </div>
+       ${detailsHtml}
+       <div style="margin-top: 24px; text-align: center;">
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/marketplaceService.ts fix/src/server/marketplaceService.ts
+--- a/src/server/marketplaceService.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/marketplaceService.ts	2026-12-28 23:50:38.276768886 +0400
+@@ -698,7 +698,16 @@
+           ? { verifiedBacktest: cfg.verifiedBacktestSummary }
+           : {}),
+         // SECURITY: Only attach secret strategy parameters if purchased or owned by author!
+-        ...(isPurchased ? { fullPreset: { ...cfg, authorAvatar: resolvedAvatar } } : {})
++        // sourceBotId (id робота автора) покупателю не нужен: по нему раньше можно было «присвоить» чужого
++        // робота (создать своего с тем же id) и читать его журналы/останавливать его.
++        ...(isPurchased
++          ? {
++              fullPreset: (() => {
++                const { sourceBotId: _omitSourceBotId, ...rest } = cfg as any;
++                return isAuthor ? { ...cfg, authorAvatar: resolvedAvatar } : { ...rest, authorAvatar: resolvedAvatar };
++              })()
++            }
++          : {})
+       };
+ 
+       return pub;
+@@ -757,6 +766,19 @@
+       verifiedBacktestSummary = buildVerifiedBacktestSummary(btMeta);
+     }
+ 
++    // Источник метрик должен быть роботом самого автора. Раньше sourceBotId не проверялся: можно было
++    // опубликовать шаблон с реальной доходностью чужого робота (и прочитать его state.json).
++    if (preset.sourceBotId) {
++      const ownsSource = Array.isArray(user.bots) && user.bots.some((b: any) => b && String(b.id) === String(preset.sourceBotId));
++      if (!ownsSource) {
++        return {
++          success: false,
++          status: 403,
++          error: 'Доступ запрещён: в шаблон можно передать метрики только своего робота.'
++        };
++      }
++    }
++
+     const cleanPrice = Math.max(0, Math.round(Number(priceBonus) || 0));
+     const metrics = this.resolveBotMetrics(
+       preset.sourceBotId,
+@@ -865,10 +887,11 @@
+     const alreadyPurchased = isAuthor || rec.purchasedBy.includes(buyerUserId);
+ 
+     if (alreadyPurchased) {
++      const { sourceBotId: _hiddenSourceBotId, ...ownedPresetView } = rec.presetConfig as any;
+       return {
+         success: true,
+         alreadyOwned: true,
+-        preset: rec.presetConfig,
++        preset: isAuthor ? rec.presetConfig : ownedPresetView,
+         balanceAfter: buyer.bonusBalance || 0,
+         message: 'Этот шаблон уже доступен в вашей коллекции. Открываем настройки в Мастере!'
+       };
+@@ -947,7 +970,7 @@
+ 
+     // 4. Add unlocked preset to buyer's customPresets (explicitly resetting marketplace publication flags)
+     const authorUser = userStore.findById(rec.authorId);
+-    const { marketplaceId: _ignoredMktId, ...cleanPresetConfig } = rec.presetConfig;
++    const { marketplaceId: _ignoredMktId, sourceBotId: _ignoredSourceBotId, ...cleanPresetConfig } = rec.presetConfig as any;
+     const unlockedCopy: PresetConfig = {
+       ...cleanPresetConfig,
+       id: `purchased-${rec.id}-${Date.now()}`,
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/robokassaService.ts fix/src/server/robokassaService.ts
+--- a/src/server/robokassaService.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/robokassaService.ts	2026-12-28 23:50:10.116708563 +0400
+@@ -365,6 +365,11 @@
+             createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+             paidAt: r.paid_at ? new Date(r.paid_at).toISOString() : undefined
+           };
++          // Пока шёл запрос к PG, параллельный вызов (ResultURL и проверка статуса из браузера) мог уже
++          // положить этот заказ в кеш. Возвращаем ОДИН объект на счёт — иначе оба вызова видели
++          // status='pending' на разных объектах и баллы зачислялись дважды.
++          const raced = this.ordersCache.get(item.invId);
++          if (raced) return raced;
+           this.ordersCache.set(item.invId, item);
+           return item;
+         }
+@@ -442,10 +447,17 @@
+ 
+     if (isPostgresConfigured()) {
+       try {
+-        await query(
+-          `UPDATE robokassa_orders SET status = 'paid', paid_at = $1 WHERE inv_id = $2`,
++        // Атомарно: только если заказ ещё не оплачен. Защищает от двойного зачисления, если запросы
++        // обработали разные процессы Node (или объект заказа в памяти устарел).
++        const upd = await query<any>(
++          `UPDATE robokassa_orders SET status = 'paid', paid_at = $1 WHERE inv_id = $2 AND status <> 'paid' RETURNING inv_id`,
+           [now, order.invId]
+         );
++        const rowExists = await query<any>(`SELECT 1 FROM robokassa_orders WHERE inv_id = $1`, [order.invId]);
++        if (rowExists.rows.length > 0 && upd.rows.length === 0) {
++          const user = userStore.findById(order.userId);
++          return { alreadyPaid: true, order, newBalance: user?.bonusBalance || 0 };
++        }
+       } catch (err: any) {
+         console.error('[RobokassaService] PG update order paid error:', err?.message);
+       }
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/statisticsService.ts fix/src/server/statisticsService.ts
+--- a/src/server/statisticsService.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/statisticsService.ts	2026-12-28 23:47:37.523463762 +0400
+@@ -1332,14 +1332,16 @@
+         }
+ 
+         // 2c. Parse bot log files for historical trade lines if any exist
++        const safeTickerLc = String(ticker || '').toLowerCase().replace(/[^a-z0-9._-]/g, '_').replace(/\.\.+/g, '_');
++        const safeBotIdForLog = String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_');
+         const candidateLogPaths = [
+           path.join(workdir, 'bot.log'),
+-          path.join(workdir, `long_bot_${ticker.toLowerCase()}.log`),
+-          path.join(workdir, `multik_${ticker.toLowerCase()}.log`),
+-          path.join(workdir, `futures_${ticker.toLowerCase()}.log`),
++          path.join(workdir, `long_bot_${safeTickerLc}.log`),
++          path.join(workdir, `multik_${safeTickerLc}.log`),
++          path.join(workdir, `futures_${safeTickerLc}.log`),
+           path.join(workdir, 'long_bot.log'),
+-          path.join(process.cwd(), 'logs', `bot_${botId}.log`),
+-          path.join(process.cwd(), 'logs', `long_bot_${ticker.toLowerCase()}.log`),
++          path.join(process.cwd(), 'logs', `bot_${safeBotIdForLog}.log`),
++          path.join(process.cwd(), 'logs', `long_bot_${safeTickerLc}.log`),
+         ];
+         if (ticker === 'RAGR') {
+           candidateLogPaths.push(
+diff -ruN /tmp/v3snap/Botik-app-main-full/src/server/userStore.ts fix/src/server/userStore.ts
+--- a/src/server/userStore.ts	2026-12-28 21:24:14.000000000 +0400
++++ b/src/server/userStore.ts	2026-12-28 23:49:54.891634839 +0400
+@@ -1,6 +1,7 @@
+ import fs from 'fs';
+ import path from 'path';
+ import bcrypt from 'bcryptjs';
++import crypto from 'crypto';
+ import { encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+ import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
+ import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
+@@ -219,6 +220,10 @@
+   }
+ ];
+ 
++export class BotIdValidationError extends Error {
++  public readonly status = 400;
++}
++
+ /**
+  * Generates a salted bcrypt hash for a plaintext password
+  */
+@@ -2009,13 +2014,15 @@
+    * Always clears bot.log and legacy logs/bot_<id>.log.
+    */
+   public resetBotStateAndLogsOnConfigChange(botId: string, identityChanged: boolean): Record<string, any> {
+-    const workdir = path.join(process.cwd(), 'bot_data', botId);
++    // id очищается так же, как в botProcessManager.getBotWorkdir: старые записи могли содержать «..» и «/»
++    const safeId = String(botId || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_') || '_';
++    const workdir = path.join(process.cwd(), 'bot_data', safeId);
+     const statePath = path.join(workdir, 'state.json');
+ 
+     // 1. Always clear disk log files on any trading config change
+     const logFiles = [
+       path.join(workdir, 'bot.log'),
+-      path.join(process.cwd(), 'logs', `bot_${botId}.log`),
++      path.join(process.cwd(), 'logs', `bot_${safeId}.log`),
+     ];
+     for (const lp of logFiles) {
+       try {
+@@ -2094,7 +2101,7 @@
+       path.join(workdir, 'daily_loss_limit_state.json'),
+       path.join(workdir, 'total_pnl_state.json'),
+       path.join(workdir, 'position_risk_state.json'),
+-      path.join(process.cwd(), 'state', `bot_${botId}_state.json`),
++      path.join(process.cwd(), 'state', `bot_${safeId}_state.json`),
+     ];
+     for (const sf of stateFilesToRemove) {
+       try {
+@@ -2108,6 +2115,40 @@
+     return {};
+   }
+ 
++  /**
++   * Проверка идентификаторов роботов перед сохранением.
++   *
++   * Идентификатор задаёт клиент, а по нему строятся пути (bot_data/<id>/bot.log, state.json) и
++   * проверяется владение (`user.bots.some(b => b.id === id)`). Раньше можно было:
++   *  - взять id чужого робота (виден, например, в fullPreset купленного шаблона) — и проверка владения
++   *    проходила: чтение журналов/состояния чужого робота, его остановка, перезапись config в PG
++   *    (`ON CONFLICT (id) DO UPDATE` без проверки user_id);
++   *  - задать id вида `x/../<id>` (в URL как %2F) — обход пути в bot_data/ и logs/.
++   * Уже существующие роботы пользователя не проверяются на формат, чтобы не сломать старые данные.
++   */
++  public static readonly BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
++
++  public validateBotIdsForUser(userId: string, botIds: string[]): string | null {
++    const users = this.getUsers();
++    const owner = users.find((u) => u.id === userId || u.email.toLowerCase() === String(userId || '').trim().toLowerCase());
++    if (!owner) return 'Пользователь не найден';
++    const own = new Set((Array.isArray(owner.bots) ? owner.bots : []).map((b: any) => String(b?.id || '')));
++    for (const raw of botIds) {
++      const id = String(raw || '');
++      if (!id || own.has(id)) continue;
++      if (!UserStore.BOT_ID_RE.test(id) || id.includes('..')) {
++        return `Недопустимый идентификатор робота: допускаются латинские буквы, цифры, точка, дефис и подчёркивание (до 100 символов)`;
++      }
++      const foreign = users.find(
++        (u) => u.id !== owner.id && Array.isArray(u.bots) && u.bots.some((b: any) => String(b?.id || '') === id)
++      );
++      if (foreign) {
++        return 'Идентификатор робота уже занят. Создайте робота заново.';
++      }
++    }
++    return null;
++  }
++
+   public addOrUpdateBot(identifier: string, botConfig: any): { success: boolean; bot?: any; bots: any[]; settingsChanged?: boolean; error?: string } {
+     const cleanIdentifier = (identifier || '').trim();
+     if (!cleanIdentifier) {
+@@ -2124,7 +2165,11 @@
+       return { success: false, error: 'Некорректная конфигурация робота', bots: users[idx].bots || [] };
+     }
+ 
+-    const botId = String(botConfig.id || `bot-${Date.now()}`);
++    const botId = String(botConfig.id || `bot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
++    const botIdError = this.validateBotIdsForUser(users[idx].id, [botId]);
++    if (botIdError) {
++      return { success: false, error: botIdError, bots: users[idx].bots || [] };
++    }
+     const currentBots: any[] = Array.isArray(users[idx].bots) ? [...users[idx].bots] : [];
+ 
+     const existingIdx = currentBots.findIndex((b) => b.id === botId);
+@@ -2297,6 +2342,13 @@
+     const changedBotIds = new Set<string>();
+ 
+     if (Array.isArray(data.bots)) {
++      const botIdError = this.validateBotIdsForUser(
++        users[idx].id,
++        data.bots.filter((b: any) => b && typeof b === 'object').map((b: any) => String(b.id || ''))
++      );
++      if (botIdError) {
++        throw new BotIdValidationError(botIdError);
++      }
+       const existingBotsList: any[] = Array.isArray(users[idx].bots) ? users[idx].bots : [];
+       users[idx].bots = data.bots.map((b: any) => {
+         if (!b || typeof b !== 'object') return b;
+@@ -2881,7 +2933,7 @@
+       throw new Error('Пользователь с таким email уже зарегистрирован.');
+     }
+ 
+-    const code = Math.floor(100000 + Math.random() * 900000).toString();
++    const code = crypto.randomInt(100000, 1000000).toString();
+     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
+ 
+     // Store securely hashed password even in pending registration on disk
+@@ -2898,7 +2950,7 @@
+ 
+     this.savePendingRegistrations();
+ 
+-    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk), code: ${code}`);
++    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk)`);
+     return { code, expiresAt };
+   }
+ 
+@@ -2920,7 +2972,7 @@
+       return null;
+     }
+ 
+-    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
++    const newCode = crypto.randomInt(100000, 1000000).toString();
+     const expiresAt = Date.now() + 15 * 60 * 1000;
+ 
+     record.code = newCode;
+@@ -2982,7 +3034,7 @@
+    */
+   public createVerificationCode(email: string, type: 'reset_password' | 'verify_email' = 'reset_password'): { code: string; expiresAt: number } {
+     const cleanEmail = email.trim().toLowerCase();
+-    const code = Math.floor(100000 + Math.random() * 900000).toString();
++    const code = crypto.randomInt(100000, 1000000).toString();
+     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
+ 
+     const key = `${cleanEmail}:${type}`;
+@@ -2997,7 +3049,7 @@
+ 
+     this.saveVerificationCodes();
+ 
+-    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}): ${code} (persisted to disk)`);
++    console.log(`[UserStore] Generated verification code for ${cleanEmail} (${type}) (persisted to disk)`);
+     return { code, expiresAt };
+   }
+ 
+diff -ruN /tmp/v3snap/Botik-app-main-full/tests/test_security_hardening.test.ts fix/tests/test_security_hardening.test.ts
+--- a/tests/test_security_hardening.test.ts	1970-01-01 04:00:00.000000000 +0400
++++ b/tests/test_security_hardening.test.ts	2026-12-28 23:53:02.268357050 +0400
+@@ -0,0 +1,238 @@
++/**
++ * Регрессионные тесты исправлений безопасности (28.12.2026).
++ * Поднимают настоящий Express с apiRouter и проверяют каждую закрытую дыру HTTP-запросами.
++ *
++ * Запуск: npx tsx --test tests/test_security_hardening.test.ts
++ * Тест создаёт state/, bot_data/, logs/ во временном каталоге (process.chdir) — рабочие данные не трогает.
++ */
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'fs';
++import os from 'os';
++import path from 'path';
++import http from 'http';
++
++const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-sec-'));
++process.chdir(tmpRoot);
++process.env.INTERNAL_API_SECRET = 'test-internal-secret-0123456789abcdef0123456789';
++delete process.env.ALLOW_SHARED_TOKEN_FALLBACK;
++delete process.env.ALLOW_DEFAULT_PASSWORDS;
++
++// Импорт ПОСЛЕ chdir: хранилища вычисляют пути от process.cwd()
++const expressMod: any = await import('express');
++const express = expressMod.default || expressMod;
++const { apiRouter, getClientIp } = await import('../src/server/apiRouter');
++const { userStore } = await import('../src/server/userStore');
++const { signSessionToken } = await import('../src/server/cryptoService');
++const { botProcessManager } = await import('../src/server/botProcessManager');
++const { emailService } = await import('../src/server/emailService');
++
++const app = express();
++app.use(express.json());
++app.use('/api', apiRouter);
++const server = http.createServer(app);
++await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
++const port = (server.address() as any).port;
++const base = `http://127.0.0.1:${port}/api`;
++
++// Почта не уходит наружу: перехватываем отправку
++const sentMails: any[] = [];
++(emailService as any).sendMail = async (opts: any) => {
++  sentMails.push(opts);
++  return { success: true, simulated: false };
++};
++
++async function call(method: string, p: string, body?: any, headers: Record<string, string> = {}) {
++  const res = await fetch(base + p, {
++    method,
++    headers: { 'Content-Type': 'application/json', ...headers },
++    body: body === undefined ? undefined : JSON.stringify(body),
++  });
++  let json: any = null;
++  try {
++    json = await res.json();
++  } catch {
++    json = null;
++  }
++  return { status: res.status, json };
++}
++
++function sessionFor(u: any): Record<string, string> {
++  return { Authorization: `Bearer ${signSessionToken(u.id, u.email, u.role, u.tokenVersion || 0)}` };
++}
++
++function makeUser(email: string) {
++  const existing = userStore.findByEmail(email);
++  if (existing) return existing;
++  return userStore.createUser({ email, name: email.split('@')[0], password: 'Str0ng-Passw0rd!' });
++}
++
++test.after(() => {
++  server.close();
++});
++
++test('внутреннее состояние роботов: без X-Internal-Secret — 403 (GET и POST)', async () => {
++  const g = await call('GET', '/internal/bots/bot-1/state');
++  assert.equal(g.status, 403);
++  const p = await call('POST', '/internal/bots/bot-1/state', { position_open: true, current_quantity: 999 });
++  assert.equal(p.status, 403);
++  const ok = await call('GET', '/internal/bots/bot-1/state', undefined, { 'X-Internal-Secret': process.env.INTERNAL_API_SECRET! });
++  assert.notEqual(ok.status, 403);
++});
++
++test('события роботов: подделка X-Forwarded-For: 127.0.0.1 больше не даёт доступ', async () => {
++  const r = await call(
++    'POST',
++    '/internal/bot-event',
++    { botId: 'b', category: 'trade', title: 'Фишинг', message: 'x' },
++    { 'X-Forwarded-For': '127.0.0.1' }
++  );
++  assert.equal(r.status, 403);
++});
++
++test('getClientIp: прямое соединение из интернета игнорирует X-Forwarded-For, за прокси берётся последний адрес', () => {
++  const direct: any = { socket: { remoteAddress: '203.0.113.7' }, headers: { 'x-forwarded-for': '1.1.1.1' } };
++  assert.equal(getClientIp(direct), '203.0.113.7');
++  const viaNginx: any = { socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': '6.6.6.6, 198.51.100.9' } };
++  assert.equal(getClientIp(viaNginx), '198.51.100.9');
++});
++
++test('вход: подставной X-Forwarded-For не обходит лимит попыток (за Nginx)', async () => {
++  makeUser('victim-login@example.com');
++  let limited = false;
++  for (let i = 0; i < 12; i++) {
++    const r = await call(
++      'POST',
++      '/auth/login',
++      { email: 'victim-login@example.com', password: `wrong-${i}` },
++      { 'X-Forwarded-For': `10.${i}.${i}.${i}, 198.51.100.50` }
++    );
++    if (r.status === 429) {
++      limited = true;
++      break;
++    }
++  }
++  assert.ok(limited, 'после серии неудачных попыток должен быть 429');
++});
++
++test('вход: одинаковый ответ для несуществующего email и неверного пароля', async () => {
++  const a = await call('POST', '/auth/login', { email: 'nobody-here@example.com', password: 'x' }, { 'X-Forwarded-For': '198.51.100.61' });
++  const u = makeUser('enum-check@example.com');
++  const b = await call('POST', '/auth/login', { email: u.email, password: 'wrong' }, { 'X-Forwarded-For': '198.51.100.62' });
++  assert.equal(a.status, 401);
++  assert.equal(b.status, 401);
++  assert.equal(a.json?.error, b.json?.error);
++});
++
++test('вход со встроенным паролем admin1234 запрещён', async () => {
++  const r = await call('POST', '/auth/login', { email: 'admin@botik.online', password: 'admin1234' }, { 'X-Forwarded-For': '198.51.100.70' });
++  assert.equal(r.status, 403);
++  assert.equal(Boolean(r.json?.user), false);
++});
++
++test('демо-вход выключен в production без ENABLE_DEMO_LOGIN', async () => {
++  const prev = process.env.NODE_ENV;
++  process.env.NODE_ENV = 'production';
++  delete process.env.ENABLE_DEMO_LOGIN;
++  try {
++    const r = await call('POST', '/auth/demo', {});
++    assert.equal(r.status, 403);
++  } finally {
++    process.env.NODE_ENV = prev;
++  }
++});
++
++test('служебные маршруты почты и Telegram — только администратор', async () => {
++  for (const [m, p] of [
++    ['POST', '/email/test-send'],
++    ['GET', '/email/config'],
++    ['POST', '/notifications/telegram/start-polling'],
++    ['POST', '/notifications/telegram/delete-webhook'],
++    ['GET', '/notifications/telegram/status'],
++  ] as const) {
++    const r = await call(m, p, m === 'POST' ? { to: 'x@example.com' } : undefined);
++    assert.equal(r.status, 403, `${m} ${p}`);
++  }
++});
++
++test('письмо с кодом: лимит на адрес и экранирование HTML в имени', async () => {
++  sentMails.length = 0;
++  const evil = '<a href="https://evil.example/login">Ваш счёт заблокирован</a>';
++  let lastStatus = 0;
++  for (let i = 0; i < 4; i++) {
++    const r = await call(
++      'POST',
++      '/auth/send-verification-email',
++      { email: 'target@example.com', name: evil },
++      { 'X-Forwarded-For': `198.51.100.${80 + i}` }
++    );
++    lastStatus = r.status;
++  }
++  assert.equal(lastStatus, 429, 'четвёртое письмо на один адрес за 15 минут — 429');
++  assert.ok(sentMails.length >= 1);
++  const html = String(sentMails[0].html || '');
++  assert.ok(!html.includes('<a href="https://evil.example'), 'HTML из имени не должен попасть в письмо как разметка');
++  assert.ok(html.includes('&lt;a href=&quot;https://evil.example'));
++});
++
++test('forgot-password не раскрывает, зарегистрирован ли email', async () => {
++  const r = await call('POST', '/auth/forgot-password', { email: 'not-registered@example.com' }, { 'X-Forwarded-For': '198.51.100.90' });
++  assert.equal(r.status, 200);
++  assert.equal(r.json?.success, true);
++});
++
++test('идентификатор робота: «..», путь и чужой id отклоняются', async () => {
++  const owner = makeUser('bot-owner@example.com');
++  const attacker = makeUser('bot-attacker@example.com');
++  const own = await call('POST', '/user/bots', { bot: { id: 'bot-owner-1', name: 'R', ticker: 'SBER' } }, sessionFor(owner));
++  assert.equal(own.status, 200, JSON.stringify(own.json));
++
++  for (const badId of ['..', 'x/../bot-owner-1', '../../state']) {
++    const r = await call('POST', '/user/bots', { bot: { id: badId, name: 'X', ticker: 'SBER' } }, sessionFor(attacker));
++    assert.equal(r.status, 400, `id ${badId}`);
++  }
++  const steal = await call('POST', '/user/bots', { bot: { id: 'bot-owner-1', name: 'X', ticker: 'SBER' } }, sessionFor(attacker));
++  assert.equal(steal.status, 400, 'чужой id занять нельзя');
++
++  const viaData = await call('POST', '/user/data', { bots: [{ id: '..', name: 'X', ticker: 'SBER' }] }, sessionFor(attacker));
++  assert.equal(viaData.status, 400);
++
++  const logs = await call('GET', '/bots/bot-owner-1/logs', undefined, sessionFor(attacker));
++  assert.equal(logs.status, 403);
++});
++
++test('пути файлов робота не выходят за пределы bot_data/ и logs/', () => {
++  const baseDir = path.resolve(process.cwd(), 'bot_data');
++  for (const id of ['x/../victim', 'x/../../trading_bot', 'a/b']) {
++    const lp = path.resolve(botProcessManager.getBotLogPath(id));
++    const sp = path.resolve(botProcessManager.getBotStatePath(id));
++    assert.ok(lp.startsWith(baseDir + path.sep) || lp.startsWith(path.resolve(process.cwd(), 'logs') + path.sep), lp);
++    assert.ok(sp.startsWith(baseDir + path.sep) || sp.startsWith(path.resolve(process.cwd(), 'state') + path.sep), sp);
++  }
++  assert.throws(() => botProcessManager.getBotWorkdir('..'));
++});
++
++test('токен брокера: робот пользователя без своего ключа не получает общий/чужой токен', () => {
++  const u = makeUser('no-key-user@example.com');
++  process.env.BCS_TOKEN = 'server-wide-token-of-the-owner-0123456789';
++  try {
++    const t = (botProcessManager as any).getAvailableToken('bot-nokey', 'bcs', u.id);
++    assert.equal(t, '');
++  } finally {
++    delete process.env.BCS_TOKEN;
++  }
++});
++
++test('/config/read обычному пользователю отдаёт только его данные', async () => {
++  const other = makeUser('cfg-other@example.com');
++  fs.writeFileSync(
++    path.join(process.cwd(), 'long_bot_config.json'),
++    JSON.stringify({ userEmail: other.email, refresh_token: 'x', bots: [{ id: 'foreign', ticker: 'GAZP' }] })
++  );
++  const me = makeUser('cfg-me@example.com');
++  const r = await call('GET', '/config/read', undefined, sessionFor(me));
++  assert.equal(r.status, 200);
++  assert.equal(r.json?.data?.userEmail, me.email);
++  assert.ok(!JSON.stringify(r.json).includes('foreign'));
++  assert.ok(!JSON.stringify(r.json).includes(other.email));
++});
+diff -ruN /tmp/v3snap/Botik-app-main-full/trading_bot/common.py fix/trading_bot/common.py
+--- a/trading_bot/common.py	2026-12-28 21:24:14.000000000 +0400
++++ b/trading_bot/common.py	2026-12-28 23:56:39.100662836 +0400
+@@ -375,7 +375,7 @@
+             import os
+             import sys
+             port = os.environ.get("PORT", "3000")
+-            secret = os.environ.get("INTERNAL_API_SECRET", "botik_local_secret_2026")
++            secret = os.environ.get("INTERNAL_API_SECRET", "")
+             payload = {
+                 "botId": effective_bot_id,
+                 "userId": effective_user_id or None,
