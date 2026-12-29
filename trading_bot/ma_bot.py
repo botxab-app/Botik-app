@@ -4136,8 +4136,22 @@ class MABot(BCSBaseBot):
                     def_is_closing_chk = bool(self.deferred_order.get('is_closing', False))
                     def_reason_chk = str(self.deferred_order.get('reason') or '')
                     def_blocked_by_adverse = bool(same_adverse_bar and not def_is_closing_chk)
+                    conn_state_chk = getattr(self, '_connection_state', None) or {}
+                    def_blocked_by_freeze = bool(
+                        not def_is_closing_chk
+                        and (conn_state_chk.get('position_frozen') or conn_state_chk.get('recovery_mode'))
+                    )
                     if def_blocked_by_adverse:
                         pass
+                    elif def_blocked_by_freeze:
+                        if now_loop - getattr(self, '_last_freeze_defer_log_ts', 0.0) >= 60.0:
+                            self._last_freeze_defer_log_ts = now_loop
+                            logger.warning(
+                                f"⏸️ [Заявка вдогонку] Активация отложенной заявки {def_side_chk.upper()} по {self.ticker} "
+                                f"поставлена на паузу до восстановления синхронизации портфеля "
+                                f"(position_frozen={bool(conn_state_chk.get('position_frozen'))}, "
+                                f"recovery_mode={bool(conn_state_chk.get('recovery_mode'))})."
+                            )
                     else:
                         planka_def = self.get_orderbook_planka_state(def_side_chk)
                         if planka_def.get('blocked'):
@@ -4399,6 +4413,13 @@ class MABot(BCSBaseBot):
                                         if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
                                             new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                             self.deferred_order['chases_count'] = new_chases
+                                else:
+                                    if is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        now_block = time_module.time()
+                                        self._order_retry_cooldown_until = max(
+                                            float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                            now_block + 10.0,
+                                        )
 
                     elif signal == 'SELL':
                         is_partial_topup = bool(is_deferred_execution and deferred_reason in ('PARTIAL_FILL_REMAINDER', 'PASSIVE_ACCUMULATION'))
@@ -4565,14 +4586,29 @@ class MABot(BCSBaseBot):
                                         if not in_clr_cd and def_r not in ('SESSION_CLOSED', 'CLEARING_DEFERRED_EXIT', 'SIGNAL_OUTSIDE_SESSION'):
                                             new_chases = int(self.deferred_order.get('chases_count', 0) or 0) + 1
                                             self.deferred_order['chases_count'] = new_chases
+                                else:
+                                    if is_deferred_execution and getattr(self, 'deferred_order', None):
+                                        now_block = time_module.time()
+                                        self._order_retry_cooldown_until = max(
+                                            float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0),
+                                            now_block + 10.0,
+                                        )
 
                 self.save_state()
                 base_sleep = pending_bar_close_sleep if pending_bar_close_sleep is not None else 5.0
                 if not getattr(self, 'backtest_mode', False):
                     if self.has_pending_orders():
                         return min(base_sleep, 0.5)
+                    def_ord_sleep = getattr(self, 'deferred_order', None)
+                    conn_sleep = getattr(self, '_connection_state', None) or {}
+                    def_paused_freeze = bool(
+                        def_ord_sleep
+                        and not bool(def_ord_sleep.get('is_closing', False))
+                        and (conn_sleep.get('position_frozen') or conn_sleep.get('recovery_mode'))
+                    )
                     if (
-                        getattr(self, 'deferred_order', None)
+                        def_ord_sleep
+                        and not def_paused_freeze
                         and market_open
                         and time_module.time() >= float(getattr(self, '_order_retry_cooldown_until', 0.0) or 0.0)
                     ):

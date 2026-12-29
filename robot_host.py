@@ -954,15 +954,17 @@ class RobotRunner:
                 raise ConfigError(f"неизвестные параметры {orig_cls.__name__}: {unknown}")
 
             def factory():
+                shared_ad = self.client.shared_adapter()
+                effective_acc_id = getattr(shared_ad, "account_id", None) or self.client.account_id
                 bot = hosted_cls(
                     refresh_token=self.client.token,
                     ticker=self.ticker,
                     bot_id=self.id,
                     name=self.name,
                     workdir=self.workdir,
-                    adapter=self.client.shared_adapter(),
+                    adapter=shared_ad,
                     broker=self.client.broker,
-                    account_id=self.client.account_id,
+                    account_id=effective_acc_id,
                     user_id=self.user_id,
                     clear_console=False,
                     host_recovery_lock=self.client.recovery_lock,
@@ -993,9 +995,12 @@ class RobotRunner:
             }
 
             def factory():
-                with self.mods.inject_adapter(self.client.shared_adapter()):
+                shared_ad = self.client.shared_adapter()
+                resolved_acc_id = getattr(shared_ad, "account_id", None) or self.client.account_id or ""
+                run_cfg = {**config, "accountId": resolved_acc_id}
+                with self.mods.inject_adapter(shared_ad):
                     return self.mods.HostedLongBot(
-                        config=config,
+                        config=run_cfg,
                         token=self.client.token,
                         bot_id=self.id,
                         workdir=self.workdir,

@@ -38,6 +38,11 @@ import { User } from '../../types/auth';
 import { POPULAR_MOEX_STOCKS, POPULAR_MOEX_FUTURES, fetchMoexTickerInfo, fetchMoexFuturesCatalog, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
 import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
+import {
+  isSameBroker,
+  resolveStateOnBrokerSwitch,
+  resolveStateOnNamedKeySelect,
+} from '../../utils/brokerAccountHelpers';
 import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
 import { botApiService, BotProcessStatus } from '../../services/botApiService';
 import { BacktestModal } from '../Modals/BacktestModal';
@@ -404,9 +409,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
   const [brokerAccountId, setBrokerAccountId] = useState<string>(() => {
     if (initialConfig?.brokerAccountId) return initialConfig.brokerAccountId;
+    const initBroker: BrokerType = (initialConfig?.broker && initialConfig.broker !== 'paper') ? initialConfig.broker : 'bcs';
     const initialKeys = incomingBrokerKeys && incomingBrokerKeys.length > 0 ? incomingBrokerKeys : loadBrokerKeysCache(userId);
-    const key = initialKeys.find(k => k.id === initialConfig?.keyId) || initialKeys.find(k => k.broker === (initialConfig?.broker || 'bcs') && k.isDefault);
-    return key?.accountId || '';
+    const key =
+      (initialConfig?.keyId ? initialKeys.find(k => k.id === initialConfig.keyId && isSameBroker(k.broker, initBroker)) : undefined) ||
+      initialKeys.find(k => isSameBroker(k.broker, initBroker) && k.isDefault) ||
+      initialKeys.find(k => isSameBroker(k.broker, initBroker));
+    return key?.accountId?.trim() || '';
   });
 
   // Broker-specific tokens map loaded from storage or props
@@ -435,30 +444,47 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     }
   }, [incomingBrokerKeys]);
 
+  const brokerRef = useRef<BrokerType>(broker);
+  brokerRef.current = broker;
+  const selectedKeyIdRef = useRef<string>(selectedKeyId);
+  selectedKeyIdRef.current = selectedKeyId;
+  const brokerAccountIdRef = useRef<string>(brokerAccountId);
+  brokerAccountIdRef.current = brokerAccountId;
+
   // Load server-vault broker tokens & keys to ensure fresh state upon opening wizard
   useEffect(() => {
-    if (userId) {
-      botApiService.getBrokerTokens(userId).then((serverTokens) => {
-        if (serverTokens && Object.keys(serverTokens).length > 0) {
-          setBrokerTokens((prev) => ({ ...prev, ...serverTokens }));
-        }
-      });
+    if (!userId) return;
+    let cancelled = false;
 
-      botApiService.getBrokerKeys(userId).then((keys) => {
-        if (Array.isArray(keys) && keys.length > 0) {
-          setKeysList(keys);
-          if (!selectedKeyId) {
-            const def = keys.find(k => k.broker === broker && k.isDefault) || keys.find(k => k.broker === broker);
-            if (def) {
-              setSelectedKeyId(def.id);
-              if (!brokerAccountId && def.accountId) {
-                setBrokerAccountId(def.accountId);
-              }
+    botApiService.getBrokerTokens(userId).then((serverTokens) => {
+      if (cancelled) return;
+      if (serverTokens && Object.keys(serverTokens).length > 0) {
+        setBrokerTokens((prev) => ({ ...prev, ...serverTokens }));
+      }
+    });
+
+    botApiService.getBrokerKeys(userId).then((keys) => {
+      if (cancelled) return;
+      if (Array.isArray(keys) && keys.length > 0) {
+        setKeysList(keys);
+        const curBroker = brokerRef.current;
+        if (!selectedKeyIdRef.current && curBroker !== 'paper') {
+          const def =
+            keys.find((k) => isSameBroker(k.broker, curBroker) && k.isDefault) ||
+            keys.find((k) => isSameBroker(k.broker, curBroker));
+          if (def) {
+            setSelectedKeyId(def.id);
+            if (!brokerAccountIdRef.current && def.accountId) {
+              setBrokerAccountId(def.accountId.trim());
             }
           }
         }
-      });
-    }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
 
   // Helper to get saved token strictly for a specific broker
@@ -530,16 +556,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setTradingModeError(null);
     setInlineTokenSaved(false);
 
-    // Look for matching named key
-    const matchingKey = keysList.find(k => k.broker === bKey && k.isDefault) || keysList.find(k => k.broker === bKey);
-    if (matchingKey) {
-      setSelectedKeyId(matchingKey.id);
-      if (matchingKey.accountId) {
-        setBrokerAccountId(matchingKey.accountId);
-      }
-      setInlineTokenInput(matchingKey.token);
+    // Look for matching named key and ALWAYS reset brokerAccountId to the target broker/key's own accountId
+    const resolved = resolveStateOnBrokerSwitch(keysList, bKey);
+    setSelectedKeyId(resolved.keyId);
+    setBrokerAccountId(resolved.accountId);
+    if (resolved.matchedKey) {
+      setInlineTokenInput(resolved.matchedKey.token);
     } else {
-      setSelectedKeyId('');
       const saved = getSavedTokenForBroker(bKey);
       setInlineTokenInput(saved);
     }
@@ -548,13 +571,12 @@ export const StepWizard: React.FC<StepWizardProps> = ({
   const handleSelectNamedKey = (keyId: string) => {
     setSelectedKeyId(keyId);
     setTradingModeError(null);
-    const key = keysList.find(k => k.id === keyId);
-    if (key) {
-      setBroker(key.broker);
-      if (key.accountId) {
-        setBrokerAccountId(key.accountId);
-      }
-      setInlineTokenInput(key.token);
+    const resolved = resolveStateOnNamedKeySelect(keysList, keyId);
+    if (resolved.matchedKey && resolved.broker) {
+      setBroker(resolved.broker);
+      // ALWAYS sync brokerAccountId to the selected key's own accountId (empty string if key uses broker default)
+      setBrokerAccountId(resolved.accountId);
+      setInlineTokenInput(resolved.matchedKey.token);
       setInlineTokenSaved(false);
     }
   };
@@ -763,8 +785,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       ticker,
       botType,
       broker: effectiveBroker,
-      keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : undefined,
-      brokerAccountId: brokerAccountId.trim() || undefined,
+      keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : '',
+      brokerAccountId: tradingMode === 'live' && effectiveBroker !== 'paper' ? brokerAccountId.trim() : '',
       E: isTrendBot ? 0 : E,
       C,
       P,

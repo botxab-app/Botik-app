@@ -20,6 +20,7 @@ import { robokassaService } from './robokassaService';
 import { backtestService, BacktestHttpError } from './backtestService';
 import { backtestStore } from './backtestStore';
 import { auditLogService } from './auditLogService';
+import { isSameBroker, resolveMergedBrokerAccountId } from '../utils/brokerAccountHelpers';
 
 export const apiRouter = express.Router();
 
@@ -1313,6 +1314,23 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       } catch (_) {}
     }
 
+    const resolvedBroker = body.broker || savedBot?.broker;
+    const hasIncomingBrokerAccountId = Object.prototype.hasOwnProperty.call(body, 'brokerAccountId');
+    const resolvedBrokerAccountId = resolveMergedBrokerAccountId({
+      incomingBroker: body.broker,
+      savedBroker: savedBot?.broker,
+      incomingAccountId: body.brokerAccountId,
+      hasIncomingAccountId: hasIncomingBrokerAccountId,
+      savedAccountId: savedBot?.brokerAccountId,
+    });
+    const brokerChanged = Boolean(
+      body.broker && savedBot?.broker && !isSameBroker(body.broker, savedBot.broker)
+    );
+    const hasIncomingKeyId = Object.prototype.hasOwnProperty.call(body, 'keyId');
+    const resolvedKeyId = hasIncomingKeyId
+      ? (body.keyId || '')
+      : (brokerChanged ? '' : savedBot?.keyId);
+
     const result = await botProcessManager.startBot({
       id: botId,
       ...savedBot,
@@ -1326,8 +1344,9 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       Z: body.Z !== undefined ? body.Z : savedBot?.Z,
       C: body.C !== undefined ? body.C : savedBot?.C,
       orderType: body.orderType || savedBot?.orderType,
-      broker: body.broker || savedBot?.broker,
-      brokerAccountId: body.brokerAccountId || savedBot?.brokerAccountId,
+      broker: resolvedBroker,
+      keyId: resolvedKeyId,
+      brokerAccountId: resolvedBrokerAccountId,
       token: body.refreshToken || body.token
     });
     if (result.success && user?.id) {

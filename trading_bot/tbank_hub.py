@@ -1196,10 +1196,12 @@ def make_proxy_class(registry: HubRegistry):
                         )
                     )
             if self.on_order_state_update or self.on_trades_update:
-                if not self.account_id and self.adapter is not None:
+                if self.adapter is not None:
                     try:
                         self.adapter.authenticate()
-                        self.account_id = getattr(self.adapter, "account_id", None)
+                        resolved_acc = getattr(self.adapter, "account_id", None)
+                        if resolved_acc:
+                            self.account_id = resolved_acc
                     except Exception:
                         pass
                 if self.account_id:

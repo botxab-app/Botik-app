@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { encryptSensitive, decryptSensitive, maskToken, isEncryptedPayload } from './cryptoService';
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
+import { isSameBroker } from '../utils/brokerAccountHelpers';
 
 export interface BrokerApiKeyRecord {
   id: string;
@@ -1797,12 +1798,52 @@ class UserStore {
       }
     }
 
+    const targetBroker =
+      (incoming?.broker ? String(incoming.broker) : '') ||
+      (existing?.broker ? String(existing.broker) : '') ||
+      (diskCfg?.broker ? String(diskCfg.broker) : '') ||
+      (stateRecovered?.broker ? String(stateRecovered.broker) : '') ||
+      'bcs';
+
+    const incomingHasExplicitAccountId =
+      Boolean(incoming && typeof incoming === 'object' && Object.prototype.hasOwnProperty.call(incoming, 'brokerAccountId') && incoming.brokerAccountId !== undefined);
+    const incomingSwitchedKey =
+      Boolean(
+        incoming &&
+        typeof incoming === 'object' &&
+        incoming.keyId !== undefined &&
+        existing?.keyId !== undefined &&
+        String(incoming.keyId || '') !== String(existing.keyId || '')
+      );
+
+    const sanitizeLowerSource = (src: Record<string, any>): Record<string, any> => {
+      const cleaned = stripUndefined(src);
+      const srcBroker = cleaned.broker ? String(cleaned.broker) : '';
+      const brokerDiffers = Boolean(srcBroker && !isSameBroker(srcBroker, targetBroker));
+      if (brokerDiffers) {
+        delete cleaned.brokerAccountId;
+        delete cleaned.accountId;
+        delete cleaned.keyId;
+      } else if (incomingHasExplicitAccountId || incomingSwitchedKey) {
+        delete cleaned.brokerAccountId;
+        delete cleaned.accountId;
+      }
+      return cleaned;
+    };
+
     const merged: Record<string, any> = {
-      ...stripUndefined(stateRecovered),
-      ...stripUndefined(diskCfg),
-      ...stripUndefined(existing),
+      ...sanitizeLowerSource(stateRecovered),
+      ...sanitizeLowerSource(diskCfg),
+      ...sanitizeLowerSource(existing),
       ...stripUndefined(incoming)
     };
+
+    if (merged.brokerAccountId !== undefined) {
+      merged.brokerAccountId = String(merged.brokerAccountId || '').trim();
+      if (!merged.brokerAccountId) {
+        delete merged.accountId;
+      }
+    }
 
     // Ensure strategy boolean flags are consistent with strategies array if missing
     if ((merged.botType === 'multik' || merged.botType === 'futures') && Array.isArray(merged.strategies)) {

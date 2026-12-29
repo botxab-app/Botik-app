@@ -10,6 +10,7 @@ import {
   getInternalApiSecret,
   BotRunnerMode,
 } from './shardHostManager';
+import { isSameBroker } from '../utils/brokerAccountHelpers';
 
 export interface BotProcessInfo {
   botId: string;
@@ -508,7 +509,7 @@ class BotProcessManager {
     if (userId) {
       if (keyId) {
         const resolved = userStore.getDecryptedBrokerKey(userId, keyId);
-        if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+        if (resolved && isSameBroker(resolved.key?.broker, normalizedBroker) && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
           return resolved.decryptedToken.trim();
         }
       }
@@ -529,7 +530,7 @@ class BotProcessManager {
         const effectiveKeyId = keyId || botObj?.keyId;
         if (effectiveKeyId) {
           const resolved = userStore.getDecryptedBrokerKey(owner.id, effectiveKeyId);
-          if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+          if (resolved && isSameBroker(resolved.key?.broker, normalizedBroker) && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
             return resolved.decryptedToken.trim();
           }
         }
@@ -1225,7 +1226,12 @@ class BotProcessManager {
 
       if (config.keyId && ownerId) {
         const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
-        if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+        if (resolved && !isSameBroker(resolved.key?.broker, broker)) {
+          console.warn(
+            `[BotProcessManager] Игнорируем keyId=${config.keyId} (брокер=${resolved.key?.broker}) для робота ${botId} (брокер=${broker}): несовпадение брокера.`
+          );
+          config.keyId = '';
+        } else if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
           resolvedKeyToken = resolved.decryptedToken.trim();
           if (resolved.key.accountId && resolved.key.accountId.trim()) {
             effectiveAccountId = resolved.key.accountId.trim();

@@ -407,11 +407,13 @@ class TinkoffStreamSubscriber:
         self._is_running = True
 
         # Запускаем стримы отслеживания заявок и сделок (OrdersStreamService: OrderStateStream)
-        if not self.account_id and self.adapter:
+        if self.adapter:
             try:
                 if hasattr(self.adapter, "authenticate"):
                     self.adapter.authenticate()
-                self.account_id = getattr(self.adapter, "account_id", None)
+                resolved_acc = getattr(self.adapter, "account_id", None)
+                if resolved_acc:
+                    self.account_id = resolved_acc
             except Exception:
                 pass
 

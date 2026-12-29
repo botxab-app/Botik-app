@@ -225,6 +225,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._last_auth_error_log_ts: float = 0.0
         self._suppressed_auth_errors: int = 0
         self._last_grpc_attempt_time: float = 0.0
+        self._last_account_recovery_ts: float = 0.0
+        self.available_accounts: List[Dict[str, Any]] = []
         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._exchange_cache: Dict[str, str] = {}
@@ -296,7 +298,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 # Сначала пробуем текущий канал без принудительного сброса
                 try:
                     data = self._grpc_client.get_accounts(timeout=5.0)
-                    if data.get("accounts") is not None:
+                    probe_accounts = data.get("accounts")
+                    if probe_accounts is not None:
+                        if probe_accounts:
+                            self._match_or_select_account_id(probe_accounts)
                         self._use_grpc = True
                         self._auth_verified = True
                         self._broker_name = "Т-Банк (T-Invest gRPC API)"
@@ -308,8 +313,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
             data = self._grpc_client.get_accounts(timeout=6.0)
             accounts = data.get("accounts", [])
             if accounts is not None:
-                if accounts and not self.account_id:
-                    self.account_id = accounts[0].get("id")
+                if accounts:
+                    self._match_or_select_account_id(accounts)
                 self._use_grpc = True
                 self._auth_verified = True
                 self._broker_name = "Т-Банк (T-Invest gRPC API)"
@@ -443,6 +448,106 @@ class TinkoffAdapter(BaseExchangeAdapter):
         rem = float(self._auth_backoff_until) - time_module.time()
         return max(0.0, rem)
 
+    @staticmethod
+    def _rank_account(acc: Dict[str, Any]) -> Tuple[int, int, int]:
+        status = acc.get("status")
+        status_str = str(status or "").upper()
+        is_open = (status == 2) or (status_str in ("2", "ACCOUNT_STATUS_OPEN", "OPEN"))
+
+        access = acc.get("accessLevel") if "accessLevel" in acc else acc.get("access_level")
+        access_str = str(access or "").upper()
+        is_full = (access == 1) or (access_str in ("1", "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS", "FULL_ACCESS"))
+
+        acc_type = acc.get("type")
+        type_str = str(acc_type or "").upper()
+        if acc_type == 1 or type_str in ("1", "ACCOUNT_TYPE_TINKOFF"):
+            type_rank = 0
+        elif acc_type == 2 or type_str in ("2", "ACCOUNT_TYPE_TINKOFF_IIS"):
+            type_rank = 1
+        else:
+            type_rank = 2
+
+        return (0 if is_open else 1, 0 if is_full else 1, type_rank)
+
+    @classmethod
+    def _select_preferred_account(cls, accounts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        valid = [a for a in accounts if isinstance(a, dict) and str(a.get("id") or "").strip()]
+        if not valid:
+            return None
+        return min(valid, key=cls._rank_account)
+
+    def _match_or_select_account_id(self, accounts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Валидирует self.account_id против списка реальных счетов GetAccounts:
+        1) точное совпадение по id;
+        2) совпадение по имени счёта (без учёта регистра);
+        3) если указан несуществующий/чужой счёт (например, метка счёта БКС «фьюч») —
+           автоматически выбирает рабочий счёт этого токена с предупреждением в лог.
+        """
+        self.available_accounts = [dict(a) for a in accounts if isinstance(a, dict)]
+        valid = [a for a in self.available_accounts if str(a.get("id") or "").strip()]
+        if not valid:
+            return None
+
+        requested = str(self.account_id or "").strip()
+        if requested:
+            for acc in valid:
+                acc_id = str(acc.get("id") or "").strip()
+                if acc_id == requested:
+                    self.account_id = acc_id
+                    return acc
+
+            req_low = requested.lower()
+            for acc in valid:
+                acc_name = str(acc.get("name") or "").strip()
+                if acc_name and acc_name.lower() == req_low:
+                    resolved_id = str(acc.get("id") or "").strip()
+                    logger.info(
+                        f"ℹ️ [Т-Банк Adapter] Счёт '{requested}' сопоставлен по названию с ID {resolved_id} ({acc_name})."
+                    )
+                    self.account_id = resolved_id
+                    return acc
+
+            fallback = self._select_preferred_account(valid) or valid[0]
+            fallback_id = str(fallback.get("id") or "").strip()
+            avail_desc = ", ".join(
+                f"{str(a.get('id') or '').strip()} ({a.get('name', 'Основной')})"
+                for a in valid[:5]
+            )
+            logger.warning(
+                f"⚠️ [Т-Банк Adapter] Заданный счёт '{requested}' не найден среди счетов этого токена Т-Банка "
+                f"(доступно: {avail_desc}). Автоматически выбран счёт {fallback_id} ({fallback.get('name', 'Основной')})."
+            )
+            self.account_id = fallback_id
+            return fallback
+
+        preferred = self._select_preferred_account(valid) or valid[0]
+        self.account_id = str(preferred.get("id") or "").strip()
+        return preferred
+
+    @staticmethod
+    def _is_account_not_found_error(err: Any) -> bool:
+        txt = str(err or "").lower()
+        return ("50004" in txt) or ("account not found" in txt) or ("account_not_found" in txt)
+
+    def _handle_account_not_found(self, failed_account_id: Optional[str] = None) -> bool:
+        """Пытается автоматически перевыбрать реальный счёт через GetAccounts при ошибке [50004] Account not found."""
+        with self._auth_lock:
+            now = time_module.time()
+            current_id = str(self.account_id or "").strip()
+            failed_id = str(failed_account_id or current_id).strip()
+            if current_id == failed_id and (now - self._last_account_recovery_ts) < 10.0:
+                return False
+            self._last_account_recovery_ts = now
+            logger.warning(
+                f"⚠️ [Т-Банк Adapter] Ошибка [50004] Account not found для счёта '{failed_id}'. "
+                f"Перезапрашиваем список счетов (GetAccounts) для автокоррекции..."
+            )
+            self._auth_verified = False
+            self.account_id = None
+            ok = self.authenticate()
+            return bool(ok and self.account_id and str(self.account_id).strip() != failed_id)
+
     def authenticate(self) -> bool:
         if not self.api_token:
             return False
@@ -463,15 +568,14 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     data = self._grpc_client.get_accounts(timeout=10.0)
                     accounts = data.get("accounts", [])
                     if accounts:
-                        if not self.account_id:
-                            self.account_id = accounts[0].get("id")
+                        selected = self._match_or_select_account_id(accounts) or accounts[0]
                         self._use_grpc = True
                         self._auth_verified = True
                         self._broker_name = "Т-Банк (T-Invest gRPC API)"
                         self._reset_auth_backoff()
                         logger.info(
                             f"🔑 [Т-Банк gRPC] Авторизация по HTTP/2 успешна ({self._grpc_client.current_target}). "
-                            f"Счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                            f"Счёт: {self.account_id} ({selected.get('name', 'Основной')})"
                         )
                         return True
                 except Exception as grpc_err:
@@ -487,12 +591,11 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 if status_code == 200:
                     accounts = data.get("accounts", [])
                     if accounts:
-                        if not self.account_id:
-                            self.account_id = accounts[0].get("id")
+                        selected = self._match_or_select_account_id(accounts) or accounts[0]
                         self._auth_verified = True
                         self._reset_auth_backoff()
                         logger.info(
-                            f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({accounts[0].get('name', 'Основной')})"
+                            f"🔑 [Т-Банк Adapter] Авторизация успешна. Выбран счёт: {self.account_id} ({selected.get('name', 'Основной')})"
                         )
                         return True
                     elif self.account_id:
@@ -780,7 +883,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         iid = self.resolve_instrument_id(clean)
         return self._figi_cache.get(clean) or iid
 
-    def get_balance(self, force_refresh: bool = False) -> Optional[AccountBalance]:
+    def get_balance(self, force_refresh: bool = False, _retry_account: bool = True) -> Optional[AccountBalance]:
         if not force_refresh:
             with self._portfolio_cache_lock:
                 if (
@@ -791,14 +894,17 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         if not self.authenticate() or not self.account_id:
             return None
+        used_account_id = self.account_id
         try:
             if self._use_grpc and self._grpc_client:
-                data = self._grpc_client.get_positions(self.account_id, timeout=10.0)
+                data = self._grpc_client.get_positions(used_account_id, timeout=10.0)
             else:
                 service = "SandboxService" if self.sandbox else "OperationsService"
                 method = "GetSandboxPositions" if self.sandbox else "GetPositions"
-                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                sc, data, err_msg = self._rest_post(service, method, {"accountId": used_account_id}, timeout=10.0)
                 if sc != 200:
+                    if _retry_account and self._is_account_not_found_error(err_msg) and self._handle_account_not_found(used_account_id):
+                        return self.get_balance(force_refresh=True, _retry_account=False)
                     return None
 
             money = data.get("money", [])
@@ -827,6 +933,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 self._balance_cache_time = time_module.time()
             return bal
         except Exception as e:
+            if _retry_account and self._is_account_not_found_error(e) and self._handle_account_not_found(used_account_id):
+                return self.get_balance(force_refresh=True, _retry_account=False)
             logger.error(f"[Т-Банк Adapter] Ошибка получения баланса: {e}")
         return None
 
@@ -863,7 +971,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 return p.quantity, p.average_price
         return 0.0, 0.0
 
-    def get_positions(self, force_refresh: bool = False) -> Optional[List[Position]]:
+    def get_positions(self, force_refresh: bool = False, _retry_account: bool = True) -> Optional[List[Position]]:
         if not force_refresh:
             with self._portfolio_cache_lock:
                 if (
@@ -874,14 +982,17 @@ class TinkoffAdapter(BaseExchangeAdapter):
 
         if not self.authenticate() or not self.account_id:
             return None
+        used_account_id = self.account_id
         try:
             if self._use_grpc and self._grpc_client:
-                data = self._grpc_client.get_portfolio(self.account_id, timeout=10.0)
+                data = self._grpc_client.get_portfolio(used_account_id, timeout=10.0)
             else:
                 service = "SandboxService" if self.sandbox else "OperationsService"
                 method = "GetSandboxPortfolio" if self.sandbox else "GetPortfolio"
-                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                sc, data, err_msg = self._rest_post(service, method, {"accountId": used_account_id}, timeout=10.0)
                 if sc != 200 or not isinstance(data, dict):
+                    if _retry_account and self._is_account_not_found_error(err_msg) and self._handle_account_not_found(used_account_id):
+                        return self.get_positions(force_refresh=True, _retry_account=False)
                     return None
 
             positions: List[Position] = []
@@ -947,6 +1058,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 self._positions_cache_time = time_module.time()
             return positions
         except Exception as e:
+            if _retry_account and self._is_account_not_found_error(e) and self._handle_account_not_found(used_account_id):
+                return self.get_positions(force_refresh=True, _retry_account=False)
             logger.error(f"[Т-Банк Adapter] Ошибка позиций портфеля: {e}")
         return None
 
@@ -1848,21 +1961,24 @@ class TinkoffAdapter(BaseExchangeAdapter):
             pass
         return None
 
-    def get_active_orders(self, ticker: Optional[str] = None) -> List[OrderResult]:
+    def get_active_orders(self, ticker: Optional[str] = None, _retry_account: bool = True) -> List[OrderResult]:
         if not self.authenticate() or not self.account_id:
             return []
         clean = (ticker or "").strip().upper()
         target_iid = self.resolve_instrument_id(clean) if clean else None
         target_figi = self._figi_cache.get(clean) if clean else None
+        used_account_id = self.account_id
 
         try:
             if self._use_grpc and self._grpc_client:
-                data = self._grpc_client.get_orders(self.account_id, timeout=10.0)
+                data = self._grpc_client.get_orders(used_account_id, timeout=10.0)
             else:
                 service = "SandboxService" if self.sandbox else "OrdersService"
                 method = "GetSandboxOrders" if self.sandbox else "GetOrders"
-                sc, data, _ = self._rest_post(service, method, {"accountId": self.account_id}, timeout=10.0)
+                sc, data, err_msg = self._rest_post(service, method, {"accountId": used_account_id}, timeout=10.0)
                 if sc != 200:
+                    if _retry_account and self._is_account_not_found_error(err_msg) and self._handle_account_not_found(used_account_id):
+                        return self.get_active_orders(ticker=ticker, _retry_account=False)
                     return []
 
             orders = data.get("orders", [])
@@ -1925,6 +2041,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 )
             return results
         except Exception as e:
+            if _retry_account and self._is_account_not_found_error(e) and self._handle_account_not_found(used_account_id):
+                return self.get_active_orders(ticker=ticker, _retry_account=False)
             logger.debug(f"[Т-Банк Adapter] Ошибка запроса активных заявок: {e}")
         return []
 
