@@ -1,19 +1,81 @@
 version: '3.8'
 
+# ==============================================================================
+# 3-Tier Isolated Production Architecture:
+#   Internet -> nginx-waf (Edge WAF) -> bff-gateway (DMZ, zero secrets/bot code)
+#            -> trading-core (Private backend: Python bots, encrypted vault, DB)
+# ==============================================================================
+
 services:
-  botik-trading:
+  # Tier 1: Edge Reverse Proxy & WAF (ONLY container publishing a host port)
+  nginx-waf:
+    image: nginx:1.27-alpine
+    container_name: botik-nginx-waf
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8080}:80"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - bff-gateway
+    networks:
+      - edge-net
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+
+  # Tier 2: Dedicated BFF Proxy Gateway (DMZ)
+  # Contains ONLY static dist/ + bff/ — ZERO Python bot code, ZERO APP_SECRET_KEY, ZERO DB access
+  bff-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.bff
+    container_name: botik-bff-gateway
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - BFF_PORT=3000
+      - CORE_API_URL=http://trading-core:4000
+      - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
+      - BFF_RATE_LIMIT_PER_MIN=${BFF_RATE_LIMIT_PER_MIN:-240}
+      - BFF_AUTH_RATE_LIMIT_PER_MIN=${BFF_AUTH_RATE_LIMIT_PER_MIN:-30}
+    depends_on:
+      - trading-core
+    networks:
+      - edge-net
+      - core-net
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  # Tier 3: Isolated Core API & Python Trading Engine (NO published host ports)
+  # Accepts API traffic ONLY with valid X-BFF-Secret from bff-gateway
+  trading-core:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: botik-trading-server
+    container_name: botik-trading-core
     restart: unless-stopped
-    ports:
-      - "${HOST_PORT:-3001}:3000"
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - PORT=4000
+      - CORE_ONLY_MODE=true
+      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-2}
+      - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
       - APP_SECRET_KEY=${APP_SECRET_KEY}
+      - INTERNAL_API_SECRET=${INTERNAL_API_SECRET}
+      - DATABASE_URL=${DATABASE_URL:-}
     volumes:
-      # Сохраняем логи и состояние запущенных роботов между перезапусками
+      # Сохраняем логи, состояние и рабочие директории роботов между перезапусками
       - ./logs:/app/logs
       - ./state:/app/state
+      - ./bot_data:/app/bot_data
+    networks:
+      - core-net
+
+networks:
+  edge-net:
+    driver: bridge
+  core-net:
+    driver: bridge

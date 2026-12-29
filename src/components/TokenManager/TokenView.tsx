@@ -225,6 +225,8 @@ export const TokenView: React.FC<TokenViewProps> = ({
 
       const res = await botApiService.saveBrokerKey(payload, userId);
       if (res.success && res.data) {
+        setFormToken('');
+        setShowFormToken(false);
         setKeysList(res.data);
         setBrokerKeysCache(res.data, userId);
         if (onBrokerKeysUpdate) {

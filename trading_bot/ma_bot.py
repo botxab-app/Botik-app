@@ -139,6 +139,7 @@ class MABot(BCSBaseBot):
         self.trade_mode = trade_mode.lower()
         self.use_bias = bool(use_bias)
         self.bias_entry_used = False
+        self._bias_baseline_trades_count: int = 0
         self._last_bias_reason = ""
         self._last_bias_log_ts = 0.0
 
@@ -314,6 +315,19 @@ class MABot(BCSBaseBot):
             except Exception as e:
                 logger.debug(f"[{self._get_bot_label()}] Ошибка загрузки параметров {self.ticker}: {e}")
 
+            # Подключаем OrderBook/Quotes WS БКС уже после того, как известны self.ticker и self.class_code
+            # (в BCSBaseBot.__init__ тикер ещё None, поэтому ранняя попытка откладывается до этого момента).
+            if (
+                not self.backtest_mode
+                and getattr(self, "broker_id", "bcs") == "bcs"
+                and getattr(self, "refresh_token", None)
+                and hasattr(self, "_start_orderbook_websocket")
+            ):
+                try:
+                    self._start_orderbook_websocket()
+                except Exception as ob_err:
+                    logger.debug(f"[{self._get_bot_label()}] Ошибка подключения OrderBook/Quotes WS БКС: {ob_err}")
+
         # Первичная синхронизация баланса и открытых позиций счета брокера при старте
         try:
             self.update_balance()
@@ -394,10 +408,13 @@ class MABot(BCSBaseBot):
 
     def _compute_config_signature(self) -> str:
         """Возвращает стабильный хэш торговых настроек бота для защиты от наследования чужого state.json."""
+        broker_norm = str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower()
         payload = {
             "ticker": str(getattr(self, "ticker", "") or "").strip().upper(),
-            "broker": str(getattr(self, "broker_id", "bcs") or "bcs").strip().lower(),
-            "account_id": str(getattr(self, "account_id", "") or "").strip(),
+            "broker": broker_norm,
+            # Для БКС account_id — лишь пользовательская метка ключа (1 токен = 1 счёт),
+            # поэтому смена просроченного API-ключа не должна менять config_signature и перезапускать Bias.
+            "account_id": "" if broker_norm == "bcs" else str(getattr(self, "account_id", "") or "").strip(),
             "trade_mode": str(getattr(self, "trade_mode", "long") or "long").strip().lower(),
             "order_type": str(getattr(self, "_configured_order_type", getattr(self, "order_type", "market")) or "market").strip().lower(),
             "timeframe": str(getattr(self, "candle_timeframe", "M5") or "M5").strip().upper(),
@@ -470,6 +487,17 @@ class MABot(BCSBaseBot):
             cur_ticker = str(getattr(self, "ticker", "") or "").strip().upper()
             saved_bot_type = str(data.get("bot_type") or "multik").strip().lower()
             cur_bot_type = str(getattr(self, "bot_type", "multik") or "multik").strip().lower()
+            m_state = data.get("multik_state") or {}
+            saved_trades = max(
+                int(data.get("trades_count") or 0),
+                int(data.get("cycles_completed") or 0),
+                int(m_state.get("trades_count") or 0),
+            )
+            cur_trades_cnt = max(
+                int(getattr(self, "trades_count", 0) or 0),
+                len(getattr(self, "execution_history", None) or []),
+                saved_trades,
+            )
             if (saved_ticker and cur_ticker and saved_ticker != cur_ticker) or (saved_bot_type != cur_bot_type):
                 logger.info(
                     f"🧹 [{self._get_bot_label()}] Обнаружена смена тикера/типа в state.json "
@@ -477,6 +505,7 @@ class MABot(BCSBaseBot):
                     f"Устаревшие флаги, отложенные заявки и счетчики сброшены."
                 )
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
+                self._bias_baseline_trades_count = cur_trades_cnt
                 self._adverse_exit_bar_key = None
                 self._adverse_exit_locked_side = None
                 self._peak_position_price = None
@@ -495,7 +524,6 @@ class MABot(BCSBaseBot):
                 self.deferred_order = None
                 return
 
-            m_state = data.get("multik_state") or {}
             saved_sig = m_state.get("config_signature")
             cur_sig = self._compute_config_signature()
             if saved_sig and str(saved_sig) != cur_sig:
@@ -504,6 +532,7 @@ class MABot(BCSBaseBot):
                     f"Устаревшие сигнальные флаги и отложенная заявка сброшены."
                 )
                 self.bias_entry_used = bool(self.position_open or self.short_position_open)
+                self._bias_baseline_trades_count = cur_trades_cnt
                 self._adverse_exit_bar_key = None
                 self._adverse_exit_locked_side = None
                 self._peak_position_price = None
@@ -522,12 +551,24 @@ class MABot(BCSBaseBot):
                 self.deferred_order = None
                 return
 
-            saved_trades = max(
-                int(data.get("trades_count") or 0),
-                int(data.get("cycles_completed") or 0),
-                int(m_state.get("trades_count") or 0)
-            )
-            if saved_trades > 0 or self.position_open or self.short_position_open:
+            raw_baseline = m_state.get("bias_baseline_trades_count")
+            if raw_baseline is not None:
+                try:
+                    self._bias_baseline_trades_count = max(0, int(raw_baseline))
+                except (TypeError, ValueError):
+                    self._bias_baseline_trades_count = 0
+            else:
+                self._bias_baseline_trades_count = 0
+
+            if "bias_entry_used" in m_state and m_state.get("bias_entry_used") is not None:
+                saved_bias_used = bool(m_state.get("bias_entry_used"))
+                self.bias_entry_used = bool(
+                    saved_bias_used
+                    or self.position_open
+                    or self.short_position_open
+                    or (cur_trades_cnt > self._bias_baseline_trades_count)
+                )
+            elif saved_trades > 0 or self.position_open or self.short_position_open:
                 self.bias_entry_used = True
             else:
                 self.bias_entry_used = False
@@ -613,10 +654,9 @@ class MABot(BCSBaseBot):
                     eff_scale = 4
 
             trades_cnt = max(int(getattr(self, "trades_count", 0) or 0), len(self.execution_history))
-            if self.position_open or self.short_position_open or trades_cnt > 0:
+            baseline_trades = max(0, int(getattr(self, "_bias_baseline_trades_count", 0) or 0))
+            if self.position_open or self.short_position_open or trades_cnt > baseline_trades:
                 self.bias_entry_used = True
-            elif not self.has_pending_orders() and not getattr(self, "deferred_order", None):
-                self.bias_entry_used = False
             if getattr(self, 'backtest_mode', False):
                 return
             realized_pnl_pct = self.get_realized_pnl_pct() if hasattr(self, "get_realized_pnl_pct") else 0.0
@@ -731,6 +771,7 @@ class MABot(BCSBaseBot):
                     "adverse_exit_locked_side": getattr(self, "_adverse_exit_locked_side", None),
                     "use_bias": bool(getattr(self, "use_bias", False)),
                     "bias_entry_used": bool(getattr(self, "bias_entry_used", False)),
+                    "bias_baseline_trades_count": baseline_trades,
                     "adverse_exit_bar_key": getattr(self, "_adverse_exit_bar_key", None),
                     "last_adverse_exit_ts": float(getattr(self, "_last_adverse_exit_ts", 0.0) or 0.0),
                     "post_adverse_bias_pending": bool(getattr(self, "_post_adverse_bias_pending", False)),

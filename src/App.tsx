@@ -54,6 +54,7 @@ import { KnowledgeView } from './components/KnowledgeBase/KnowledgeView';
 import { TokenView } from './components/TokenManager/TokenView';
 import { LogsDrawer } from './components/Dashboard/LogsDrawer';
 import { ExportModal } from './components/ExportModal/ExportModal';
+import { isMaskedOrEmptyToken, maskBrokerTokenForClient, stripRawSecretsFromBotConfig } from './utils/tokenSecurity';
 import { AuthLandingPage } from './components/Auth/AuthLandingPage';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
@@ -482,26 +483,25 @@ export default function App() {
       return;
     }
 
-    // 1. Save locally for instant offline cache
-    saveConfigs(configs, userId);
-    if (globalRefreshToken) {
-      saveGlobalRefreshToken(globalRefreshToken, userId);
-    }
+    // 1. Save locally for instant offline cache (strictly stripped of raw secrets)
+    const sanitizedConfigs = (configs || []).map((c) => stripRawSecretsFromBotConfig(c));
+    saveConfigs(sanitizedConfigs, userId);
     saveCustomPresets(customPresets, userId);
 
-    // 2. Persist to server user database
+    // 2. Persist to server user database (never resend masked placeholder as a token update)
+    const tokenForSync = !isMaskedOrEmptyToken(globalRefreshToken) ? globalRefreshToken : undefined;
     botApiService.saveUserData(userId, {
-      bots: configs,
-      globalRefreshToken: globalRefreshToken,
+      bots: sanitizedConfigs,
+      ...(tokenForSync ? { globalRefreshToken: tokenForSync } : {}),
       customPresets: customPresets
     });
 
-    // 3. Sync to long_bot_config.json on server for Python background runner
+    // 3. Sync to server user record (server resolves encrypted tokens from vault)
     const payload = {
       userId: userId,
       userEmail: currentUser?.email,
-      refresh_token: globalRefreshToken,
-      bots: (configs || []).map(c => ({
+      ...(tokenForSync ? { refresh_token: tokenForSync } : {}),
+      bots: sanitizedConfigs.map(c => ({
         ...c,
         id: c.id,
         name: c.name,
@@ -509,7 +509,6 @@ export default function App() {
         botType: c.botType || 'antigeil',
         broker: c.broker,
         classCode: c.classCode || (c.botType === 'futures' ? 'SPBFUT' : 'TQBR'),
-        token: globalRefreshToken,
       }))
     };
     botApiService.syncConfig(payload);
@@ -518,6 +517,7 @@ export default function App() {
   // Polling for Python process statuses & live bot state (2000ms, paused in hidden tabs)
   // Low-frequency background polling for server system info & MOEX fallback quotes (5000ms)
   useEffect(() => {
+    if (!currentUser?.id) return;
     let isMounted = true;
     let isPolling = false;
     let lastSlowPoll = 0;
@@ -677,7 +677,7 @@ export default function App() {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [configs]);
+  }, [configs, currentUser?.id]);
 
   // Add Log helper
   const addLog = (
@@ -763,24 +763,9 @@ export default function App() {
 
     addLog(configId, 'action', `Отправка команды запуска Python процесса для ${cfg.name}...`);
 
-    // Resolve token specifically for the bot's broker
-    const botBroker = (cfg.broker || 'bcs') as BrokerType;
-    let botToken = cfg.refreshToken?.trim() || '';
-    if (!botToken && botBroker !== 'paper') {
-      if (cfg.keyId) {
-        const assignedKey = (brokerKeys || []).find((k) => k.id === cfg.keyId) || loadBrokerKeysCache(currentUser?.id).find((k) => k.id === cfg.keyId);
-        if (assignedKey && assignedKey.token && !assignedKey.token.includes('••••')) {
-          botToken = assignedKey.token.trim();
-        }
-      }
-      // If bot has a specific keyId assigned, let backend securely resolve it from vault rather than falling back to global token
-      if (!botToken && !cfg.keyId) {
-        botToken = brokerTokens[botBroker] || loadBrokerToken(botBroker, currentUser?.id) || (botBroker === 'bcs' ? globalRefreshToken : '') || '';
-      }
-    }
-
-    // Call server API with user ID for role limits enforcement
-    const res = await botApiService.startBot(cfg, botToken, currentUser?.id);
+    // Zero-plaintext client pattern: backend resolves encrypted broker credentials strictly from the server vault
+    const cleanCfg = stripRawSecretsFromBotConfig(cfg);
+    const res = await botApiService.startBot(cleanCfg, undefined, currentUser?.id);
     if (res.success) {
       addLog(configId, 'info', `🚀 Фоновый процесс Python запущен (PID: ${res.pid || 'active'})`);
     } else {
@@ -902,27 +887,10 @@ export default function App() {
     addLog(configId, 'info', '⏸ Робот переведен на паузу');
   };
 
-  // Batch START ALL on server
+  // Batch START ALL on server (server resolves encrypted credentials from vault)
   const executeStartAll = async () => {
-    const enrichedConfigs = configs.map((c) => {
-      if (c.refreshToken && !c.refreshToken.includes('••••')) return c;
-      const bKey = (c.broker || 'bcs') as BrokerType;
-      let bToken = '';
-      if (c.keyId) {
-        const assignedKey = (brokerKeys || []).find((k) => k.id === c.keyId) || loadBrokerKeysCache(currentUser?.id).find((k) => k.id === c.keyId);
-        if (assignedKey && assignedKey.token && !assignedKey.token.includes('••••')) {
-          bToken = assignedKey.token.trim();
-        }
-      }
-      if (!bToken) {
-        bToken = brokerTokens[bKey] || loadBrokerToken(bKey, currentUser?.id) || (bKey === 'bcs' || !bKey ? globalRefreshToken : '') || '';
-      }
-      return {
-        ...c,
-        refreshToken: bToken || undefined
-      };
-    });
-    const res = await botApiService.startAllBots(enrichedConfigs, globalRefreshToken, currentUser?.id);
+    const cleanConfigs = configs.map((c) => stripRawSecretsFromBotConfig(c));
+    const res = await botApiService.startAllBots(cleanConfigs, undefined, currentUser?.id);
     if (!res.success) {
       alert(res.message || 'Не удалось запустить всех роботов');
     } else if (res.message) {
@@ -972,20 +940,18 @@ export default function App() {
     configs.forEach((c) => handleStopBot(c.id));
   };
 
-  // Sync config manually
+  // Sync config manually (never transmit raw/masked secrets unnecessarily)
   const handleSyncConfigFile = () => {
     const payload = {
       userId: currentUser?.id,
       userEmail: currentUser?.email,
-      refresh_token: globalRefreshToken,
       bots: configs.map(c => ({
-        ...c,
+        ...stripRawSecretsFromBotConfig(c),
         id: c.id,
         name: c.name,
         ticker: c.ticker,
         botType: c.botType || 'antigeil',
         classCode: c.classCode || (c.botType === 'futures' ? 'SPBFUT' : 'TQBR'),
-        token: globalRefreshToken
       }))
     };
     botApiService.syncConfig(payload);
@@ -1374,24 +1340,29 @@ export default function App() {
     });
   };
 
-  // Save Broker Token (BCS, Tinkoff, Finam, Alor, etc.)
+  // Save Broker Token (Zero-Plaintext Client Pattern: send once to server vault, keep only mask in React state)
   const handleSaveBrokerToken = (token: string, broker: BrokerType = 'bcs') => {
-    saveBrokerToken(broker, token, currentUser?.id);
-    setBrokerTokens((prev) => ({ ...prev, [broker]: token }));
-    if (currentUser?.id && !token.includes('••••') && !token.includes('***')) {
-      botApiService.saveBrokerToken(broker, token, currentUser.id);
+    const trimmed = (token || '').trim();
+    const masked = maskBrokerTokenForClient(trimmed);
+    const isRawToken = !isMaskedOrEmptyToken(trimmed);
+
+    saveBrokerToken(broker, masked, currentUser?.id);
+    setBrokerTokens((prev) => ({ ...prev, [broker]: masked }));
+
+    if (currentUser?.id && isRawToken) {
+      botApiService.saveBrokerToken(broker, trimmed, currentUser.id);
     }
     if (broker === 'bcs') {
-      setGlobalRefreshToken(token);
-      saveGlobalRefreshToken(token, currentUser?.id);
-      if (currentUser?.id) {
+      setGlobalRefreshToken(masked);
+      saveGlobalRefreshToken('', currentUser?.id);
+      if (currentUser?.id && isRawToken) {
         botApiService.saveUserData(currentUser.id, {
-          bots: configs,
-          globalRefreshToken: token
+          bots: configs.map((c) => stripRawSecretsFromBotConfig(c)),
+          globalRefreshToken: trimmed
         });
       }
-      if (!token.includes('••••') && !token.includes('***')) {
-        botApiService.verifyToken(token);
+      if (isRawToken) {
+        botApiService.verifyToken(trimmed);
       }
     }
   };
@@ -1553,8 +1524,10 @@ export default function App() {
             }}
             onDelete={handleDeleteConfig}
             onExport={(cfg) => {
-              setExportModalConfig(cfg);
-              setShowExportModal(true);
+              if (currentUser?.role === 'admin') {
+                setExportModalConfig(cfg);
+                setShowExportModal(true);
+              }
             }}
             onSaveAsPreset={handleOpenSavePresetModal}
             onSimulatePriceChange={handleSimulatePriceChange}
@@ -1742,8 +1715,8 @@ export default function App() {
         />
       )}
 
-      {/* EXPORT PYTHON / CONFIG MODAL */}
-      {showExportModal && (
+      {/* EXPORT PYTHON / CONFIG MODAL (Admin-only) */}
+      {showExportModal && currentUser?.role === 'admin' && (
         <ExportModal
           configs={configs}
           selectedConfig={exportModalConfig}

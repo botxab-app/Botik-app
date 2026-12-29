@@ -1,4 +1,5 @@
 import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
+import { isMaskedOrEmptyToken, stripRawSecretsFromBotConfig } from '../utils/tokenSecurity';
 import {
   BacktestCandlePoint,
   BacktestCapabilities,
@@ -138,10 +139,13 @@ function getClientAuthHeaders(userId?: string): HeadersInit {
 }
 
 export const botApiService = {
-  // 1. Get system info
+  // 1. Get system info (authenticated)
   async getSystemInfo(): Promise<ServerSystemInfo | null> {
     try {
-      const res = await fetch('/api/system');
+      const res = await fetch('/api/system', {
+        headers: getClientAuthHeaders(),
+        credentials: 'include'
+      });
       if (!res.ok) return null;
       const json = await res.json();
       return json.data;
@@ -167,16 +171,18 @@ export const botApiService = {
     }
   },
 
-  // 3. Start a bot process in background
+  // 3. Start a bot process in background (server resolves encrypted token from vault)
   async startBot(config: BotConfig, token?: string, userId?: string): Promise<{ success: boolean; pid?: number; message: string }> {
     try {
+      const cleanConfig = stripRawSecretsFromBotConfig(config);
+      const effectiveToken = token && !isMaskedOrEmptyToken(token) ? token : undefined;
       const res = await fetch(`/api/bots/${config.id}/start`, {
         method: 'POST',
         headers: getClientAuthHeaders(userId),
         credentials: 'include',
         body: JSON.stringify({
-          ...config,
-          token,
+          ...cleanConfig,
+          ...(effectiveToken ? { token: effectiveToken } : {}),
           userId
         })
       });
@@ -200,7 +206,7 @@ export const botApiService = {
     }
   },
 
-  // 5. Start all bots
+  // 5. Start all bots (server resolves encrypted tokens from vault)
   async startAllBots(
     bots: BotConfig[], 
     token?: string, 
@@ -214,11 +220,17 @@ export const botApiService = {
     results?: Array<{ id?: string; success: boolean; pid?: number; message?: string }>;
   }> {
     try {
+      const cleanBots = (bots || []).map((b) => stripRawSecretsFromBotConfig(b));
+      const effectiveToken = token && !isMaskedOrEmptyToken(token) ? token : undefined;
       const res = await fetch('/api/bots/start-all', {
         method: 'POST',
         headers: getClientAuthHeaders(userId),
         credentials: 'include',
-        body: JSON.stringify({ bots, token, userId })
+        body: JSON.stringify({
+          bots: cleanBots,
+          ...(effectiveToken ? { token: effectiveToken } : {}),
+          userId
+        })
       });
       return await res.json();
     } catch (e: any) {
@@ -323,12 +335,13 @@ export const botApiService = {
     }
   },
 
-  // 10. Verify token
+  // 10. Verify token (authenticated)
   async verifyToken(token: string): Promise<{ valid: boolean; message: string }> {
     try {
       const res = await fetch('/api/token/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getClientAuthHeaders(),
+        credentials: 'include',
         body: JSON.stringify({ token })
       });
       return await res.json();

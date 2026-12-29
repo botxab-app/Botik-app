@@ -20,7 +20,14 @@ _SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
 def get_shared_ssl_context() -> ssl.SSLContext:
     global _SHARED_SSL_CONTEXT
     if _SHARED_SSL_CONTEXT is None:
-        _SHARED_SSL_CONTEXT = ssl.create_default_context()
+        try:
+            try:
+                from .tls_utils import create_broker_ssl_context
+            except ImportError:
+                from tls_utils import create_broker_ssl_context
+            _SHARED_SSL_CONTEXT = create_broker_ssl_context("http_client")
+        except Exception:
+            _SHARED_SSL_CONTEXT = ssl.create_default_context()
     return _SHARED_SSL_CONTEXT
 
 try:

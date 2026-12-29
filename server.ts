@@ -21,14 +21,18 @@ import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
 import { dailyDigestService } from './src/server/notifications/dailyDigestService.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
+import { isSensitiveSourcePath, verifyBffSecretHeader } from './src/server/securityMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.disable('x-powered-by');
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 const isProd = process.env.NODE_ENV === 'production';
+const coreOnlyMode = (process.env.CORE_ONLY_MODE || '').trim().toLowerCase() === 'true';
+const bffSharedSecret = (process.env.BFF_SHARED_SECRET || '').trim();
 
 // Security headers and Content Security Policy according to OWASP guidelines
 const CSP_POLICY = [
@@ -37,7 +41,7 @@ const CSP_POLICY = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob: https://images.unsplash.com",
-  "connect-src 'self' https://iss.moex.com ws: wss:",
+  "connect-src 'self' ws: wss:",
   isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -61,6 +65,17 @@ app.use((req, res, next) => {
   next();
 });
 
+// Early Firewall: block probing for Python bot sources, secrets, state files, or path traversal
+app.use((req, res, next) => {
+  if (isSensitiveSourcePath(req.originalUrl || req.path)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Доступ к служебным ресурсам запрещён.'
+    });
+  }
+  next();
+});
+
 // Route-specific large payload parsers (banners, avatar uploads, saved backtest snapshots)
 app.use('/api/admin/banners', express.json({ limit: '15mb' }));
 app.use('/api/banners', express.json({ limit: '15mb' }));
@@ -70,6 +85,22 @@ app.use('/api/backtests', express.json({ limit: '15mb' }));
 // Global conservative body limits for all other endpoints
 app.use(express.json({ limit: '512kb' }));
 app.use(express.urlencoded({ extended: true, limit: '512kb' }));
+
+// When running behind dedicated BFF Gateway (BFF_SHARED_SECRET configured), reject direct unproxied API calls
+if (bffSharedSecret) {
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path.startsWith('/internal/')) {
+      return next();
+    }
+    if (!verifyBffSecretHeader(req.headers['x-bff-secret'], bffSharedSecret)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Direct access to Core API is forbidden. Route requests via BFF Gateway.'
+      });
+    }
+    next();
+  });
+}
 
 // API Routes
 app.use('/api', apiRouter);
@@ -132,7 +163,12 @@ async function startServer() {
   const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
   const useStaticDist = isProd || (hasBuiltDist && process.env.DISABLE_HMR !== 'true');
 
-  if (!useStaticDist) {
+  if (coreOnlyMode) {
+    // Core-only container mode (isolated behind BFF Gateway): never serve frontend static files
+    app.use((_req, res) => {
+      res.status(404).json({ success: false, error: 'Core API node: static assets are served by BFF Gateway.' });
+    });
+  } else if (!useStaticDist) {
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -147,7 +183,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     // Serve static frontend files from dist/
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { dotfiles: 'deny' }));
 
     // SPA fallback to index.html
     app.get('*', (req, res) => {
@@ -168,7 +204,9 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Botik Server] Server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `[Botik Server] ${coreOnlyMode ? 'Core API (BFF-protected)' : 'Server'} running on http://0.0.0.0:${PORT}`
+    );
   });
 
   // Graceful shutdown for PM2 restarts (SIGINT/SIGTERM):

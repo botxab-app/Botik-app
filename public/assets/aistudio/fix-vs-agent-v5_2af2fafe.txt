@@ -1,0 +1,500 @@
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/.env.example fix/.env.example
+--- a/.env.example	2026-12-29 12:24:33.000000000 +0400
++++ b/.env.example	2026-12-29 20:49:18.232658225 +0400
+@@ -203,8 +203,13 @@
+ # DATABASE_SSL_REJECT_UNAUTHORIZED=true
+ # DATABASE_SSL_CA_PATH=/etc/ssl/certs/ca-certificates.crt
+ # SMTP_IGNORE_TLS=false
+-# Путь к CA-бандлу для брокерских WebSocket (включая корневой сертификат НУЦ Минцифры РФ для T-Bank/БКС/Финам/Алор):
+-# BROKER_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
++# ДОПОЛНИТЕЛЬНЫЕ корневые сертификаты для брокерских WebSocket (например, НУЦ Минцифры РФ).
++# Они ДОБАВЛЯЮТСЯ к системному набору (/etc/ssl/certs/ca-certificates.crt или certifi), а не заменяют его.
++# Несколько файлов — через двоеточие. Можно вместо переменной положить файлы в certs/russian_trusted_root_ca.pem
++# и certs/russian_trusted_sub_ca.pem.
++# BROKER_CA_BUNDLE=/opt/botik/certs/russian_trusted_root_ca.pem
++# Максимальный размер state/audit_log.jsonl до ротации в архив (байты, по умолчанию 20 МБ):
++# AUDIT_LOG_MAX_BYTES=20971520
+ # Аварийный флаг отключения проверки TLS брокеров (НЕ использовать в production!):
+ # ALLOW_INSECURE_BROKER_TLS=false
+ # Прямая регистрация POST /api/auth/register без email-кода отключена по умолчанию и всегда в production:
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/src/server/auditLogService.ts fix/src/server/auditLogService.ts
+--- a/src/server/auditLogService.ts	2026-12-29 12:24:33.000000000 +0400
++++ b/src/server/auditLogService.ts	2026-12-29 20:48:06.968726883 +0400
+@@ -155,6 +155,7 @@
+     }
+ 
+     try {
++      this.rotateIfNeeded(params.action);
+       fs.appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, { encoding: 'utf-8', mode: 0o600 });
+       try { fs.chmodSync(this.filePath, 0o600); } catch (_) {}
+     } catch (err: any) {
+@@ -205,6 +206,61 @@
+   }
+ 
+   /**
++   * Ротация файла журнала. Раньше audit_log.jsonl рос без предела и при каждом старте читался целиком
++   * (каждая неудачная попытка входа — новая запись, то есть посторонний мог раздувать файл).
++   * Старый файл переименовывается в архив; новый начинается с подписанной записи audit.log_rotated,
++   * которая продолжает HMAC-цепочку (prevHash = последний хеш архива), поэтому подменить начало нового
++   * файла без ключа нельзя. Лимит — AUDIT_LOG_MAX_BYTES (по умолчанию 20 МБ).
++   */
++  private rotating = false;
++  private rotateIfNeeded(currentAction: string): void {
++    if (this.rotating || currentAction === 'audit.log_rotated') return;
++    const limit = Math.max(1024, parseInt(process.env.AUDIT_LOG_MAX_BYTES || '', 10) || 20 * 1024 * 1024);
++    let size = 0;
++    try {
++      size = fs.statSync(this.filePath).size;
++    } catch {
++      return;
++    }
++    if (size < limit) return;
++    this.rotating = true;
++    try {
++      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
++      const archive = this.filePath.replace(/\.jsonl$/, `.${stamp}.jsonl`);
++      // Хеш последней записи АРХИВА — до добавления текущей (она уже учтена в this.lastHash, но ещё не записана)
++      const pending = this.entries[this.entries.length - 1];
++      const archiveLastHash = pending ? pending.prevHash : this.lastHash;
++      fs.renameSync(this.filePath, archive);
++      // Запись о ротации должна стоять ПЕРЕД текущей: переносим текущую запись в цепочке за неё
++      if (pending) {
++        const rotBase: Omit<AuditLogEntry, 'entryHash'> = {
++          id: `aud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
++          seq: pending.seq,
++          timestamp: new Date().toISOString(),
++          action: 'audit.log_rotated',
++          outcome: 'success',
++          metadata: { archive: path.basename(archive), archiveLastHash },
++          prevHash: archiveLastHash,
++        } as any;
++        const rotEntry: AuditLogEntry = { ...rotBase, entryHash: computeEntryHash(rotBase) };
++        fs.appendFileSync(this.filePath, `${JSON.stringify(rotEntry)}\n`, { encoding: 'utf-8', mode: 0o600 });
++        // Пересчитываем текущую запись: следующий номер и ссылка на запись о ротации
++        const { entryHash: _old, ...rest } = pending;
++        const rebased: Omit<AuditLogEntry, 'entryHash'> = { ...rest, seq: pending.seq + 1, prevHash: rotEntry.entryHash };
++        const rebasedEntry: AuditLogEntry = { ...rebased, entryHash: computeEntryHash(rebased) };
++        Object.assign(pending, rebasedEntry);
++        this.lastHash = rebasedEntry.entryHash;
++        this.lastSeq = rebasedEntry.seq;
++        this.entries.splice(this.entries.length - 1, 0, rotEntry);
++      }
++    } catch (err: any) {
++      console.error('[AuditLogService] Ротация журнала аудита не удалась:', err?.message || err);
++    } finally {
++      this.rotating = false;
++    }
++  }
++
++  /**
+    * Verifies the cryptographic HMAC hash chain integrity across the persisted JSONL log.
+    */
+   public verifyChain(): { valid: boolean; checkedCount: number; brokenAtSeq?: number; reason?: string } {
+@@ -222,7 +278,9 @@
+       }
+     }
+ 
+-    let expectedPrevHash = GENESIS_HASH;
++    // После ротации файл начинается с подписанной записи audit.log_rotated, ссылающейся на хеш архива
++    let expectedPrevHash =
++      source.length > 0 && source[0].action === 'audit.log_rotated' ? source[0].prevHash : GENESIS_HASH;
+     for (let i = 0; i < source.length; i++) {
+       const entry = source[i];
+       if (entry.prevHash !== expectedPrevHash) {
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/src/server/cryptoService.ts fix/src/server/cryptoService.ts
+--- a/src/server/cryptoService.ts	2026-12-29 12:24:33.000000000 +0400
++++ b/src/server/cryptoService.ts	2026-12-29 20:47:33.220533740 +0400
+@@ -6,6 +6,18 @@
+ // Supports zero-downtime key rotation via APP_SECRET_KEY_PREVIOUS
+ const STATE_DIR = path.resolve(process.cwd(), 'state');
+ const KEY_FILE = path.join(STATE_DIR, '.master.key');
++let legacyFileKey: Buffer | null = null;
++let legacyFileWarned = false;
++
++function readLegacyKeyFile(): Buffer | null {
++  try {
++    if (!fs.existsSync(KEY_FILE)) return null;
++    const hex = fs.readFileSync(KEY_FILE, 'utf-8').trim();
++    return hex.length === 64 ? Buffer.from(hex, 'hex') : null;
++  } catch {
++    return null;
++  }
++}
+ 
+ const HKDF_SALT = Buffer.from('botik-fintech-kdf-salt-2026', 'utf-8');
+ const INFO_BROKER_ENC = Buffer.from('botik:broker-token-encryption:v2', 'utf-8');
+@@ -65,12 +77,19 @@
+   if (secretKey && secretKey.length >= 32) {
+     masterKey = crypto.createHash('sha256').update(secretKey).digest();
+     cachedEnvSecret = secretKey;
+-    // Security: If environment key is configured, remove any legacy key file from disk
+-    try {
+-      if (fs.existsSync(KEY_FILE)) {
+-        fs.unlinkSync(KEY_FILE);
+-      }
+-    } catch (_) {}
++    // РАНЬШЕ: при заданном APP_SECRET_KEY файл state/.master.key удалялся. Если ключи брокеров были
++    // зашифрованы ключом из файла (установка работала без APP_SECRET_KEY, а потом его задали), удаление
++    // делало ВСЕ сохранённые ключи брокеров нерасшифровываемыми навсегда. Теперь файл не трогаем и
++    // используем как запасной ключ только для РАСШИФРОВКИ старых данных; новые данные шифруются ключом
++    // из APP_SECRET_KEY. Удалить файл можно вручную, когда все ключи перешифрованы (см. reencryptSensitive).
++    legacyFileKey = readLegacyKeyFile();
++    if (legacyFileKey && !legacyFileKey.equals(masterKey) && !legacyFileWarned) {
++      legacyFileWarned = true;
++      console.warn(
++        '[CryptoService] Найден state/.master.key, отличный от APP_SECRET_KEY: он используется только для ' +
++          'расшифровки старых данных. Удалите файл вручную после перешифрования ключей брокеров.'
++      );
++    }
+     return masterKey;
+   }
+ 
+@@ -196,17 +215,11 @@
+   const [, version, ivHex, authTagHex, ciphertextHex] = parts;
+   const primaryRoot = ensureMasterKey();
+   const prevRoot = getPreviousMasterKey();
++  const fileRoot = legacyFileKey && !legacyFileKey.equals(primaryRoot) ? legacyFileKey : null;
++  const roots: Buffer[] = [primaryRoot, ...(prevRoot ? [prevRoot] : []), ...(fileRoot ? [fileRoot] : [])];
+ 
+   const candidateKeys: Buffer[] =
+-    version === 'v2'
+-      ? [
+-          deriveDomainKey(primaryRoot, INFO_BROKER_ENC),
+-          ...(prevRoot ? [deriveDomainKey(prevRoot, INFO_BROKER_ENC)] : []),
+-        ]
+-      : [
+-          primaryRoot,
+-          ...(prevRoot ? [prevRoot] : []),
+-        ];
++    version === 'v2' ? roots.map((r) => deriveDomainKey(r, INFO_BROKER_ENC)) : roots;
+ 
+   for (const candidateKey of candidateKeys) {
+     const plain = tryAesGcmDecrypt(candidateKey, ivHex, authTagHex, ciphertextHex);
+@@ -349,4 +362,5 @@
+ export function _resetCryptoCacheForTesting(): void {
+   masterKey = null;
+   cachedEnvSecret = null;
++  legacyFileKey = null;
+ }
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/tests/test_security_followup.test.ts fix/tests/test_security_followup.test.ts
+--- a/tests/test_security_followup.test.ts	1970-01-01 04:00:00.000000000 +0400
++++ b/tests/test_security_followup.test.ts	2026-12-29 20:48:27.405060956 +0400
+@@ -0,0 +1,84 @@
++/**
++ * Тесты исправлений поверх фаз 0–2 (29.12.2026).
++ * Запуск: npx tsx --test tests/test_security_followup.test.ts
++ */
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'fs';
++import os from 'os';
++import path from 'path';
++import crypto from 'crypto';
++
++const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-sec2-'));
++process.chdir(tmpRoot);
++delete process.env.APP_SECRET_KEY;
++delete process.env.APP_SECRET_KEY_PREVIOUS;
++const prevNodeEnv = process.env.NODE_ENV;
++process.env.NODE_ENV = 'test';
++
++const cryptoSvc = await import('../src/server/cryptoService');
++
++test('APP_SECRET_KEY, заданный позже: state/.master.key не удаляется, старые ключи брокеров расшифровываются', () => {
++  cryptoSvc._resetCryptoCacheForTesting();
++  // 1. Установка работает без APP_SECRET_KEY — ключ в файле
++  const encWithFileKey = cryptoSvc.encryptSensitive('bcs_refresh_token_from_file_key');
++  const keyFile = path.join(process.cwd(), 'state', '.master.key');
++  assert.ok(fs.existsSync(keyFile), 'файл ключа создан');
++
++  // 2. Владелец задаёт APP_SECRET_KEY (как требует production)
++  process.env.APP_SECRET_KEY = 'new-production-secret-key-0123456789-abcdef';
++  cryptoSvc._resetCryptoCacheForTesting();
++  try {
++    assert.equal(cryptoSvc.decryptSensitive(encWithFileKey), 'bcs_refresh_token_from_file_key');
++    assert.ok(fs.existsSync(keyFile), 'файл ключа НЕ должен удаляться — иначе старые ключи потеряны навсегда');
++    // Новые данные шифруются ключом из APP_SECRET_KEY
++    const fresh = cryptoSvc.encryptSensitive('new-token');
++    fs.renameSync(keyFile, keyFile + '.bak');
++    cryptoSvc._resetCryptoCacheForTesting();
++    assert.equal(cryptoSvc.decryptSensitive(fresh), 'new-token', 'новые данные не зависят от файла');
++    fs.renameSync(keyFile + '.bak', keyFile);
++  } finally {
++    delete process.env.APP_SECRET_KEY;
++    cryptoSvc._resetCryptoCacheForTesting();
++  }
++});
++
++test('журнал аудита: ротация по размеру, архив сохраняется, HMAC-цепочка проверяется', async () => {
++  process.env.APP_SECRET_KEY = 'audit-test-secret-key-0123456789-abcdefgh';
++  cryptoSvc._resetCryptoCacheForTesting();
++  process.env.AUDIT_LOG_MAX_BYTES = '4096';
++  const { auditLogService } = await import('../src/server/auditLogService');
++  for (let i = 0; i < 60; i++) {
++    auditLogService.record({ action: 'auth.login.failed', actorEmail: `u${i}@example.com`, ip: '198.51.100.1', outcome: 'failure', metadata: { i } });
++  }
++  const stateDir = path.join(process.cwd(), 'state');
++  const files = fs.readdirSync(stateDir).filter((f) => f.startsWith('audit_log'));
++  const archives = files.filter((f) => f !== 'audit_log.jsonl');
++  assert.ok(archives.length >= 1, `должен появиться архив, файлы: ${files.join(', ')}`);
++  const current = fs.statSync(path.join(stateDir, 'audit_log.jsonl')).size;
++  assert.ok(current < 4096 * 2, `текущий файл ограничен по размеру (${current})`);
++  const v = auditLogService.verifyChain();
++  assert.equal(v.valid, true, JSON.stringify(v));
++
++  // Подмена записи в текущем файле обнаруживается
++  const fp = path.join(stateDir, 'audit_log.jsonl');
++  const lines = fs.readFileSync(fp, 'utf-8').trim().split('\n');
++  const tampered = JSON.parse(lines[lines.length - 1]);
++  tampered.actorEmail = 'attacker@example.com';
++  lines[lines.length - 1] = JSON.stringify(tampered);
++  fs.writeFileSync(fp, lines.join('\n') + '\n');
++  assert.equal(auditLogService.verifyChain().valid, false);
++
++  // Удаление начала файла (включая запись о ротации) обнаруживается
++  const fresh = fs.readFileSync(fp, 'utf-8').trim().split('\n');
++  fresh[fresh.length - 1] = lines[lines.length - 1].replace('attacker@example.com', tampered.actorEmail);
++  fs.writeFileSync(fp, fresh.slice(2).join('\n') + '\n');
++  assert.equal(auditLogService.verifyChain().valid, false);
++  delete process.env.AUDIT_LOG_MAX_BYTES;
++  delete process.env.APP_SECRET_KEY;
++});
++
++test.after(() => {
++  process.env.NODE_ENV = prevNodeEnv;
++  void crypto;
++});
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/tests/test_tls_ca_bundle.py fix/tests/test_tls_ca_bundle.py
+--- a/tests/test_tls_ca_bundle.py	1970-01-01 04:00:00.000000000 +0400
++++ b/tests/test_tls_ca_bundle.py	2026-12-29 20:49:02.449062210 +0400
+@@ -0,0 +1,118 @@
++# -*- coding: utf-8 -*-
++"""
++Дополнительный корневой сертификат (НУЦ Минцифры) должен ДОБАВЛЯТЬСЯ к системному набору, а не заменять его.
++
++Раньше tls_utils брал первый найденный файл: если задан BROKER_CA_BUNDLE (или лежит
++certs/russian_trusted_root_ca.pem), системный набор не загружался — и брокеры с обычными публичными
++сертификатами переставали подключаться. Тест поднимает два локальных TLS-сервера: один подписан
++«системным» УЦ (SSL_CERT_FILE), другой — «российским» (BROKER_CA_BUNDLE).
++"""
++import os
++import shutil
++import socket
++import ssl
++import subprocess
++import sys
++import tempfile
++import threading
++import unittest
++
++sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
++
++from trading_bot import tls_utils  # noqa: E402
++
++
++def _run(cmd):
++    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++
++
++@unittest.skipUnless(shutil.which("openssl"), "нужен openssl")
++class TestTlsCaBundle(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.dir = tempfile.mkdtemp(prefix="botik-tls-")
++        d = cls.dir
++        for n in ("sys", "ru"):
++            _run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/ca_{n}.key",
++                  "-out", f"{d}/ca_{n}.pem", "-days", "2", "-subj", f"/CN=Test CA {n}",
++                  "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
++                  "-addext", "subjectKeyIdentifier=hash"])
++            _run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{d}/srv_{n}.key",
++                  "-out", f"{d}/srv_{n}.csr", "-subj", "/CN=localhost"])
++            with open(f"{d}/ext.cnf", "w") as f:
++                f.write("subjectAltName=DNS:localhost\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
++                        "extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n")
++            _run(["openssl", "x509", "-req", "-in", f"{d}/srv_{n}.csr", "-CA", f"{d}/ca_{n}.pem", "-CAkey",
++                  f"{d}/ca_{n}.key", "-CAcreateserial", "-out", f"{d}/srv_{n}.pem", "-days", "2",
++                  "-extfile", f"{d}/ext.cnf"])
++        cls.ports = {}
++        for n in ("sys", "ru"):
++            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++            ctx.load_cert_chain(f"{d}/srv_{n}.pem", f"{d}/srv_{n}.key")
++            s = socket.socket()
++            s.bind(("127.0.0.1", 0))
++            s.listen(16)
++            cls.ports[n] = s.getsockname()[1]
++
++            def loop(sock=s, c=ctx):
++                while True:
++                    try:
++                        conn, _ = sock.accept()
++                    except OSError:
++                        return
++                    try:
++                        c.wrap_socket(conn, server_side=True).close()
++                    except Exception:
++                        pass
++
++            threading.Thread(target=loop, daemon=True).start()
++
++    def setUp(self):
++        self._env = {k: os.environ.get(k) for k in ("SSL_CERT_FILE", "BROKER_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
++                                                    "ALLOW_INSECURE_BROKER_TLS")}
++        os.environ["SSL_CERT_FILE"] = f"{self.dir}/ca_sys.pem"
++        os.environ.pop("REQUESTS_CA_BUNDLE", None)
++        os.environ.pop("ALLOW_INSECURE_BROKER_TLS", None)
++        tls_utils._COMBINED_CACHE.clear()
++
++    def tearDown(self):
++        for k, v in self._env.items():
++            if v is None:
++                os.environ.pop(k, None)
++            else:
++                os.environ[k] = v
++
++    def _connect(self, port, use_ws_opts):
++        if use_ws_opts:
++            opt = tls_utils.get_broker_ws_sslopt("test")
++            ctx = ssl.create_default_context(cafile=opt.get("ca_certs")) if opt.get("ca_certs") else ssl.create_default_context()
++        else:
++            ctx = tls_utils.create_broker_ssl_context("test")
++        try:
++            with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
++                with ctx.wrap_socket(raw, server_hostname="localhost"):
++                    return True
++        except (ssl.SSLError, OSError):
++            return False
++
++    def test_without_extra_ca_only_public_brokers(self):
++        os.environ.pop("BROKER_CA_BUNDLE", None)
++        for ws in (False, True):
++            self.assertTrue(self._connect(self.ports["sys"], ws))
++            self.assertFalse(self._connect(self.ports["ru"], ws))
++
++    def test_extra_ca_is_added_not_replacing_system(self):
++        os.environ["BROKER_CA_BUNDLE"] = f"{self.dir}/ca_ru.pem"
++        for ws in (False, True):
++            self.assertTrue(self._connect(self.ports["sys"], ws), "публичный брокер должен подключаться")
++            self.assertTrue(self._connect(self.ports["ru"], ws), "брокер с сертификатом Минцифры должен подключаться")
++
++    def test_verification_is_enforced(self):
++        os.environ.pop("BROKER_CA_BUNDLE", None)
++        ctx = tls_utils.create_broker_ssl_context("test")
++        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
++        self.assertTrue(ctx.check_hostname)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN -x docs-2026-12-29-v5 -x РЕВЬЮ-безопасность-фазы-0-2-2026-12-29.md x/Botik-app-main-full/trading_bot/tls_utils.py fix/trading_bot/tls_utils.py
+--- a/trading_bot/tls_utils.py	2026-12-29 12:24:33.000000000 +0400
++++ b/trading_bot/tls_utils.py	2026-12-29 20:46:36.688547723 +0400
+@@ -24,16 +24,14 @@
+     return os.environ.get("ALLOW_INSECURE_BROKER_TLS", "").strip().lower() in ("1", "true", "yes")
+ 
+ 
+-def resolve_ca_bundle_path() -> Optional[str]:
+-    candidates = [
+-        os.environ.get("BROKER_CA_BUNDLE", "").strip(),
++def _system_ca_bundle() -> Optional[str]:
++    """Полный набор доверенных корневых сертификатов (системный или certifi)."""
++    for candidate in (
+         os.environ.get("SSL_CERT_FILE", "").strip(),
+         os.environ.get("REQUESTS_CA_BUNDLE", "").strip(),
+-        os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "").strip(),
+-        os.path.join(os.getcwd(), "certs", "russian_trusted_root_ca.pem"),
+         "/etc/ssl/certs/ca-certificates.crt",
+-    ]
+-    for candidate in candidates:
++        "/etc/pki/tls/certs/ca-bundle.crt",
++    ):
+         if candidate and os.path.isfile(candidate):
+             return candidate
+     try:
+@@ -47,6 +45,70 @@
+     return None
+ 
+ 
++def _extra_ca_files() -> list:
++    """
++    ДОПОЛНИТЕЛЬНЫЕ корневые сертификаты (например, НУЦ Минцифры). Они добавляются к системному набору,
++    а не заменяют его: раньше первый найденный файл (BROKER_CA_BUNDLE или certs/russian_trusted_root_ca.pem)
++    использовался ВМЕСТО системного набора, и брокеры с обычными публичными сертификатами переставали
++    подключаться.
++    """
++    out = []
++    raw = os.environ.get("BROKER_CA_BUNDLE", "").strip()
++    for part in [x.strip() for x in raw.split(os.pathsep) if x.strip()] if raw else []:
++        if os.path.isfile(part):
++            out.append(part)
++        else:
++            logger.warning("[TLS] BROKER_CA_BUNDLE: файл не найден: %s", part)
++    certs_dir = os.path.join(os.getcwd(), "certs")
++    for name in ("russian_trusted_root_ca.pem", "russian_trusted_sub_ca.pem"):
++        path = os.path.join(certs_dir, name)
++        if os.path.isfile(path) and path not in out:
++            out.append(path)
++    return out
++
++
++_COMBINED_CACHE: Dict[str, str] = {}
++
++
++def resolve_ca_bundle_path() -> Optional[str]:
++    """
++    Путь к файлу сертификатов для websocket-client (ему нужен ОДИН файл): системный набор + дополнительные.
++    Без дополнительных — просто системный набор.
++    """
++    system = _system_ca_bundle()
++    extras = _extra_ca_files()
++    if not extras:
++        return system
++    parts = ([system] if system else []) + extras
++    key = "|".join(f"{p}:{os.path.getmtime(p)}" for p in parts)
++    cached = _COMBINED_CACHE.get(key)
++    if cached and os.path.isfile(cached):
++        return cached
++    try:
++        import hashlib
++        import tempfile
++
++        blob = b""
++        for p in parts:
++            with open(p, "rb") as f:
++                data = f.read()
++            blob += data if data.endswith(b"\n") else data + b"\n"
++        digest = hashlib.sha256(blob).hexdigest()[:16]
++        target_dir = os.path.join(tempfile.gettempdir(), "botik-ca")
++        os.makedirs(target_dir, mode=0o700, exist_ok=True)
++        target = os.path.join(target_dir, f"combined-{digest}.pem")
++        if not os.path.isfile(target):
++            tmp = target + f".{os.getpid()}.tmp"
++            with open(tmp, "wb") as f:
++                f.write(blob)
++            os.replace(tmp, target)
++        _COMBINED_CACHE[key] = target
++        return target
++    except Exception as e:
++        logger.error("[TLS] не удалось собрать общий набор сертификатов: %s", e)
++        return system
++
++
+ def create_broker_ssl_context(broker_name: str = "broker") -> ssl.SSLContext:
+     """
+     Create a verified TLS 1.2+ SSLContext for broker connections.
+@@ -67,8 +129,13 @@
+         ctx.verify_mode = ssl.CERT_NONE
+         return ctx
+ 
+-    ca_bundle = resolve_ca_bundle_path()
+-    ctx = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else ssl.create_default_context()
++    system = _system_ca_bundle()
++    ctx = ssl.create_default_context(cafile=system) if system else ssl.create_default_context()
++    for extra in _extra_ca_files():
++        try:
++            ctx.load_verify_locations(cafile=extra)
++        except Exception as e:
++            logger.error("[TLS] не удалось загрузить дополнительный сертификат %s: %s", extra, e)
+     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+     ctx.check_hostname = True
+     ctx.verify_mode = ssl.CERT_REQUIRED

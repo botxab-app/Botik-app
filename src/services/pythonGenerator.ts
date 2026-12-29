@@ -7,7 +7,7 @@ export function generateBotConfigJson(config: BotConfig, allConfigs?: BotConfig[
   const configsToExport = allConfigs && allConfigs.length > 0 ? allConfigs : [config];
   
   const payload = {
-    refresh_token: config.refreshToken || "ВСТАВЬТЕ_ВАШ_REFRESH_TOKEN_ИЗ_БКС",
+    refresh_token: "ВСТАВЬТЕ_ВАШ_REFRESH_TOKEN_ИЗ_БКС",
     last_update: new Date().toISOString(),
     primary_bot: {
       ticker: config.ticker,
@@ -63,7 +63,7 @@ CONFIG = {
     "P": ${config.P},
     "Z": ${config.Z},
     "order_type": "${config.orderType}",
-    "refresh_token": "${config.refreshToken || ''}"
+    "refresh_token": ""
 }
 
 def main():
@@ -113,7 +113,7 @@ export function generateMultiBotRunnerScript(configs: BotConfig[]): string {
       P: c.P,
       Z: c.Z,
       order_type: c.orderType,
-      refresh_token: c.refreshToken || null
+      refresh_token: null
     })),
     null,
     4

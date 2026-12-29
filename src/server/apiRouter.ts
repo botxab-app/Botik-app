@@ -21,6 +21,7 @@ import { backtestService, BacktestHttpError } from './backtestService';
 import { backtestStore } from './backtestStore';
 import { auditLogService } from './auditLogService';
 import { isSameBroker, resolveMergedBrokerAccountId } from '../utils/brokerAccountHelpers';
+import { createRateLimitMiddleware } from './securityMiddleware';
 
 export const apiRouter = express.Router();
 
@@ -336,10 +337,46 @@ apiRouter.use((req: Request, res: Response, next) => {
   next();
 });
 
-// 1. System info & status
+// Global API Rate Limiter (protects all public & authenticated API routes against scraping/abuse)
+const globalApiLimiter = createRateLimitMiddleware({
+  windowMs: 60_000,
+  maxRequests: Number(process.env.API_RATE_LIMIT_PER_MIN || 300) || 300,
+  keyGenerator: (req) => `api:${getClientIp(req)}`,
+  skip: (req) =>
+    req.path === '/health' ||
+    req.path.startsWith('/internal/') ||
+    req.path === '/notifications/stream' ||
+    req.path.endsWith('/stream'),
+  message: 'Превышен лимит запросов к API. Пожалуйста, подождите минуту.',
+});
+apiRouter.use(globalApiLimiter.middleware);
+
+// 0. Lightweight liveness probe (no internal host or runtime details)
+apiRouter.get('/health', (_req: Request, res: Response) => {
+  res.json({ success: true, ok: true });
+});
+
+// 1. System info & status (authenticated; full host/shard details restricted to admin)
 apiRouter.get('/system', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+    }
+
     const info = botProcessManager.getSystemInfo();
+    if (caller.user.role !== 'admin') {
+      return res.json({
+        success: true,
+        data: {
+          activeProcessesCount: info.activeProcessesCount,
+          serverUptime: info.serverUptime,
+          hasPythonScript: true,
+          hasConfigFile: true
+        }
+      });
+    }
+
     res.json({
       success: true,
       data: {
@@ -2190,9 +2227,13 @@ apiRouter.get('/config/read', (req: Request, res: Response) => {
   }
 });
 
-// 11. Verify BCS Token
+// 11. Verify BCS Token (authenticated)
 apiRouter.post('/token/verify', (req: Request, res: Response) => {
   try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({ valid: false, message: 'Требуется авторизация' });
+    }
     const token = req.body.token;
     if (!token || typeof token !== 'string' || token.trim().length < 20) {
       return res.json({

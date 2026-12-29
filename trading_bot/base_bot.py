@@ -373,8 +373,15 @@ class BCSBaseBot:
 
                 class TLSAdapter(HTTPAdapter):
                     def init_poolmanager(self, *args, **kwargs):
-                        context = ssl.create_default_context()
-                        context.minimum_version = ssl.TLSVersion.TLSv1_2
+                        try:
+                            try:
+                                from .tls_utils import create_broker_ssl_context
+                            except ImportError:
+                                from tls_utils import create_broker_ssl_context
+                            context = create_broker_ssl_context("base_bot")
+                        except Exception:
+                            context = ssl.create_default_context()
+                            context.minimum_version = ssl.TLSVersion.TLSv1_2
                         kwargs['ssl_context'] = context
                         return super().init_poolmanager(*args, **kwargs)
 
@@ -1157,17 +1164,40 @@ class BCSBaseBot:
         try:
             if not isinstance(data, dict):
                 return
-            ticker = str(data.get("ticker") or self.ticker or "").strip().upper()
+            nested_data = data.get("data") if isinstance(data.get("data"), dict) else {}
+            nested_quote = data.get("quote") if isinstance(data.get("quote"), dict) else {}
+            ticker = str(
+                data.get("ticker")
+                or nested_data.get("ticker")
+                or nested_quote.get("ticker")
+                or self.ticker
+                or ""
+            ).strip().upper()
             if self.ticker and ticker and ticker != str(self.ticker).strip().upper():
                 return
-            try:
-                buy_depo = float(data.get("buyDepo") or 0.0)
-            except (TypeError, ValueError):
-                buy_depo = 0.0
-            try:
-                sell_depo = float(data.get("sellDepo") or 0.0)
-            except (TypeError, ValueError):
-                sell_depo = 0.0
+
+            sources = [data]
+            if nested_data:
+                sources.append(nested_data)
+            if nested_quote:
+                sources.append(nested_quote)
+
+            def _pick_margin(keys: Tuple[str, ...]) -> float:
+                for src in sources:
+                    for k in keys:
+                        raw = src.get(k)
+                        if raw is None or raw == "":
+                            continue
+                        try:
+                            val = float(raw)
+                            if val > 0:
+                                return val
+                        except (TypeError, ValueError):
+                            continue
+                return 0.0
+
+            buy_depo = _pick_margin(("buyDepo", "buy_depo", "initialMarginOnBuy", "initial_margin_buy", "buyMargin", "initialMargin", "depo"))
+            sell_depo = _pick_margin(("sellDepo", "sell_depo", "initialMarginOnSell", "initial_margin_sell", "sellMargin", "initialMargin", "depo"))
             if buy_depo <= 0 and sell_depo <= 0:
                 return
             adapter = getattr(self, "adapter", None)
@@ -2055,6 +2085,10 @@ class BCSBaseBot:
             logger.debug(f"[Финам TradesStream] Ошибка обработки сделки: {e}")
 
     def _start_orderbook_websocket(self):
+        if not str(getattr(self, "ticker", "") or "").strip():
+            # Тикер ещё не назначен (например, на раннем этапе BCSBaseBot.__init__) —
+            # дожидаемся повторного вызова из MABot.__init__ после загрузки параметров инструмента.
+            return
         if self.orderbook_ws_thread is not None and self.orderbook_ws_thread.is_alive():
             return
 
@@ -2071,11 +2105,18 @@ class BCSBaseBot:
                         await asyncio.sleep(reconnect_delay)
                         continue
 
+                    class_code = str(getattr(self, 'class_code', 'TQBR') or 'TQBR').strip().upper()
                     subscribe_message = {
                         "subscribeType": 0,
                         "dataType": 0,
                         "depth": self.order_book_depth,
-                        "instruments": [{"ticker": self.ticker, "classCode": getattr(self, 'class_code', 'TQBR') or 'TQBR'}]
+                        "instruments": [{"ticker": self.ticker, "classCode": class_code}]
+                    }
+                    is_futures_cc = class_code in ("SPBFUT", "RFUD", "FUT", "FORTS")
+                    quotes_subscribe_message = {
+                        "subscribeType": 0,
+                        "dataType": 3,
+                        "instruments": [{"ticker": self.ticker, "classCode": class_code}]
                     }
 
                     connect_kwargs = {
@@ -2097,17 +2138,23 @@ class BCSBaseBot:
                         self.orderbook_ws = ws
                         self.orderbook_ws_connected = True
                         await ws.send(json.dumps(subscribe_message))
+                        if is_futures_cc:
+                            await ws.send(json.dumps(quotes_subscribe_message))
 
                         async for message in ws:
                             if not self.is_active:
                                 break
                             try:
                                 data = json.loads(message)
+                                if data.get("errors"):
+                                    logger.warning(f"[OrderBookWS] БКС WS ошибка: {data.get('errors')}")
                                 response_type = data.get("responseType")
                                 if response_type == "OrderBookSuccess":
                                     self.order_book_subscribed = True
                                 elif response_type == "OrderBook":
                                     self._process_orderbook_data(data)
+                                elif response_type == "Quotes":
+                                    self._on_quotes_update(data)
                             except Exception:
                                 pass
                 except Exception as exc:

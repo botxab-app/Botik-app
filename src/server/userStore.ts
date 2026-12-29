@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import { encryptSensitive, decryptSensitive, maskToken, isEncryptedPayload } from './cryptoService';
+import { encryptSensitive, decryptSensitive, maskToken, isEncryptedPayload, needsReencryption, reencryptSensitive } from './cryptoService';
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 import { isSameBroker } from '../utils/brokerAccountHelpers';
@@ -353,14 +353,11 @@ class UserStore {
             u.passwordHash = hashPassword(u.passwordHash);
             updated = true;
           }
-          // Auto-migration: encrypt any existing unencrypted tokens
-          if (u.globalRefreshToken && !isEncryptedPayload(u.globalRefreshToken)) {
-            console.log(`[UserStore] Encrypting legacy plaintext broker token for ${u.email}...`);
-            const encrypted = encryptSensitive(u.globalRefreshToken);
-            if (encrypted) {
-              u.globalRefreshToken = encrypted;
-              updated = true;
-            }
+          // Auto-migration: encrypt plaintext tokens and re-encrypt enc:v1 / previous-key / legacy .master.key tokens
+          const reencryptedCount = this.reencryptUserBrokerSecrets(u);
+          if (reencryptedCount > 0) {
+            console.log(`[UserStore] Re-encrypted ${reencryptedCount} broker token(s) for ${u.email} under active master key.`);
+            updated = true;
           }
           // Auto-migration: ensure tokenVersion is set for instant session revocation
           if (u.tokenVersion === undefined || typeof u.tokenVersion !== 'number') {
@@ -398,6 +395,92 @@ class UserStore {
       console.error('[UserStore] Error initializing users.json:', e);
       throw e;
     }
+  }
+
+  /**
+   * Re-encrypts any plaintext, enc:v1:, previous-key, or legacy .master.key broker credentials
+   * belonging to a user under the currently active master key. Returns count of updated tokens.
+   */
+  private reencryptUserBrokerSecrets(user: StoredUser, onBotUpdated?: (bot: any) => void): number {
+    let count = 0;
+
+    if (user.globalRefreshToken && needsReencryption(user.globalRefreshToken)) {
+      const updated = reencryptSensitive(user.globalRefreshToken);
+      if (updated && updated !== user.globalRefreshToken) {
+        user.globalRefreshToken = updated;
+        count++;
+      }
+    }
+
+    if (user.brokerTokens && typeof user.brokerTokens === 'object') {
+      for (const [broker, token] of Object.entries(user.brokerTokens)) {
+        if (typeof token === 'string' && needsReencryption(token)) {
+          const updated = reencryptSensitive(token);
+          if (updated && updated !== token) {
+            (user.brokerTokens as Record<string, string>)[broker] = updated;
+            count++;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(user.brokerKeys)) {
+      for (const keyRec of user.brokerKeys) {
+        if (keyRec && typeof keyRec.token === 'string' && needsReencryption(keyRec.token)) {
+          const updated = reencryptSensitive(keyRec.token);
+          if (updated && updated !== keyRec.token) {
+            keyRec.token = updated;
+            count++;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(user.bots)) {
+      for (const bot of user.bots) {
+        if (bot && typeof bot.token === 'string' && needsReencryption(bot.token)) {
+          const updated = reencryptSensitive(bot.token);
+          if (updated && updated !== bot.token) {
+            bot.token = updated;
+            count++;
+            if (onBotUpdated) onBotUpdated(bot);
+          }
+        }
+      }
+    }
+
+    return count;
+  }
+
+  /**
+   * Re-encrypts all users' broker tokens under the active APP_SECRET_KEY and persists changes.
+   * Useful after migrating from state/.master.key to APP_SECRET_KEY or rotating APP_SECRET_KEY.
+   */
+  public reencryptAllBrokerSecrets(): { usersUpdated: number; tokensReencrypted: number } {
+    const users = this.getUsers();
+    let usersUpdated = 0;
+    let tokensReencrypted = 0;
+
+    for (const u of users) {
+      const count = this.reencryptUserBrokerSecrets(u, (bot) => {
+        if (this.isPgActive) {
+          this.syncBotToPostgres(u.id, bot).catch(() => {});
+        }
+      });
+      if (count > 0) {
+        usersUpdated++;
+        tokensReencrypted += count;
+        if (this.isPgActive) {
+          this.syncUserToPostgres(u).catch(() => {});
+        }
+      }
+    }
+
+    if (usersUpdated > 0) {
+      this.saveUsers(users);
+    }
+
+    return { usersUpdated, tokensReencrypted };
   }
 
   /**
@@ -813,9 +896,18 @@ class UserStore {
           };
         });
 
-        // Ensure newly merged tokens or healed bots are persisted back to PostgreSQL
+        // Re-encrypt any legacy/previous/file-key broker tokens under the active APP_SECRET_KEY
+        // and persist newly merged tokens or healed bots back to PostgreSQL
+        let pgReencryptedTotal = 0;
         for (const lu of loadedUsers) {
+          const count = this.reencryptUserBrokerSecrets(lu, (bot) => {
+            this.syncBotToPostgres(lu.id, bot).catch(() => {});
+          });
+          pgReencryptedTotal += count;
           this.syncUserToPostgres(lu).catch(() => {});
+        }
+        if (pgReencryptedTotal > 0) {
+          console.log(`[UserStore] Auto-migrated ${pgReencryptedTotal} broker token(s) under active master key.`);
         }
 
         this.usersCache = loadedUsers;
@@ -1894,12 +1986,14 @@ class UserStore {
       return isNaN(n) ? fallback : n;
     };
 
+    const brokerNorm = String(bot.broker || 'bcs').trim().toLowerCase();
     const sigObj: Record<string, any> = {
       botType,
       ticker: String(bot.ticker || 'SBER').trim().toUpperCase(),
-      broker: String(bot.broker || 'bcs').trim().toLowerCase(),
-      brokerAccountId: String(bot.brokerAccountId || bot.accountId || '').trim(),
-      keyId: String(bot.keyId || '').trim(),
+      broker: brokerNorm,
+      // Смена просроченного API-ключа (keyId) и пользовательской метки ключа БКС не меняют торговые настройки
+      // и не должны сбрасывать состояние робота / историю сделок / Bias.
+      brokerAccountId: brokerNorm === 'bcs' ? '' : String(bot.brokerAccountId || bot.accountId || '').trim(),
       orderType: bot.orderType === 'limit' ? 'limit' : 'market',
     };
 
@@ -2035,6 +2129,7 @@ class UserStore {
             preservedState.multik_state = {
               position_side: parsed.multik_state.position_side || parsed.position_side || 'LONG',
               own_position_confirmed: Boolean(parsed.multik_state.own_position_confirmed ?? parsed.own_position_confirmed),
+              bias_entry_used: true,
               post_adverse_bias_pending: false,
               adverse_exit_bar_key: null,
               adverse_exit_locked_side: null,
@@ -2210,12 +2305,15 @@ class UserStore {
         settingsChanged = true;
         const prevClassCode = String(beforeNormalized.classCode || (beforeNormalized.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
         const nextClassCode = String(sanitizedBot.classCode || (sanitizedBot.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
+        const prevBroker = String(beforeNormalized.broker || 'bcs').trim().toLowerCase();
+        const nextBroker = String(sanitizedBot.broker || 'bcs').trim().toLowerCase();
+        const prevAcc = prevBroker === 'bcs' ? '' : String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim();
+        const nextAcc = nextBroker === 'bcs' ? '' : String(sanitizedBot.brokerAccountId || sanitizedBot.accountId || '').trim();
         const identityChanged =
           String(beforeNormalized.ticker || '').trim().toUpperCase() !== sanitizedBot.ticker ||
           prevClassCode !== nextClassCode ||
-          String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(sanitizedBot.broker || 'bcs').trim().toLowerCase() ||
-          String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(sanitizedBot.brokerAccountId || sanitizedBot.accountId || '').trim() ||
-          String(beforeNormalized.keyId || '').trim() !== String(sanitizedBot.keyId || '').trim() ||
+          prevBroker !== nextBroker ||
+          prevAcc !== nextAcc ||
           String(beforeNormalized.botType || 'antigeil').trim().toLowerCase() !== String(sanitizedBot.botType || 'antigeil').trim().toLowerCase();
         sanitizedBot.state = this.resetBotStateAndLogsOnConfigChange(botId, identityChanged);
       }
@@ -2333,12 +2431,15 @@ class UserStore {
           if (prevSig !== nextSig) {
             const prevClassCode = String(beforeNormalized.classCode || (beforeNormalized.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
             const nextClassCode = String(merged.classCode || (merged.botType === 'futures' ? 'SPBFUT' : 'TQBR')).trim().toUpperCase();
+            const prevBroker = String(beforeNormalized.broker || 'bcs').trim().toLowerCase();
+            const nextBroker = String(merged.broker || 'bcs').trim().toLowerCase();
+            const prevAcc = prevBroker === 'bcs' ? '' : String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim();
+            const nextAcc = nextBroker === 'bcs' ? '' : String(merged.brokerAccountId || merged.accountId || '').trim();
             const identityChanged =
               String(beforeNormalized.ticker || '').trim().toUpperCase() !== String(merged.ticker || '').trim().toUpperCase() ||
               prevClassCode !== nextClassCode ||
-              String(beforeNormalized.broker || 'bcs').trim().toLowerCase() !== String(merged.broker || 'bcs').trim().toLowerCase() ||
-              String(beforeNormalized.brokerAccountId || beforeNormalized.accountId || '').trim() !== String(merged.brokerAccountId || merged.accountId || '').trim() ||
-              String(beforeNormalized.keyId || '').trim() !== String(merged.keyId || '').trim() ||
+              prevBroker !== nextBroker ||
+              prevAcc !== nextAcc ||
               String(beforeNormalized.botType || 'antigeil').trim().toLowerCase() !== String(merged.botType || 'antigeil').trim().toLowerCase();
             merged.state = this.resetBotStateAndLogsOnConfigChange(String(b.id), identityChanged);
             changedBotIds.add(String(b.id));

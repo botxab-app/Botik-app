@@ -1,4 +1,5 @@
 import { BotConfig, BotState, PresetConfig, BrokerType, BrokerApiKeyProfile } from '../types/bot';
+import { stripRawSecretsFromBotConfig } from '../utils/tokenSecurity';
 
 export const DEFAULT_PRESETS: PresetConfig[] = [
   {
@@ -129,11 +130,11 @@ export function normalizeBotConfigs(configs: BotConfig[]): BotConfig[] {
   return configs.map((c) => {
     if (!c) return c;
     const isTrendBot = c.botType === 'multik' || c.botType === 'futures';
-    let updated = c;
-    if (isTrendBot && c.E !== 0) {
+    let updated = stripRawSecretsFromBotConfig(c);
+    if (isTrendBot && updated.E !== 0) {
       updated = { ...updated, E: 0 };
     }
-    if (c.botType === 'futures' && !c.classCode) {
+    if (updated.botType === 'futures' && !updated.classCode) {
       updated = { ...updated, classCode: 'SPBFUT' };
     }
     return updated;

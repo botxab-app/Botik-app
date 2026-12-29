@@ -1,0 +1,38 @@
+# ==============================================================================
+# Stage 1: Build only the client React SPA bundle (dist/) with sourcemaps off
+# ==============================================================================
+FROM node:20-alpine AS frontend-builder
+
+WORKDIR /build
+COPY package.json tsconfig.json vite.config.ts index.html ./
+COPY public ./public
+COPY src ./src
+
+# Install dependencies and build static SPA (strictly no Python or server code packaged into dist/)
+RUN npm install --no-audit --no-fund && npm run build
+
+# ==============================================================================
+# Stage 2: Minimal DMZ BFF Proxy Gateway image
+# Contains ONLY dist/ + bff/ — ZERO Python bot code, ZERO APP_SECRET_KEY, ZERO DB drivers
+# ==============================================================================
+FROM node:20-alpine AS bff-runtime
+
+WORKDIR /app
+
+# Install minimal runtime deps for BFF Express proxy
+RUN npm init -y >/dev/null 2>&1 && \
+    npm install --no-audit --no-fund express tsx && \
+    npm cache clean --force
+
+COPY bff ./bff
+COPY --from=frontend-builder /build/dist ./dist
+
+RUN chown -R node:node /app
+USER node
+
+ENV NODE_ENV=production
+ENV BFF_PORT=3000
+
+EXPOSE 3000
+
+CMD ["npx", "tsx", "bff/server.ts"]

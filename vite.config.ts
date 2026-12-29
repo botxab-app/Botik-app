@@ -44,6 +44,7 @@ export default defineConfig(() => {
       watch: hmrDisabled ? null : {},
     },
     build: {
+      sourcemap: false,
       chunkSizeWarningLimit: 3000,
     },
   };

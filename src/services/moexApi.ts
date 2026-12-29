@@ -437,53 +437,7 @@ export async function fetchMoexFuturesCatalog(limit: number = 24): Promise<MoexS
     }
   } catch (_) {}
 
-  // 2. Direct browser ISS fallback
-  try {
-    const url = 'https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities.json?iss.meta=off&iss.only=securities,marketdata';
-    const response = await fetch(url, { signal: AbortSignal.timeout(7000) });
-    if (response.ok) {
-      const data = await response.json();
-      const secData = data?.securities;
-      const mktData = data?.marketdata;
-      if (secData?.columns && Array.isArray(secData.data)) {
-        const secCols = secData.columns as string[];
-        const mktCols = (mktData?.columns || []) as string[];
-        const mktMap = new Map<string, any[]>();
-        if (mktData && Array.isArray(mktData.data)) {
-          const idx = mktCols.indexOf('SECID');
-          for (const row of mktData.data) {
-            const t = idx !== -1 && row[idx] ? String(row[idx]).trim().toUpperCase() : '';
-            if (t) mktMap.set(t, row);
-          }
-        }
-        const todayIso = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
-        const secIdIdx = secCols.indexOf('SECID');
-        const list: MoexSecurity[] = [];
-        for (const row of secData.data) {
-          const t = secIdIdx !== -1 && row[secIdIdx] ? sanitizeTicker(String(row[secIdIdx])) : '';
-          if (!t) continue;
-          const mRow = mktMap.get(t);
-          const item = parseDirectIssSecurity(
-            t,
-            {
-              securities: { columns: secCols, data: [row] },
-              marketdata: mRow ? { columns: mktCols, data: [mRow] } : { columns: mktCols, data: [] },
-            },
-            true
-          );
-          if (!item || !item.lastPrice || item.lastPrice <= 0) continue;
-          if (item.expirationDate && item.expirationDate < todayIso) continue;
-          list.push(item);
-        }
-        if (list.length > 0) {
-          list.sort((a, b) => (b.volume || 0) - (a.volume || 0));
-          return list.slice(0, limit);
-        }
-      }
-    }
-  } catch (_) {}
-
-  // 3. Static offline fallback
+  // 2. Static offline fallback (all live MOEX traffic is strictly proxied via BFF /api/moex/*)
   return POPULAR_MOEX_FUTURES.slice(0, limit);
 }
 
@@ -509,31 +463,8 @@ export async function fetchMoexTickerInfo(ticker: string, classCode?: string): P
     // Server proxy failed, continue to fallback
   }
 
-  // 2. Direct browser fallback to MOEX ISS API
+  // 2. Fallback to popular static catalog if server proxy is temporarily unavailable
   const tryFuturesFirst = isFortsClassCode(normClassCode);
-  const endpoints = tryFuturesFirst
-    ? [{ url: `https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/${cleanTicker}.json?iss.meta=off`, isFutures: true }]
-    : normClassCode === 'TQBR'
-    ? [{ url: `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`, isFutures: false }]
-    : [
-        { url: `https://iss.moex.com/iss/engines/stock/markets/shares/boards/tqbr/securities/${cleanTicker}.json?iss.meta=off`, isFutures: false },
-        { url: `https://iss.moex.com/iss/engines/futures/markets/forts/boards/rfud/securities/${cleanTicker}.json?iss.meta=off`, isFutures: true },
-      ];
-
-  for (const ep of endpoints) {
-    try {
-      const response = await fetch(ep.url, { signal: AbortSignal.timeout(5000) });
-      if (response.ok) {
-        const data = await response.json();
-        const parsed = parseDirectIssSecurity(cleanTicker, data, ep.isFutures);
-        if (parsed) return parsed;
-      }
-    } catch (err) {
-      console.warn(`[MOEX Fetch] Error fetching ticker ${cleanTicker} via ISS:`, err);
-    }
-  }
-
-  // 3. Fallback to popular mock item if network is offline
   const foundPopular = (tryFuturesFirst ? POPULAR_MOEX_FUTURES : [...POPULAR_MOEX_STOCKS, ...POPULAR_MOEX_FUTURES])
     .find((s) => s.ticker === cleanTicker);
   if (foundPopular) {
@@ -680,7 +611,7 @@ export async function searchMoexSecurities(
     // Continue to direct browser fallback
   }
 
-  // 2. Direct browser fallback to MOEX ISS API
+  // 2. Server-proxied futures catalog search fallback
   if (isForts) {
     try {
       const catalog = await fetchMoexFuturesCatalog(80);
@@ -713,66 +644,6 @@ export async function searchMoexSecurities(
     return localMatches.slice(0, 10);
   }
 
-  try {
-    const directUrl = `https://iss.moex.com/iss/securities.json?q=${encodeURIComponent(q)}&engine=stock&market=shares&iss.meta=off`;
-    const directRes = await fetch(directUrl, { signal: AbortSignal.timeout(4000) });
-    if (directRes.ok) {
-      const data = await directRes.json();
-      const secData = data.securities;
-      if (secData && Array.isArray(secData.data)) {
-        const cols = secData.columns as string[];
-        const secIdIdx = cols.indexOf('secid');
-        const shortNameIdx = cols.indexOf('shortname');
-        const nameIdx = cols.indexOf('name');
-        const isTradedIdx = cols.indexOf('is_traded');
-        const boardIdx = cols.indexOf('primary_boardid');
-        const groupIdx = cols.indexOf('group');
-
-        const directList: MoexSearchResult[] = [];
-        const seen = new Set<string>();
-
-        for (const row of secData.data) {
-          const tick = secIdIdx !== -1 && row[secIdIdx] ? String(row[secIdIdx]).toUpperCase().trim() : '';
-          if (!tick || seen.has(tick)) continue;
-          if (isTradedIdx !== -1 && Number(row[isTradedIdx]) === 0) continue;
-
-          const boardId = boardIdx !== -1 && row[boardIdx] ? String(row[boardIdx]).toUpperCase().trim() : '';
-          if (boardId !== 'TQBR') continue;
-
-          seen.add(tick);
-          directList.push({
-            ticker: tick,
-            shortName: shortNameIdx !== -1 && row[shortNameIdx] ? String(row[shortNameIdx]) : tick,
-            fullName: nameIdx !== -1 && row[nameIdx] ? String(row[nameIdx]) : tick,
-            boardId: 'TQBR',
-            classCode: 'TQBR',
-            group: groupIdx !== -1 && row[groupIdx] ? String(row[groupIdx]) : 'stock_shares',
-          });
-        }
-
-        const finalMerged: MoexSearchResult[] = [];
-        const finalSeen = new Set<string>();
-        for (const item of [...directList, ...localMatches]) {
-          if ((item.boardId || '').toUpperCase() !== 'TQBR') continue;
-          if (!finalSeen.has(item.ticker)) {
-            finalSeen.add(item.ticker);
-            finalMerged.push(item);
-          }
-        }
-        finalMerged.sort((a, b) => {
-          const aTick = a.ticker.toUpperCase();
-          const bTick = b.ticker.toUpperCase();
-          if (aTick === upperQ && bTick !== upperQ) return -1;
-          if (bTick === upperQ && aTick !== upperQ) return 1;
-          if (aTick.startsWith(upperQ) && !bTick.startsWith(upperQ)) return -1;
-          if (!aTick.startsWith(upperQ) && bTick.startsWith(upperQ)) return 1;
-          return 0;
-        });
-        return finalMerged.slice(0, 10);
-      }
-    }
-  } catch (_) {}
-
-  // 3. Fallback: local matches
+  // 3. Fallback: local matches (all live MOEX requests go strictly through BFF /api/moex/*)
   return localMatches.slice(0, 10);
 }

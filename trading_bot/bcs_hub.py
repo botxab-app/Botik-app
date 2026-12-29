@@ -163,6 +163,9 @@ class BcsMarketDataHub:
         self._thread: Optional[threading.Thread] = None
         self._reconnects: int = 0
         self._frames_received: int = 0
+        self._quotes_diag_logged: Dict[str, float] = {}
+        self._quotes_margin_logged: Set[str] = set()
+        self._quotes_success_logged: bool = False
 
     def _ensure_started(self) -> None:
         if self._is_running and self._thread and self._thread.is_alive():
@@ -431,12 +434,19 @@ class BcsMarketDataHub:
             "instruments": [{"ticker": ticker, "classCode": class_code}],
         }
         ws.send(json.dumps(msg))
+        bot_paths = self._bot_log_paths()
         if subscribe:
             self._active_quotes.add(qkey)
-            log.info(f"[{self.client_id}] 📡 БКС Quotes subscribe (ГО/котировки): {ticker} ({class_code})")
+            log.info(
+                f"[{self.client_id}] 📡 БКС Quotes subscribe (ГО/котировки, dataType=3): {ticker} ({class_code})",
+                extra={"bot_log_paths": bot_paths},
+            )
         else:
             self._active_quotes.discard(qkey)
-            log.info(f"[{self.client_id}] 🔕 БКС Quotes unsubscribe: {ticker} ({class_code})")
+            log.info(
+                f"[{self.client_id}] 🔕 БКС Quotes unsubscribe: {ticker} ({class_code})",
+                extra={"bot_log_paths": bot_paths},
+            )
 
     def _subscribe_all_current(self, ws: Any) -> None:
         self._active_candles.clear()
@@ -488,6 +498,11 @@ class BcsMarketDataHub:
             }))
             for t, cc in quote_keys:
                 self._active_quotes.add((t, cc))
+            pairs_str = ", ".join(f"{t}({cc})" for t, cc in quote_keys)
+            log.info(
+                f"[{self.client_id}] 📡 БКС Quotes batch subscribe (ГО/котировки, dataType=3): {pairs_str}",
+                extra={"bot_log_paths": self._bot_log_paths()},
+            )
 
     def _drain_commands(self, ws: Any) -> bool:
         while True:
@@ -688,41 +703,102 @@ class BcsMarketDataHub:
             log.debug(f"[{self.client_id}] ошибка разбора CandleStick БКС: {e}")
             return None, ""
 
+    @staticmethod
+    def _extract_quote_margin(data: Dict[str, Any]) -> Tuple[float, float]:
+        """Извлекает buyDepo/sellDepo (или альтернативные поля ГО) из верхнего уровня и вложенного data/quote."""
+        sources: List[Dict[str, Any]] = [data]
+        for nested_key in ("data", "quote", "payload"):
+            nested = data.get(nested_key)
+            if isinstance(nested, dict):
+                sources.append(nested)
+
+        def _pick(keys: Tuple[str, ...]) -> float:
+            for src in sources:
+                for k in keys:
+                    raw = src.get(k)
+                    if raw is None or raw == "":
+                        continue
+                    try:
+                        val = float(raw)
+                        if val > 0:
+                            return val
+                    except (TypeError, ValueError):
+                        continue
+            return 0.0
+
+        buy_depo = _pick(("buyDepo", "buy_depo", "initialMarginOnBuy", "initial_margin_buy", "buyMargin", "initialMargin", "depo"))
+        sell_depo = _pick(("sellDepo", "sell_depo", "initialMarginOnSell", "initial_margin_sell", "sellMargin", "initialMargin", "depo"))
+        return buy_depo, sell_depo
+
     def _handle_frame(self, frame: str) -> None:
         try:
             data = json.loads(frame)
         except Exception:
             return
+        if not isinstance(data, dict):
+            return
         self._frames_received += 1
         resp_type = data.get("responseType")
 
+        # Ошибки подписки/протокола логируем ДО ветвления по responseType,
+        # иначе ошибки в Quotes/OrderBook/CandleStick терялись молча.
+        if data.get("errors"):
+            bot_paths = self._bot_log_paths()
+            for err in data.get("errors", []) or []:
+                log.warning(
+                    f"[{self.client_id}] БКС MarketData WS ошибка (responseType={resp_type}): {err}",
+                    extra={"bot_log_paths": bot_paths},
+                )
+
+        if resp_type == "QuotesSuccess":
+            if not self._quotes_success_logged:
+                self._quotes_success_logged = True
+                log.info(
+                    f"[{self.client_id}] ✅ БКС подтвердил подписку Quotes (dataType=3): {data.get('instruments') or data.get('ticker') or 'OK'}",
+                    extra={"bot_log_paths": self._bot_log_paths()},
+                )
+            return
+
         if resp_type == "Quotes":
-            ticker = str(data.get("ticker") or "").strip().upper()
-            raw_cc = str(data.get("classCode") or "").strip().upper()
+            nested_data = data.get("data") if isinstance(data.get("data"), dict) else {}
+            ticker = str(data.get("ticker") or nested_data.get("ticker") or "").strip().upper()
+            raw_cc = str(data.get("classCode") or nested_data.get("classCode") or "").strip().upper()
             if not raw_cc and ticker and self.adapter is not None and hasattr(self.adapter, "_ticker_class_cache"):
                 raw_cc = str(self.adapter._ticker_class_cache.get(ticker) or "").strip().upper()
             class_code = raw_cc or "SPBFUT"
             if not ticker:
                 return
             qkey = (ticker, class_code)
-            try:
-                buy_depo = float(data.get("buyDepo") or 0.0)
-            except (TypeError, ValueError):
-                buy_depo = 0.0
-            try:
-                sell_depo = float(data.get("sellDepo") or 0.0)
-            except (TypeError, ValueError):
-                sell_depo = 0.0
-            if (buy_depo > 0 or sell_depo > 0) and self.adapter is not None and hasattr(self.adapter, "update_broker_margin"):
-                try:
-                    self.adapter.update_broker_margin(
-                        ticker,
-                        buy_depo=buy_depo if buy_depo > 0 else None,
-                        sell_depo=sell_depo if sell_depo > 0 else None,
-                        source="bcs_quotes_ws",
+            buy_depo, sell_depo = self._extract_quote_margin(data)
+            if buy_depo > 0 or sell_depo > 0:
+                if self.adapter is not None and hasattr(self.adapter, "update_broker_margin"):
+                    try:
+                        self.adapter.update_broker_margin(
+                            ticker,
+                            buy_depo=buy_depo if buy_depo > 0 else None,
+                            sell_depo=sell_depo if sell_depo > 0 else None,
+                            source="bcs_quotes_ws",
+                        )
+                    except Exception:
+                        pass
+                if ticker not in self._quotes_margin_logged:
+                    self._quotes_margin_logged.add(ticker)
+                    log.info(
+                        f"🛡️ [{self.client_id}] БКС Quotes WS (dataType=3) получил ГО для {ticker} ({class_code}): "
+                        f"buyDepo={buy_depo:,.2f} ₽, sellDepo={sell_depo:,.2f} ₽",
+                        extra={"bot_log_paths": self._bot_log_paths()},
                     )
-                except Exception:
-                    pass
+            elif _is_futures_cc(class_code):
+                now_ts = time.time()
+                last_diag = self._quotes_diag_logged.get(ticker, 0.0)
+                if now_ts - last_diag >= 300.0:
+                    self._quotes_diag_logged[ticker] = now_ts
+                    keys_list = sorted(str(k) for k in data.keys())
+                    log.warning(
+                        f"⚠️ [{self.client_id}] БКС Quotes WS для {ticker} ({class_code}) пришёл без buyDepo/sellDepo "
+                        f"(keys={keys_list}, buyDepo={data.get('buyDepo')!r}, sellDepo={data.get('sellDepo')!r})",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             with self._lock:
                 self._last_quotes[qkey] = data
                 regs = list(self._quotes_subs.get(qkey, ()))
@@ -782,14 +858,6 @@ class BcsMarketDataHub:
                     self._submit(reg.proxy, reg.proxy.on_price_update, (candle.close,), candle.ticker, droppable=True)
             return
 
-        if "errors" in data:
-            bot_paths = self._bot_log_paths()
-            for err in data.get("errors", []) or []:
-                log.warning(
-                    f"[{self.client_id}] БКС MarketData WS ошибка: {err}",
-                    extra={"bot_log_paths": bot_paths},
-                )
-
 
 class BcsTradingStreamsHub:
     """
@@ -830,6 +898,7 @@ class BcsTradingStreamsHub:
         self._marginal_ws: Optional[Any] = None
         self._limits_ws: Optional[Any] = None
         self._futures_streams_started = False
+        self._marginal_diag_logged: float = 0.0
         self._threads: List[threading.Thread] = []
 
     def _bot_log_paths(self) -> List[str]:
@@ -1223,7 +1292,15 @@ class BcsTradingStreamsHub:
         if not isinstance(fp, dict):
             return
         items = fp.get("futuresPortfolio") or []
-        if not isinstance(items, list):
+        if not items:
+            now_ts = time.time()
+            if now_ts - float(getattr(self, "_marginal_diag_logged", 0.0) or 0.0) >= 300.0:
+                self._marginal_diag_logged = now_ts
+                log.info(
+                    f"[{self.client_id}] ℹ️ MarginalIndicators WS БКС: получен фрейм "
+                    f"(keys={sorted(str(k) for k in data.keys())}, futuresPortfolio=0)",
+                    extra={"bot_log_paths": self._bot_log_paths()},
+                )
             return
         with self._lock:
             proxies = list(self._proxies)
@@ -1304,7 +1381,10 @@ class BcsTradingStreamsHub:
                     now = time.time()
                     if now - last_err_log >= 120.0:
                         last_err_log = now
-                        log.debug(f"[{self.client_id}] MarginalIndicators WS БКС ошибка: {err}")
+                        log.warning(
+                            f"[{self.client_id}] MarginalIndicators WS БКС ошибка: {err}",
+                            extra={"bot_log_paths": self._bot_log_paths()},
+                        )
 
                 def _on_close(_w, _c, _m):
                     self.marginal_connected = False
@@ -1320,7 +1400,13 @@ class BcsTradingStreamsHub:
                 self._marginal_ws = ws
                 ws.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as e:
-                log.debug(f"[{self.client_id}] MarginalIndicators WS БКС исключение: {e}")
+                now = time.time()
+                if now - last_err_log >= 120.0:
+                    last_err_log = now
+                    log.warning(
+                        f"[{self.client_id}] MarginalIndicators WS БКС исключение: {e}",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             finally:
                 self.marginal_connected = False
                 self._marginal_ws = None
@@ -1362,7 +1448,10 @@ class BcsTradingStreamsHub:
                     now = time.time()
                     if now - last_err_log >= 120.0:
                         last_err_log = now
-                        log.debug(f"[{self.client_id}] Limits WS БКС ошибка: {err}")
+                        log.warning(
+                            f"[{self.client_id}] Limits WS БКС ошибка: {err}",
+                            extra={"bot_log_paths": self._bot_log_paths()},
+                        )
 
                 def _on_close(_w, _c, _m):
                     self.limits_connected = False
@@ -1378,7 +1467,13 @@ class BcsTradingStreamsHub:
                 self._limits_ws = ws
                 ws.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as e:
-                log.debug(f"[{self.client_id}] Limits WS БКС исключение: {e}")
+                now = time.time()
+                if now - last_err_log >= 120.0:
+                    last_err_log = now
+                    log.warning(
+                        f"[{self.client_id}] Limits WS БКС исключение: {e}",
+                        extra={"bot_log_paths": self._bot_log_paths()},
+                    )
             finally:
                 self.limits_connected = False
                 self._limits_ws = None
@@ -1433,12 +1528,15 @@ class BcsTradingBotProxy:
     def attach_orderbook(self) -> None:
         if self._ob_attached:
             return
-        self._ob_attached = True
         ticker = str(getattr(self.bot, "ticker", "") or "").strip().upper()
+        if not ticker:
+            # В BCSBaseBot.__init__ тикер ещё None — не фиксируем _ob_attached=True,
+            # чтобы повторный вызов из MABot.__init__ (после назначения self.ticker) успешно подключил стакан и Quotes (ГО).
+            return
         class_code = str(getattr(self.bot, "class_code", "TQBR") or "TQBR").strip().upper()
         depth = int(getattr(self.bot, "order_book_depth", 20) or 20)
-        if not ticker:
-            return
+        self.ticker = ticker
+        self._ob_attached = True
         md_hub = self.registry.get_or_create_md_hub(self.client, getattr(self.bot, "adapter", None))
         self._md_hub = md_hub
         if md_hub.adapter is not None and hasattr(md_hub.adapter, "_ticker_class_cache") and class_code:

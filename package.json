@@ -7,6 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
+    "start:bff": "tsx bff/server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "db:migrate": "tsx scripts/migrate-to-postgres.ts",

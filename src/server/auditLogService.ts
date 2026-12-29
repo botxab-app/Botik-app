@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { query, isPostgresConfigured } from './db';
-import { getAuditLogHmacKey } from './cryptoService';
+import { getAuditLogHmacKey, getAuditLogHmacCandidateKeys } from './cryptoService';
 
 export type AuditOutcome = 'success' | 'failure' | 'denied';
 
@@ -64,9 +64,12 @@ function canonicalPayload(entry: Omit<AuditLogEntry, 'entryHash'>): string {
   ]);
 }
 
-function computeEntryHash(entry: Omit<AuditLogEntry, 'entryHash'>): string {
-  const key = getAuditLogHmacKey();
+function computeEntryHashWithKey(entry: Omit<AuditLogEntry, 'entryHash'>, key: Buffer): string {
   return crypto.createHmac('sha256', key).update(canonicalPayload(entry)).digest('hex');
+}
+
+function computeEntryHash(entry: Omit<AuditLogEntry, 'entryHash'>): string {
+  return computeEntryHashWithKey(entry, getAuditLogHmacKey());
 }
 
 class AuditLogService {
@@ -74,6 +77,7 @@ class AuditLogService {
   private entries: AuditLogEntry[] = [];
   private lastHash: string = GENESIS_HASH;
   private lastSeq: number = 0;
+  private rotating: boolean = false;
 
   constructor() {
     const stateDir = path.join(process.cwd(), 'state');
@@ -129,6 +133,10 @@ class AuditLogService {
     outcome?: AuditOutcome;
     metadata?: Record<string, any>;
   }): AuditLogEntry {
+    // Rotate BEFORE computing seq/prevHash for the incoming entry so that audit.log_rotated
+    // precedes it cleanly both in audit_log.jsonl and in PostgreSQL without seq/prev_hash gaps.
+    this.rotateIfNeeded(params.action);
+
     const seq = this.lastSeq + 1;
     const base: Omit<AuditLogEntry, 'entryHash'> = {
       id: `aud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
@@ -161,31 +169,115 @@ class AuditLogService {
       console.error('[AuditLogService] Failed to append audit entry to disk:', err?.message || err);
     }
 
-    if (isPostgresConfigured()) {
-      query(
-        `INSERT INTO audit_logs (id, seq, timestamp, action, actor_user_id, actor_email, target_id, ip, outcome, metadata, prev_hash, entry_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT (id) DO NOTHING`,
-        [
-          entry.id,
-          entry.seq,
-          entry.timestamp,
-          entry.action,
-          entry.actorUserId || null,
-          entry.actorEmail || null,
-          entry.targetId || null,
-          entry.ip || null,
-          entry.outcome,
-          JSON.stringify(entry.metadata || {}),
-          entry.prevHash,
-          entry.entryHash,
-        ]
-      ).catch((err) => {
-        console.warn('[AuditLogService] PG audit insert warning:', err?.message || err);
-      });
-    }
-
+    this.persistEntryToPostgres(entry);
     return entry;
+  }
+
+  private persistEntryToPostgres(entry: AuditLogEntry): void {
+    if (!isPostgresConfigured()) return;
+    query(
+      `INSERT INTO audit_logs (id, seq, timestamp, action, actor_user_id, actor_email, target_id, ip, outcome, metadata, prev_hash, entry_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        entry.id,
+        entry.seq,
+        entry.timestamp,
+        entry.action,
+        entry.actorUserId || null,
+        entry.actorEmail || null,
+        entry.targetId || null,
+        entry.ip || null,
+        entry.outcome,
+        JSON.stringify(entry.metadata || {}),
+        entry.prevHash,
+        entry.entryHash,
+      ]
+    ).catch((err) => {
+      console.warn('[AuditLogService] PG audit insert warning:', err?.message || err);
+    });
+  }
+
+  /**
+   * Ротация файла журнала по размеру (AUDIT_LOG_MAX_BYTES, по умолчанию 20 МБ).
+   * Старый файл переименовывается в архив; новый начинается с подписанной записи audit.log_rotated,
+   * продолжающей HMAC-цепочку (prevHash = последний хеш архива) и синхронно записываемой в PostgreSQL.
+   * Количество хранимых архивов ограничивается AUDIT_LOG_MAX_ARCHIVES (по умолчанию 10; 0 — без удаления).
+   */
+  private rotateIfNeeded(currentAction: string): void {
+    if (this.rotating || currentAction === 'audit.log_rotated') return;
+    const limit = Math.max(1024, parseInt(process.env.AUDIT_LOG_MAX_BYTES || '', 10) || 20 * 1024 * 1024);
+    let size = 0;
+    try {
+      size = fs.statSync(this.filePath).size;
+    } catch {
+      return;
+    }
+    if (size < limit) return;
+
+    this.rotating = true;
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      let archive = this.filePath.replace(/\.jsonl$/, `.${stamp}.jsonl`);
+      if (fs.existsSync(archive)) {
+        archive = this.filePath.replace(/\.jsonl$/, `.${stamp}-${crypto.randomBytes(2).toString('hex')}.jsonl`);
+      }
+
+      const archiveLastHash = this.lastHash;
+      fs.renameSync(this.filePath, archive);
+
+      const rotSeq = this.lastSeq + 1;
+      const rotBase: Omit<AuditLogEntry, 'entryHash'> = {
+        id: `aud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        seq: rotSeq,
+        timestamp: new Date().toISOString(),
+        action: 'audit.log_rotated',
+        outcome: 'success',
+        metadata: { archive: path.basename(archive), archiveLastHash },
+        prevHash: archiveLastHash,
+      };
+      const rotEntry: AuditLogEntry = { ...rotBase, entryHash: computeEntryHash(rotBase) };
+
+      this.lastHash = rotEntry.entryHash;
+      this.lastSeq = rotEntry.seq;
+      this.entries.push(rotEntry);
+      if (this.entries.length > 2000) {
+        this.entries = this.entries.slice(-2000);
+      }
+
+      fs.appendFileSync(this.filePath, `${JSON.stringify(rotEntry)}\n`, { encoding: 'utf-8', mode: 0o600 });
+      try { fs.chmodSync(this.filePath, 0o600); } catch (_) {}
+      this.persistEntryToPostgres(rotEntry);
+      this.pruneOldArchives();
+    } catch (err: any) {
+      console.error('[AuditLogService] Ротация журнала аудита не удалась:', err?.message || err);
+    } finally {
+      this.rotating = false;
+    }
+  }
+
+  private pruneOldArchives(): void {
+    const rawMax = process.env.AUDIT_LOG_MAX_ARCHIVES;
+    const parsedMax = rawMax !== undefined && rawMax.trim() !== '' ? parseInt(rawMax, 10) : 10;
+    const maxArchives = Number.isFinite(parsedMax) && parsedMax >= 0 ? parsedMax : 10;
+    if (maxArchives === 0) return;
+
+    try {
+      const dir = path.dirname(this.filePath);
+      const archives = fs
+        .readdirSync(dir)
+        .filter((name) => /^audit_log\..+\.jsonl$/.test(name))
+        .sort();
+      if (archives.length <= maxArchives) return;
+      const toRemove = archives.slice(0, archives.length - maxArchives);
+      for (const file of toRemove) {
+        try {
+          fs.unlinkSync(path.join(dir, file));
+        } catch (_) {}
+      }
+    } catch (err: any) {
+      console.warn('[AuditLogService] Не удалось очистить старые архивы журнала аудита:', err?.message || err);
+    }
   }
 
   /**
@@ -222,7 +314,10 @@ class AuditLogService {
       }
     }
 
-    let expectedPrevHash = GENESIS_HASH;
+    // После ротации файл начинается с подписанной записи audit.log_rotated, ссылающейся на хеш архива
+    let expectedPrevHash =
+      source.length > 0 && source[0].action === 'audit.log_rotated' ? source[0].prevHash : GENESIS_HASH;
+    const candidateKeys = getAuditLogHmacCandidateKeys();
     for (let i = 0; i < source.length; i++) {
       const entry = source[i];
       if (entry.prevHash !== expectedPrevHash) {
@@ -234,10 +329,17 @@ class AuditLogService {
         };
       }
       const { entryHash, ...rest } = entry;
-      const recomputed = computeEntryHash(rest);
       const a = Buffer.from(entryHash || '', 'utf-8');
-      const b = Buffer.from(recomputed, 'utf-8');
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      let hmacValid = false;
+      for (const key of candidateKeys) {
+        const recomputed = computeEntryHashWithKey(rest, key);
+        const b = Buffer.from(recomputed, 'utf-8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          hmacValid = true;
+          break;
+        }
+      }
+      if (!hmacValid) {
         return {
           valid: false,
           checkedCount: i,

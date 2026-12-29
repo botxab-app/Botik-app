@@ -247,6 +247,7 @@ class BcsAdapter(BaseExchangeAdapter):
         self._discounts_cache_time: float = 0.0
         self._futures_limits_cache: Optional[Dict[str, Any]] = None
         self._futures_limits_cache_time: float = 0.0
+        self._margin_diag_log_ts: Dict[str, float] = {}
 
     def _resolve_class_code(self, ticker: Optional[str], class_code: Optional[str] = None) -> str:
         """Возвращает код режима торгов (TQBR или SPBFUT) для тикера с учетом хинта и кэша."""
@@ -440,7 +441,8 @@ class BcsAdapter(BaseExchangeAdapter):
         try:
             headers = {"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}
             resp = self.session.get(self.DISCOUNTS_URL, headers=headers, timeout=10)
-            if getattr(resp, "status_code", None) == 200:
+            status_code = getattr(resp, "status_code", None)
+            if status_code == 200:
                 raw = resp.json()
                 items = raw if isinstance(raw, list) else (
                     raw.get("data") or raw.get("instruments") or raw.get("discounts") or []
@@ -471,8 +473,37 @@ class BcsAdapter(BaseExchangeAdapter):
                         self._discounts_cache = parsed
                         self._discounts_cache_time = time_module.time()
                     return dict(parsed)
+                if not parsed:
+                    diag_map = getattr(self, "_margin_diag_log_ts", None)
+                    if diag_map is None:
+                        diag_map = {}
+                        self._margin_diag_log_ts = diag_map
+                    if now - diag_map.get("discounts_empty", 0.0) >= 300.0:
+                        diag_map["discounts_empty"] = now
+                        raw_keys = sorted(str(k) for k in raw.keys()) if isinstance(raw, dict) else type(raw).__name__
+                        logger.warning(
+                            f"⚠️ [BCS Adapter] instruments-discounts БКС вернул 0 ставок риска "
+                            f"(HTTP 200, structure={raw_keys}, items={len(items) if isinstance(items, list) else 0})"
+                        )
+            else:
+                diag_map = getattr(self, "_margin_diag_log_ts", None)
+                if diag_map is None:
+                    diag_map = {}
+                    self._margin_diag_log_ts = diag_map
+                if now - diag_map.get("discounts_http_err", 0.0) >= 300.0:
+                    diag_map["discounts_http_err"] = now
+                    body_preview = str(getattr(resp, "text", "") or "")[:200]
+                    logger.warning(
+                        f"⚠️ [BCS Adapter] instruments-discounts БКС вернул HTTP {status_code}: {body_preview}"
+                    )
         except Exception as e:
-            logger.debug(f"[BCS Adapter] Ошибка запроса instruments-discounts БКС: {e}")
+            diag_map = getattr(self, "_margin_diag_log_ts", None)
+            if diag_map is None:
+                diag_map = {}
+                self._margin_diag_log_ts = diag_map
+            if now - diag_map.get("discounts_exc", 0.0) >= 300.0:
+                diag_map["discounts_exc"] = now
+                logger.warning(f"⚠️ [BCS Adapter] Ошибка запроса instruments-discounts БКС: {e}")
         return dict(getattr(self, "_discounts_cache", None) or {})
 
     def _estimate_margin_from_discounts(
@@ -494,6 +525,18 @@ class BcsAdapter(BaseExchangeAdapter):
         discounts = self.get_instrument_discounts(force_refresh=False)
         rec = discounts.get(clean)
         if not rec:
+            now_ts = time_module.time()
+            diag_map = getattr(self, "_margin_diag_log_ts", None)
+            if diag_map is None:
+                diag_map = {}
+                self._margin_diag_log_ts = diag_map
+            diag_key = f"discounts_missing:{clean}"
+            if now_ts - diag_map.get(diag_key, 0.0) >= 300.0:
+                diag_map[diag_key] = now_ts
+                logger.warning(
+                    f"⚠️ [BCS Adapter] instruments-discounts БКС не содержит ставку риска для {clean} "
+                    f"(всего инструментов в кэше дисконтов: {len(discounts)})"
+                )
             return None, None
         d_long = float(rec.get("discount_long") or 0.0)
         d_short = float(rec.get("discount_short") or 0.0)
@@ -1204,6 +1247,26 @@ class BcsAdapter(BaseExchangeAdapter):
                                     logger.info(
                                         f"🛡️ [BCS Adapter] ГО для {clean} рассчитано по клиентским ставкам риска БКС "
                                         f"(instruments-discounts): buy={im_buy:,.2f} ₽, sell={im_sell:,.2f} ₽"
+                                    )
+
+                            if im_buy <= 0 and im_sell <= 0:
+                                now_ts = time_module.time()
+                                diag_map = getattr(self, "_margin_diag_log_ts", None)
+                                if diag_map is None:
+                                    diag_map = {}
+                                    self._margin_diag_log_ts = diag_map
+                                diag_key = f"by_tickers_no_margin:{clean}"
+                                if now_ts - diag_map.get(diag_key, 0.0) >= 300.0:
+                                    diag_map[diag_key] = now_ts
+                                    item_keys = sorted(str(k) for k in item.keys())
+                                    margin_like = {
+                                        k: item.get(k)
+                                        for k in item_keys
+                                        if any(tok in k.lower() for tok in ("margin", "depo", "collat", "risk", "discount", "step", "lot", "go"))
+                                    }
+                                    logger.warning(
+                                        f"⚠️ [BCS Adapter] БКС /instruments/by-tickers не вернул ГО для {clean} ({item_cc}): "
+                                        f"keys={item_keys}, margin_fields={margin_like}"
                                     )
                         elif lot <= 0:
                             moex_meta = self._fetch_moex_instrument_info(clean, class_code=item_cc, force_refresh=force_refresh)

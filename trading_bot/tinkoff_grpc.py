@@ -1435,6 +1435,7 @@ def _get_shared_grpc_ssl_credentials() -> Any:
     Возвращает единый (Singleton) объект grpc.ssl_channel_credentials на весь процесс.
     Исключает повторное чтение ca-certificates.crt (~220 КБ) и дублирование дерева
     сертификатов X509_STORE в C-куче BoringSSL при создании/переподключении каждого канала.
+    Поддерживает дополнительные корневые сертификаты (НУЦ Минцифры) из BROKER_CA_BUNDLE / certs/.
     """
     global _SHARED_SSL_CREDS
     if _SHARED_SSL_CREDS is not None:
@@ -1442,7 +1443,17 @@ def _get_shared_grpc_ssl_credentials() -> Any:
     with _SHARED_SSL_CREDS_LOCK:
         if _SHARED_SSL_CREDS is None:
             root_certs: Optional[bytes] = None
-            ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
+            ca_path: Optional[str] = None
+            try:
+                try:
+                    from .tls_utils import resolve_ca_bundle_path
+                except ImportError:
+                    from tls_utils import resolve_ca_bundle_path
+                ca_path = resolve_ca_bundle_path()
+            except Exception:
+                ca_path = None
+            if not ca_path:
+                ca_path = os.environ.get("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") or _SYSTEM_CA_BUNDLE
             if ca_path and os.path.exists(ca_path):
                 try:
                     with open(ca_path, "rb") as f:

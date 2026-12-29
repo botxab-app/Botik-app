@@ -4,8 +4,9 @@ import path from 'path';
 
 // AES-256-GCM authenticated encryption & HKDF-SHA256 domain-separated key management
 // Supports zero-downtime key rotation via APP_SECRET_KEY_PREVIOUS
-const STATE_DIR = path.resolve(process.cwd(), 'state');
-const KEY_FILE = path.join(STATE_DIR, '.master.key');
+function getKeyFilePath(): string {
+  return path.join(path.resolve(process.cwd(), 'state'), '.master.key');
+}
 
 const HKDF_SALT = Buffer.from('botik-fintech-kdf-salt-2026', 'utf-8');
 const INFO_BROKER_ENC = Buffer.from('botik:broker-token-encryption:v2', 'utf-8');
@@ -14,6 +15,19 @@ const INFO_AUDIT_HMAC = Buffer.from('botik:audit-log-hmac:v1', 'utf-8');
 
 let masterKey: Buffer | null = null;
 let cachedEnvSecret: string | null = null;
+let legacyFileKey: Buffer | null = null;
+let legacyFileWarned = false;
+
+function readLegacyKeyFile(): Buffer | null {
+  try {
+    const keyFile = getKeyFilePath();
+    if (!fs.existsSync(keyFile)) return null;
+    const hex = fs.readFileSync(keyFile, 'utf-8').trim();
+    return /^[0-9a-f]{64}$/i.test(hex) ? Buffer.from(hex, 'hex') : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Resolves configured session TTL (default 7 days; bounded between 1 hour and 30 days)
@@ -65,12 +79,17 @@ function ensureMasterKey(): Buffer {
   if (secretKey && secretKey.length >= 32) {
     masterKey = crypto.createHash('sha256').update(secretKey).digest();
     cachedEnvSecret = secretKey;
-    // Security: If environment key is configured, remove any legacy key file from disk
-    try {
-      if (fs.existsSync(KEY_FILE)) {
-        fs.unlinkSync(KEY_FILE);
-      }
-    } catch (_) {}
+    // Не удаляем state/.master.key: если ключи брокеров ранее шифровались файловым ключом,
+    // удаление сделало бы их нерасшифровываемыми. Используем файл только как запасной ключ
+    // для расшифровки старых данных; новые и перешифрованные данные шифруются APP_SECRET_KEY.
+    legacyFileKey = readLegacyKeyFile();
+    if (legacyFileKey && !legacyFileKey.equals(masterKey) && !legacyFileWarned) {
+      legacyFileWarned = true;
+      console.warn(
+        '[CryptoService] Найден state/.master.key, отличный от APP_SECRET_KEY: он используется только для ' +
+          'расшифровки старых данных. После автоматического перешифрования ключей брокеров файл можно удалить вручную.'
+      );
+    }
     return masterKey;
   }
 
@@ -123,6 +142,18 @@ export function getSessionSigningKey(): Buffer {
 
 export function getAuditLogHmacKey(): Buffer {
   return deriveDomainKey(ensureMasterKey(), INFO_AUDIT_HMAC);
+}
+
+/**
+ * Returns candidate HMAC keys for verifying historical audit log entries across key migrations
+ * (primary key first, then APP_SECRET_KEY_PREVIOUS, then legacy state/.master.key).
+ */
+export function getAuditLogHmacCandidateKeys(): Buffer[] {
+  const primaryRoot = ensureMasterKey();
+  const prevRoot = getPreviousMasterKey();
+  const fileRoot = legacyFileKey && !legacyFileKey.equals(primaryRoot) ? legacyFileKey : null;
+  const roots: Buffer[] = [primaryRoot, ...(prevRoot ? [prevRoot] : []), ...(fileRoot ? [fileRoot] : [])];
+  return roots.map((r) => deriveDomainKey(r, INFO_AUDIT_HMAC));
 }
 
 export function isUsingEnvMasterKey(): boolean {
@@ -196,17 +227,11 @@ export function decryptSensitive(payload: string | null | undefined): string | n
   const [, version, ivHex, authTagHex, ciphertextHex] = parts;
   const primaryRoot = ensureMasterKey();
   const prevRoot = getPreviousMasterKey();
+  const fileRoot = legacyFileKey && !legacyFileKey.equals(primaryRoot) ? legacyFileKey : null;
+  const roots: Buffer[] = [primaryRoot, ...(prevRoot ? [prevRoot] : []), ...(fileRoot ? [fileRoot] : [])];
 
   const candidateKeys: Buffer[] =
-    version === 'v2'
-      ? [
-          deriveDomainKey(primaryRoot, INFO_BROKER_ENC),
-          ...(prevRoot ? [deriveDomainKey(prevRoot, INFO_BROKER_ENC)] : []),
-        ]
-      : [
-          primaryRoot,
-          ...(prevRoot ? [prevRoot] : []),
-        ];
+    version === 'v2' ? roots.map((r) => deriveDomainKey(r, INFO_BROKER_ENC)) : roots;
 
   for (const candidateKey of candidateKeys) {
     const plain = tryAesGcmDecrypt(candidateKey, ivHex, authTagHex, ciphertextHex);
@@ -220,7 +245,27 @@ export function decryptSensitive(payload: string | null | undefined): string | n
 }
 
 /**
- * Re-encrypts legacy enc:v1: or previous-key payloads under the current v2 HKDF encryption key.
+ * Returns true if a non-empty token is plaintext, legacy enc:v1:, or encrypted with a non-primary
+ * fallback key (APP_SECRET_KEY_PREVIOUS or state/.master.key) and can be safely re-encrypted.
+ */
+export function needsReencryption(payload: string | null | undefined): boolean {
+  if (!payload || typeof payload !== 'string' || !payload.trim()) return false;
+  if (!isEncryptedPayload(payload)) return true;
+  if (payload.startsWith('enc:v1:')) {
+    return decryptSensitive(payload) !== null;
+  }
+  const parts = payload.split(':');
+  if (parts.length !== 5 || parts[1] !== 'v2') return false;
+  const [, , ivHex, authTagHex, ciphertextHex] = parts;
+  const primaryKey = deriveDomainKey(ensureMasterKey(), INFO_BROKER_ENC);
+  if (tryAesGcmDecrypt(primaryKey, ivHex, authTagHex, ciphertextHex) !== null) {
+    return false;
+  }
+  return decryptSensitive(payload) !== null;
+}
+
+/**
+ * Re-encrypts legacy enc:v1: or previous/file-key payloads under the current v2 HKDF encryption key.
  */
 export function reencryptSensitive(payload: string | null | undefined): string | null {
   if (!payload || typeof payload !== 'string') return null;
@@ -349,4 +394,6 @@ export function verifySessionToken(
 export function _resetCryptoCacheForTesting(): void {
   masterKey = null;
   cachedEnvSecret = null;
+  legacyFileKey = null;
+  legacyFileWarned = false;
 }
