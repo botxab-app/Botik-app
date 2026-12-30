@@ -1,6 +1,33 @@
-import { User, LoginCredentials, RegisterCredentials } from '../types/auth';
+import { User, LoginCredentials, RegisterCredentials, PasskeyInfo } from '../types/auth';
 import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
 import { fetchWithPow } from './powClient';
+import {
+  browserSupportsWebAuthn,
+  startAuthentication,
+  startRegistration,
+} from '@simplewebauthn/browser';
+
+function mapWebAuthnErrorMessage(err: any, mode: 'register' | 'login'): string {
+  const name = String(err?.name || '');
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+
+  if (name === 'NotAllowedError' || code === 'ERROR_CEREMONY_ABORTED' || /cancel|abort|not allowed/i.test(msg)) {
+    return mode === 'register'
+      ? 'Регистрация Passkey отменена или истекло время подтверждения на устройстве.'
+      : 'Вход по Passkey отменён или на этом устройстве нет сохранённого ключа для BOTIK.';
+  }
+  if (name === 'InvalidStateError' || code === 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED') {
+    return 'Этот аутентификатор уже привязан к вашему аккаунту.';
+  }
+  if (name === 'SecurityError') {
+    return 'Passkeys работают только по защищённому соединению HTTPS (или localhost).';
+  }
+  if (name === 'NotSupportedError') {
+    return 'Ваш браузер или устройство не поддерживает выбранный способ аутентификации Passkey.';
+  }
+  return msg || (mode === 'register' ? 'Не удалось добавить Passkey' : 'Не удалось выполнить вход по Passkey');
+}
 
 const STORAGE_SESSION_KEY = 'botik_current_session_user';
 
@@ -22,6 +49,30 @@ try {
     }
   }
 } catch (_) {}
+
+function persistUserProfileStorage(user: User, persistent?: boolean): void {
+  try {
+    const serialized = JSON.stringify(user);
+    if (persistent === true) {
+      localStorage.setItem(STORAGE_SESSION_KEY, serialized);
+      sessionStorage.removeItem(STORAGE_SESSION_KEY);
+      return;
+    }
+    if (persistent === false) {
+      sessionStorage.setItem(STORAGE_SESSION_KEY, serialized);
+      localStorage.removeItem(STORAGE_SESSION_KEY);
+      return;
+    }
+    // Preserve whichever storage currently holds the active session
+    const hasLocal = Boolean(localStorage.getItem(STORAGE_SESSION_KEY));
+    const hasSession = Boolean(sessionStorage.getItem(STORAGE_SESSION_KEY));
+    if (!hasLocal && hasSession) {
+      sessionStorage.setItem(STORAGE_SESSION_KEY, serialized);
+    } else {
+      localStorage.setItem(STORAGE_SESSION_KEY, serialized);
+    }
+  } catch (_) {}
+}
 
 export const authService = {
   getCurrentUser(): User | null {
@@ -54,7 +105,7 @@ export const authService = {
         const json = await res.json();
         if (json.success && json.user) {
           const user: User = json.user;
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          persistUserProfileStorage(user);
           if (json.bots && Array.isArray(json.bots)) {
             saveConfigs(json.bots, user.id);
           }
@@ -95,13 +146,7 @@ export const authService = {
       if (response.ok && json?.success && json.user) {
         // Security Standard: Only store public profile metadata; sessionToken is handled strictly by HttpOnly cookie
         const user: User = json.user;
-
-        if (credentials.rememberMe) {
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
-        } else {
-          sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
-        }
+        persistUserProfileStorage(user, credentials.rememberMe !== false);
 
         if (Array.isArray(json.bots)) {
           saveConfigs(json.bots, user.id);
@@ -470,8 +515,7 @@ export const authService = {
           ...data.user,
           sessionToken: current.sessionToken
         };
-        localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
-        sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+        persistUserProfileStorage(updatedUser);
         return { success: true, user: updatedUser };
       }
     } catch (e) {
@@ -484,7 +528,7 @@ export const authService = {
       ...(updates.name ? { name: updates.name } : {}),
       ...(updates.avatar !== undefined ? { avatar: updates.avatar } : {})
     };
-    localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(updatedUser));
+    persistUserProfileStorage(updatedUser);
     return { success: true, user: updatedUser };
   },
 
@@ -514,6 +558,192 @@ export const authService = {
       }
     } catch (e: any) {
       return { success: false, error: e.message || 'Ошибка сети при смене пароля' };
+    }
+  },
+
+  isPasskeySupported(): boolean {
+    try {
+      return typeof window !== 'undefined' && browserSupportsWebAuthn();
+    } catch {
+      return false;
+    }
+  },
+
+  async listPasskeys(): Promise<{ success: boolean; passkeys: PasskeyInfo[]; error?: string }> {
+    try {
+      const res = await fetch('/api/auth/passkey/list', {
+        method: 'GET',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && Array.isArray(json.passkeys)) {
+        return { success: true, passkeys: json.passkeys };
+      }
+      return {
+        success: false,
+        passkeys: [],
+        error: json?.error || 'Не удалось загрузить список ключей доступа',
+      };
+    } catch {
+      return {
+        success: false,
+        passkeys: [],
+        error: 'Ошибка сети при загрузке ключей доступа',
+      };
+    }
+  },
+
+  async registerPasskey(deviceName?: string): Promise<{ success: boolean; passkey?: PasskeyInfo; error?: string }> {
+    if (!this.isPasskeySupported()) {
+      return { success: false, error: 'Ваш браузер не поддерживает Passkeys (WebAuthn).' };
+    }
+
+    try {
+      const optRes = await fetch('/api/auth/passkey/register/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const optJson = await optRes.json().catch(() => null);
+      if (!optRes.ok || !optJson?.success || !optJson.options || !optJson.challengeId) {
+        return {
+          success: false,
+          error: optJson?.error || 'Не удалось начать регистрацию Passkey',
+        };
+      }
+
+      let attResp;
+      try {
+        attResp = await startRegistration({ optionsJSON: optJson.options });
+      } catch (webAuthnErr: any) {
+        return { success: false, error: mapWebAuthnErrorMessage(webAuthnErr, 'register') };
+      }
+
+      const verifyRes = await fetch('/api/auth/passkey/register/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          challengeId: optJson.challengeId,
+          response: attResp,
+          deviceName: deviceName?.trim() || undefined,
+        }),
+      });
+      const verifyJson = await verifyRes.json().catch(() => null);
+      if (verifyRes.ok && verifyJson?.success && verifyJson.passkey) {
+        return { success: true, passkey: verifyJson.passkey };
+      }
+      return {
+        success: false,
+        error: verifyJson?.error || 'Не удалось подтвердить Passkey на сервере',
+      };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Ошибка сети при добавлении Passkey' };
+    }
+  },
+
+  async renamePasskey(id: string, name: string): Promise<{ success: boolean; passkey?: PasskeyInfo; error?: string }> {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      return { success: false, error: 'Введите название ключа доступа' };
+    }
+    try {
+      const res = await fetch(`/api/auth/passkey/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ name: cleanName }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json.passkey) {
+        return { success: true, passkey: json.passkey };
+      }
+      return { success: false, error: json?.error || 'Не удалось переименовать ключ доступа' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при переименовании ключа доступа' };
+    }
+  },
+
+  async deletePasskey(id: string): Promise<{ success: boolean; error?: string }> {
+    try {
+      const res = await fetch(`/api/auth/passkey/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return { success: true };
+      }
+      return { success: false, error: json?.error || 'Не удалось удалить ключ доступа' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при удалении ключа доступа' };
+    }
+  },
+
+  async loginWithPasskey(rememberMe: boolean = true): Promise<{ success: boolean; user?: User; error?: string }> {
+    if (!this.isPasskeySupported()) {
+      return { success: false, error: 'Ваш браузер не поддерживает вход по Passkey (WebAuthn).' };
+    }
+
+    try {
+      // Keep options request immediate (no PoW delay) so Safari/iOS user gesture activation remains valid
+      const optRes = await fetch('/api/auth/passkey/login/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const optJson = await optRes.json().catch(() => null);
+      if (!optRes.ok || !optJson?.success || !optJson.options || !optJson.challengeId) {
+        return {
+          success: false,
+          error: optJson?.error || 'Не удалось подготовить вход по Passkey',
+        };
+      }
+
+      let assertionResp;
+      try {
+        assertionResp = await startAuthentication({ optionsJSON: optJson.options });
+      } catch (webAuthnErr: any) {
+        return { success: false, error: mapWebAuthnErrorMessage(webAuthnErr, 'login') };
+      }
+
+      // Verify assertion with PoW anti-botnet protection
+      const verifyRes = await fetchWithPow('/api/auth/passkey/login/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          challengeId: optJson.challengeId,
+          response: assertionResp,
+          rememberMe,
+        }),
+      }, 'login');
+
+      const json = await verifyRes.json().catch(() => null);
+      if (verifyRes.ok && json?.success && json.user) {
+        const user: User = json.user;
+        persistUserProfileStorage(user, rememberMe);
+        if (Array.isArray(json.bots)) {
+          saveConfigs(json.bots, user.id);
+        }
+        if (typeof json.globalRefreshToken === 'string') {
+          saveGlobalRefreshToken(json.globalRefreshToken, user.id);
+        }
+        return { success: true, user };
+      }
+
+      return {
+        success: false,
+        error: json?.error || 'Не удалось войти с помощью этого Passkey',
+      };
+    } catch (networkError) {
+      console.error('[authService] Network error during passkey login:', networkError);
+      return {
+        success: false,
+        error: 'Сервер авторизации временно недоступен. Проверьте интернет-соединение.',
+      };
     }
   },
 

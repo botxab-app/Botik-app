@@ -358,6 +358,20 @@ export async function initPostgresSchema(): Promise<boolean> {
         prev_hash VARCHAR(64) NOT NULL,
         entry_hash VARCHAR(64) NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS user_passkeys (
+        id VARCHAR(512) PRIMARY KEY,
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name VARCHAR(120) NOT NULL,
+        public_key TEXT NOT NULL,
+        counter BIGINT NOT NULL DEFAULT 0,
+        device_type VARCHAR(32) NOT NULL DEFAULT 'singleDevice',
+        backed_up BOOLEAN NOT NULL DEFAULT false,
+        transports JSONB NOT NULL DEFAULT '[]'::jsonb,
+        aaguid VARCHAR(64) DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_used_at TIMESTAMPTZ
+      );
     `);
 
     // 2. Create indexes
@@ -386,6 +400,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_user_id);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+      CREATE INDEX IF NOT EXISTS idx_user_passkeys_user_id ON user_passkeys(user_id);
     `);
 
     isConnected = true;

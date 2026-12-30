@@ -30,6 +30,11 @@ function readLegacyKeyFile(): Buffer | null {
 }
 
 /**
+ * Short session TTL (8 hours) used when the user unchecks "Remember me"
+ */
+export const SHORT_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+
+/**
  * Resolves configured session TTL (default 7 days; bounded between 1 hour and 30 days)
  */
 export function getSessionTtlMs(): number {
@@ -289,11 +294,25 @@ export function maskToken(token: string | null | undefined): string {
 
 /**
  * Sign session token with HKDF-derived HMAC-SHA256 signing key (v2 format: "v2.<body_b64url>.<hmac_b64url>")
+ * Optional ttlMs allows issuing shorter-lived tokens (e.g. 8 hours when "Remember me" is unchecked),
+ * strictly clamped to the configured maximum session TTL.
  */
-export function signSessionToken(userId: string, email: string, role: string, tokenVersion: number = 0): string {
+export function signSessionToken(
+  userId: string,
+  email: string,
+  role: string,
+  tokenVersion: number = 0,
+  options?: { ttlMs?: number }
+): string {
   const key = getSessionSigningKey();
   const issuedAt = Date.now();
-  const expiresAt = issuedAt + getSessionTtlMs();
+  const maxTtlMs = getSessionTtlMs();
+  const requestedTtl = options?.ttlMs;
+  const effectiveTtlMs =
+    typeof requestedTtl === 'number' && Number.isFinite(requestedTtl) && requestedTtl > 0
+      ? Math.min(Math.round(requestedTtl), maxTtlMs)
+      : maxTtlMs;
+  const expiresAt = issuedAt + effectiveTtlMs;
   const payload = {
     v: 2,
     userId,

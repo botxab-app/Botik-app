@@ -38,3 +38,13 @@ export interface RegisterCredentials {
   confirmPassword?: string;
   agreeTerms?: boolean;
 }
+
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  deviceType: 'singleDevice' | 'multiDevice';
+  backedUp: boolean;
+  transports: string[];
+  createdAt: string;
+  lastUsedAt?: string | null;
+}

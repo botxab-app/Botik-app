@@ -46,7 +46,8 @@ import {
   Database,
   Terminal,
   ChevronDown,
-  AlertTriangle
+  AlertTriangle,
+  Fingerprint
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { User } from '../../types/auth';
@@ -90,7 +91,9 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isPasskeyLoading, setIsPasskeyLoading] = useState(false);
   const [resendTimer, setResendTimer] = useState(0);
+  const isPasskeySupported = authService.isPasskeySupported();
   const [smtpStatus, setSmtpStatus] = useState<{
     tested: boolean;
     sent?: boolean;
@@ -256,6 +259,23 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       onLoginSuccess(res.user);
     } else {
       setErrorMessage(res.error || 'Ошибка авторизации');
+    }
+  };
+
+  // 4b. Handle Passkey / WebAuthn Passwordless Login
+  const handlePasskeyLogin = async () => {
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setIsPasskeyLoading(true);
+    const res = await authService.loginWithPasskey(rememberMe);
+    setIsPasskeyLoading(false);
+
+    if (res.success && res.user) {
+      confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+      setIsAuthModalOpen(false);
+      onLoginSuccess(res.user);
+    } else {
+      setErrorMessage(res.error || 'Не удалось войти по Passkey');
     }
   };
 
@@ -1070,6 +1090,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type="email"
+                      autoComplete="username webauthn"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="trader@example.com"
@@ -1094,6 +1115,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="••••••••"
@@ -1103,6 +1125,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
+                      aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
                       className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -1110,13 +1133,57 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   </div>
                 </div>
 
+                <label className="flex items-center justify-between gap-2 pt-0.5 cursor-pointer select-none">
+                  <span className="flex items-center gap-2 text-xs text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-white/20 bg-white/5 accent-[#00F0FF] cursor-pointer"
+                    />
+                    <span>Запомнить меня</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {rememberMe ? 'Сессия на 7 дней' : 'До закрытия (8 ч)'}
+                  </span>
+                </label>
+
                 <button
                   type="submit"
-                  disabled={isLoading}
-                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 transition-all cursor-pointer mt-2"
+                  disabled={isLoading || isPasskeyLoading}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 disabled:opacity-60 transition-all cursor-pointer mt-2"
                 >
                   {isLoading ? 'Авторизация...' : 'Войти в кабинет'}
                 </button>
+
+                {isPasskeySupported && (
+                  <>
+                    <div className="relative flex items-center py-1">
+                      <div className="flex-grow border-t border-white/10" />
+                      <span className="shrink-0 mx-3 text-[11px] text-slate-500 uppercase tracking-wider">или</span>
+                      <div className="flex-grow border-t border-white/10" />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handlePasskeyLogin}
+                      disabled={isLoading || isPasskeyLoading}
+                      className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-white bg-white/5 hover:bg-white/10 border border-white/15 hover:border-[#00F0FF]/50 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isPasskeyLoading ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 text-[#00F0FF] animate-spin" />
+                          <span>Подтвердите на устройстве...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Fingerprint className="w-4 h-4 text-[#00F0FF]" />
+                          <span>Войти по Passkey (Face ID / Touch ID)</span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                )}
 
                 <div className="pt-2 text-center text-xs text-slate-400">
                   Нет аккаунта?{' '}
@@ -1185,7 +1252,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                       type={showPassword ? 'text' : 'password'}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Минимум 4 символа"
+                      placeholder="Минимум 10 символов"
                       className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#00F0FF] transition-all"
                       required
                     />
@@ -1434,7 +1501,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Минимум 4 символа"
+                    placeholder="Минимум 10 символов"
                     className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs focus:outline-none focus:border-[#00F0FF]"
                     required
                   />

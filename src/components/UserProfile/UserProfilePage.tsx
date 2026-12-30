@@ -31,6 +31,7 @@ import { ChangePlanModal } from './ChangePlanModal';
 import { loadBrokerTokens } from '../../services/botStorage';
 import { NotificationSettingsTab } from './NotificationSettingsTab';
 import { BonusWalletTab } from './BonusWalletTab';
+import { PasskeysManager } from './PasskeysManager';
 import { ThemeToggle } from '../ThemeToggle';
 
 interface UserProfilePageProps {
@@ -651,9 +652,17 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 Безопасность учетной записи
               </h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                Управление паролем и параметрами защиты сессии
+                Управление ключами доступа (Passkeys), паролем и параметрами защиты сессии
               </p>
             </div>
+
+            {/* Passkeys / WebAuthn Management */}
+            <PasskeysManager />
+
+            <div className="border-t border-gray-200/80 dark:border-slate-800 pt-6 space-y-4">
+              <h3 className="text-base font-bold text-gray-900 dark:text-white">
+                Смена пароля
+              </h3>
 
             {passwordSuccessMsg && (
               <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-2">
@@ -692,7 +701,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Минимум 5 символов"
+                  placeholder="Минимум 10 символов"
                   className="w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-transparent rounded-xl text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:bg-white dark:focus:bg-slate-800 transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
                   required
                 />
@@ -732,11 +741,12 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 </button>
               </div>
             </form>
+            </div>
 
             <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-transparent text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Безопасность сессии:</strong> Соединение защищено сквозным шифрованием TLS/SSL. Все пароли хранятся в виде криптографических хэшей SHA-256 с индивидуальной солью.
+                <strong>Безопасность сессии:</strong> Соединение защищено сквозным шифрованием TLS/SSL. Пароли хранятся в виде солёных хэшей bcrypt, а ключи Passkey проверяются криптографической подписью FIDO2/WebAuthn.
               </div>
             </div>
           </div>

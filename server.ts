@@ -16,6 +16,7 @@ import { fileURLToPath } from 'url';
 import { apiRouter, getClientIp } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
+import { passkeyService } from './src/server/passkeyService.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
 import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
@@ -183,9 +184,17 @@ try {
 }
 
 // Bootstrap PostgreSQL if DATABASE_URL or Postgres credentials are provided in environment
-userStore.initializePostgres().catch((err: any) => {
-  console.warn('[Botik Server] Database bootstrap notice:', err?.message || err);
-});
+userStore
+  .initializePostgres()
+  .then((pgOk) => {
+    if (pgOk) {
+      return passkeyService.initializeFromPostgres();
+    }
+    return false;
+  })
+  .catch((err: any) => {
+    console.warn('[Botik Server] Database bootstrap notice:', err?.message || err);
+  });
 
 // Recurring check for expired 30-day subscriptions (runs on startup + every 10 minutes)
 const runSubscriptionCheck = async () => {

@@ -6,9 +6,10 @@ import crypto from 'crypto';
 import { botProcessManager } from './botProcessManager';
 import { shardHostManager, verifyInternalApiSecret } from './shardHostManager';
 import { userStore, BotIdValidationError, MIN_PASSWORD_LENGTH, hashPassword } from './userStore';
+import { passkeyService, PasskeyError, resolveWebAuthnContext } from './passkeyService';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
-import { signSessionToken, verifySessionToken, getSessionTtlSeconds, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
+import { signSessionToken, verifySessionToken, getSessionTtlSeconds, SHORT_SESSION_TTL_MS, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { telegramService } from './notifications/telegramService';
 import { bonusService } from './bonusService';
@@ -200,13 +201,16 @@ function resolveCallerUser(req: Request): { user: any | null; isCryptographicall
 }
 
 /**
- * Sets cryptographically signed session in HttpOnly, SameSite cookie (default 7-day TTL)
+ * Sets cryptographically signed session in HttpOnly, SameSite cookie.
+ * When persistent=true (default, "Remember me"): sets Max-Age to SESSION_TTL_HOURS (7 days).
+ * When persistent=false: omits Max-Age so browser expires cookie on close (token inside expires in 8 hours).
  */
-function setSessionCookie(res: Response, sessionToken: string): void {
+function setSessionCookie(res: Response, sessionToken: string, options?: { persistent?: boolean }): void {
   const isProd = process.env.NODE_ENV === 'production';
   const secureFlag = isProd ? '; Secure' : '';
-  const maxAgeSec = getSessionTtlSeconds();
-  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`);
+  const persistent = options?.persistent !== false;
+  const maxAgePart = persistent ? `; Max-Age=${getSessionTtlSeconds()}` : '';
+  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax${maxAgePart}${secureFlag}`);
 }
 
 function clearSessionCookie(res: Response): void {
@@ -2522,10 +2526,17 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       });
     }
 
+    const rememberMe = req.body?.rememberMe !== false;
     const freshUser = userStore.findById(user.id) || user;
     const userData = userStore.getUserData(freshUser.id);
-    const sessionToken = signSessionToken(freshUser.id, freshUser.email, freshUser.role, freshUser.tokenVersion || 0);
-    setSessionCookie(res, sessionToken);
+    const sessionToken = signSessionToken(
+      freshUser.id,
+      freshUser.email,
+      freshUser.role,
+      freshUser.tokenVersion || 0,
+      rememberMe ? undefined : { ttlMs: SHORT_SESSION_TTL_MS }
+    );
+    setSessionCookie(res, sessionToken, { persistent: rememberMe });
 
     auditLogService.record({
       action: 'auth.login.success',
@@ -2533,7 +2544,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       actorEmail: freshUser.email,
       ip: getClientIp(req),
       outcome: 'success',
-      metadata: { role: freshUser.role },
+      metadata: { role: freshUser.role, rememberMe },
     });
 
     res.json({
@@ -2547,6 +2558,258 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при авторизации' });
+  }
+});
+
+// 13b. Passkeys / WebAuthn: List current user's passkeys
+apiRouter.get('/auth/passkey/list', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const passkeys = passkeyService.listForUser(caller.user.id);
+    return res.json({ success: true, passkeys });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Не удалось загрузить ключи доступа' });
+  }
+});
+
+// 13c. Passkeys / WebAuthn: Begin Passkey Registration (authenticated user only)
+apiRouter.post('/auth/passkey/register/options', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'passkey_reg')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация для добавления Passkey' });
+  }
+  try {
+    const context = resolveWebAuthnContext(req);
+    const { challengeId, options } = await passkeyService.beginRegistration({
+      user: { id: caller.user.id, email: caller.user.email, name: caller.user.name },
+      context,
+    });
+    return res.json({ success: true, challengeId, options });
+  } catch (err: any) {
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof PasskeyError ? err.code : undefined,
+      error: err?.message || 'Не удалось подготовить регистрацию Passkey',
+    });
+  }
+});
+
+// 13d. Passkeys / WebAuthn: Complete Passkey Registration
+apiRouter.post('/auth/passkey/register/verify', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'passkey_reg_verify')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация для добавления Passkey' });
+  }
+  try {
+    const { challengeId, response, deviceName } = req.body || {};
+    if (!challengeId || typeof challengeId !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует идентификатор запроса регистрации.' });
+    }
+    const passkey = await passkeyService.finishRegistration({
+      user: { id: caller.user.id, email: caller.user.email },
+      challengeId,
+      response,
+      deviceName: typeof deviceName === 'string' ? deviceName : undefined,
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+    });
+
+    auditLogService.record({
+      action: 'auth.passkey.register.success',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: passkey.id.slice(0, 64),
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: {
+        deviceName: passkey.name,
+        deviceType: passkey.deviceType,
+        backedUp: passkey.backedUp,
+      },
+    });
+
+    return res.json({ success: true, passkey });
+  } catch (err: any) {
+    auditLogService.record({
+      action: 'auth.passkey.register.failed',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      ip: getClientIp(req),
+      outcome: 'failure',
+      metadata: { reason: err instanceof PasskeyError ? err.code : 'UNKNOWN' },
+    });
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof PasskeyError ? err.code : undefined,
+      error: err?.message || 'Ошибка при сохранении Passkey',
+    });
+  }
+});
+
+// 13e. Passkeys / WebAuthn: Rename Passkey (strict ownership check)
+apiRouter.patch('/auth/passkey/:id', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 20, 60000, 'passkey_manage')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const credentialId = String(req.params.id || '').trim();
+    const { name } = req.body || {};
+    if (!credentialId || credentialId.length > 512) {
+      return res.status(400).json({ success: false, error: 'Некорректный идентификатор ключа доступа.' });
+    }
+    const updated = await passkeyService.renamePasskey(caller.user.id, credentialId, typeof name === 'string' ? name : '');
+    auditLogService.record({
+      action: 'auth.passkey.renamed',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: credentialId.slice(0, 64),
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { deviceName: updated.name },
+    });
+    return res.json({ success: true, passkey: updated });
+  } catch (err: any) {
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Не удалось переименовать ключ доступа',
+    });
+  }
+});
+
+// 13f. Passkeys / WebAuthn: Delete Passkey (strict ownership check)
+apiRouter.delete('/auth/passkey/:id', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 20, 60000, 'passkey_manage')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const credentialId = String(req.params.id || '').trim();
+    if (!credentialId || credentialId.length > 512) {
+      return res.status(400).json({ success: false, error: 'Некорректный идентификатор ключа доступа.' });
+    }
+    const removed = await passkeyService.deletePasskey(caller.user.id, credentialId);
+    auditLogService.record({
+      action: 'auth.passkey.deleted',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: credentialId.slice(0, 64),
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { deviceName: removed.name },
+    });
+    return res.json({ success: true, deletedId: removed.id });
+  } catch (err: any) {
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Не удалось удалить ключ доступа',
+    });
+  }
+});
+
+// 13g. Passkeys / WebAuthn: Begin Discoverable Passwordless Login (zero email enumeration)
+apiRouter.post('/auth/passkey/login/options', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 12, 60000, 'passkey_login_opts')) return;
+  try {
+    const context = resolveWebAuthnContext(req);
+    const { challengeId, options } = await passkeyService.beginAuthentication({ context });
+    return res.json({ success: true, challengeId, options });
+  } catch (err: any) {
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Не удалось инициализировать вход по Passkey',
+    });
+  }
+});
+
+// 13h. Passkeys / WebAuthn: Verify Passkey Assertion & Issue HttpOnly Session Cookie
+apiRouter.post('/auth/passkey/login/verify', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'passkey_login_verify')) return;
+  try {
+    const { challengeId, response } = req.body || {};
+    if (!challengeId || typeof challengeId !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует идентификатор сессии Passkey.' });
+    }
+    const credId = typeof response?.id === 'string' ? response.id.slice(0, 128) : 'unknown';
+    if (!checkKeyRateLimit(`passkey_login:${credId}`, 10, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много попыток входа с этим ключом доступа. Подождите 15 минут или войдите по паролю.',
+      });
+    }
+
+    const verified = await passkeyService.finishAuthentication({ challengeId, response });
+    const freshUser = userStore.findById(verified.userId);
+    if (!freshUser) {
+      auditLogService.record({
+        action: 'auth.passkey.login.failed',
+        targetId: verified.credentialId.slice(0, 64),
+        ip: getClientIp(req),
+        outcome: 'failure',
+        metadata: { reason: 'USER_NOT_FOUND' },
+      });
+      return res.status(401).json({ success: false, error: 'Аккаунт, связанный с этим Passkey, не найден.' });
+    }
+
+    const rememberMe = req.body?.rememberMe !== false;
+    const userData = userStore.getUserData(freshUser.id);
+    const sessionToken = signSessionToken(
+      freshUser.id,
+      freshUser.email,
+      freshUser.role,
+      freshUser.tokenVersion || 0,
+      rememberMe ? undefined : { ttlMs: SHORT_SESSION_TTL_MS }
+    );
+    setSessionCookie(res, sessionToken, { persistent: rememberMe });
+
+    auditLogService.record({
+      action: 'auth.passkey.login.success',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      targetId: verified.credentialId.slice(0, 64),
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: {
+        role: freshUser.role,
+        rememberMe,
+        deviceName: verified.deviceName,
+        deviceType: verified.deviceType,
+      },
+    });
+
+    return res.json({
+      success: true,
+      user: userStore.sanitize(freshUser),
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
+      customPresets: userData?.customPresets || [],
+    });
+  } catch (err: any) {
+    auditLogService.record({
+      action: 'auth.passkey.login.failed',
+      ip: getClientIp(req),
+      outcome: 'failure',
+      metadata: { reason: err instanceof PasskeyError ? err.code : 'UNKNOWN' },
+    });
+    const status = err instanceof PasskeyError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof PasskeyError ? err.code : undefined,
+      error: err?.message || 'Ошибка входа по Passkey',
+    });
   }
 });
 
