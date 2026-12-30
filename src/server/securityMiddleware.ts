@@ -219,6 +219,16 @@ export function isSensitiveSourcePath(
     }
   }
 
+  // Block non-allowlisted files inside /assets/aistudio/ (only app logo & icon are public)
+  if (
+    normalized === '/assets/aistudio' ||
+    (normalized.startsWith('/assets/aistudio/') &&
+      normalized !== '/assets/aistudio/botik_white_28c929b8.png' &&
+      normalized !== '/assets/aistudio/ico_botik_6d015371.png')
+  ) {
+    return true;
+  }
+
   // Never block legitimate /api/* routes here (those are handled by API auth & BFF allowlist)
   if (normalized === '/api' || normalized.startsWith('/api/')) {
     return false;

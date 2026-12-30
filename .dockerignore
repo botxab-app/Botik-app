@@ -15,5 +15,6 @@ bot_data/*
 long_bot_config.json
 *.key
 .playwright-cli/
+.aistudio/
 __pycache__/
 *.pyc

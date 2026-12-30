@@ -69,7 +69,25 @@ export function resolveRequiredPowScope(method: string, rawPath: string): PowSco
   if (String(method || '').toUpperCase() !== 'POST') {
     return null;
   }
-  const pathname = String(rawPath || '').split('?')[0].toLowerCase().replace(/\/+$/, '');
+  const rawPathname = String(rawPath || '').split('?')[0];
+  let decoded = rawPathname;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    // Keep rawPathname on malformed percent encoding (BFF policy will reject it as 403)
+  }
+
+  // Normalize slashes, backslashes, and dot segments so /api/auth//login or /api/auth/./login cannot bypass PoW
+  const normalizedSegments: string[] = [];
+  for (const seg of decoded.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      normalizedSegments.pop();
+      continue;
+    }
+    normalizedSegments.push(seg.toLowerCase());
+  }
+  const pathname = `/${normalizedSegments.join('/')}`;
 
   // Support both full '/api/...' paths (BFF / server.ts) and router-relative '/...' paths
   const stripped = pathname.startsWith('/api/') ? pathname.slice(4) : pathname;

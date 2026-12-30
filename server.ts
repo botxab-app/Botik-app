@@ -43,10 +43,16 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.disable('x-powered-by');
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const BIND_HOST = (process.env.BIND_HOST || '0.0.0.0').trim() || '0.0.0.0';
 
 const isProd = process.env.NODE_ENV === 'production';
 const coreOnlyMode = (process.env.CORE_ONLY_MODE || '').trim().toLowerCase() === 'true';
 const bffSharedSecret = (process.env.BFF_SHARED_SECRET || '').trim();
+
+if (coreOnlyMode && isProd && bffSharedSecret.length < 32) {
+  console.error('[Botik Server FATAL] CORE_ONLY_MODE=true in production requires BFF_SHARED_SECRET (>= 32 chars).');
+  process.exit(1);
+}
 
 // Security headers and Content Security Policy according to OWASP guidelines
 const CSP_POLICY = [
@@ -93,17 +99,8 @@ app.use((req, res, next) => {
   next();
 });
 
-// Route-specific large payload parsers (banners, avatar uploads, saved backtest snapshots)
-app.use('/api/admin/banners', express.json({ limit: '15mb' }));
-app.use('/api/banners', express.json({ limit: '15mb' }));
-app.use('/api/user/profile', express.json({ limit: '10mb' }));
-app.use('/api/backtests', express.json({ limit: '15mb' }));
-
-// Global conservative body limits for all other endpoints
-app.use(express.json({ limit: '512kb' }));
-app.use(express.urlencoded({ extended: true, limit: '512kb' }));
-
 // When running behind dedicated BFF Gateway (BFF_SHARED_SECRET configured), reject direct unproxied API calls
+// Runs BEFORE JSON body parsers to prevent unauthenticated large-body parsing DoS.
 if (bffSharedSecret) {
   app.use('/api', (req, res, next) => {
     if (req.path === '/health' || req.path.startsWith('/internal/')) {
@@ -170,6 +167,16 @@ if (powEnabled) {
     next();
   });
 }
+
+// Route-specific large payload parsers (banners, avatar uploads, saved backtest snapshots)
+app.use('/api/admin/banners', express.json({ limit: '15mb' }));
+app.use('/api/banners', express.json({ limit: '15mb' }));
+app.use('/api/user/profile', express.json({ limit: '10mb' }));
+app.use('/api/backtests', express.json({ limit: '15mb' }));
+
+// Global conservative body limits for all other endpoints
+app.use(express.json({ limit: '512kb' }));
+app.use(express.urlencoded({ extended: true, limit: '512kb' }));
 
 // API Routes
 app.use('/api', apiRouter);
@@ -264,10 +271,28 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     // Serve static frontend files from dist/
-    app.use(express.static(distPath, { dotfiles: 'deny' }));
+    app.use(
+      express.static(distPath, {
+        dotfiles: 'deny',
+        setHeaders: (res, filePath) => {
+          const normalizedFile = filePath.replace(/\\/g, '/');
+          if (normalizedFile.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (normalizedFile.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
 
-    // SPA fallback to index.html
+    // SPA fallback to index.html (return 404 for missing static assets instead of HTML 200)
     app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        /\.(js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|json|txt|xml|wasm)$/i.test(req.path)
+      ) {
+        return res.status(404).json({ success: false, error: 'Asset not found' });
+      }
       try {
         const rawIp = getClientIp(req);
         const userAgent = req.headers['user-agent'] || '';
@@ -280,13 +305,18 @@ async function startServer() {
         });
       } catch (_) {}
 
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  // Keep-alive timeouts must exceed Nginx/BFF upstream keep-alive pools (60s) to prevent intermittent 502s
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  httpServer.listen(PORT, BIND_HOST, () => {
     console.log(
-      `[Botik Server] ${coreOnlyMode ? 'Core API (BFF-protected)' : 'Server'} running on http://0.0.0.0:${PORT}`
+      `[Botik Server] ${coreOnlyMode ? 'Core API (BFF-protected)' : 'Server'} running on http://${BIND_HOST}:${PORT}`
     );
   });
 

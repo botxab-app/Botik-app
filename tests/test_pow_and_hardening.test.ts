@@ -120,7 +120,11 @@ test('resolveRequiredPowScope maps protected POST endpoints accurately', () => {
   assert.equal(resolveRequiredPowScope('POST', '/api/auth/forgot-password'), 'auth');
   assert.equal(resolveRequiredPowScope('POST', '/api/auth/send-verification-email'), 'auth');
   assert.equal(resolveRequiredPowScope('POST', '/api/auth/login'), 'login');
+  assert.equal(resolveRequiredPowScope('POST', '/api/auth//login'), 'login');
+  assert.equal(resolveRequiredPowScope('POST', '/api/auth/./login'), 'login');
+  assert.equal(resolveRequiredPowScope('POST', '/api/auth/%6cogin'), 'login');
   assert.equal(resolveRequiredPowScope('POST', '/api/feedback'), 'feedback');
+  assert.equal(resolveRequiredPowScope('POST', '/api/feedback/'), 'feedback');
   assert.equal(resolveRequiredPowScope('GET', '/api/auth/me'), null);
   assert.equal(resolveRequiredPowScope('POST', '/api/bots/123/start'), null);
 });

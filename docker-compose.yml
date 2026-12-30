@@ -1,8 +1,7 @@
-version: '3.8'
-
 # ==============================================================================
 # 3-Tier Isolated Production Architecture:
-#   Internet -> nginx-waf (Edge WAF) -> bff-gateway (DMZ, zero secrets/bot code)
+#   Internet [-> Outer TLS Nginx] -> nginx-waf (Edge WAF)
+#            -> bff-gateway (DMZ, zero secrets/bot code)
 #            -> trading-core (Private backend: Python bots, encrypted vault, DB)
 # ==============================================================================
 
@@ -13,17 +12,25 @@ services:
     container_name: botik-nginx-waf
     restart: unless-stopped
     ports:
-      - "${HOST_PORT:-8080}:80"
+      - "${HOST_BIND_IP:-127.0.0.1}:${HOST_PORT:-8080}:80"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
-      - bff-gateway
+      bff-gateway:
+        condition: service_healthy
     networks:
       - edge-net
     read_only: true
     tmpfs:
       - /var/cache/nginx
       - /var/run
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/bff/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   # Tier 2: Dedicated BFF Proxy Gateway (DMZ)
   # Contains ONLY static dist/ + bff/ — ZERO Python bot code, ZERO APP_SECRET_KEY, ZERO DB access
@@ -35,9 +42,13 @@ services:
     restart: unless-stopped
     environment:
       - NODE_ENV=production
+      - BFF_HOST=0.0.0.0
       - BFF_PORT=3000
       - CORE_API_URL=http://trading-core:4000
       - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
+      - BFF_TRUST_PROXY_HOPS=${BFF_TRUST_PROXY_HOPS:-1}
+      - BFF_UPSTREAM_TIMEOUT_MS=${BFF_UPSTREAM_TIMEOUT_MS:-60000}
+      - BFF_BACKTEST_TIMEOUT_MS=${BFF_BACKTEST_TIMEOUT_MS:-330000}
       - BFF_RATE_LIMIT_PER_MIN=${BFF_RATE_LIMIT_PER_MIN:-240}
       - BFF_AUTH_RATE_LIMIT_PER_MIN=${BFF_AUTH_RATE_LIMIT_PER_MIN:-30}
       - BFF_POW_RATE_LIMIT_PER_MIN=${BFF_POW_RATE_LIMIT_PER_MIN:-60}
@@ -48,13 +59,20 @@ services:
       - POW_TTL_MS=${POW_TTL_MS:-120000}
       - FRAME_ANCESTORS=${FRAME_ANCESTORS:-}
     depends_on:
-      - trading-core
+      trading-core:
+        condition: service_healthy
     networks:
       - edge-net
       - core-net
     read_only: true
     tmpfs:
       - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/bff/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   # Tier 3: Isolated Core API & Python Trading Engine (NO published host ports)
   # Accepts API traffic ONLY with valid X-BFF-Secret from bff-gateway
@@ -62,27 +80,45 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        BUILD_FRONTEND: "false"
     container_name: botik-trading-core
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     environment:
       - NODE_ENV=production
       - PORT=4000
+      - BIND_HOST=0.0.0.0
       - CORE_ONLY_MODE=true
-      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-1}
+      # BFF already resolves the verified client IP and sends a clean single-hop X-Forwarded-For to Core
+      - TRUST_PROXY_HOPS=1
       - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
       - POW_ENABLED=${POW_ENABLED:-true}
+      - POW_SECRET=${POW_SECRET:-}
       - SMTP_PUBLIC_MAX_PER_MIN=${SMTP_PUBLIC_MAX_PER_MIN:-20}
       - SMTP_PUBLIC_MAX_PER_HOUR=${SMTP_PUBLIC_MAX_PER_HOUR:-200}
       - APP_SECRET_KEY=${APP_SECRET_KEY}
       - INTERNAL_API_SECRET=${INTERNAL_API_SECRET}
       - DATABASE_URL=${DATABASE_URL:-}
+      - FRAME_ANCESTORS=${FRAME_ANCESTORS:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      # Сохраняем логи, состояние и рабочие директории роботов между перезапусками
+      # Сохраняем логи, состояние, рабочие директории роботов и корневые сертификаты брокеров (НУЦ Минцифры)
       - ./logs:/app/logs
       - ./state:/app/state
       - ./bot_data:/app/bot_data
+      - ./certs:/app/certs:ro
     networks:
       - core-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4000/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
 networks:
   edge-net:

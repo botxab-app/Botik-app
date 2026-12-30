@@ -1,0 +1,104 @@
+# ==============================================================================
+# Host HTTPS Nginx Template for VPS (botik.online)
+# Works identically with BOTH:
+#   - Variant A (Docker Compose 3-tier): proxy_pass http://127.0.0.1:8080; (nginx-waf)
+#   - Variant B (VPS + PM2 BFF+Core):    proxy_pass http://127.0.0.1:3000; (botik-bff)
+# ==============================================================================
+
+upstream botik_edge {
+  # Docker 3-tier: 127.0.0.1:8080 | PM2 BFF/Monolith: 127.0.0.1:3000
+  server 127.0.0.1:3000;
+  keepalive 32;
+  keepalive_timeout 55s;
+}
+
+server {
+  listen 80;
+  listen [::]:80;
+  server_name botik.online www.botik.online;
+
+  location /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+  }
+
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl http2;
+  listen [::]:443 ssl http2;
+  server_name botik.online www.botik.online;
+
+  ssl_certificate     /etc/letsencrypt/live/botik.online/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/botik.online/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  ssl_session_timeout 1d;
+  ssl_session_cache shared:SSL:10m;
+
+  server_tokens off;
+  client_max_body_size 16m;
+
+  # Never allow external clients to reach internal Python <-> Node API
+  location ~* ^/api/internal(/|$) {
+    deny all;
+    return 403;
+  }
+
+  # Block non-allowlisted static artifacts
+  location ~* ^/assets/aistudio/(?!(botik_white_28c929b8\.png|ico_botik_6d015371\.png)$) {
+    deny all;
+    return 403;
+  }
+
+  # Unbuffered SSE streams (notifications & backtest live progress)
+  location ~* ^/api/(notifications/stream|backtest/jobs/[^/]+/stream)/?$ {
+    proxy_pass http://botik_edge;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    # Pass ONLY $remote_addr (not $proxy_add_x_forwarded_for) so clients cannot spoof XFF
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Internal-Secret "";
+    proxy_set_header X-BFF-Secret "";
+    proxy_set_header X-BFF-Pow-Verified "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+  }
+
+  # Extended timeout for synchronous heavy backtests
+  location ~* ^/api/backtest/run/?$ {
+    proxy_pass http://botik_edge;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Internal-Secret "";
+    proxy_set_header X-BFF-Secret "";
+    proxy_set_header X-BFF-Pow-Verified "";
+    proxy_read_timeout 360s;
+  }
+
+  location / {
+    proxy_pass http://botik_edge;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Internal-Secret "";
+    proxy_set_header X-BFF-Secret "";
+    proxy_set_header X-BFF-Pow-Verified "";
+    proxy_read_timeout 90s;
+  }
+}

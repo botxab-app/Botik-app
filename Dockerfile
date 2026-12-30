@@ -25,8 +25,12 @@ WORKDIR /app
 # Копируем package.json и lock-файлы для кэширования слоев
 COPY package*.json ./
 
-# Устанавливаем зависимости Node.js
-RUN npm ci --include=dev
+# Устанавливаем зависимости Node.js (поддерживаем сборку как с package-lock.json, так и с bun.lock)
+RUN if [ -f package-lock.json ]; then \
+      npm ci --include=dev --no-audit --no-fund; \
+    else \
+      npm install --include=dev --no-audit --no-fund; \
+    fi
 
 # Копируем все исходники проекта
 COPY . .
@@ -34,8 +38,11 @@ COPY . .
 # Создаем директории для логов, состояния и данных роботов с правами non-root пользователя node
 RUN mkdir -p logs state bot_data certs && chown -R node:node /app
 
-# Собираем клиентский бандл (Vite) и очищаем кэш npm
-RUN npm run build && npm cache clean --force && chown -R node:node /app/dist
+# Собираем клиентский бандл (Vite) только если образ используется в монолитном режиме (для trading-core BUILD_FRONTEND=false)
+ARG BUILD_FRONTEND=true
+RUN if [ "$BUILD_FRONTEND" = "true" ]; then \
+      npm run build && chown -R node:node /app/dist; \
+    fi && npm cache clean --force
 
 # Переключаемся на непривилегированного пользователя (FinTech container hardening)
 USER node
@@ -45,6 +52,10 @@ EXPOSE 3000
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV BIND_HOST=0.0.0.0
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" >/dev/null || exit 1
 
 # Запуск сервера
 CMD ["npm", "run", "start"]

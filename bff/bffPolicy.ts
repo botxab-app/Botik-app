@@ -76,6 +76,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 const STRIPPED_INBOUND_HEADERS = new Set([
   ...HOP_BY_HOP_HEADERS,
   'host',
+  'expect',
   'x-internal-secret',
   'x-bff-secret',
   'x-bff-pow-verified',
@@ -86,19 +87,44 @@ const STRIPPED_OUTBOUND_HEADERS = new Set([
   ...HOP_BY_HOP_HEADERS,
   'x-powered-by',
   'server',
+  'content-security-policy',
   'x-internal-secret',
   'x-bff-secret',
   'x-bff-pow-verified',
 ]);
 
+const STRICT_AUTH_MUTATING_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/register-request',
+  '/api/auth/register-verify',
+  '/api/auth/resend-code',
+  '/api/auth/forgot-password',
+  '/api/auth/verify-code',
+  '/api/auth/reset-password',
+  '/api/auth/send-verification-email',
+  '/api/auth/demo',
+  '/api/auth/passkey/login/options',
+  '/api/auth/passkey/login/verify',
+  '/api/auth/pin/login',
+]);
+
+const LARGE_15MB_PREFIXES = ['/api/admin/banners', '/api/banners', '/api/backtests'];
+const LARGE_10MB_PREFIXES = ['/api/user/profile'];
+
+export const DEFAULT_MAX_API_BODY_BYTES = 1024 * 1024; // 1 MiB safety cap at BFF (Core enforces 512 KiB)
+export const MEDIUM_MAX_API_BODY_BYTES = 11 * 1024 * 1024; // 11 MiB (Core enforces 10 MiB)
+export const LARGE_MAX_API_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB (Core enforces 15 MiB)
+
 export interface BffRouteDecision {
   allowed: boolean;
+  normalizedPath?: string;
   reason?: string;
 }
 
 /**
- * Safely decodes and normalizes a URL pathname without query string.
- * Returns null if the path contains invalid encoding, null bytes, or traversal attempts.
+ * Safely decodes and canonicalizes a URL pathname without query string.
+ * Collapses duplicate slashes and rejects invalid encoding, null bytes, dot-segments (/./, /../), or double-encoded traversal.
  */
 export function normalizePathSafely(rawUrl: string): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -112,18 +138,26 @@ export function normalizePathSafely(rawUrl: string): string | null {
     return null;
   }
 
-  // Catch double-encoded traversal (%252e%252e)
+  // Catch double-encoded traversal or path separators (%252e, %252f, %255c)
   if (/%2e/i.test(decoded) || /%2f/i.test(decoded) || /%5c/i.test(decoded)) {
     return null;
   }
 
-  const normalized = decoded.replace(/\\/g, '/');
-  if (normalized.includes('/../') || normalized.endsWith('/..') || normalized === '..') {
-    return null;
+  const normalized = decoded.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (seg === '..' || seg === '.') {
+      return null;
+    }
   }
 
   return normalized;
 }
+
+const ALLOWED_AISTUDIO_STATIC_PATHS = new Set([
+  '/assets/aistudio/botik_white_28c929b8.png',
+  '/assets/aistudio/ico_botik_6d015371.png',
+]);
 
 /**
  * Checks if a non-API request targets sensitive source code, dotfiles, or runtime state.
@@ -138,6 +172,10 @@ export function isBlockedStaticProbe(rawUrl: string): boolean {
     if (seg.startsWith('.') && seg !== '.well-known') {
       return true;
     }
+  }
+
+  if (lower === '/assets/aistudio' || lower.startsWith('/assets/aistudio/')) {
+    return !ALLOWED_AISTUDIO_STATIC_PATHS.has(lower);
   }
 
   if (BLOCKED_EXACT_PATHS.has(lower)) return true;
@@ -180,22 +218,122 @@ export function evaluateApiProxyRoute(rawUrl: string): BffRouteDecision {
     return { allowed: false, reason: 'API route is not in BFF allowlist' };
   }
 
-  return { allowed: true };
+  return { allowed: true, normalizedPath: normalized };
 }
 
 /**
- * Checks whether a path is an SSE stream that must be forwarded without buffering.
+ * Returns true if the request targets a strict credential/auth mutation endpoint
+ * (login, registration, password reset) rather than read-only session checks (/api/auth/me).
+ */
+export function isStrictAuthRateLimitPath(method: string, rawUrl: string): boolean {
+  if (String(method || '').toUpperCase() !== 'POST') return false;
+  const normalized = normalizePathSafely(rawUrl);
+  if (!normalized) return false;
+  const lower = normalized.toLowerCase().replace(/\/+$/, '');
+  return STRICT_AUTH_MUTATING_PATHS.has(lower);
+}
+
+/**
+ * Returns true if the request targets the lightweight /api/health probe.
+ */
+export function isHealthProbePath(rawUrl: string): boolean {
+  const normalized = normalizePathSafely(rawUrl);
+  if (!normalized) return false;
+  return normalized.toLowerCase().replace(/\/+$/, '') === '/api/health';
+}
+
+/**
+ * Checks whether a path is an SSE stream that must be forwarded without buffering or idle timeouts.
  */
 export function isSseStreamPath(rawUrl: string): boolean {
   const normalized = normalizePathSafely(rawUrl);
   if (!normalized) return false;
-  const lower = normalized.toLowerCase();
+  const lower = normalized.toLowerCase().replace(/\/+$/, '');
   return lower === '/api/notifications/stream' || /^\/api\/backtest\/jobs\/[^/]+\/stream$/.test(lower);
 }
 
 /**
+ * Resolves upstream timeout in ms for a given API route.
+ * SSE streams return 0 (no timeout), synchronous backtests get extended timeout.
+ */
+export function resolveUpstreamTimeoutMs(
+  rawUrl: string,
+  defaultTimeoutMs = 60_000,
+  backtestTimeoutMs = 330_000
+): number {
+  if (isSseStreamPath(rawUrl)) return 0;
+  const normalized = normalizePathSafely(rawUrl);
+  if (!normalized) return defaultTimeoutMs;
+  const lower = normalized.toLowerCase().replace(/\/+$/, '');
+  if (lower === '/api/backtest/run') {
+    return Math.max(defaultTimeoutMs, backtestTimeoutMs);
+  }
+  return defaultTimeoutMs;
+}
+
+/**
+ * Resolves maximum allowed incoming request body size in bytes at the BFF perimeter.
+ */
+export function resolveMaxRequestBodyBytes(rawUrl: string): number {
+  const normalized = normalizePathSafely(rawUrl);
+  if (!normalized) return DEFAULT_MAX_API_BODY_BYTES;
+  const lower = normalized.toLowerCase().replace(/\/+$/, '');
+  if (LARGE_15MB_PREFIXES.some((p) => lower === p || lower.startsWith(`${p}/`))) {
+    return LARGE_MAX_API_BODY_BYTES;
+  }
+  if (LARGE_10MB_PREFIXES.some((p) => lower === p || lower.startsWith(`${p}/`))) {
+    return MEDIUM_MAX_API_BODY_BYTES;
+  }
+  return DEFAULT_MAX_API_BODY_BYTES;
+}
+
+/**
+ * Checks whether a remote socket address belongs to loopback or RFC1918 private networks.
+ */
+export function isTrustedProxyAddress(addr: string): boolean {
+  const clean = (addr || '').replace(/^::ffff:/, '').trim();
+  return (
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean)
+  );
+}
+
+/**
+ * Extracts verified client IP using TRUST_PROXY_HOPS from the right end of X-Forwarded-For
+ * when the connection arrives from a trusted proxy (loopback / private network).
+ */
+export function extractTrustedClientIp(params: {
+  socketIp?: string;
+  xForwardedFor?: string | string[];
+  xRealIp?: string | string[];
+  trustProxyHops?: number;
+}): string {
+  const socketIp = String(params.socketIp || '').replace(/^::ffff:/, '').trim() || 'unknown';
+  if (!isTrustedProxyAddress(socketIp)) {
+    return socketIp;
+  }
+  const hops = Math.max(1, Math.floor(params.trustProxyHops ?? 1) || 1);
+  const rawXff = Array.isArray(params.xForwardedFor)
+    ? params.xForwardedFor.join(',')
+    : String(params.xForwardedFor || '');
+  const xff = rawXff
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (xff.length > 0) {
+    return xff[Math.max(0, xff.length - hops)] || socketIp;
+  }
+  const rawRealIp = Array.isArray(params.xRealIp) ? params.xRealIp[0] : params.xRealIp;
+  const realIp = String(rawRealIp || '').trim();
+  return realIp || socketIp;
+}
+
+/**
  * Builds clean upstream headers for Core API requests:
- * - Strips hop-by-hop and forged internal headers (x-internal-secret, x-bff-secret)
+ * - Strips hop-by-hop and forged internal headers (x-internal-secret, x-bff-secret, expect)
  * - Injects genuine X-BFF-Secret and reverse-proxy client IP / host headers
  */
 export function buildUpstreamHeaders(params: {
@@ -237,6 +375,7 @@ export function buildUpstreamHeaders(params: {
 
 /**
  * Filters upstream Core API response headers before returning to the browser.
+ * Strips hop-by-hop, internal headers, server fingerprints, and upstream CSP (BFF owns edge CSP).
  */
 export function filterDownstreamHeaders(
   upstreamHeaders: Record<string, string | string[] | undefined>

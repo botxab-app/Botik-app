@@ -3,14 +3,20 @@ import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import path from 'path';
+import { Transform } from 'stream';
 import { fileURLToPath } from 'url';
 import {
   buildUpstreamHeaders,
   evaluateApiProxyRoute,
+  extractTrustedClientIp,
   filterDownstreamHeaders,
   isBlockedStaticProbe,
+  isHealthProbePath,
   isSseStreamPath,
+  isStrictAuthRateLimitPath,
   resolveFrameAncestors,
+  resolveMaxRequestBodyBytes,
+  resolveUpstreamTimeoutMs,
 } from './bffPolicy.js';
 import {
   POW_HEADER_NAME,
@@ -31,11 +37,19 @@ export interface BffServerOptions {
   authRateLimitPerMin?: number;
   powChallengeRateLimitPerMin?: number;
   upstreamTimeoutMs?: number;
+  backtestTimeoutMs?: number;
+  trustProxyHops?: number;
+  maxBodyBytes?: number;
+  keepAliveAgent?: boolean;
   powEnabled?: boolean;
   powSecret?: string;
   powDifficulty?: number;
   powMaxDifficulty?: number;
   powTtlMs?: number;
+}
+
+export interface BffExpressApp extends express.Express {
+  destroyUpstreamAgent?: () => void;
 }
 
 interface RateRecord {
@@ -44,6 +58,7 @@ interface RateRecord {
 }
 
 const DEFAULT_MAX_RATE_ENTRIES = 50_000;
+const STATIC_ASSET_EXT_RE = /\.(js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|json|txt|xml|wasm)$/i;
 
 function createBffRateLimiter(maxPerMin: number, maxEntries: number = DEFAULT_MAX_RATE_ENTRIES) {
   const store = new Map<string, RateRecord>();
@@ -81,46 +96,40 @@ function createBffRateLimiter(maxPerMin: number, maxEntries: number = DEFAULT_MA
   };
 }
 
-function isTrustedProxy(addr: string): boolean {
-  const clean = (addr || '').replace(/^::ffff:/, '');
-  return (
-    clean === '127.0.0.1' ||
-    clean === '::1' ||
-    clean.startsWith('10.') ||
-    clean.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(clean)
-  );
-}
-
-function extractClientIp(req: Request): string {
-  const socketIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '') || 'unknown';
-  if (!isTrustedProxy(socketIp)) {
-    return socketIp;
-  }
-  const xff = String(req.headers['x-forwarded-for'] || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (xff.length > 0) {
-    return xff[xff.length - 1];
-  }
-  const realIp = String(req.headers['x-real-ip'] || '').trim();
-  return realIp || socketIp;
-}
-
 /**
  * Creates an isolated BFF Proxy Gateway Express application.
  * Holds ZERO database credentials, ZERO broker tokens, ZERO encryption keys, and ZERO bot Python source files.
  */
-export function createBffApp(options: BffServerOptions): express.Express {
-  const app = express();
+export function createBffApp(options: BffServerOptions): BffExpressApp {
+  const app = express() as BffExpressApp;
   app.disable('x-powered-by');
 
   const isProd = options.isProd ?? process.env.NODE_ENV === 'production';
   const coreUrl = new URL(options.coreApiUrl);
-  const upstreamClient = coreUrl.protocol === 'https:' ? https : http;
+  const isHttpsCore = coreUrl.protocol === 'https:';
+  const upstreamClient = isHttpsCore ? https : http;
+  const useKeepAliveAgent = options.keepAliveAgent !== false;
+  const upstreamAgent = useKeepAliveAgent
+    ? isHttpsCore
+      ? new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
+      : new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 32, keepAliveMsecs: 30_000 })
+    : undefined;
+  app.destroyUpstreamAgent = () => {
+    upstreamAgent?.destroy();
+  };
+
   const distDir = options.distDir || path.resolve(__dirname, '..', 'dist');
-  const upstreamTimeoutMs = options.upstreamTimeoutMs ?? 30_000;
+  const defaultUpstreamTimeoutMs = options.upstreamTimeoutMs ?? 60_000;
+  const backtestTimeoutMs = options.backtestTimeoutMs ?? 330_000;
+  const trustProxyHops = Math.max(1, options.trustProxyHops ?? 1);
+
+  const extractClientIp = (req: Request): string =>
+    extractTrustedClientIp({
+      socketIp: req.socket?.remoteAddress,
+      xForwardedFor: req.headers['x-forwarded-for'],
+      xRealIp: req.headers['x-real-ip'],
+      trustProxyHops,
+    });
 
   const checkGlobalRate = createBffRateLimiter(options.rateLimitPerMin ?? 240);
   const checkAuthRate = createBffRateLimiter(options.authRateLimitPerMin ?? 30);
@@ -221,11 +230,12 @@ export function createBffApp(options: BffServerOptions): express.Express {
 
     const clientIp = extractClientIp(req);
     const isStream = isSseStreamPath(fullUrl);
-    const isAuthPath = fullUrl.toLowerCase().startsWith('/api/auth/');
+    const isHealth = isHealthProbePath(fullUrl);
+    const isStrictAuth = isStrictAuthRateLimitPath(req.method, fullUrl);
 
-    // Edge rate limiting
-    if (!isStream && fullUrl !== '/api/health') {
-      const limitResult = isAuthPath ? checkAuthRate(`auth:${clientIp}`) : checkGlobalRate(`api:${clientIp}`);
+    // Edge rate limiting (strict auth bucket applies only to credential mutations, not GET /api/auth/me)
+    if (!isStream && !isHealth) {
+      const limitResult = isStrictAuth ? checkAuthRate(`auth:${clientIp}`) : checkGlobalRate(`api:${clientIp}`);
       res.setHeader('X-RateLimit-Remaining', String(limitResult.remaining));
       if (!limitResult.allowed) {
         res.setHeader('Retry-After', String(Math.max(1, Math.ceil((limitResult.resetAt - Date.now()) / 1000))));
@@ -252,6 +262,16 @@ export function createBffApp(options: BffServerOptions): express.Express {
       powVerified = true;
     }
 
+    // Perimeter request body size guard (blocks oversized payloads before touching Core)
+    const maxBodyBytes = options.maxBodyBytes ?? resolveMaxRequestBodyBytes(fullUrl);
+    const declaredLength = parseInt(String(req.headers['content-length'] || ''), 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      return res.status(413).json({
+        success: false,
+        error: 'Размер тела запроса превышает допустимый лимит.',
+      });
+    }
+
     const originalHost = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
     const originalProto =
       String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (req.secure ? 'https' : 'http');
@@ -265,55 +285,160 @@ export function createBffApp(options: BffServerOptions): express.Express {
       powVerified,
     });
 
+    // Collapse duplicate slashes on the forwarded raw path while preserving valid percent-encoding and query string
+    const qIdx = fullUrl.indexOf('?');
+    const rawPathPart = (qIdx >= 0 ? fullUrl.slice(0, qIdx) : fullUrl).replace(/\/{2,}/g, '/');
+    const rawQueryPart = qIdx >= 0 ? fullUrl.slice(qIdx) : '';
+    const upstreamPath = `${rawPathPart}${rawQueryPart}`;
+
+    const routeTimeoutMs = resolveUpstreamTimeoutMs(fullUrl, defaultUpstreamTimeoutMs, backtestTimeoutMs);
+    let timedOut = false;
+    let bodyLimitExceeded = false;
+    let upstreamResRef: http.IncomingMessage | null = null;
+
     const proxyReq = upstreamClient.request(
       {
         protocol: coreUrl.protocol,
         hostname: coreUrl.hostname,
-        port: coreUrl.port || (coreUrl.protocol === 'https:' ? 443 : 80),
+        port: coreUrl.port || (isHttpsCore ? 443 : 80),
         method: req.method,
-        path: fullUrl,
+        path: upstreamPath,
         headers: upstreamHeaders,
-        timeout: isStream ? 0 : upstreamTimeoutMs,
+        agent: upstreamAgent,
+        timeout: routeTimeoutMs,
       },
       (upstreamRes) => {
+        upstreamResRef = upstreamRes;
+        if (bodyLimitExceeded || res.writableEnded || res.destroyed) {
+          upstreamRes.destroy();
+          return;
+        }
+
         const cleanHeaders = filterDownstreamHeaders(upstreamRes.headers);
         if (isStream) {
           cleanHeaders['cache-control'] = 'no-cache, no-transform';
           cleanHeaders['x-accel-buffering'] = 'no';
+          res.socket?.setNoDelay(true);
         }
+
+        upstreamRes.on('error', () => {
+          if (!res.headersSent) {
+            res.status(502).json({
+              success: false,
+              error: 'Соединение с внутренним сервером было прервано.',
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+
         res.writeHead(upstreamRes.statusCode || 502, cleanHeaders);
+        if (isStream) {
+          res.flushHeaders?.();
+        }
         upstreamRes.pipe(res);
       }
     );
 
     proxyReq.on('timeout', () => {
+      timedOut = true;
       proxyReq.destroy(new Error('Upstream Core API timeout'));
     });
 
     proxyReq.on('error', () => {
+      if (bodyLimitExceeded) return;
       if (!res.headersSent) {
-        res.status(502).json({
-          success: false,
-          error: 'Внутренний сервер временно недоступен.',
-        });
-      } else {
+        if (timedOut) {
+          res.status(504).json({
+            success: false,
+            error: 'Внутренний сервер не успел обработать запрос вовремя.',
+          });
+        } else {
+          res.status(502).json({
+            success: false,
+            error: 'Внутренний сервер временно недоступен.',
+          });
+        }
+      } else if (!res.writableEnded) {
         res.end();
       }
     });
 
-    req.on('aborted', () => {
-      proxyReq.destroy();
+    const cleanupUpstreamOnClientClose = () => {
+      if (!res.writableEnded) {
+        if (upstreamResRef && !upstreamResRef.destroyed) {
+          upstreamResRef.destroy();
+        }
+        if (!proxyReq.destroyed) {
+          proxyReq.destroy();
+        }
+      }
+    };
+
+    // res.on('close') reliably fires in Node 18/20+ when SSE/browser clients disconnect after GET request ends
+    res.on('close', cleanupUpstreamOnClientClose);
+    req.on('aborted', cleanupUpstreamOnClientClose);
+
+    // Stream incoming request body through a bounded byte counter (also enforces limit for chunked encoding)
+    let receivedBytes = 0;
+    const bodyGuard = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBodyBytes) {
+          bodyLimitExceeded = true;
+          req.unpipe(bodyGuard);
+          if (!proxyReq.destroyed) {
+            proxyReq.destroy();
+          }
+          if (!res.headersSent) {
+            res.status(413).json({
+              success: false,
+              error: 'Размер тела запроса превышает допустимый лимит.',
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+          callback();
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    bodyGuard.on('error', () => {
+      if (!proxyReq.destroyed) proxyReq.destroy();
     });
 
-    req.pipe(proxyReq);
+    req.pipe(bodyGuard).pipe(proxyReq);
   });
 
-  // 5. Serve compiled frontend static bundle from dist/ (strictly denying dotfiles)
+  // 5. Serve compiled frontend static bundle from dist/ (strictly denying dotfiles, Express 4 & 5 compatible)
   if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir, { dotfiles: 'deny', index: 'index.html' }));
-    app.get('*', (_req: Request, res: Response) => {
+    app.use(
+      express.static(distDir, {
+        dotfiles: 'deny',
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          const normalizedFile = filePath.replace(/\\/g, '/');
+          if (normalizedFile.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (normalizedFile.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+
+    // Express 4 & 5 safe SPA fallback: return 404 for missing static assets instead of HTML 200
+    app.use((req: Request, res: Response, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return next();
+      }
+      if (req.path.startsWith('/assets/') || STATIC_ASSET_EXT_RE.test(req.path)) {
+        return res.status(404).json({ success: false, error: 'Asset not found' });
+      }
       const indexPath = path.join(distDir, 'index.html');
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         return res.sendFile(indexPath);
       }
       return res.status(404).json({ success: false, error: 'Frontend bundle not built.' });
@@ -327,14 +452,31 @@ export function createBffApp(options: BffServerOptions): express.Express {
   return app;
 }
 
-// Start standalone BFF server when executed directly (tsx bff/server.ts)
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+}
 
-if (isDirectRun) {
+async function startStandaloneBff(): Promise<void> {
+  // Load .env automatically when running on VPS / PM2 (gracefully skipped in minimal Docker images without dotenv)
+  try {
+    await import('dotenv/config');
+  } catch {
+    // dotenv not installed in minimal container; rely on injected process.env
+  }
+
+  const bffHost = (process.env.BFF_HOST || process.env.BIND_HOST || '0.0.0.0').trim() || '0.0.0.0';
   const bffPort = parseInt(process.env.BFF_PORT || process.env.PORT || '3000', 10);
   const coreApiUrl = (process.env.CORE_API_URL || 'http://127.0.0.1:4000').trim();
   const bffSharedSecret = (process.env.BFF_SHARED_SECRET || '').trim();
+  const trustProxyHops = Math.max(
+    1,
+    parseInt(process.env.BFF_TRUST_PROXY_HOPS || process.env.TRUST_PROXY_HOPS || '1', 10) || 1
+  );
 
   if (process.env.NODE_ENV === 'production' && bffSharedSecret.length < 32) {
     console.error('[BFF Gateway FATAL] BFF_SHARED_SECRET must be set (>= 32 chars) in production.');
@@ -348,6 +490,9 @@ if (isDirectRun) {
     rateLimitPerMin: parseInt(process.env.BFF_RATE_LIMIT_PER_MIN || '240', 10) || 240,
     authRateLimitPerMin: parseInt(process.env.BFF_AUTH_RATE_LIMIT_PER_MIN || '30', 10) || 30,
     powChallengeRateLimitPerMin: parseInt(process.env.BFF_POW_RATE_LIMIT_PER_MIN || '60', 10) || 60,
+    upstreamTimeoutMs: parseInt(process.env.BFF_UPSTREAM_TIMEOUT_MS || '60000', 10) || 60_000,
+    backtestTimeoutMs: parseInt(process.env.BFF_BACKTEST_TIMEOUT_MS || '330000', 10) || 330_000,
+    trustProxyHops,
     powEnabled: (process.env.POW_ENABLED || '').trim().toLowerCase() !== 'false',
     powSecret: (process.env.POW_SECRET || '').trim() || undefined,
     powDifficulty: parseInt(process.env.POW_DIFFICULTY_BITS || '15', 10) || 15,
@@ -356,7 +501,38 @@ if (isDirectRun) {
   });
 
   const server = http.createServer(app);
-  server.listen(bffPort, '0.0.0.0', () => {
-    console.log(`[BFF Gateway] Listening on http://0.0.0.0:${bffPort} -> Core ${coreApiUrl}`);
+  // Keep-alive timeouts must exceed Nginx upstream keepalive_timeout (60s) to prevent 502 race conditions
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  server.listen(bffPort, bffHost, () => {
+    console.log(
+      `[BFF Gateway] Listening on http://${bffHost}:${bffPort} -> Core ${coreApiUrl} (trustProxyHops=${trustProxyHops})`
+    );
   });
+
+  let shuttingDown = false;
+  const handleShutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[BFF Gateway] Received ${signal}: draining connections...`);
+    const forceTimer = setTimeout(() => {
+      app.destroyUpstreamAgent?.();
+      process.exit(0);
+    }, 5000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    server.close(() => {
+      clearTimeout(forceTimer);
+      app.destroyUpstreamAgent?.();
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+}
+
+if (isExecutedDirectly()) {
+  void startStandaloneBff();
 }

@@ -13,13 +13,20 @@ import {
   resolveFrameAncestors as resolveCoreFrameAncestors,
   verifyBffSecretHeader,
 } from '../src/server/securityMiddleware';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildUpstreamHeaders,
   evaluateApiProxyRoute,
+  extractTrustedClientIp,
   filterDownstreamHeaders,
   isBlockedStaticProbe,
   isSseStreamPath,
+  isStrictAuthRateLimitPath,
   resolveFrameAncestors,
+  resolveMaxRequestBodyBytes,
+  resolveUpstreamTimeoutMs,
 } from '../bff/bffPolicy';
 import { createBffApp } from '../bff/server';
 import {
@@ -262,7 +269,247 @@ test('BFF Gateway live HTTP proxy blocks probes, strips forged secrets, and prox
     assert.equal(capturedUpstreamHeaders?.['x-internal-secret'], undefined);
     assert.equal(capturedUpstreamHeaders?.['cookie'], 'botik_session=client_cookie');
   } finally {
+    bffApp.destroyUpstreamAgent?.();
     await new Promise<void>((resolve) => bffServer.close(() => resolve()));
     await new Promise<void>((resolve) => coreServer.close(() => resolve()));
   }
+});
+
+test('BFF policy helpers handle multi-hop proxy IPs, strict auth buckets, route timeouts, and body limits', () => {
+  // Multi-hop XFF extraction (e.g. outer TLS Nginx + docker nginx-waf -> BFF)
+  assert.equal(
+    extractTrustedClientIp({
+      socketIp: '172.18.0.2',
+      xForwardedFor: '1.1.1.1, 203.0.113.50, 172.18.0.1',
+      trustProxyHops: 2,
+    }),
+    '203.0.113.50'
+  );
+  // Single-hop XFF extraction
+  assert.equal(
+    extractTrustedClientIp({
+      socketIp: '127.0.0.1',
+      xForwardedFor: '1.1.1.1, 203.0.113.50',
+      trustProxyHops: 1,
+    }),
+    '203.0.113.50'
+  );
+  // Direct untrusted socket ignores spoofed XFF
+  assert.equal(
+    extractTrustedClientIp({
+      socketIp: '198.51.100.77',
+      xForwardedFor: '203.0.113.50',
+      trustProxyHops: 1,
+    }),
+    '198.51.100.77'
+  );
+
+  // Strict auth rate limiting applies only to credential mutations, not GET /api/auth/me
+  assert.equal(isStrictAuthRateLimitPath('POST', '/api/auth/login'), true);
+  assert.equal(isStrictAuthRateLimitPath('POST', '/api/auth//login'), true);
+  assert.equal(isStrictAuthRateLimitPath('POST', '/api/auth/register-request'), true);
+  assert.equal(isStrictAuthRateLimitPath('GET', '/api/auth/me'), false);
+  assert.equal(isStrictAuthRateLimitPath('GET', '/api/auth/pin/status'), false);
+
+  // Dot-segment /./ traversal rejected at BFF policy
+  assert.equal(evaluateApiProxyRoute('/api/auth/./login').allowed, false);
+
+  // Route-aware timeouts & body caps
+  assert.equal(resolveUpstreamTimeoutMs('/api/notifications/stream', 60_000, 330_000), 0);
+  assert.equal(resolveUpstreamTimeoutMs('/api/backtest/run', 60_000, 330_000), 330_000);
+  assert.equal(resolveUpstreamTimeoutMs('/api/bots', 60_000, 330_000), 60_000);
+
+  assert.equal(resolveMaxRequestBodyBytes('/api/admin/banners'), 16 * 1024 * 1024);
+  assert.equal(resolveMaxRequestBodyBytes('/api/user/profile'), 11 * 1024 * 1024);
+  assert.equal(resolveMaxRequestBodyBytes('/api/bots'), 1024 * 1024);
+
+  // Upstream CSP stripped so BFF edge CSP remains authoritative
+  const filtered = filterDownstreamHeaders({
+    'content-type': 'application/json',
+    'content-security-policy': "default-src 'none'",
+  });
+  assert.equal(filtered['content-security-policy'], undefined);
+});
+
+test('BFF Gateway enforces 413 body limit, 504 timeout, SSE disconnect cleanup, edge CSP, and 404 for missing assets', async () => {
+  const bffSecret = 'test-bff-hardening-stage1-secret-32c';
+  const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'botik-bff-dist-'));
+  fs.writeFileSync(path.join(tmpDist, 'index.html'), '<!doctype html><html><body>SPA</body></html>');
+  fs.mkdirSync(path.join(tmpDist, 'assets'));
+  fs.writeFileSync(path.join(tmpDist, 'assets', 'app-123.js'), 'console.log("ok");');
+
+  let coreHits = 0;
+  let coreSseClosed = false;
+  let resolveCoreSseClosed!: () => void;
+  const coreSseClosedPromise = new Promise<void>((r) => {
+    resolveCoreSseClosed = r;
+  });
+
+  const coreServer = http.createServer((req, res) => {
+    coreHits += 1;
+    if (req.url === '/api/bots') {
+      // Send a conflicting CSP header from Core to ensure BFF strips it and preserves edge CSP
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Security-Policy': "frame-ancestors 'none'; default-src 'none'",
+      });
+      res.end(JSON.stringify({ success: true, forwardedFor: req.headers['x-forwarded-for'] }));
+      return;
+    }
+    if (req.url === '/api/auth/me') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, authenticated: true }));
+      return;
+    }
+    if (req.url === '/api/moex/quotes') {
+      // Intentionally hang past BFF test timeout to verify 504
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ late: true }));
+        }
+      }, 1500).unref();
+      return;
+    }
+    if (req.url === '/api/notifications/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+      });
+      res.write('event: connected\ndata: {"ok":true}\n\n');
+      res.on('close', () => {
+        coreSseClosed = true;
+        resolveCoreSseClosed();
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true }));
+  });
+
+  await new Promise<void>((resolve) => coreServer.listen(0, '127.0.0.1', resolve));
+  const corePort = (coreServer.address() as AddressInfo).port;
+
+  const bffApp = createBffApp({
+    coreApiUrl: `http://127.0.0.1:${corePort}`,
+    bffSharedSecret: bffSecret,
+    distDir: tmpDist,
+    isProd: true,
+    rateLimitPerMin: 50,
+    authRateLimitPerMin: 2,
+    upstreamTimeoutMs: 180,
+    trustProxyHops: 2,
+    maxBodyBytes: 128,
+    powEnabled: false,
+  });
+  const bffServer = http.createServer(bffApp);
+  await new Promise<void>((resolve) => bffServer.listen(0, '127.0.0.1', resolve));
+  const bffPort = (bffServer.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${bffPort}`;
+
+  try {
+    // 1. BFF preserves edge CSP (not overwritten by Core's CSP) and resolves 2-hop client IP
+    const botsRes = await fetch(`${base}/api/bots`, {
+      headers: { 'X-Forwarded-For': '9.9.9.9, 203.0.113.88, 172.18.0.1' },
+    });
+    assert.equal(botsRes.status, 200);
+    assert.ok(botsRes.headers.get('content-security-policy')?.includes("frame-ancestors 'self'"));
+    const botsBody = await botsRes.json();
+    assert.equal(botsBody.forwardedFor, '203.0.113.88');
+
+    // 2. GET /api/auth/me does not exhaust strict authRateLimitPerMin (2)
+    for (let i = 0; i < 4; i += 1) {
+      const meRes = await fetch(`${base}/api/auth/me`);
+      assert.equal(meRes.status, 200, `GET /api/auth/me #${i + 1} should not hit strict auth rate limit`);
+    }
+
+    // 3. Oversized payload returns 413 at BFF without hitting Core
+    const hitsBefore413 = coreHits;
+    const tooBigRes = await fetch(`${base}/api/bots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: 'x'.repeat(256) }),
+    });
+    assert.equal(tooBigRes.status, 413);
+    assert.equal(coreHits, hitsBefore413, 'Oversized request with Content-Length must not hit Core');
+
+    // 4. Upstream timeout returns 504 Gateway Timeout (not 502)
+    const timeoutRes = await fetch(`${base}/api/moex/quotes`);
+    assert.equal(timeoutRes.status, 504);
+
+    // 5. SSE disconnect propagates to Core immediately (prevents SSE socket leaks)
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${base}/api/notifications/stream`, { signal: sseController.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = await reader.read();
+    assert.ok(new TextDecoder().decode(firstChunk.value).includes('connected'));
+    sseController.abort();
+    await Promise.race([
+      coreSseClosedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Core SSE stream did not close on client abort')), 1500)),
+    ]);
+    assert.equal(coreSseClosed, true);
+
+    // 6. Missing static asset returns 404 (not index.html), while SPA route returns index.html with no-store
+    const missingAsset = await fetch(`${base}/assets/deleted-chunk.js`);
+    assert.equal(missingAsset.status, 404);
+    const existingAsset = await fetch(`${base}/assets/app-123.js`);
+    assert.equal(existingAsset.status, 200);
+    assert.ok(existingAsset.headers.get('cache-control')?.includes('immutable'));
+    const spaRoute = await fetch(`${base}/profile`);
+    assert.equal(spaRoute.status, 200);
+    assert.ok(spaRoute.headers.get('cache-control')?.includes('no-store'));
+    assert.ok((await spaRoute.text()).includes('SPA'));
+  } finally {
+    bffApp.destroyUpstreamAgent?.();
+    await new Promise<void>((resolve) => bffServer.close(() => resolve()));
+    await new Promise<void>((resolve) => coreServer.close(() => resolve()));
+    fs.rmSync(tmpDist, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2: /assets/aistudio allows only official app logos and blocks internal audit/config artifacts', () => {
+  assert.equal(isSensitiveSourcePath('/assets/aistudio/botik_white_28c929b8.png'), false);
+  assert.equal(isSensitiveSourcePath('/assets/aistudio/ico_botik_6d015371.png'), false);
+  assert.equal(isBlockedStaticProbe('/assets/aistudio/botik_white_28c929b8.png'), false);
+  assert.equal(isBlockedStaticProbe('/assets/aistudio/ico_botik_6d015371.png'), false);
+
+  const leakedPaths = [
+    '/assets/aistudio',
+    '/assets/aistudio/_____-____________-2026-12-28_e0b1a85d.md',
+    '/assets/aistudio/ecosystem.config_6d44ffb5.js',
+    '/assets/aistudio/clients.example_59f0a0d8.json',
+    '/assets/aistudio/fix-vs-agent-v6_9058ced4.txt',
+  ];
+  for (const p of leakedPaths) {
+    assert.equal(isSensitiveSourcePath(p), true, `Core should block ${p}`);
+    assert.equal(isBlockedStaticProbe(p), true, `BFF should block ${p}`);
+  }
+});
+
+test('Stage 2: Dockerfiles, docker-compose, Nginx WAF, and PM2 configs follow hardened BFF invariants', () => {
+  const root = path.resolve(process.cwd());
+  const dockerfileBff = fs.readFileSync(path.join(root, 'Dockerfile.bff'), 'utf8');
+  assert.ok(dockerfileBff.includes('express@4.'), 'Dockerfile.bff must pin Express 4.x');
+  assert.ok(!dockerfileBff.includes('CMD ["npx"'), 'Dockerfile.bff must not use npx on read_only FS');
+  assert.ok(dockerfileBff.includes('./node_modules/.bin/tsx'), 'Dockerfile.bff should invoke local tsx binary');
+  assert.ok(dockerfileBff.includes('HEALTHCHECK'), 'Dockerfile.bff must declare HEALTHCHECK');
+
+  const dockerfileCore = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+  assert.ok(dockerfileCore.includes('BUILD_FRONTEND'), 'Dockerfile must support BUILD_FRONTEND arg');
+  assert.ok(dockerfileCore.includes('if [ -f package-lock.json ]'), 'Dockerfile must handle missing package-lock.json');
+
+  const compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+  assert.ok(compose.includes('env_file:'), 'trading-core must load .env via env_file');
+  assert.ok(compose.includes('BUILD_FRONTEND: "false"'), 'trading-core must skip frontend build');
+  assert.ok(compose.includes('./certs:/app/certs:ro'), 'trading-core must mount ./certs');
+  assert.ok(compose.includes('condition: service_healthy'), 'compose services must wait for service_healthy');
+
+  const nginxConf = fs.readFileSync(path.join(root, 'deploy/nginx/nginx.conf'), 'utf8');
+  assert.ok(nginxConf.includes('real_ip_recursive on;'), 'Nginx must resolve outer proxy real_ip recursively');
+  assert.ok(nginxConf.includes('map $http_x_forwarded_proto $forwarded_proto'), 'Nginx must preserve X-Forwarded-Proto');
+  assert.ok(nginxConf.includes('keepalive_timeout 55s;'), 'Nginx upstream keepalive must be below BFF 65s');
+  assert.ok(nginxConf.includes('proxy_read_timeout 360s;'), 'Nginx must allow 360s for /api/backtest/run');
+  assert.ok(!nginxConf.includes('location ^~ /api/auth/'), 'Nginx must not throttle GET /api/auth/me under strict auth limit');
 });

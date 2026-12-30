@@ -5,7 +5,10 @@ FROM node:20-alpine AS frontend-builder
 
 WORKDIR /build
 COPY package.json tsconfig.json vite.config.ts index.html ./
-COPY public ./public
+# Copy only required public icons/logos (never bundle internal chat/audit attachments from public/assets/aistudio)
+RUN mkdir -p public/assets/aistudio
+COPY public/favicon.ico public/favicon.png public/favicon.svg public/icon.svg ./public/
+COPY public/assets/aistudio/botik_white_28c929b8.png public/assets/aistudio/ico_botik_6d015371.png ./public/assets/aistudio/
 COPY src ./src
 
 # Install dependencies and build static SPA (strictly no Python or server code packaged into dist/)
@@ -19,9 +22,9 @@ FROM node:20-alpine AS bff-runtime
 
 WORKDIR /app
 
-# Install minimal runtime deps for BFF Express proxy
-RUN npm init -y >/dev/null 2>&1 && \
-    npm install --no-audit --no-fund express tsx && \
+# Pin Express 4.x & tsx versions matching root package.json (avoids Express 5 breaking changes)
+RUN printf '{\n  "name": "botik-bff-gateway",\n  "private": true,\n  "type": "module"\n}\n' > package.json && \
+    npm install --no-audit --no-fund --omit=dev express@4.22.2 tsx@4.21.0 && \
     npm cache clean --force
 
 COPY bff ./bff
@@ -31,8 +34,13 @@ RUN chown -R node:node /app
 USER node
 
 ENV NODE_ENV=production
+ENV BFF_HOST=0.0.0.0
 ENV BFF_PORT=3000
 
 EXPOSE 3000
 
-CMD ["npx", "tsx", "bff/server.ts"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.BFF_PORT||3000)+'/bff/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+# Invoke local tsx binary directly (never npx) so read_only root filesystem never fails writing ~/.npm cache
+CMD ["./node_modules/.bin/tsx", "bff/server.ts"]
