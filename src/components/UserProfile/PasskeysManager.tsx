@@ -12,6 +12,7 @@ import {
   Cloud,
   Laptop,
   ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { PasskeyInfo } from '../../types/auth';
 import { authService } from '../../services/authService';
@@ -41,6 +42,7 @@ export const PasskeysManager: React.FC = () => {
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [platformAuthAvailable, setPlatformAuthAvailable] = useState<boolean | null>(null);
 
   const isSupported = authService.isPasskeySupported();
 
@@ -57,6 +59,15 @@ export const PasskeysManager: React.FC = () => {
 
   useEffect(() => {
     loadPasskeys();
+    let cancelled = false;
+    authService.isPlatformAuthenticatorAvailable().then((available) => {
+      if (!cancelled) {
+        setPlatformAuthAvailable(available);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -172,39 +183,58 @@ export const PasskeysManager: React.FC = () => {
           Ваш браузер не поддерживает Passkeys или страница открыта по незащищённому HTTP-соединению. Откройте BOTIK по HTTPS в современном браузере.
         </div>
       ) : (
-        <form onSubmit={handleRegister} className="flex flex-col sm:flex-row gap-2.5">
-          <div className="flex-1">
-            <label htmlFor="passkey-device-name" className="sr-only">
-              Название устройства для нового Passkey
-            </label>
-            <input
-              id="passkey-device-name"
-              type="text"
-              value={newKeyName}
-              onChange={(e) => setNewKeyName(e.target.value)}
-              maxLength={80}
-              placeholder="Название устройства (необязательно, напр. MacBook Pro)"
-              className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500 transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={isRegistering || passkeys.length >= 10}
-            className="px-4 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 shrink-0"
-          >
-            {isRegistering ? (
-              <>
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>Подтвердите на устройстве...</span>
-              </>
-            ) : (
-              <>
-                <Plus className="w-3.5 h-3.5" />
-                <span>Добавить Passkey</span>
-              </>
-            )}
-          </button>
-        </form>
+        <div className="space-y-3">
+          {platformAuthAvailable === false && (
+            <div
+              role="note"
+              className="p-3.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-700/40 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  На этом ПК не найден встроенный биометрический модуль (Windows Hello / Touch ID)
+                </p>
+                <p className="text-[11px] leading-relaxed text-amber-800/90 dark:text-amber-200/80">
+                  Без Windows Hello система может запросить физический USB-ключ безопасности. Чтобы входить без пароля на этом компьютере, включите <strong>Windows Hello (PIN)</strong> в настройках Windows или воспользуйтесь блоком <strong>«Быстрый вход по PIN»</strong> ниже.
+                </p>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={handleRegister} className="flex flex-col sm:flex-row gap-2.5">
+            <div className="flex-1">
+              <label htmlFor="passkey-device-name" className="sr-only">
+                Метка устройства для нового Passkey
+              </label>
+              <input
+                id="passkey-device-name"
+                type="text"
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                maxLength={80}
+                placeholder="Метка устройства (не PIN), напр. iPhone или MacBook Pro"
+                className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500 transition-all placeholder:text-gray-400 dark:placeholder:text-slate-500"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isRegistering || passkeys.length >= 10}
+              className="px-4 py-2.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 shrink-0"
+            >
+              {isRegistering ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Подтвердите на устройстве...</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Добавить Passkey</span>
+                </>
+              )}
+            </button>
+          </form>
+        </div>
       )}
 
       {/* Registered passkeys list */}

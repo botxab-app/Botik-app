@@ -7,6 +7,14 @@ import { botProcessManager } from './botProcessManager';
 import { shardHostManager, verifyInternalApiSecret } from './shardHostManager';
 import { userStore, BotIdValidationError, MIN_PASSWORD_LENGTH, hashPassword } from './userStore';
 import { passkeyService, PasskeyError, resolveWebAuthnContext } from './passkeyService';
+import {
+  devicePinService,
+  DevicePinError,
+  DEVICE_PIN_COOKIE_NAME,
+  DEVICE_PIN_TTL_SECONDS,
+  extractDeviceTokenFromCookieHeader,
+  hashDeviceToken,
+} from './devicePinService';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
 import { signSessionToken, verifySessionToken, getSessionTtlSeconds, SHORT_SESSION_TTL_MS, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
@@ -210,13 +218,31 @@ function setSessionCookie(res: Response, sessionToken: string, options?: { persi
   const secureFlag = isProd ? '; Secure' : '';
   const persistent = options?.persistent !== false;
   const maxAgePart = persistent ? `; Max-Age=${getSessionTtlSeconds()}` : '';
-  res.setHeader('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax${maxAgePart}${secureFlag}`);
+  res.append('Set-Cookie', `botik_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax${maxAgePart}${secureFlag}`);
 }
 
 function clearSessionCookie(res: Response): void {
   const isProd = process.env.NODE_ENV === 'production';
   const secureFlag = isProd ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `botik_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`);
+  res.append('Set-Cookie', `botik_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`);
+}
+
+function setDeviceCookie(res: Response, rawDeviceToken: string): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const secureFlag = isProd ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `${DEVICE_PIN_COOKIE_NAME}=${encodeURIComponent(rawDeviceToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${DEVICE_PIN_TTL_SECONDS}${secureFlag}`
+  );
+}
+
+function clearDeviceCookie(res: Response): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const secureFlag = isProd ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `${DEVICE_PIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`
+  );
 }
 
 // OWASP Security headers for all API routes
@@ -343,7 +369,9 @@ apiRouter.use((req: Request, res: Response, next) => {
   // 4. Fail-closed for cookie-authenticated mutating requests:
   // If authenticated via HttpOnly session cookie (without explicit Bearer/x-session-token header),
   // require at least one browser origin signal (Origin, Referer, or Sec-Fetch-Site: same-origin/none).
-  const hasSessionCookie = typeof req.headers.cookie === 'string' && /(?:^|;\s*)botik_session=/.test(req.headers.cookie);
+  const hasSessionCookie =
+    typeof req.headers.cookie === 'string' &&
+    /(?:^|;\s*)(?:botik_session|botik_device)=/.test(req.headers.cookie);
   const hasExplicitTokenHeader =
     (typeof req.headers['authorization'] === 'string' && req.headers['authorization'].startsWith('Bearer ')) ||
     Boolean(req.headers['x-session-token']);
@@ -2813,6 +2841,256 @@ apiRouter.post('/auth/passkey/login/verify', async (req: Request, res: Response)
   }
 });
 
+// 13i. Trusted-Device PIN: Check whether current browser has an active trusted device cookie (zero PII / anti-enumeration)
+apiRouter.get('/auth/pin/status', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    const rawDeviceToken = extractDeviceTokenFromCookieHeader(req.headers.cookie);
+    const status = await devicePinService.getDeviceStatus(rawDeviceToken);
+    if (status.shouldClearCookie) {
+      clearDeviceCookie(res);
+    }
+    return res.json({
+      success: true,
+      hasTrustedDevice: status.hasTrustedDevice,
+      ...(status.hasTrustedDevice
+        ? {
+            deviceName: status.deviceName,
+            remainingAttempts: status.remainingAttempts,
+            maxAttempts: status.maxAttempts,
+            expiresAt: status.expiresAt,
+          }
+        : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, hasTrustedDevice: false, error: err?.message || 'Не удалось проверить статус устройства' });
+  }
+});
+
+// 13j. Trusted-Device PIN: List current user's trusted devices (authenticated)
+apiRouter.get('/auth/pin/devices', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const rawDeviceToken = extractDeviceTokenFromCookieHeader(req.headers.cookie);
+    const devices = devicePinService.listForUser(caller.user.id, rawDeviceToken);
+    return res.json({ success: true, devices });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Не удалось загрузить список доверенных устройств' });
+  }
+});
+
+// 13k. Trusted-Device PIN: Enable or update PIN for current browser (authenticated)
+apiRouter.post('/auth/pin/setup', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'pin_setup')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация для настройки PIN' });
+  }
+  try {
+    const { pin, deviceName } = req.body || {};
+    const existingDeviceToken = extractDeviceTokenFromCookieHeader(req.headers.cookie);
+    const { device, rawDeviceToken, replacedExisting } = await devicePinService.setupDevicePin({
+      userId: caller.user.id,
+      pin: typeof pin === 'string' ? pin : '',
+      deviceName: typeof deviceName === 'string' ? deviceName : undefined,
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      existingDeviceToken,
+    });
+
+    setDeviceCookie(res, rawDeviceToken);
+
+    auditLogService.record({
+      action: replacedExisting ? 'auth.pin.updated' : 'auth.pin.setup.success',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: device.id,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: {
+        deviceName: device.deviceName,
+        replacedExisting,
+      },
+    });
+
+    return res.json({ success: true, device, replacedExisting });
+  } catch (err: any) {
+    const status = err instanceof DevicePinError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof DevicePinError ? err.code : undefined,
+      error: err?.message || 'Не удалось настроить быстрый PIN',
+    });
+  }
+});
+
+// 13l. Trusted-Device PIN: Login using HttpOnly botik_device cookie + 4-6 digit PIN (PoW + persistent lockout)
+apiRouter.post('/auth/pin/login', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'pin_login')) return;
+  try {
+    const rawDeviceToken = extractDeviceTokenFromCookieHeader(req.headers.cookie);
+    const { pin } = req.body || {};
+
+    if (!rawDeviceToken) {
+      clearDeviceCookie(res);
+      return res.status(401).json({
+        success: false,
+        code: 'DEVICE_NOT_TRUSTED',
+        error: 'Это устройство не привязано для входа по PIN. Войдите по email и паролю.',
+      });
+    }
+
+    const tokenKey = `pin_login:${hashDeviceToken(rawDeviceToken).slice(0, 24)}`;
+    if (!checkKeyRateLimit(tokenKey, 10, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много попыток входа по PIN. Подождите 15 минут или войдите по паролю.',
+      });
+    }
+
+    const verified = await devicePinService.verifyDevicePinLogin({
+      rawDeviceToken,
+      pin: typeof pin === 'string' ? pin : '',
+    });
+
+    const freshUser = userStore.findById(verified.userId);
+    if (!freshUser) {
+      await devicePinService.revokeDevice(verified.userId, verified.deviceId).catch(() => {});
+      clearDeviceCookie(res);
+      return res.status(401).json({
+        success: false,
+        code: 'USER_NOT_FOUND',
+        error: 'Аккаунт, связанный с этим устройством, не найден.',
+      });
+    }
+
+    const rememberMe = req.body?.rememberMe !== false;
+    const userData = userStore.getUserData(freshUser.id);
+    const sessionToken = signSessionToken(
+      freshUser.id,
+      freshUser.email,
+      freshUser.role,
+      freshUser.tokenVersion || 0,
+      rememberMe ? undefined : { ttlMs: SHORT_SESSION_TTL_MS }
+    );
+    setSessionCookie(res, sessionToken, { persistent: rememberMe });
+
+    auditLogService.record({
+      action: 'auth.pin.login.success',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      targetId: verified.deviceId,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: {
+        role: freshUser.role,
+        rememberMe,
+        deviceName: verified.deviceName,
+      },
+    });
+
+    return res.json({
+      success: true,
+      user: userStore.sanitize(freshUser),
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
+      customPresets: userData?.customPresets || [],
+    });
+  } catch (err: any) {
+    if (err instanceof DevicePinError && err.shouldClearCookie) {
+      clearDeviceCookie(res);
+    }
+    auditLogService.record({
+      action: 'auth.pin.login.failed',
+      ip: getClientIp(req),
+      outcome: 'failure',
+      metadata: {
+        reason: err instanceof DevicePinError ? err.code : 'UNKNOWN',
+        remainingAttempts: err instanceof DevicePinError ? err.remainingAttempts : undefined,
+      },
+    });
+    const status = err instanceof DevicePinError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof DevicePinError ? err.code : undefined,
+      remainingAttempts: err instanceof DevicePinError ? err.remainingAttempts : undefined,
+      revoked: err instanceof DevicePinError ? Boolean(err.shouldClearCookie) : false,
+      error: err?.message || 'Ошибка входа по PIN',
+    });
+  }
+});
+
+// 13m. Trusted-Device PIN: Revoke a single trusted device (strict ownership check)
+apiRouter.delete('/auth/pin/devices/:id', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 20, 60000, 'pin_manage')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const deviceId = String(req.params.id || '').trim();
+    if (!deviceId || deviceId.length > 128) {
+      return res.status(400).json({ success: false, error: 'Некорректный идентификатор устройства.' });
+    }
+    const rawDeviceToken = extractDeviceTokenFromCookieHeader(req.headers.cookie);
+    const { removed, wasCurrentDevice } = await devicePinService.revokeDevice(
+      caller.user.id,
+      deviceId,
+      rawDeviceToken
+    );
+    if (wasCurrentDevice) {
+      clearDeviceCookie(res);
+    }
+    auditLogService.record({
+      action: 'auth.pin.device.revoked',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      targetId: removed.id,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { deviceName: removed.deviceName, wasCurrentDevice },
+    });
+    return res.json({ success: true, deletedId: removed.id, wasCurrentDevice });
+  } catch (err: any) {
+    const status = err instanceof DevicePinError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Не удалось отозвать доверенное устройство',
+    });
+  }
+});
+
+// 13n. Trusted-Device PIN: Revoke ALL trusted devices for current user
+apiRouter.delete('/auth/pin/devices', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, 'pin_manage')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  try {
+    const revokedCount = await devicePinService.revokeAllForUser(caller.user.id);
+    clearDeviceCookie(res);
+    auditLogService.record({
+      action: 'auth.pin.devices.revoked_all',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { revokedCount },
+    });
+    return res.json({ success: true, revokedCount });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Не удалось отозвать доверенные устройства',
+    });
+  }
+});
+
 // 14. Quick Demo User
 apiRouter.post('/auth/demo', (req: Request, res: Response) => {
   // Демо-вход выдаёт ЛЮБОМУ посетителю сессию одного общего аккаунта с тарифом PRO: каждый может
@@ -2874,25 +3152,27 @@ apiRouter.post('/auth/logout', (req: Request, res: Response) => {
 });
 
 // 14b2. Explicit Panic Revocation: Logout from ALL devices immediately
-apiRouter.post('/auth/logout-all', (req: Request, res: Response) => {
+apiRouter.post('/auth/logout-all', async (req: Request, res: Response) => {
   const caller = resolveCallerUser(req);
   if (!caller.user) {
     return res.status(401).json({ success: false, error: 'Требуется авторизация' });
   }
   const nextVersion = userStore.incrementTokenVersion(caller.user.id);
+  const revokedDevices = await devicePinService.revokeAllForUser(caller.user.id).catch(() => 0);
   clearSessionCookie(res);
+  clearDeviceCookie(res);
   auditLogService.record({
     action: 'auth.logout_all',
     actorUserId: caller.user.id,
     actorEmail: caller.user.email,
     ip: getClientIp(req),
     outcome: 'success',
-    metadata: { tokenVersion: nextVersion },
+    metadata: { tokenVersion: nextVersion, revokedDevices },
   });
   res.json({
     success: true,
     tokenVersion: nextVersion,
-    message: 'Все активные сессии на всех устройствах отозваны'
+    message: 'Все активные сессии и доверенные устройства отозваны'
   });
 });
 
@@ -3050,12 +3330,15 @@ apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
     }
 
     const updatedUser = await userStore.updatePasswordAsync(cleanEmail, newPassword.trim());
+    const revokedDevices = await devicePinService.revokeAllForUser(updatedUser.id).catch(() => 0);
+    clearDeviceCookie(res);
     auditLogService.record({
       action: 'auth.password.reset',
       actorUserId: updatedUser.id,
       actorEmail: updatedUser.email,
       ip: getClientIp(req),
       outcome: 'success',
+      metadata: { revokedDevices },
     });
 
     res.json({
@@ -3281,11 +3564,13 @@ apiRouter.post('/user/change-password', async (req: Request, res: Response) => {
     const targetUserId = (caller.user.role === 'admin' && userId) ? userId : caller.user.id;
 
     const updatedUser = await userStore.changePasswordAsync(targetUserId, currentPassword, newPassword);
+    const revokedDevices = await devicePinService.revokeAllForUser(targetUserId).catch(() => 0);
 
     // If caller changed their own password, reissue session cookie with the new tokenVersion so the current session stays authenticated
     if (targetUserId === caller.user.id) {
       const newSessionToken = signSessionToken(updatedUser.id, updatedUser.email, updatedUser.role, updatedUser.tokenVersion || 0);
       setSessionCookie(res, newSessionToken);
+      clearDeviceCookie(res);
     }
     auditLogService.record({
       action: 'auth.password.changed',
@@ -3294,6 +3579,7 @@ apiRouter.post('/user/change-password', async (req: Request, res: Response) => {
       targetId: targetUserId,
       ip: getClientIp(req),
       outcome: 'success',
+      metadata: { revokedDevices },
     });
 
     res.json({

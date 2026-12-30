@@ -1,8 +1,9 @@
-import { User, LoginCredentials, RegisterCredentials, PasskeyInfo } from '../types/auth';
+import { User, LoginCredentials, RegisterCredentials, PasskeyInfo, TrustedDeviceInfo, DevicePinStatus } from '../types/auth';
 import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
 import { fetchWithPow } from './powClient';
 import {
   browserSupportsWebAuthn,
+  platformAuthenticatorIsAvailable,
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
@@ -569,6 +570,15 @@ export const authService = {
     }
   },
 
+  async isPlatformAuthenticatorAvailable(): Promise<boolean> {
+    if (!this.isPasskeySupported()) return false;
+    try {
+      return await platformAuthenticatorIsAvailable();
+    } catch {
+      return false;
+    }
+  },
+
   async listPasskeys(): Promise<{ success: boolean; passkeys: PasskeyInfo[]; error?: string }> {
     try {
       const res = await fetch('/api/auth/passkey/list', {
@@ -740,6 +750,164 @@ export const authService = {
       };
     } catch (networkError) {
       console.error('[authService] Network error during passkey login:', networkError);
+      return {
+        success: false,
+        error: 'Сервер авторизации временно недоступен. Проверьте интернет-соединение.',
+      };
+    }
+  },
+
+  async getDevicePinStatus(): Promise<DevicePinStatus> {
+    try {
+      const res = await fetch('/api/auth/pin/status', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json.hasTrustedDevice) {
+        return {
+          hasTrustedDevice: true,
+          deviceName: json.deviceName,
+          remainingAttempts: typeof json.remainingAttempts === 'number' ? json.remainingAttempts : undefined,
+          maxAttempts: typeof json.maxAttempts === 'number' ? json.maxAttempts : undefined,
+          expiresAt: json.expiresAt,
+        };
+      }
+      return { hasTrustedDevice: false };
+    } catch {
+      return { hasTrustedDevice: false };
+    }
+  },
+
+  async listTrustedDevices(): Promise<{ success: boolean; devices: TrustedDeviceInfo[]; error?: string }> {
+    try {
+      const res = await fetch('/api/auth/pin/devices', {
+        method: 'GET',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && Array.isArray(json.devices)) {
+        return { success: true, devices: json.devices };
+      }
+      return {
+        success: false,
+        devices: [],
+        error: json?.error || 'Не удалось загрузить список доверенных устройств',
+      };
+    } catch {
+      return {
+        success: false,
+        devices: [],
+        error: 'Ошибка сети при загрузке доверенных устройств',
+      };
+    }
+  },
+
+  async setupDevicePin(
+    pin: string,
+    deviceName?: string
+  ): Promise<{ success: boolean; device?: TrustedDeviceInfo; replacedExisting?: boolean; error?: string }> {
+    try {
+      const res = await fetch('/api/auth/pin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          pin: pin.trim(),
+          deviceName: deviceName?.trim() || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json.device) {
+        return {
+          success: true,
+          device: json.device,
+          replacedExisting: Boolean(json.replacedExisting),
+        };
+      }
+      return {
+        success: false,
+        error: json?.error || 'Не удалось настроить PIN-код для устройства',
+      };
+    } catch {
+      return {
+        success: false,
+        error: 'Ошибка сети при настройке PIN-кода',
+      };
+    }
+  },
+
+  async revokeTrustedDevice(id: string): Promise<{ success: boolean; wasCurrentDevice?: boolean; error?: string }> {
+    try {
+      const res = await fetch(`/api/auth/pin/devices/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return { success: true, wasCurrentDevice: Boolean(json.wasCurrentDevice) };
+      }
+      return { success: false, error: json?.error || 'Не удалось отозвать устройство' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при отзыве устройства' };
+    }
+  },
+
+  async revokeAllTrustedDevices(): Promise<{ success: boolean; revokedCount?: number; error?: string }> {
+    try {
+      const res = await fetch('/api/auth/pin/devices', {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return { success: true, revokedCount: Number(json.revokedCount || 0) };
+      }
+      return { success: false, error: json?.error || 'Не удалось отозвать устройства' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при отзыве устройств' };
+    }
+  },
+
+  async loginWithDevicePin(
+    pin: string,
+    rememberMe: boolean = true
+  ): Promise<{ success: boolean; user?: User; error?: string; remainingAttempts?: number; revoked?: boolean }> {
+    const cleanPin = pin.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      return { success: false, error: 'Введите PIN-код из 4–6 цифр' };
+    }
+
+    try {
+      const response = await fetchWithPow('/api/auth/pin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ pin: cleanPin, rememberMe }),
+      }, 'login');
+
+      const json = await response.json().catch(() => null);
+      if (response.ok && json?.success && json.user) {
+        const user: User = json.user;
+        persistUserProfileStorage(user, rememberMe);
+        if (Array.isArray(json.bots)) {
+          saveConfigs(json.bots, user.id);
+        }
+        if (typeof json.globalRefreshToken === 'string') {
+          saveGlobalRefreshToken(json.globalRefreshToken, user.id);
+        }
+        return { success: true, user };
+      }
+
+      return {
+        success: false,
+        error: json?.error || 'Неверный PIN-код',
+        remainingAttempts: typeof json?.remainingAttempts === 'number' ? json.remainingAttempts : undefined,
+        revoked: Boolean(json?.revoked),
+      };
+    } catch (networkError) {
+      console.error('[authService] Network error during PIN login:', networkError);
       return {
         success: false,
         error: 'Сервер авторизации временно недоступен. Проверьте интернет-соединение.',

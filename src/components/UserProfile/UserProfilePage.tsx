@@ -32,6 +32,7 @@ import { loadBrokerTokens } from '../../services/botStorage';
 import { NotificationSettingsTab } from './NotificationSettingsTab';
 import { BonusWalletTab } from './BonusWalletTab';
 import { PasskeysManager } from './PasskeysManager';
+import { DevicePinManager } from './DevicePinManager';
 import { ThemeToggle } from '../ThemeToggle';
 
 interface UserProfilePageProps {
@@ -652,12 +653,15 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
                 Безопасность учетной записи
               </h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                Управление ключами доступа (Passkeys), паролем и параметрами защиты сессии
+                Управление ключами доступа (Passkeys), быстрым PIN устройства, паролем и защитой сессии
               </p>
             </div>
 
             {/* Passkeys / WebAuthn Management */}
             <PasskeysManager />
+
+            {/* Trusted-Device PIN Management */}
+            <DevicePinManager />
 
             <div className="border-t border-gray-200/80 dark:border-slate-800 pt-6 space-y-4">
               <h3 className="text-base font-bold text-gray-900 dark:text-white">
@@ -746,7 +750,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
             <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-transparent text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Безопасность сессии:</strong> Соединение защищено сквозным шифрованием TLS/SSL. Пароли хранятся в виде солёных хэшей bcrypt, а ключи Passkey проверяются криптографической подписью FIDO2/WebAuthn.
+                <strong>Безопасность сессии:</strong> Соединение защищено шифрованием TLS/SSL. Пароли и PIN-коды хранятся в виде солёных хэшей bcrypt, PIN дополнительно привязан к HttpOnly-токену устройства (до 5 попыток), а ключи Passkey проверяются криптографической подписью FIDO2/WebAuthn.
               </div>
             </div>
           </div>

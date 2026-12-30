@@ -82,7 +82,11 @@ export function resolveRequiredPowScope(method: string, rawPath: string): PowSco
   ) {
     return 'auth';
   }
-  if (stripped === '/auth/login' || stripped === '/auth/passkey/login/verify') {
+  if (
+    stripped === '/auth/login' ||
+    stripped === '/auth/passkey/login/verify' ||
+    stripped === '/auth/pin/login'
+  ) {
     return 'login';
   }
   if (stripped === '/feedback') {

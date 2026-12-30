@@ -48,3 +48,23 @@ export interface PasskeyInfo {
   createdAt: string;
   lastUsedAt?: string | null;
 }
+
+export interface TrustedDeviceInfo {
+  id: string;
+  deviceName: string;
+  isCurrentDevice: boolean;
+  failedAttempts: number;
+  maxAttempts: number;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  expiresAt: string;
+}
+
+export interface DevicePinStatus {
+  hasTrustedDevice: boolean;
+  deviceName?: string;
+  remainingAttempts?: number;
+  maxAttempts?: number;
+  expiresAt?: string;
+}
+

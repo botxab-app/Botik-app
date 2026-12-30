@@ -50,7 +50,7 @@ import {
   Fingerprint
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { User } from '../../types/auth';
+import { User, DevicePinStatus } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
 import { LegalModal } from '../Legal/LegalModal';
@@ -92,6 +92,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isPasskeyLoading, setIsPasskeyLoading] = useState(false);
+  const [isPinLoading, setIsPinLoading] = useState(false);
+  const [devicePin, setDevicePin] = useState('');
+  const [trustedDeviceStatus, setTrustedDeviceStatus] = useState<DevicePinStatus>({ hasTrustedDevice: false });
+  const [loginMethod, setLoginMethod] = useState<'password' | 'pin'>('password');
   const [resendTimer, setResendTimer] = useState(0);
   const isPasskeySupported = authService.isPasskeySupported();
   const [smtpStatus, setSmtpStatus] = useState<{
@@ -149,7 +153,14 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     setAuthTab(tab);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setDevicePin('');
     setIsAuthModalOpen(true);
+    if (tab === 'login') {
+      authService.getDevicePinStatus().then((status) => {
+        setTrustedDeviceStatus(status);
+        setLoginMethod(status.hasTrustedDevice ? 'pin' : 'password');
+      });
+    }
   };
 
   // 1. Request Password Reset Code
@@ -277,6 +288,43 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     } else {
       setErrorMessage(res.error || 'Не удалось войти по Passkey');
     }
+  };
+
+  // 4c. Handle Trusted-Device PIN Login
+  const handleDevicePinLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanPin = devicePin.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      setErrorMessage('Введите PIN-код из 4–6 цифр');
+      return;
+    }
+
+    setIsPinLoading(true);
+    const res = await authService.loginWithDevicePin(cleanPin, rememberMe);
+    setIsPinLoading(false);
+
+    if (res.success && res.user) {
+      setDevicePin('');
+      confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+      setIsAuthModalOpen(false);
+      onLoginSuccess(res.user);
+      return;
+    }
+
+    setDevicePin('');
+    if (res.revoked) {
+      setTrustedDeviceStatus({ hasTrustedDevice: false });
+      setLoginMethod('password');
+    } else if (typeof res.remainingAttempts === 'number') {
+      setTrustedDeviceStatus((prev) => ({
+        ...prev,
+        remainingAttempts: res.remainingAttempts,
+      }));
+    }
+    setErrorMessage(res.error || 'Неверный PIN-код');
   };
 
   // 5. Handle Register Submit (Stage 1: Request Confirmation Code via Exim SMTP)
@@ -1081,8 +1129,113 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               </div>
             )}
 
-            {/* 1. LOGIN FORM */}
-            {authTab === 'login' && (
+            {/* 1. LOGIN FORM (Trusted-Device PIN or Email + Password) */}
+            {authTab === 'login' && loginMethod === 'pin' && trustedDeviceStatus.hasTrustedDevice && (
+              <form onSubmit={handleDevicePinLogin} className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-indigo-500/10 border border-indigo-400/25 flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center shrink-0">
+                    <KeyRound className="w-4 h-4 text-[#00F0FF]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">
+                      Быстрый вход по PIN
+                    </div>
+                    <div className="text-[11px] text-slate-300 truncate">
+                      {trustedDeviceStatus.deviceName || 'Доверенное устройство'}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="login-device-pin-input" className="text-xs font-semibold text-slate-300">
+                      PIN-код устройства (4–6 цифр)
+                    </label>
+                    {typeof trustedDeviceStatus.remainingAttempts === 'number' &&
+                      typeof trustedDeviceStatus.maxAttempts === 'number' && (
+                        <span className="text-[11px] text-slate-400">
+                          Попыток: {trustedDeviceStatus.remainingAttempts} из {trustedDeviceStatus.maxAttempts}
+                        </span>
+                      )}
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      id="login-device-pin-input"
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      value={devicePin}
+                      onChange={(e) => setDevicePin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="••••••"
+                      maxLength={6}
+                      autoFocus
+                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-white/5 border border-white/15 text-white placeholder-slate-500 text-center font-mono tracking-[0.4em] text-lg font-bold focus:outline-none focus:border-[#00F0FF] transition-all"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between gap-2 pt-0.5 cursor-pointer select-none">
+                  <span className="flex items-center gap-2 text-xs text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-white/20 bg-white/5 accent-[#00F0FF] cursor-pointer"
+                    />
+                    <span>Запомнить меня</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {rememberMe ? 'Сессия на 7 дней' : 'До закрытия (8 ч)'}
+                  </span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={isPinLoading || isPasskeyLoading || devicePin.length < 4}
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 disabled:opacity-60 transition-all cursor-pointer mt-2"
+                >
+                  {isPinLoading ? 'Проверка PIN...' : 'Войти по PIN'}
+                </button>
+
+                <div className="flex flex-col gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMessage(null);
+                      setLoginMethod('password');
+                    }}
+                    className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-slate-200 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-all cursor-pointer"
+                  >
+                    Войти по email и паролю
+                  </button>
+
+                  {isPasskeySupported && (
+                    <button
+                      type="button"
+                      onClick={handlePasskeyLogin}
+                      disabled={isPinLoading || isPasskeyLoading}
+                      className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-white bg-white/5 hover:bg-white/10 border border-white/15 hover:border-[#00F0FF]/50 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isPasskeyLoading ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 text-[#00F0FF] animate-spin" />
+                          <span>Подтвердите на устройстве...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Fingerprint className="w-4 h-4 text-[#00F0FF]" />
+                          <span>Войти по Passkey (Face ID / Touch ID)</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </form>
+            )}
+
+            {authTab === 'login' && (loginMethod === 'password' || !trustedDeviceStatus.hasTrustedDevice) && (
               <form onSubmit={handleLoginSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">Электронная почта</label>
@@ -1156,7 +1309,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                   {isLoading ? 'Авторизация...' : 'Войти в кабинет'}
                 </button>
 
-                {isPasskeySupported && (
+                {(trustedDeviceStatus.hasTrustedDevice || isPasskeySupported) && (
                   <>
                     <div className="relative flex items-center py-1">
                       <div className="flex-grow border-t border-white/10" />
@@ -1164,24 +1317,44 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                       <div className="flex-grow border-t border-white/10" />
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={handlePasskeyLogin}
-                      disabled={isLoading || isPasskeyLoading}
-                      className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-white bg-white/5 hover:bg-white/10 border border-white/15 hover:border-[#00F0FF]/50 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      {isPasskeyLoading ? (
-                        <>
-                          <RefreshCw className="w-4 h-4 text-[#00F0FF] animate-spin" />
-                          <span>Подтвердите на устройстве...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Fingerprint className="w-4 h-4 text-[#00F0FF]" />
-                          <span>Войти по Passkey (Face ID / Touch ID)</span>
-                        </>
+                    <div className="space-y-2">
+                      {trustedDeviceStatus.hasTrustedDevice && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setDevicePin('');
+                            setLoginMethod('pin');
+                          }}
+                          disabled={isLoading || isPasskeyLoading}
+                          className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-white bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        >
+                          <KeyRound className="w-4 h-4 text-[#00F0FF]" />
+                          <span>Войти по PIN этого устройства</span>
+                        </button>
                       )}
-                    </button>
+
+                      {isPasskeySupported && (
+                        <button
+                          type="button"
+                          onClick={handlePasskeyLogin}
+                          disabled={isLoading || isPasskeyLoading}
+                          className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-white bg-white/5 hover:bg-white/10 border border-white/15 hover:border-[#00F0FF]/50 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        >
+                          {isPasskeyLoading ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 text-[#00F0FF] animate-spin" />
+                              <span>Подтвердите на устройстве...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Fingerprint className="w-4 h-4 text-[#00F0FF]" />
+                              <span>Войти по Passkey (Face ID / Touch ID)</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </>
                 )}
 

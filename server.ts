@@ -17,6 +17,7 @@ import { apiRouter, getClientIp } from './src/server/apiRouter.js';
 import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
 import { passkeyService } from './src/server/passkeyService.js';
+import { devicePinService } from './src/server/devicePinService.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
 import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
@@ -186,9 +187,13 @@ try {
 // Bootstrap PostgreSQL if DATABASE_URL or Postgres credentials are provided in environment
 userStore
   .initializePostgres()
-  .then((pgOk) => {
+  .then(async (pgOk) => {
     if (pgOk) {
-      return passkeyService.initializeFromPostgres();
+      await Promise.all([
+        passkeyService.initializeFromPostgres(),
+        devicePinService.initializeFromPostgres(),
+      ]);
+      return true;
     }
     return false;
   })
