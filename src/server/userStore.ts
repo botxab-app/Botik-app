@@ -1491,12 +1491,13 @@ class UserStore {
     if (!user) return '';
     const bKey = (broker || 'bcs').toLowerCase().trim();
 
-    // 1. If keyId specified, retrieve by keyId
+    // 1. If keyId specified explicitly, retrieve strictly by that keyId (never silently fall back to another key)
     if (keyId) {
       const resolved = this.getDecryptedBrokerKey(identifier, keyId);
-      if (resolved && resolved.decryptedToken) {
+      if (resolved && resolved.decryptedToken && isSameBroker(resolved.key?.broker, bKey)) {
         return resolved.decryptedToken;
       }
+      return '';
     }
 
     // 2. Check brokerKeys: look for default key for this broker
@@ -1752,6 +1753,28 @@ class UserStore {
         users[idx].globalRefreshToken = enc;
         users[idx].bcsConnected = true;
       }
+      // Синхронизируем с brokerKeys, чтобы getDecryptedBrokerToken не перекрывал новый токен старым ключом
+      this.ensureBrokerKeysMigrated(users[idx]);
+      if (!users[idx].brokerKeys) users[idx].brokerKeys = [];
+      const now = new Date().toISOString();
+      const targetKey =
+        users[idx].brokerKeys.find((k) => k.broker === bKey && k.isDefault) ||
+        users[idx].brokerKeys.find((k) => k.broker === bKey);
+      if (targetKey) {
+        targetKey.token = enc;
+        targetKey.updatedAt = now;
+      } else if (bKey === 'bcs' || bKey === 'tinkoff' || bKey === 'finam' || bKey === 'alor') {
+        users[idx].brokerKeys.push({
+          id: `key-${bKey}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          broker: bKey,
+          name: `Основной (${bKey.toUpperCase()})`,
+          token: enc,
+          accountId: '',
+          isDefault: true,
+          createdAt: now,
+          updatedAt: now
+        });
+      }
     }
 
     this.saveUsers(users);
@@ -1930,13 +1953,14 @@ class UserStore {
 
     const incomingHasExplicitAccountId =
       Boolean(incoming && typeof incoming === 'object' && Object.prototype.hasOwnProperty.call(incoming, 'brokerAccountId') && incoming.brokerAccountId !== undefined);
+    const prevKeyId = String(existing?.keyId || diskCfg?.keyId || '');
     const incomingSwitchedKey =
       Boolean(
         incoming &&
         typeof incoming === 'object' &&
         incoming.keyId !== undefined &&
-        existing?.keyId !== undefined &&
-        String(incoming.keyId || '') !== String(existing.keyId || '')
+        prevKeyId &&
+        String(incoming.keyId || '') !== prevKeyId
       );
 
     const sanitizeLowerSource = (src: Record<string, any>): Record<string, any> => {

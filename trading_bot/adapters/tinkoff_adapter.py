@@ -736,6 +736,99 @@ class TinkoffAdapter(BaseExchangeAdapter):
             logger.debug(f"[Т-Банк Adapter] Ошибка FutureBy({instrument_id}, {class_code}): {e}")
         return None
 
+    def _fetch_futures_margin(self, instrument_id: str) -> Optional[Dict[str, Any]]:
+        """Запрашивает актуальное ГО и стоимость шага фьючерса через InstrumentsService/GetFuturesMargin."""
+        iid = str(instrument_id or "").strip()
+        if not iid:
+            return None
+        try:
+            if self._use_grpc and self._grpc_client:
+                res = self._grpc_client.get_futures_margin(iid, timeout=6.0)
+                return res if isinstance(res, dict) else None
+            else:
+                payload = {"instrumentId": iid}
+                sc, data, _ = self._rest_post("InstrumentsService", "GetFuturesMargin", payload, timeout=6.0)
+                if sc == 200 and isinstance(data, dict):
+                    return data
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка GetFuturesMargin({iid}): {e}")
+        return None
+
+    def get_futures_margin(self, ticker: str, class_code: Optional[str] = "SPBFUT") -> Optional[Dict[str, float]]:
+        """Возвращает актуальные ГО (buy/sell), шаг цены и стоимость шага по фьючерсу от брокера Т-Банк."""
+        clean = (ticker or "").strip().upper()
+        if not clean:
+            return None
+        iid = self._uid_cache.get(clean) or self._figi_cache.get(clean) or self.resolve_instrument_id(clean, class_code=class_code)
+        if not iid:
+            return None
+        raw = self._fetch_futures_margin(iid)
+        if not raw:
+            return None
+        mb = quotation_to_float(raw.get("initialMarginOnBuy"))
+        ms = quotation_to_float(raw.get("initialMarginOnSell"))
+        mpi = quotation_to_float(raw.get("minPriceIncrement"))
+        mpia = quotation_to_float(raw.get("minPriceIncrementAmount"))
+        cached = self._ticker_info_cache.get(clean)
+        if cached is not None:
+            if mb > 0:
+                cached.initial_margin_buy = mb
+            if ms > 0:
+                cached.initial_margin_sell = ms
+            if mpia > 0:
+                cached.step_price = mpia
+            if mpi > 0:
+                cached.price_step = mpi
+                cached.price_scale = _calc_price_scale(mpi)
+        return {
+            "initial_margin_buy": mb,
+            "initial_margin_sell": ms,
+            "price_step": mpi,
+            "step_price": mpia,
+        }
+
+    def get_risk_rates(self, instrument_ids: List[str]) -> List[Dict[str, Any]]:
+        """Запрашивает клиентские ставки риска (КНУР/КСУР/КПУР/КОУР) через InstrumentsService/GetRiskRates."""
+        clean_ids = [str(x or "").strip() for x in (instrument_ids or []) if str(x or "").strip()]
+        if not clean_ids:
+            return []
+        try:
+            if self._use_grpc and self._grpc_client:
+                res = self._grpc_client.get_risk_rates(clean_ids, timeout=6.0)
+                return list(res.get("instrumentRiskRates") or []) if isinstance(res, dict) else []
+            sc, data, _ = self._rest_post(
+                "InstrumentsService",
+                "GetRiskRates",
+                {"instrumentId": clean_ids},
+                timeout=6.0,
+            )
+            if sc == 200 and isinstance(data, dict):
+                return list(data.get("instrumentRiskRates") or [])
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка GetRiskRates({clean_ids[:3]}): {e}")
+        return []
+
+    def get_asset_fundamentals(self, asset_uids: List[str]) -> List[Dict[str, Any]]:
+        """Запрашивает фундаментальные показатели активов по asset_uid через InstrumentsService/GetAssetFundamentals."""
+        clean_ids = [str(x or "").strip() for x in (asset_uids or []) if str(x or "").strip()][:100]
+        if not clean_ids:
+            return []
+        try:
+            if self._use_grpc and self._grpc_client:
+                res = self._grpc_client.get_asset_fundamentals(clean_ids, timeout=8.0)
+                return list(res.get("fundamentals") or []) if isinstance(res, dict) else []
+            sc, data, _ = self._rest_post(
+                "InstrumentsService",
+                "GetAssetFundamentals",
+                {"assets": clean_ids},
+                timeout=8.0,
+            )
+            if sc == 200 and isinstance(data, dict):
+                return list(data.get("fundamentals") or [])
+        except Exception as e:
+            logger.debug(f"[Т-Банк Adapter] Ошибка GetAssetFundamentals({clean_ids[:3]}): {e}")
+        return []
+
     def _cache_instrument_details(
         self,
         clean_ticker: str,
@@ -777,8 +870,27 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if raw_ba:
                 basic_asset = raw_ba
 
+            # Актуализируем брокерское ГО и стоимость шага через официальный InstrumentsService/GetFuturesMargin.
+            # Это гарантирует точное ГО Т-Банка даже для вечных фьючерсов (GLDRUBF/CNYRUBF) и при изменении ГО после клиринга.
+            margin_iid = uid or figi
+            if margin_iid and (force_refresh or margin_buy is None or margin_sell is None or step_price is None):
+                fm = self._fetch_futures_margin(margin_iid)
+                if fm:
+                    fm_buy = quotation_to_float(fm.get("initialMarginOnBuy"))
+                    fm_sell = quotation_to_float(fm.get("initialMarginOnSell"))
+                    fm_step = quotation_to_float(fm.get("minPriceIncrement"))
+                    fm_step_price = quotation_to_float(fm.get("minPriceIncrementAmount"))
+                    if fm_buy > 0:
+                        margin_buy = fm_buy
+                    if fm_sell > 0:
+                        margin_sell = fm_sell
+                    if fm_step_price > 0:
+                        step_price = fm_step_price
+                    if fm_step > 0:
+                        min_inc = fm_step
+
             # Если каких-то биржевых констант контракта нет (шаг цены, стоимость шага, экспирация), добираем с MOEX ISS.
-            # ГО (initial_margin) берётся СТРОГО от брокера (initialMarginOnBuy/Sell) без подстановки MOEX ISS.
+            # ГО (initial_margin) берётся СТРОГО от брокера (GetFuturesMargin / FutureBy) без подстановки MOEX ISS.
             if not step_price or not expiration_date:
                 moex_fut = self._load_moex_futures_spec(clean_ticker, force_refresh=force_refresh)
                 if moex_fut:
@@ -881,11 +993,21 @@ class TinkoffAdapter(BaseExchangeAdapter):
                             inst = dict(data["instrument"])
 
                 if inst and (inst.get("uid") or inst.get("figi")):
-                    if (board == "SPBFUT" or is_futures_class_code(inst.get("classCode"))) and not inst.get("initialMarginOnBuy"):
-                        fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, "SPBFUT", clean)
+                    if (
+                        (board == "SPBFUT" or is_futures_class_code(inst.get("classCode")))
+                        and quotation_to_float(inst.get("initialMarginOnBuy")) <= 0
+                    ):
+                        fut_extra = None
+                        if inst.get("uid"):
+                            fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_UID, "", str(inst["uid"]))
+                        if not fut_extra:
+                            fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, "SPBFUT", clean)
                         if fut_extra:
                             for k, v in fut_extra.items():
-                                if v not in (None, "", 0):
+                                if isinstance(v, dict) and ("units" in v or "nano" in v):
+                                    if quotation_to_float(v) > 0:
+                                        inst[k] = v
+                                elif v not in (None, "", 0):
                                     inst[k] = v
                     iid, _ = self._cache_instrument_details(clean, inst, force_refresh=force_refresh)
                     if iid:
@@ -927,7 +1049,10 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         fut_extra = self._fetch_future_by(INSTRUMENT_ID_TYPE_TICKER, "SPBFUT", clean)
                     if fut_extra:
                         for k, v in fut_extra.items():
-                            if v not in (None, "", 0):
+                            if isinstance(v, dict) and ("units" in v or "nano" in v):
+                                if quotation_to_float(v) > 0:
+                                    inst_copy[k] = v
+                            elif v not in (None, "", 0):
                                 inst_copy[k] = v
                 iid, _ = self._cache_instrument_details(clean, inst_copy, force_refresh=force_refresh)
                 if iid:

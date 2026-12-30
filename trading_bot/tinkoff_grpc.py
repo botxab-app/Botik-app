@@ -408,6 +408,16 @@ def _get_int32(fields: Dict[int, List[Tuple[int, Any]]], num: int, default: int 
     return default
 
 
+def _get_double(fields: Dict[int, List[Tuple[int, Any]]], num: int, default: float = 0.0) -> float:
+    items = fields.get(num)
+    if not items:
+        return default
+    wt, raw = items[-1]
+    if wt == WIRE_64BIT and isinstance(raw, bytes) and len(raw) == 8:
+        return float(struct.unpack("<d", raw)[0])
+    return default
+
+
 def _get_bool(fields: Dict[int, List[Tuple[int, Any]]], num: int, default: bool = False) -> bool:
     items = fields.get(num)
     if not items:
@@ -566,6 +576,10 @@ def decode_instrument_resp(buf: bytes) -> Dict[str, Any]:
             "isin": _get_str(inf, 4),
             "lot": _get_int32(inf, 5, 1) or 1,
             "currency": _get_str(inf, 6, "rub"),
+            "dlong": decode_quotation(_get_bytes(inf, 9)),
+            "dshort": decode_quotation(_get_bytes(inf, 10)),
+            "dlongMin": decode_quotation(_get_bytes(inf, 11)),
+            "dshortMin": decode_quotation(_get_bytes(inf, 12)),
             "shortEnabledFlag": _get_bool(inf, 13, False),
             "name": _get_str(inf, 14),
             "exchange": _get_str(inf, 15),
@@ -577,14 +591,19 @@ def decode_instrument_resp(buf: bytes) -> Dict[str, Any]:
             "apiTradeAvailableFlag": _get_bool(inf, 24, True),
             "uid": _get_str(inf, 25),
             "positionUid": _get_str(inf, 27),
+            "assetUid": _get_str(inf, 28),
+            "forIisFlag": _get_bool(inf, 36, False),
             "forQualInvestorFlag": _get_bool(inf, 37, False),
             "weekendFlag": _get_bool(inf, 38, False),
+            "blockedTcaFlag": _get_bool(inf, 39, False),
+            "dlongClient": decode_quotation(_get_bytes(inf, 490)),
+            "dshortClient": decode_quotation(_get_bytes(inf, 491)),
         }
     }
 
 
 def decode_future_resp(buf: bytes) -> Dict[str, Any]:
-    """Декодирует FutureResponse (InstrumentsService.FutureBy) из T-Invest API v1."""
+    """Декодирует FutureResponse (InstrumentsService.FutureBy) из T-Invest API v1 (instruments.proto)."""
     f = _parse_proto_fields(buf)
     inst_buf = _get_bytes(f, 1)
     if not inst_buf:
@@ -598,6 +617,10 @@ def decode_future_resp(buf: bytes) -> Dict[str, Any]:
             "classCode": _get_str(inf, 3),
             "lot": _get_int32(inf, 4, 1) or 1,
             "currency": _get_str(inf, 5, "rub"),
+            "dlong": decode_quotation(_get_bytes(inf, 8)),
+            "dshort": decode_quotation(_get_bytes(inf, 9)),
+            "dlongMin": decode_quotation(_get_bytes(inf, 10)),
+            "dshortMin": decode_quotation(_get_bytes(inf, 11)),
             "shortEnabledFlag": _get_bool(inf, 12, True),
             "name": _get_str(inf, 13),
             "exchange": _get_str(inf, 14),
@@ -613,14 +636,116 @@ def decode_future_resp(buf: bytes) -> Dict[str, Any]:
             "apiTradeAvailableFlag": _get_bool(inf, 30, True),
             "uid": _get_str(inf, 31),
             "positionUid": _get_str(inf, 33),
-            "forQualInvestorFlag": _get_bool(inf, 36, False),
-            "weekendFlag": _get_bool(inf, 37, False),
-            "initialMarginOnBuy": decode_money_value(_get_bytes(inf, 39)),
-            "initialMarginOnSell": decode_money_value(_get_bytes(inf, 40)),
-            "minPriceIncrementAmount": decode_quotation(_get_bytes(inf, 41)),
+            "forIisFlag": _get_bool(inf, 41, False),
+            "forQualInvestorFlag": _get_bool(inf, 42, False),
+            "weekendFlag": _get_bool(inf, 43, False),
+            "blockedTcaFlag": _get_bool(inf, 44, False),
+            "initialMarginOnBuy": decode_money_value(_get_bytes(inf, 61)),
+            "initialMarginOnSell": decode_money_value(_get_bytes(inf, 62)),
+            "minPriceIncrementAmount": decode_quotation(_get_bytes(inf, 63)),
+            "dlongClient": decode_quotation(_get_bytes(inf, 90)),
+            "dshortClient": decode_quotation(_get_bytes(inf, 91)),
             "instrumentType": "futures",
         }
     }
+
+
+def encode_get_futures_margin_req(instrument_id: str) -> bytes:
+    """Кодирует GetFuturesMarginRequest: instrument_id = 4 (figi или instrument_uid)."""
+    return _encode_string_field(4, str(instrument_id or "").strip())
+
+
+def decode_get_futures_margin_resp(buf: bytes) -> Dict[str, Any]:
+    """Декодирует GetFuturesMarginResponse (InstrumentsService.GetFuturesMargin)."""
+    f = _parse_proto_fields(buf)
+    return {
+        "initialMarginOnBuy": decode_money_value(_get_bytes(f, 1)),
+        "initialMarginOnSell": decode_money_value(_get_bytes(f, 2)),
+        "minPriceIncrement": decode_quotation(_get_bytes(f, 3)),
+        "minPriceIncrementAmount": decode_quotation(_get_bytes(f, 4)),
+    }
+
+
+def encode_get_risk_rates_req(instrument_ids: List[str]) -> bytes:
+    """Кодирует RiskRatesRequest: repeated string instrument_id = 1."""
+    out = b""
+    for iid in instrument_ids:
+        clean = str(iid or "").strip()
+        if clean:
+            out += _encode_string_field(1, clean)
+    return out
+
+
+def _decode_risk_rate_msg(buf: bytes) -> Optional[Dict[str, Any]]:
+    if not buf:
+        return None
+    rf = _parse_proto_fields(buf)
+    return {
+        "riskLevelCode": _get_str(rf, 2),
+        "value": decode_quotation(_get_bytes(rf, 5)),
+    }
+
+
+def decode_get_risk_rates_resp(buf: bytes) -> Dict[str, Any]:
+    """Декодирует RiskRatesResponse (InstrumentsService.GetRiskRates)."""
+    f = _parse_proto_fields(buf)
+    results = []
+    for item_buf in _get_bytes_list(f, 1):
+        rf = _parse_proto_fields(item_buf)
+        short_rates = [r for r in (_decode_risk_rate_msg(b) for b in _get_bytes_list(rf, 5)) if r is not None]
+        long_rates = [r for r in (_decode_risk_rate_msg(b) for b in _get_bytes_list(rf, 6)) if r is not None]
+        results.append({
+            "instrumentUid": _get_str(rf, 1),
+            "shortRiskRate": _decode_risk_rate_msg(_get_bytes(rf, 2)),
+            "longRiskRate": _decode_risk_rate_msg(_get_bytes(rf, 3)),
+            "shortRiskRates": short_rates,
+            "longRiskRates": long_rates,
+            "error": _get_str(rf, 9),
+        })
+    return {"instrumentRiskRates": results}
+
+
+def encode_get_asset_fundamentals_req(asset_uids: List[str]) -> bytes:
+    """Кодирует GetAssetFundamentalsRequest: repeated string assets = 1 (до 100 asset_uid)."""
+    out = b""
+    for aid in asset_uids[:100]:
+        clean = str(aid or "").strip()
+        if clean:
+            out += _encode_string_field(1, clean)
+    return out
+
+
+def decode_get_asset_fundamentals_resp(buf: bytes) -> Dict[str, Any]:
+    """Декодирует GetAssetFundamentalsResponse (InstrumentsService.GetAssetFundamentals)."""
+    f = _parse_proto_fields(buf)
+    fundamentals = []
+    for item_buf in _get_bytes_list(f, 1):
+        sf = _parse_proto_fields(item_buf)
+        fundamentals.append({
+            "assetUid": _get_str(sf, 1),
+            "currency": _get_str(sf, 2),
+            "marketCapitalization": _get_double(sf, 3),
+            "highPriceLast52Weeks": _get_double(sf, 4),
+            "lowPriceLast52Weeks": _get_double(sf, 5),
+            "beta": _get_double(sf, 8),
+            "freeFloat": _get_double(sf, 9),
+            "forwardAnnualDividendYield": _get_double(sf, 10),
+            "revenueTtm": _get_double(sf, 12),
+            "ebitdaTtm": _get_double(sf, 13),
+            "netIncomeTtm": _get_double(sf, 14),
+            "epsTtm": _get_double(sf, 15),
+            "peRatioTtm": _get_double(sf, 20),
+            "priceToSalesTtm": _get_double(sf, 21),
+            "priceToBookTtm": _get_double(sf, 22),
+            "evToEbitdaMrq": _get_double(sf, 25),
+            "roe": _get_double(sf, 28),
+            "roa": _get_double(sf, 29),
+            "roic": _get_double(sf, 30),
+            "netDebtToEbitda": _get_double(sf, 35),
+            "dividendYieldDailyTtm": _get_double(sf, 38),
+            "exDividendDate": decode_timestamp_iso(_get_bytes(sf, 49)),
+        })
+    return {"fundamentals": fundamentals}
 
 
 def encode_trading_schedules_req(exchange: str = "MOEX", from_dt: Any = None, to_dt: Any = None) -> bytes:
@@ -1687,6 +1812,33 @@ class TinkoffGrpcClient:
             "FutureBy",
             encode_instrument_req(id_type, class_code, instrument_id),
             decode_future_resp,
+            timeout=timeout,
+        )
+
+    def get_futures_margin(self, instrument_id: str, timeout: float = 6.0) -> Dict[str, Any]:
+        return self._unary_call(
+            "InstrumentsService",
+            "GetFuturesMargin",
+            encode_get_futures_margin_req(instrument_id),
+            decode_get_futures_margin_resp,
+            timeout=timeout,
+        )
+
+    def get_risk_rates(self, instrument_ids: List[str], timeout: float = 6.0) -> Dict[str, Any]:
+        return self._unary_call(
+            "InstrumentsService",
+            "GetRiskRates",
+            encode_get_risk_rates_req(instrument_ids),
+            decode_get_risk_rates_resp,
+            timeout=timeout,
+        )
+
+    def get_asset_fundamentals(self, asset_uids: List[str], timeout: float = 8.0) -> Dict[str, Any]:
+        return self._unary_call(
+            "InstrumentsService",
+            "GetAssetFundamentals",
+            encode_get_asset_fundamentals_req(asset_uids),
+            decode_get_asset_fundamentals_resp,
             timeout=timeout,
         )
 

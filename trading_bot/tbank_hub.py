@@ -16,6 +16,7 @@ tbank_hub — общие стримы Т-Банка (T-Invest API) для все
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import queue
 import threading
@@ -901,14 +902,18 @@ class OrdersHub:
     ):
         _, OrdersOnlyStream = build_stream_classes(real_cls, object)
         self.client = client
+        self.token = (token or "").strip()
+        self.account_id = (account_id or "").strip()
+        self.token_fp = hashlib.sha256(self.token.encode("utf-8")).hexdigest()[:12] if self.token else "none"
+        self.hub_key = f"{client.id}:{self.account_id}:{self.token_fp}"
         self.dispatcher = dispatcher
         self._md_hub_getter = md_hub_getter
         self.proxies: List[Any] = []
         self._lock = threading.Lock()
         self.stream = OrdersOnlyStream(
-            token=token,
+            token=self.token,
             adapter=adapter,
-            account_id=account_id,
+            account_id=self.account_id or None,
             on_order_state_update=self._fan_state,
             on_trades_update=self._fan_trades,
         )
@@ -1035,60 +1040,92 @@ class HubRegistry:
         self.enabled = True
 
     def ensure_md_hub(self, fallback_token: str = "", fallback_adapter: Any = None) -> Optional[MarketDataHub]:
-        """Лениво инициализирует общий MarketDataHub при запуске первого Т-Банк робота на шарде."""
-        if self.md_hub is not None:
-            return self.md_hub
+        """Лениво инициализирует общий MarketDataHub при запуске первого Т-Банк робота на шарде.
+        Если TBANK_MD_TOKEN не задан и существующий хаб простаивает без активных подписок/коннекта
+        со старым токеном, пересоздаёт хаб на новом токене."""
+        stale_hub_to_stop: Optional[MarketDataHub] = None
         with self._lock:
-            if self.md_hub is not None:
-                return self.md_hub
             tok = self._md_token_override or (fallback_token or "").strip()
+            if self.md_hub is not None:
+                if (
+                    not self._md_token_override
+                    and tok
+                    and tok != (getattr(self.md_hub, "token", "") or "").strip()
+                ):
+                    with self.md_hub._lock:
+                        has_active_proxies = len(self.md_hub.by_proxy) > 0
+                        any_connected = any(st.is_connected for st in self.md_hub.streams)
+                    if not has_active_proxies and not any_connected:
+                        stale_hub_to_stop = self.md_hub
+                        self.md_hub = None
+                if self.md_hub is not None:
+                    return self.md_hub
+
             if not tok or not self._candle_cls or not self._quotation_to_float:
-                return None
-            md_adapter = None
-            if self._md_adapter_factory is not None:
-                try:
-                    md_adapter = self._md_adapter_factory(tok)
-                except Exception as e:
-                    log.warning(f"tbank_hub: не удалось создать md_adapter ({e}), используется fallback_adapter")
-            if md_adapter is None:
-                md_adapter = fallback_adapter
-            self.md_hub = MarketDataHub(
-                token=tok,
-                adapter=md_adapter,
-                real_cls=self.real_cls,
-                candle_cls=self._candle_cls,
-                quotation_to_float=self._quotation_to_float,
-                dispatcher=self.dispatcher,
-                max_subscriptions_per_stream=self._max_subs,
-            )
-            log.info(f"tbank_hub: лениво инициализирован общий MarketDataHub (до {self._max_subs} подписок/стрим)")
-            return self.md_hub
+                result = None
+            else:
+                md_adapter = None
+                if self._md_adapter_factory is not None:
+                    try:
+                        md_adapter = self._md_adapter_factory(tok)
+                    except Exception as e:
+                        log.warning(f"tbank_hub: не удалось создать md_adapter ({e}), используется fallback_adapter")
+                if md_adapter is None:
+                    md_adapter = fallback_adapter
+                self.md_hub = MarketDataHub(
+                    token=tok,
+                    adapter=md_adapter,
+                    real_cls=self.real_cls,
+                    candle_cls=self._candle_cls,
+                    quotation_to_float=self._quotation_to_float,
+                    dispatcher=self.dispatcher,
+                    max_subscriptions_per_stream=self._max_subs,
+                )
+                log.info(f"tbank_hub: инициализирован общий MarketDataHub (до {self._max_subs} подписок/стрим)")
+                result = self.md_hub
+
+        if stale_hub_to_stop is not None:
+            try:
+                stale_hub_to_stop.stop()
+            except Exception:
+                pass
+        return result
+
+    @staticmethod
+    def _make_orders_hub_key(client_id: str, account_id: Optional[str], token: str) -> str:
+        clean_tok = (token or "").strip()
+        clean_acc = (account_id or "").strip()
+        tok_fp = hashlib.sha256(clean_tok.encode("utf-8")).hexdigest()[:12] if clean_tok else "none"
+        return f"{client_id}:{clean_acc}:{tok_fp}"
 
     def orders_hub(self, client: Any, token: str, account_id: Optional[str], adapter: Any) -> OrdersHub:
+        clean_tok = (token or "").strip()
+        clean_acc = (account_id or "").strip()
+        hub_key = self._make_orders_hub_key(client.id, clean_acc, clean_tok)
         with self._lock:
-            hub = self.orders_hubs.get(client.id)
+            hub = self.orders_hubs.get(hub_key)
             if hub is None:
                 hub = OrdersHub(
                     client=client,
-                    token=token,
-                    account_id=account_id,
-                    adapter=client.shared_adapter() or adapter,
+                    token=clean_tok,
+                    account_id=clean_acc or None,
+                    adapter=adapter or client.shared_adapter(),
                     real_cls=self.real_cls,
                     md_hub_getter=lambda: self.md_hub,
                     dispatcher=self.dispatcher,
                 )
-                self.orders_hubs[client.id] = hub
+                self.orders_hubs[hub_key] = hub
             return hub
 
-    def release_orders_proxy(self, client_id: str, proxy: Any) -> None:
+    def release_orders_proxy(self, hub_key: str, proxy: Any) -> None:
         hub_to_stop = None
         with self._lock:
-            hub = self.orders_hubs.get(client_id)
+            hub = self.orders_hubs.get(hub_key)
             if hub is not None:
                 if hub.unregister(proxy):
-                    hub_to_stop = self.orders_hubs.pop(client_id, None)
+                    hub_to_stop = self.orders_hubs.pop(hub_key, None)
         if hub_to_stop is not None:
-            log.info(f"[{client_id}] все роботы клиента остановлены — закрытие OrderStateStream")
+            log.info(f"[{hub_to_stop.client.id}] все роботы клиента остановлены — закрытие OrderStateStream")
             hub_to_stop.stop()
 
     def stats(self) -> Dict[str, Any]:
@@ -1225,7 +1262,7 @@ def make_proxy_class(registry: HubRegistry):
             if registry.md_hub:
                 registry.md_hub.unregister(self, unsubscribe_unused=True)
             if self._orders_hub:
-                registry.release_orders_proxy(self.client.id, self)
+                registry.release_orders_proxy(self._orders_hub.hub_key, self)
                 self._orders_hub = None
 
         def _st(self):

@@ -48,7 +48,7 @@ import {
   resolveStateOnBrokerSwitch,
   resolveStateOnNamedKeySelect,
 } from '../../utils/brokerAccountHelpers';
-import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache } from '../../services/botStorage';
+import { loadBrokerTokens, saveBrokerToken, BrokerTokensMap, loadBrokerKeysCache, setBrokerKeysCache } from '../../services/botStorage';
 import { botApiService, BotProcessStatus } from '../../services/botApiService';
 import { BacktestModal } from '../Modals/BacktestModal';
 import { 
@@ -612,7 +612,51 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     }
   };
 
-  const handleSaveInlineToken = () => {
+  const persistInlineTokenAsBrokerKey = async (
+    targetBroker: BrokerType,
+    rawToken: string
+  ): Promise<string | null> => {
+    if (!userId || targetBroker === 'paper') return null;
+    const trimmed = rawToken.trim();
+    if (trimmed.length <= 10 || trimmed.includes('••••') || trimmed.includes('***')) {
+      return null;
+    }
+    const existingForBroker =
+      keysList.find((k) => k.id === selectedKeyId && k.broker === targetBroker) ||
+      keysList.find((k) => k.broker === targetBroker && k.isDefault) ||
+      keysList.find((k) => k.broker === targetBroker);
+    try {
+      const res = await botApiService.saveBrokerKey(
+        {
+          id: existingForBroker?.id,
+          broker: targetBroker,
+          name:
+            existingForBroker?.name ||
+            `Основной (${SUPPORTED_BROKERS[targetBroker]?.shortName || targetBroker.toUpperCase()})`,
+          token: trimmed,
+          accountId: brokerAccountId.trim(),
+          isDefault: existingForBroker ? existingForBroker.isDefault : keysList.filter((k) => k.broker === targetBroker).length === 0,
+        },
+        userId
+      );
+      if (res.success) {
+        if (Array.isArray(res.data)) {
+          setKeysList(res.data);
+          setBrokerKeysCache(res.data, userId);
+        }
+        if (res.key?.id) {
+          setSelectedKeyId(res.key.id);
+          return res.key.id;
+        }
+      }
+    } catch (_) {
+      // fallback to legacy endpoint handled below
+    }
+    await botApiService.saveBrokerToken(targetBroker, trimmed, userId);
+    return existingForBroker?.id || null;
+  };
+
+  const handleSaveInlineToken = async () => {
     const trimmed = inlineTokenInput.trim();
     if (trimmed.length < 15 && !trimmed.includes('••••') && !trimmed.includes('***')) {
       setTradingModeError(`Токен слишком короткий. Проверьте правильность токена для брокера ${SUPPORTED_BROKERS[broker]?.shortName || broker}.`);
@@ -624,7 +668,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       onSaveToken(trimmed, broker);
     }
     if (userId && !trimmed.includes('••••') && !trimmed.includes('***')) {
-      botApiService.saveBrokerToken(broker, trimmed, userId);
+      await persistInlineTokenAsBrokerKey(broker, trimmed);
     }
     setInlineTokenSaved(true);
     setTradingMode('live');
@@ -781,7 +825,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     setCurrentStep((prev) => Math.min(5, prev + 1));
   };
 
-  const handleFinish = (autoStart: boolean, restartImmediately: boolean = false) => {
+  const handleFinish = async (autoStart: boolean, restartImmediately: boolean = false) => {
     const effectiveBroker: BrokerType = tradingMode === 'simulation' ? 'paper' : broker;
     const typedToken = inlineTokenInput.trim();
     const savedToken = getSavedTokenForBroker(effectiveBroker);
@@ -795,12 +839,23 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       return;
     }
 
-    // Auto-save inline token if entered but user didn't click save button yet
-    if (tradingMode === 'live' && effectiveBroker !== 'paper' && typedToken.length > 10 && !typedToken.includes('••••')) {
+    let resolvedKeyId =
+      selectedKeyId && keysList.some((k) => k.id === selectedKeyId && k.broker === effectiveBroker)
+        ? selectedKeyId
+        : '';
+
+    // Auto-save inline token if entered in raw form so backend brokerKeys has it BEFORE bot launch
+    if (tradingMode === 'live' && effectiveBroker !== 'paper' && typedToken.length > 10 && !typedToken.includes('••••') && !typedToken.includes('***')) {
       saveBrokerToken(effectiveBroker, typedToken, userId);
       setBrokerTokens((prev) => ({ ...prev, [effectiveBroker]: typedToken }));
       if (onSaveToken) {
         onSaveToken(typedToken, effectiveBroker);
+      }
+      if (userId) {
+        const persistedId = await persistInlineTokenAsBrokerKey(effectiveBroker, typedToken);
+        if (persistedId) {
+          resolvedKeyId = persistedId;
+        }
       }
     }
 
@@ -817,7 +872,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       ticker,
       botType,
       broker: effectiveBroker,
-      keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : '',
+      keyId: tradingMode === 'live' && effectiveBroker !== 'paper' ? resolvedKeyId : '',
       brokerAccountId: tradingMode === 'live' && effectiveBroker !== 'paper' ? brokerAccountId.trim() : '',
       E: isTrendBot ? 0 : E,
       ...(!isTrendBot ? { riskMode } : {}),

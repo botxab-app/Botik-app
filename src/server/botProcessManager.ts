@@ -513,10 +513,12 @@ class BotProcessManager {
         if (resolved && isSameBroker(resolved.key?.broker, normalizedBroker) && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
           return resolved.decryptedToken.trim();
         }
+        // Если keyId указан явно, но не найден или относится к другому брокеру — НЕ подменяем чужим ключом!
+        return '';
       }
       const userToken = (normalizedBroker === 'bcs' || !normalizedBroker)
         ? userStore.getDecryptedToken(userId)
-        : userStore.getDecryptedBrokerToken(userId, normalizedBroker, keyId);
+        : userStore.getDecryptedBrokerToken(userId, normalizedBroker);
       if (userToken && userToken.trim().length > 10) {
         return userToken.trim();
       }
@@ -534,10 +536,12 @@ class BotProcessManager {
           if (resolved && isSameBroker(resolved.key?.broker, normalizedBroker) && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
             return resolved.decryptedToken.trim();
           }
+          // Не подменяем токен, если привязанный к роботу keyId удалён или невалиден
+          return '';
         }
         const ownerToken = (normalizedBroker === 'bcs' || !normalizedBroker)
           ? userStore.getDecryptedToken(owner.id)
-          : userStore.getDecryptedBrokerToken(owner.id, normalizedBroker, effectiveKeyId);
+          : userStore.getDecryptedBrokerToken(owner.id, normalizedBroker);
         if (ownerToken && ownerToken.trim().length > 10) {
           return ownerToken.trim();
         }
@@ -1205,6 +1209,19 @@ class BotProcessManager {
       // Безопасно объединяем конфигурацию со всеми сохраненными параметрами (из БД, config.json и state.json),
       // чтобы ни один параметр (RSI, adverseExitPercent, MACD, MA divergence, веса стратегий) никогда не сбрасывался в дефолты
       const incomingToken = config.token;
+      const incomingExplicitAccountId =
+        Object.prototype.hasOwnProperty.call(config, 'brokerAccountId') && config.brokerAccountId !== undefined
+          ? String(config.brokerAccountId || '').trim()
+          : undefined;
+      let prevDiskKeyId = '';
+      try {
+        const prevCfgPath = path.join(workdir, 'config.json');
+        if (fs.existsSync(prevCfgPath)) {
+          const prevDisk = JSON.parse(fs.readFileSync(prevCfgPath, 'utf-8'));
+          prevDiskKeyId = String(prevDisk?.keyId || '').trim();
+        }
+      } catch (_) {}
+
       config = this.resolveFullBotConfig(botId, config) as ActiveBotConfig & { token?: string };
       if (incomingToken !== undefined) {
         config.token = incomingToken;
@@ -1220,23 +1237,48 @@ class BotProcessManager {
       }
 
       // ПРИОРИТЕТ 1: Если у робота указан конкретный профиль ключа keyId,
-      // ВСЕГДА используем токен и accountId этого конкретного ключа!
+      // ВСЕГДА используем токен и accountId этого конкретного ключа без тихой подмены другим ключом!
       let resolvedKeyToken = '';
       let effectiveAccountId = config.brokerAccountId || '';
       const ownerId = (config as any).userId || (botId ? userStore.getUsers().find(u => Array.isArray(u.bots) && u.bots.some(b => b.id === botId))?.id : undefined);
 
-      if (config.keyId && ownerId) {
+      if (config.keyId && ownerId && String(broker || '').toLowerCase() !== 'paper') {
         const resolved = userStore.getDecryptedBrokerKey(ownerId, config.keyId);
-        if (resolved && !isSameBroker(resolved.key?.broker, broker)) {
+        if (!resolved || !resolved.decryptedToken || resolved.decryptedToken.trim().length <= 5) {
+          if (rawEffectiveToken) {
+            // Пользователь явно передал новый открытый токен — отвязываем несуществующий старый keyId
+            config.keyId = '';
+          } else {
+            return {
+              success: false,
+              message: `Выбранный ключ API (${config.keyId}) не найден или пуст. Выберите актуальный ключ брокера в настройках робота.`
+            };
+          }
+        } else if (!isSameBroker(resolved.key?.broker, broker)) {
           console.warn(
-            `[BotProcessManager] Игнорируем keyId=${config.keyId} (брокер=${resolved.key?.broker}) для робота ${botId} (брокер=${broker}): несовпадение брокера.`
+            `[BotProcessManager] Несовпадение брокера у keyId=${config.keyId} (брокер=${resolved.key?.broker}) для робота ${botId} (брокер=${broker}).`
           );
-          config.keyId = '';
-        } else if (resolved && resolved.decryptedToken && resolved.decryptedToken.trim().length > 5) {
+          if (rawEffectiveToken) {
+            config.keyId = '';
+          } else {
+            return {
+              success: false,
+              message: `Выбранный ключ API относится к другому брокеру (${resolved.key?.broker}). Выберите ключ для ${broker.toUpperCase()} в настройках робота.`
+            };
+          }
+        } else {
           resolvedKeyToken = resolved.decryptedToken.trim();
-          if (resolved.key.accountId && resolved.key.accountId.trim()) {
-            effectiveAccountId = resolved.key.accountId.trim();
+          const keyAcc = (resolved.key.accountId || '').trim();
+          if (keyAcc) {
+            effectiveAccountId = keyAcc;
             config.brokerAccountId = effectiveAccountId;
+          } else if (
+            (prevDiskKeyId && prevDiskKeyId !== config.keyId) ||
+            incomingExplicitAccountId === ''
+          ) {
+            // Ключ без закреплённого счёта (автовыбор): не наследуем чужой account_id из прошлого ключа/state.json
+            effectiveAccountId = '';
+            config.brokerAccountId = '';
           }
         }
       }
@@ -1261,7 +1303,7 @@ class BotProcessManager {
       if (!effectiveToken && rawEffectiveToken) {
         effectiveToken = decryptSensitive(rawEffectiveToken) || rawEffectiveToken;
       }
-      // ПРИОРИТЕТ 3: Общий токен из хранилища
+      // ПРИОРИТЕТ 3: Общий токен из хранилища (только если keyId не был задан)
       if (!effectiveToken) {
         effectiveToken = this.getAvailableToken(botId, broker, ownerId, config.keyId);
       }
