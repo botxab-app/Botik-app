@@ -21,7 +21,19 @@ import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
 import { dailyDigestService } from './src/server/notifications/dailyDigestService.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
-import { isSensitiveSourcePath, resolveFrameAncestors, verifyBffSecretHeader } from './src/server/securityMiddleware.js';
+import {
+  createRateLimitMiddleware,
+  isSensitiveSourcePath,
+  resolveFrameAncestors,
+  verifyBffSecretHeader,
+} from './src/server/securityMiddleware.js';
+import {
+  BFF_POW_VERIFIED_HEADER,
+  POW_HEADER_NAME,
+  PowService,
+  normalizePowScope,
+  resolveRequiredPowScope,
+} from './bff/powService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,6 +111,58 @@ if (bffSharedSecret) {
       return res.status(403).json({
         success: false,
         error: 'Direct access to Core API is forbidden. Route requests via BFF Gateway.'
+      });
+    }
+    next();
+  });
+}
+
+// Self-hosted Proof-of-Work anti-botnet protection (active both in standalone PM2/dev mode and as defense-in-depth behind BFF)
+const powEnabled = (process.env.POW_ENABLED || '').trim().toLowerCase() !== 'false';
+const standalonePowService = new PowService({
+  secret: (process.env.POW_SECRET || '').trim() || bffSharedSecret || undefined,
+  baseDifficulty: parseInt(process.env.POW_DIFFICULTY_BITS || '15', 10) || 15,
+  maxDifficulty: parseInt(process.env.POW_MAX_DIFFICULTY_BITS || '19', 10) || 19,
+  ttlMs: parseInt(process.env.POW_TTL_MS || '120000', 10) || 120_000,
+});
+
+const powChallengeLimiter = createRateLimitMiddleware({
+  windowMs: 60_000,
+  maxRequests: parseInt(process.env.BFF_POW_RATE_LIMIT_PER_MIN || '60', 10) || 60,
+  keyGenerator: (req) => `pow_challenge:${getClientIp(req)}`,
+  message: 'Слишком много запросов проверки безопасности. Повторите через минуту.',
+});
+
+app.get('/api/security/pow-challenge', powChallengeLimiter.middleware, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const scope = normalizePowScope(typeof req.query.scope === 'string' ? req.query.scope : 'general');
+  const challenge = standalonePowService.issueChallenge(scope);
+  return res.json({
+    success: true,
+    enabled: powEnabled,
+    challenge,
+  });
+});
+
+if (powEnabled) {
+  app.use('/api', (req, res, next) => {
+    const requiredScope = resolveRequiredPowScope(req.method, req.path);
+    if (!requiredScope) {
+      return next();
+    }
+
+    // If running behind BFF Gateway with verified X-BFF-Secret, trust BFF's perimeter PoW verification
+    if (bffSharedSecret && req.headers[BFF_POW_VERIFIED_HEADER] === '1') {
+      return next();
+    }
+
+    const result = standalonePowService.verify(req.headers[POW_HEADER_NAME], requiredScope);
+    if (!result.valid) {
+      return res.status(403).json({
+        success: false,
+        code: 'POW_REQUIRED',
+        scope: requiredScope,
+        error: result.reason || 'Требуется подтверждение защиты от автоматических запросов (PoW).',
       });
     }
     next();

@@ -4,6 +4,7 @@ import type { Request, Response, NextFunction } from 'express';
 export interface RateLimiterOptions {
   windowMs: number;
   maxRequests: number;
+  maxEntries?: number;
   message?: string;
   keyGenerator?: (req: Request) => string;
   skip?: (req: Request) => boolean;
@@ -17,14 +18,22 @@ export interface RateLimitDecision {
   retryAfterSeconds: number;
 }
 
+const DEFAULT_MAX_RATE_LIMIT_ENTRIES = 50_000;
+
 /**
- * Standalone in-memory rate-limit store (pure logic, easily unit-tested).
+ * Standalone in-memory rate-limit store (pure logic, bounded memory, easily unit-tested).
  */
 export class MemoryRateLimitStore {
   private hits = new Map<string, { count: number; resetAt: number }>();
   private cleanupTimer?: NodeJS.Timeout;
+  private readonly maxEntries: number;
 
-  constructor(private readonly windowMs: number, private readonly maxRequests: number) {
+  constructor(
+    private readonly windowMs: number,
+    private readonly maxRequests: number,
+    maxEntries: number = DEFAULT_MAX_RATE_LIMIT_ENTRIES
+  ) {
+    this.maxEntries = Math.max(10, maxEntries);
     const intervalMs = Math.max(30_000, Math.min(windowMs * 2, 300_000));
     this.cleanupTimer = setInterval(() => this.prune(), intervalMs);
     if (typeof this.cleanupTimer.unref === 'function') {
@@ -35,6 +44,14 @@ export class MemoryRateLimitStore {
   public check(key: string, now: number = Date.now()): RateLimitDecision {
     const current = this.hits.get(key);
     if (!current || now >= current.resetAt) {
+      if (!current && this.hits.size >= this.maxEntries) {
+        this.prune(now);
+        while (this.hits.size >= this.maxEntries) {
+          const oldestKey = this.hits.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.hits.delete(oldestKey);
+        }
+      }
       const resetAt = now + this.windowMs;
       this.hits.set(key, { count: 1, resetAt });
       return {
@@ -89,7 +106,7 @@ export class MemoryRateLimitStore {
 }
 
 export function createRateLimitMiddleware(options: RateLimiterOptions) {
-  const store = new MemoryRateLimitStore(options.windowMs, options.maxRequests);
+  const store = new MemoryRateLimitStore(options.windowMs, options.maxRequests, options.maxEntries);
   const errorMessage =
     options.message || 'Превышен лимит запросов к API. Пожалуйста, повторите попытку чуть позже.';
 

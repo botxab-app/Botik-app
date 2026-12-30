@@ -137,11 +137,19 @@ function cloneDefaultNotificationPreferences(): UserNotificationPreferences {
 }
 
 /**
- * Generates a salted bcrypt hash for a plaintext password
+ * Generates a salted bcrypt hash for a plaintext password (sync — used for startup defaults & legacy callers)
  */
 export function hashPassword(password: string): string {
   const salt = bcrypt.genSaltSync(10);
   return bcrypt.hashSync(password, salt);
+}
+
+/**
+ * Generates a salted bcrypt hash asynchronously so the Node.js event loop stays responsive under auth load.
+ */
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = await bcrypt.genSalt(10);
+  return bcrypt.hash(password, salt);
 }
 
 /**
@@ -155,6 +163,22 @@ export function verifyPassword(password: string, storedHash: string): boolean {
       return bcrypt.compareSync(password, storedHash);
     } catch (e) {
       console.error('[UserStore] bcrypt comparison error:', e);
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Non-blocking password verification against a bcrypt hash ($2a$ / $2b$ / $2y$).
+ */
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (!storedHash || !password) return false;
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+    try {
+      return await bcrypt.compare(password, storedHash);
+    } catch (e) {
+      console.error('[UserStore] async bcrypt comparison error:', e);
       return false;
     }
   }
@@ -1236,6 +1260,10 @@ class UserStore {
 
   public verifyPassword(password: string, storedHash: string): boolean {
     return verifyPassword(password, storedHash);
+  }
+
+  public async verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+    return verifyPasswordAsync(password, storedHash);
   }
 
   public findByEmail(email: string): StoredUser | undefined {
@@ -2975,6 +3003,32 @@ class UserStore {
     return users[index];
   }
 
+  public async updatePasswordAsync(email: string, newPassword: string): Promise<StoredUser> {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPassword = newPassword.trim();
+
+    if (cleanPassword.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
+    }
+
+    const users = this.getUsers();
+    const index = users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
+    if (index === -1) {
+      throw new Error('Пользователь с таким email не найден');
+    }
+
+    const hashed = await hashPasswordAsync(cleanPassword);
+    const freshUsers = this.getUsers();
+    const freshIdx = freshUsers.findIndex((u) => u.email.toLowerCase() === cleanEmail);
+    if (freshIdx === -1) {
+      throw new Error('Пользователь с таким email не найден');
+    }
+    freshUsers[freshIdx].passwordHash = hashed;
+    freshUsers[freshIdx].tokenVersion = (freshUsers[freshIdx].tokenVersion || 0) + 1;
+    this.saveUsers(freshUsers);
+    return freshUsers[freshIdx];
+  }
+
   public updateProfile(userId: string, updates: { name?: string; avatar?: string }): StoredUser {
     const users = this.getUsers();
     const cleanId = (userId || '').trim();
@@ -3012,6 +3066,32 @@ class UserStore {
     return users[index];
   }
 
+  public async changePasswordAsync(userId: string, currentPassword: string, newPassword: string): Promise<StoredUser> {
+    const users = this.getUsers();
+    const index = users.findIndex((u) => u.id === userId);
+    if (index === -1) {
+      throw new Error('Пользователь не найден');
+    }
+    const validCurrent = await verifyPasswordAsync(currentPassword, users[index].passwordHash);
+    if (!validCurrent) {
+      throw new Error('Неверный текущий пароль');
+    }
+    const cleanNew = newPassword.trim();
+    if (cleanNew.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Новый пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
+    }
+    const hashed = await hashPasswordAsync(cleanNew);
+    const freshUsers = this.getUsers();
+    const freshIdx = freshUsers.findIndex((u) => u.id === userId);
+    if (freshIdx === -1) {
+      throw new Error('Пользователь не найден');
+    }
+    freshUsers[freshIdx].passwordHash = hashed;
+    freshUsers[freshIdx].tokenVersion = (freshUsers[freshIdx].tokenVersion || 0) + 1;
+    this.saveUsers(freshUsers);
+    return freshUsers[freshIdx];
+  }
+
   /**
    * Increments the user's tokenVersion to immediately revoke all active sessions across all devices
    */
@@ -3027,6 +3107,36 @@ class UserStore {
   }
 
   // --- Verification Code Store (Email Confirmation) with Disk Persistence ---
+
+  private enforcePendingRegistrationCap(now: number = Date.now()): void {
+    const maxCap = Math.max(50, parseInt(process.env.MAX_PENDING_REGISTRATIONS || '5000', 10) || 5000);
+    if (this.pendingRegistrations.size < maxCap) return;
+    for (const [k, rec] of this.pendingRegistrations.entries()) {
+      if (rec.expiresAt <= now) {
+        this.pendingRegistrations.delete(k);
+      }
+    }
+    while (this.pendingRegistrations.size >= maxCap) {
+      const oldest = this.pendingRegistrations.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingRegistrations.delete(oldest);
+    }
+  }
+
+  private enforceVerificationCodeCap(now: number = Date.now()): void {
+    const maxCap = Math.max(50, parseInt(process.env.MAX_VERIFICATION_CODES || '5000', 10) || 5000);
+    if (this.verificationCodes.size < maxCap) return;
+    for (const [k, rec] of this.verificationCodes.entries()) {
+      if (rec.expiresAt <= now) {
+        this.verificationCodes.delete(k);
+      }
+    }
+    while (this.verificationCodes.size >= maxCap) {
+      const oldest = this.verificationCodes.keys().next().value;
+      if (oldest === undefined) break;
+      this.verificationCodes.delete(oldest);
+    }
+  }
 
   /**
    * Stage pending registration and create a 6-digit confirmation code.
@@ -3052,6 +3162,45 @@ class UserStore {
     // Store securely hashed password even in pending registration on disk
     const passwordHash = hashPassword(cleanPassword);
 
+    this.enforcePendingRegistrationCap();
+    this.pendingRegistrations.set(cleanEmail, {
+      email: cleanEmail,
+      name: cleanName,
+      passwordHash,
+      code,
+      expiresAt,
+      attempts: 0,
+    });
+
+    this.savePendingRegistrations();
+
+    console.log(`[UserStore] Pending registration staged for ${cleanEmail} (persisted to disk)`);
+    return { code, expiresAt };
+  }
+
+  /**
+   * Non-blocking variant of createPendingRegistration so bcrypt hashing does not block Node event loop.
+   */
+  public async createPendingRegistrationAsync(params: { email: string; name: string; password: string }): Promise<{ code: string; expiresAt: number }> {
+    const cleanEmail = params.email.trim().toLowerCase();
+    const cleanName = params.name.trim() || cleanEmail.split('@')[0];
+    const cleanPassword = params.password.trim();
+
+    if (cleanPassword.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Пароль должен содержать минимум ${MIN_PASSWORD_LENGTH} символов`);
+    }
+
+    const existing = this.findByEmail(cleanEmail);
+    if (existing) {
+      throw new Error('Пользователь с таким email уже зарегистрирован.');
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
+
+    const passwordHash = await hashPasswordAsync(cleanPassword);
+
+    this.enforcePendingRegistrationCap();
     this.pendingRegistrations.set(cleanEmail, {
       email: cleanEmail,
       name: cleanName,
@@ -3151,6 +3300,7 @@ class UserStore {
     const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
 
     const key = `${cleanEmail}:${type}`;
+    this.enforceVerificationCodeCap();
     this.verificationCodes.set(key, {
       key,
       email: cleanEmail,

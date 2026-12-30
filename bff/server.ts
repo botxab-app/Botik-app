@@ -12,6 +12,12 @@ import {
   isSseStreamPath,
   resolveFrameAncestors,
 } from './bffPolicy.js';
+import {
+  POW_HEADER_NAME,
+  PowService,
+  normalizePowScope,
+  resolveRequiredPowScope,
+} from './powService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,7 +29,13 @@ export interface BffServerOptions {
   isProd?: boolean;
   rateLimitPerMin?: number;
   authRateLimitPerMin?: number;
+  powChallengeRateLimitPerMin?: number;
   upstreamTimeoutMs?: number;
+  powEnabled?: boolean;
+  powSecret?: string;
+  powDifficulty?: number;
+  powMaxDifficulty?: number;
+  powTtlMs?: number;
 }
 
 interface RateRecord {
@@ -31,7 +43,9 @@ interface RateRecord {
   resetAt: number;
 }
 
-function createBffRateLimiter(maxPerMin: number) {
+const DEFAULT_MAX_RATE_ENTRIES = 50_000;
+
+function createBffRateLimiter(maxPerMin: number, maxEntries: number = DEFAULT_MAX_RATE_ENTRIES) {
   const store = new Map<string, RateRecord>();
   const timer = setInterval(() => {
     const now = Date.now();
@@ -45,6 +59,16 @@ function createBffRateLimiter(maxPerMin: number) {
     const now = Date.now();
     const rec = store.get(key);
     if (!rec || now >= rec.resetAt) {
+      if (!rec && store.size >= maxEntries) {
+        for (const [k, v] of store.entries()) {
+          if (now >= v.resetAt) store.delete(k);
+        }
+        while (store.size >= maxEntries) {
+          const oldest = store.keys().next().value;
+          if (oldest === undefined) break;
+          store.delete(oldest);
+        }
+      }
       const resetAt = now + 60_000;
       store.set(key, { count: 1, resetAt });
       return { allowed: true, remaining: Math.max(0, maxPerMin - 1), resetAt };
@@ -100,6 +124,15 @@ export function createBffApp(options: BffServerOptions): express.Express {
 
   const checkGlobalRate = createBffRateLimiter(options.rateLimitPerMin ?? 240);
   const checkAuthRate = createBffRateLimiter(options.authRateLimitPerMin ?? 30);
+  const checkPowChallengeRate = createBffRateLimiter(options.powChallengeRateLimitPerMin ?? 60);
+
+  const powEnabled = options.powEnabled ?? (process.env.POW_ENABLED || '').trim().toLowerCase() !== 'false';
+  const powService = new PowService({
+    secret: options.powSecret || process.env.POW_SECRET || options.bffSharedSecret || undefined,
+    baseDifficulty: options.powDifficulty ?? (parseInt(process.env.POW_DIFFICULTY_BITS || '15', 10) || 15),
+    maxDifficulty: options.powMaxDifficulty ?? (parseInt(process.env.POW_MAX_DIFFICULTY_BITS || '19', 10) || 19),
+    ttlMs: options.powTtlMs ?? (parseInt(process.env.POW_TTL_MS || '120000', 10) || 120_000),
+  });
 
   const cspPolicy = [
     "default-src 'self'",
@@ -153,6 +186,28 @@ export function createBffApp(options: BffServerOptions): express.Express {
     next();
   });
 
+  // 3b. Self-hosted Proof-of-Work challenge endpoint served directly by DMZ BFF (never hits Core)
+  app.get('/api/security/pow-challenge', (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req);
+    const limitResult = checkPowChallengeRate(`pow:${clientIp}`);
+    res.setHeader('X-RateLimit-Remaining', String(limitResult.remaining));
+    if (!limitResult.allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((limitResult.resetAt - Date.now()) / 1000))));
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много запросов проверки безопасности. Повторите через минуту.',
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const scope = normalizePowScope(typeof req.query.scope === 'string' ? req.query.scope : 'general');
+    const challenge = powService.issueChallenge(scope);
+    return res.json({
+      success: true,
+      enabled: powEnabled,
+      challenge,
+    });
+  });
+
   // 4. Reverse proxy for allowlisted /api/* routes to isolated Core API
   app.use('/api', (req: Request, res: Response) => {
     const fullUrl = req.originalUrl || `/api${req.url}`;
@@ -181,6 +236,22 @@ export function createBffApp(options: BffServerOptions): express.Express {
       }
     }
 
+    // Anti-botnet Proof-of-Work gate at DMZ perimeter (drops unverified bots before Core/DB/bcrypt/SMTP)
+    const requiredPowScope = resolveRequiredPowScope(req.method, fullUrl);
+    let powVerified = false;
+    if (powEnabled && requiredPowScope) {
+      const powCheck = powService.verify(req.headers[POW_HEADER_NAME], requiredPowScope);
+      if (!powCheck.valid) {
+        return res.status(403).json({
+          success: false,
+          code: 'POW_REQUIRED',
+          scope: requiredPowScope,
+          error: powCheck.reason || 'Требуется подтверждение защиты от автоматических запросов (PoW).',
+        });
+      }
+      powVerified = true;
+    }
+
     const originalHost = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
     const originalProto =
       String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (req.secure ? 'https' : 'http');
@@ -191,6 +262,7 @@ export function createBffApp(options: BffServerOptions): express.Express {
       originalHost,
       originalProto,
       bffSecret: options.bffSharedSecret,
+      powVerified,
     });
 
     const proxyReq = upstreamClient.request(
@@ -275,6 +347,12 @@ if (isDirectRun) {
     isProd: process.env.NODE_ENV === 'production',
     rateLimitPerMin: parseInt(process.env.BFF_RATE_LIMIT_PER_MIN || '240', 10) || 240,
     authRateLimitPerMin: parseInt(process.env.BFF_AUTH_RATE_LIMIT_PER_MIN || '30', 10) || 30,
+    powChallengeRateLimitPerMin: parseInt(process.env.BFF_POW_RATE_LIMIT_PER_MIN || '60', 10) || 60,
+    powEnabled: (process.env.POW_ENABLED || '').trim().toLowerCase() !== 'false',
+    powSecret: (process.env.POW_SECRET || '').trim() || undefined,
+    powDifficulty: parseInt(process.env.POW_DIFFICULTY_BITS || '15', 10) || 15,
+    powMaxDifficulty: parseInt(process.env.POW_MAX_DIFFICULTY_BITS || '19', 10) || 19,
+    powTtlMs: parseInt(process.env.POW_TTL_MS || '120000', 10) || 120_000,
   });
 
   const server = http.createServer(app);

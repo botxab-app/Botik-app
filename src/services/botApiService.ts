@@ -1,5 +1,6 @@
 import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
 import { isMaskedOrEmptyToken, stripRawSecretsFromBotConfig } from '../utils/tokenSecurity';
+import { fetchWithPow } from './powClient';
 import {
   BacktestCandlePoint,
   BacktestCapabilities,
@@ -595,11 +596,12 @@ export const botApiService = {
     systemDiagnostics?: any;
   }): Promise<{ success: boolean; message: string; simulated?: boolean; emailSent?: boolean }> {
     try {
-      const res = await fetch('/api/feedback', {
+      const res = await fetchWithPow('/api/feedback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify(data)
-      });
+      }, 'feedback');
       const json = await res.json();
       return {
         success: res.ok && json.success,

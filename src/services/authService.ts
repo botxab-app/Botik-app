@@ -1,5 +1,6 @@
 import { User, LoginCredentials, RegisterCredentials } from '../types/auth';
 import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
+import { fetchWithPow } from './powClient';
 
 const STORAGE_SESSION_KEY = 'botik_current_session_user';
 
@@ -82,12 +83,12 @@ export const authService = {
     }
 
     try {
-      const response = await fetch('/api/auth/login', {
+      const response = await fetchWithPow('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ email, password, rememberMe: credentials.rememberMe })
-      });
+      }, 'login');
 
       const json = await response.json().catch(() => null);
 
@@ -205,12 +206,12 @@ export const authService = {
     }
 
     try {
-      const response = await fetch('/api/auth/register-request', {
+      const response = await fetchWithPow('/api/auth/register-request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ email, password, name }),
-      });
+      }, 'auth');
 
       const data = await response.json().catch(() => null);
       if (response.ok && data?.success) {
@@ -293,12 +294,12 @@ export const authService = {
     const cleanEmail = email.trim().toLowerCase();
 
     try {
-      const response = await fetch('/api/auth/resend-code', {
+      const response = await fetchWithPow('/api/auth/resend-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ email: cleanEmail }),
-      });
+      }, 'auth');
 
       const data = await response.json().catch(() => null);
       if (response.ok && data?.success) {
@@ -365,12 +366,12 @@ export const authService = {
     }
 
     try {
-      const response = await fetch('/api/auth/forgot-password', {
+      const response = await fetchWithPow('/api/auth/forgot-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ email: cleanEmail }),
-      });
+      }, 'auth');
 
       const data = await response.json().catch(() => null);
       if (response.ok && data?.success) {

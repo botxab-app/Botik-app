@@ -26,6 +26,7 @@ export const ALLOWED_API_PREFIXES: readonly string[] = [
   '/api/banners',
   '/api/backtest',
   '/api/backtests',
+  '/api/security',
 ];
 
 const BLOCKED_NON_API_PREFIXES = [
@@ -77,6 +78,8 @@ const STRIPPED_INBOUND_HEADERS = new Set([
   'host',
   'x-internal-secret',
   'x-bff-secret',
+  'x-bff-pow-verified',
+  'x-botik-pow',
 ]);
 
 const STRIPPED_OUTBOUND_HEADERS = new Set([
@@ -85,6 +88,7 @@ const STRIPPED_OUTBOUND_HEADERS = new Set([
   'server',
   'x-internal-secret',
   'x-bff-secret',
+  'x-bff-pow-verified',
 ]);
 
 export interface BffRouteDecision {
@@ -200,6 +204,7 @@ export function buildUpstreamHeaders(params: {
   originalHost?: string;
   originalProto?: string;
   bffSecret?: string;
+  powVerified?: boolean;
 }): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
 
@@ -222,6 +227,9 @@ export function buildUpstreamHeaders(params: {
   }
   if (params.bffSecret && params.bffSecret.trim()) {
     out['x-bff-secret'] = params.bffSecret.trim();
+  }
+  if (params.powVerified) {
+    out['x-bff-pow-verified'] = '1';
   }
 
   return out;

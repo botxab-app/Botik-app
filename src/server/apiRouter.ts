@@ -76,6 +76,20 @@ export function getClientIp(req: Request): string {
   return xff[Math.max(0, xff.length - hops)] || socketAddr || 'unknown';
 }
 
+const MAX_INMEM_RATE_ENTRIES = 50_000;
+
+function enforceBoundedMapSize<T extends { resetAt: number }>(map: Map<string, T>, now: number): void {
+  if (map.size < MAX_INMEM_RATE_ENTRIES) return;
+  for (const [k, v] of map.entries()) {
+    if (now > v.resetAt) map.delete(k);
+  }
+  while (map.size >= MAX_INMEM_RATE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 /**
  * Лимит по произвольному ключу (email, действие и т.п.) — дополняет лимит по IP, чтобы перебор
  * с разных адресов по одному аккаунту тоже упирался в ограничение.
@@ -85,6 +99,7 @@ function checkKeyRateLimit(key: string, maxAttempts: number, windowMs: number): 
   const now = Date.now();
   const record = keyRateLimitMap.get(key);
   if (!record || now > record.resetAt) {
+    if (!record) enforceBoundedMapSize(keyRateLimitMap, now);
     keyRateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
@@ -99,13 +114,15 @@ function isKnownDefaultPassword(password: string): boolean {
   return KNOWN_DEFAULT_PASSWORDS.has(String(password || ''));
 }
 
-function checkAuthRateLimit(req: Request, res: Response, maxAttempts = 10, windowMs = 60000): boolean {
+function checkAuthRateLimit(req: Request, res: Response, maxAttempts = 10, windowMs = 60000, bucket = 'auth'): boolean {
   const ip = getClientIp(req);
+  const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const record = authRateLimitMap.get(ip);
+  const record = authRateLimitMap.get(key);
 
   if (!record || now > record.resetAt) {
-    authRateLimitMap.set(ip, { count: 1, resetAt: now + windowMs });
+    if (!record) enforceBoundedMapSize(authRateLimitMap, now);
+    authRateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
 
@@ -2286,8 +2303,8 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
 
     const cleanName = (name && typeof name === 'string') ? name.trim() : cleanEmail.split('@')[0];
 
-    // Stage pending registration in store & generate 6-digit code
-    const { code, expiresAt } = userStore.createPendingRegistration({
+    // Stage pending registration in store & generate 6-digit code (async bcrypt prevents event loop blocking)
+    const { code } = await userStore.createPendingRegistrationAsync({
       email: cleanEmail,
       name: cleanName,
       password: password.trim(),
@@ -2295,6 +2312,12 @@ apiRouter.post('/auth/register-request', async (req: Request, res: Response) => 
 
     // Send email via Exim / configured SMTP server
     const emailResult = await emailService.sendVerificationCode(cleanEmail, code, cleanName);
+    if (emailResult.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: emailResult.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+      });
+    }
 
     res.json({
       success: true,
@@ -2372,6 +2395,12 @@ apiRouter.post('/auth/resend-code', async (req: Request, res: Response) => {
     }
 
     const emailResult = await emailService.sendVerificationCode(cleanEmail, resent.code, resent.name);
+    if (emailResult.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: emailResult.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+      });
+    }
 
     res.json({
       success: true,
@@ -2438,8 +2467,8 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
 });
 
 // 13. Login user
-apiRouter.post('/auth/login', (req: Request, res: Response) => {
-  if (!checkAuthRateLimit(req, res, 8, 60000)) return;
+apiRouter.post('/auth/login', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 8, 60000, 'login')) return;
   try {
     const { email, password } = req.body || {};
 
@@ -2461,8 +2490,9 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
     const user = userStore.findByEmail(email);
     // Одинаковый ответ для «нет такого email» и «неверный пароль» — иначе по ответу можно выяснить,
-    // какие email зарегистрированы на платформе.
-    if (!user || !userStore.verifyPassword(password.trim(), user.passwordHash)) {
+    // какие email зарегистрированы на платформе. Async bcrypt не блокирует event loop при переборе.
+    const passwordMatches = user ? await userStore.verifyPasswordAsync(password.trim(), user.passwordHash) : false;
+    if (!user || !passwordMatches) {
       auditLogService.record({
         action: 'auth.login.failed',
         actorUserId: user?.id,
@@ -2663,6 +2693,12 @@ apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
 
     // Send email via Exim / SMTP
     const emailResult = await emailService.sendPasswordResetCode(cleanEmail, code);
+    if (emailResult.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: emailResult.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+      });
+    }
 
     res.json({
       success: true,
@@ -2719,8 +2755,8 @@ apiRouter.post('/auth/verify-code', (req: Request, res: Response) => {
 });
 
 // 18. Reset Password with Verified Code
-apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
-  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
+apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 5, 60000, 'reset')) return;
   try {
     const { email, code, newPassword } = req.body || {};
 
@@ -2750,7 +2786,7 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
       });
     }
 
-    const updatedUser = userStore.updatePassword(cleanEmail, newPassword.trim());
+    const updatedUser = await userStore.updatePasswordAsync(cleanEmail, newPassword.trim());
     auditLogService.record({
       action: 'auth.password.reset',
       actorUserId: updatedUser.id,
@@ -2769,22 +2805,44 @@ apiRouter.post('/auth/reset-password', (req: Request, res: Response) => {
   }
 });
 
-// 19. Send Email Verification Code (Registration / Profile verification)
+// 19. Send Email Verification Code (Locked to authenticated user in production to prevent open SMTP relay abuse)
 apiRouter.post('/auth/send-verification-email', async (req: Request, res: Response) => {
-  if (!checkAuthRateLimit(req, res, 5, 60000)) return;
+  if (!checkAuthRateLimit(req, res, 5, 60000, 'verify_email')) return;
   try {
+    const isProd = process.env.NODE_ENV === 'production';
+    const caller = resolveCallerUser(req);
+    if (isProd && !caller.user) {
+      return res.status(401).json({
+        success: false,
+        error: 'Для отправки кода подтверждения требуется авторизация.'
+      });
+    }
+
     const { email, name } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return res.status(400).json({ success: false, error: 'Укажите корректный email' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (isProd && caller.user && caller.user.role !== 'admin' && caller.user.email.toLowerCase() !== cleanEmail) {
+      return res.status(403).json({
+        success: false,
+        error: 'Нельзя отправлять код подтверждения на чужой email.'
+      });
+    }
+
     if (!checkKeyRateLimit(`verify:${cleanEmail}`, 3, 15 * 60 * 1000)) {
       return res.status(429).json({ success: false, error: 'Код уже отправлялся несколько раз. Подождите 15 минут.' });
     }
     const { code } = userStore.createVerificationCode(cleanEmail, 'verify_email');
 
     const emailResult = await emailService.sendVerificationCode(cleanEmail, code, name);
+    if (emailResult.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: emailResult.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+      });
+    }
 
     res.json({
       success: true,
@@ -2861,7 +2919,7 @@ apiRouter.post('/email/test-send', async (req: Request, res: Response) => {
 
 // 22. User Feedback / Support Request (dispatched to info@ralys.ru with direct user Reply-To)
 apiRouter.post('/feedback', async (req: Request, res: Response) => {
-  if (!checkAuthRateLimit(req, res, 3, 10 * 60 * 1000)) return;
+  if (!checkAuthRateLimit(req, res, 3, 10 * 60 * 1000, 'feedback')) return;
   try {
     const { email, name, category, subject, message, systemDiagnostics } = req.body || {};
 
@@ -2871,8 +2929,18 @@ apiRouter.post('/feedback', async (req: Request, res: Response) => {
     if (!message || typeof message !== 'string' || message.trim().length < 5) {
       return res.status(400).json({ success: false, error: 'Текст обращения должен содержать не менее 5 символов' });
     }
+    if (message.trim().length > 5000) {
+      return res.status(400).json({ success: false, error: 'Текст обращения не должен превышать 5000 символов' });
+    }
 
     const cleanEmail = email.trim().toLowerCase();
+    if (!checkKeyRateLimit(`feedback_email:${cleanEmail}`, 3, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'С этого адреса уже отправлено несколько обращений. Подождите 15 минут.'
+      });
+    }
+
     const result = await emailService.sendFeedbackEmail({
       userEmail: cleanEmail,
       userName: name,
@@ -2881,6 +2949,12 @@ apiRouter.post('/feedback', async (req: Request, res: Response) => {
       message: message.trim(),
       systemDiagnostics,
     });
+    if (result.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: result.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+      });
+    }
 
     res.json({
       success: true,
@@ -2926,7 +3000,7 @@ apiRouter.post('/user/profile', (req: Request, res: Response) => {
 });
 
 // 24. Change User Password
-apiRouter.post('/user/change-password', (req: Request, res: Response) => {
+apiRouter.post('/user/change-password', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -2943,7 +3017,7 @@ apiRouter.post('/user/change-password', (req: Request, res: Response) => {
 
     const targetUserId = (caller.user.role === 'admin' && userId) ? userId : caller.user.id;
 
-    const updatedUser = userStore.changePassword(targetUserId, currentPassword, newPassword);
+    const updatedUser = await userStore.changePasswordAsync(targetUserId, currentPassword, newPassword);
 
     // If caller changed their own password, reissue session cookie with the new tokenVersion so the current session stays authenticated
     if (targetUserId === caller.user.id) {

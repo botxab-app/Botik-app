@@ -35,6 +35,7 @@ export interface EmailSendResult {
   success: boolean;
   messageId?: string;
   simulated?: boolean;
+  rateLimited?: boolean;
   error?: string;
   rawError?: string;
   configUsed?: {
@@ -45,9 +46,64 @@ export interface EmailSendResult {
   };
 }
 
+const MAX_FEEDBACK_BACKUP_RECORDS = 1000;
+
 class EmailService {
   private transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
   private lastConfigSignature = '';
+  // Global sliding-window timestamps for public-triggered outbound emails (protects SMTP IP reputation)
+  private publicEmailTimestamps: number[] = [];
+
+  /**
+   * Checks and consumes global public SMTP quota (per-minute and per-hour).
+   * Prevents distributed botnets from using registration/reset/feedback forms for SMTP bombing.
+   */
+  public consumePublicSmtpQuota(now: number = Date.now()): { allowed: boolean; reason?: string } {
+    const maxPerMin = Math.max(1, parseInt(process.env.SMTP_PUBLIC_MAX_PER_MIN || '20', 10) || 20);
+    const maxPerHour = Math.max(maxPerMin, parseInt(process.env.SMTP_PUBLIC_MAX_PER_HOUR || '200', 10) || 200);
+
+    const hourCutoff = now - 3_600_000;
+    const minCutoff = now - 60_000;
+
+    // Prune entries older than 1 hour
+    let firstValidIdx = 0;
+    while (firstValidIdx < this.publicEmailTimestamps.length && this.publicEmailTimestamps[firstValidIdx] < hourCutoff) {
+      firstValidIdx += 1;
+    }
+    if (firstValidIdx > 0) {
+      this.publicEmailTimestamps.splice(0, firstValidIdx);
+    }
+
+    if (this.publicEmailTimestamps.length >= maxPerHour) {
+      return {
+        allowed: false,
+        reason: 'Почтовый шлюз временно ограничен из-за высокой нагрузки. Повторите попытку позже.',
+      };
+    }
+
+    let lastMinuteCount = 0;
+    for (let i = this.publicEmailTimestamps.length - 1; i >= 0; i -= 1) {
+      if (this.publicEmailTimestamps[i] >= minCutoff) {
+        lastMinuteCount += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (lastMinuteCount >= maxPerMin) {
+      return {
+        allowed: false,
+        reason: 'Слишком много исходящих писем за последнюю минуту. Подождите минуту и повторите попытку.',
+      };
+    }
+
+    this.publicEmailTimestamps.push(now);
+    return { allowed: true };
+  }
+
+  public _resetPublicSmtpRateLimitForTesting(): void {
+    this.publicEmailTimestamps = [];
+  }
 
   /**
    * Retrieves active SMTP configuration from environment variables dynamically.
@@ -193,6 +249,17 @@ class EmailService {
 
     const textContent = `Здравствуйте, ${recipientName}!\n\nВаш код подтверждения для регистрации в BOTIK: ${code}\nКод действителен 15 минут.\n\nКоманда BOTIK`;
 
+    const quota = this.consumePublicSmtpQuota();
+    if (!quota.allowed) {
+      console.warn(`[EmailService/SMTP] Global public SMTP quota exceeded while sending verification code to ${cleanTo}`);
+      return {
+        success: false,
+        simulated: true,
+        rateLimited: true,
+        error: quota.reason,
+      };
+    }
+
     return this.sendMail({
       to: cleanTo,
       subject,
@@ -233,6 +300,17 @@ class EmailService {
 `;
 
     const textContent = `Ваш код для сброса пароля BOTIK: ${code}\nКод действителен 10 минут.`;
+
+    const quota = this.consumePublicSmtpQuota();
+    if (!quota.allowed) {
+      console.warn(`[EmailService/SMTP] Global public SMTP quota exceeded while sending password reset code to ${cleanTo}`);
+      return {
+        success: false,
+        simulated: true,
+        rateLimited: true,
+        error: quota.reason,
+      };
+    }
 
     return this.sendMail({
       to: cleanTo,
@@ -369,10 +447,24 @@ ${params.message}
         createdAt: new Date().toISOString(),
         deliveredTo: targetEmail,
       });
+      if (records.length > MAX_FEEDBACK_BACKUP_RECORDS) {
+        records = records.slice(records.length - MAX_FEEDBACK_BACKUP_RECORDS);
+      }
       fs.writeFileSync(feedbackPath, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
       try { fs.chmodSync(feedbackPath, 0o600); } catch (_) {}
     } catch (saveErr) {
       console.warn('[EmailService] Failed to persist feedback backup:', saveErr);
+    }
+
+    const quota = this.consumePublicSmtpQuota();
+    if (!quota.allowed) {
+      console.warn(`[EmailService/SMTP] Global public SMTP quota exceeded for feedback from ${cleanUserEmail}`);
+      return {
+        success: false,
+        simulated: true,
+        rateLimited: true,
+        error: quota.reason,
+      };
     }
 
     return this.sendMail({
