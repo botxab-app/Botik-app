@@ -7,6 +7,11 @@ import {
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
+import {
+  broadcastIdleLogout,
+  clearLastActivityAt,
+  recordUserActivity,
+} from '../utils/idleSession';
 
 function mapWebAuthnErrorMessage(err: any, mode: 'register' | 'login'): string {
   const name = String(err?.name || '');
@@ -115,6 +120,7 @@ export const authService = {
       } else if (res.status === 401) {
         localStorage.removeItem(STORAGE_SESSION_KEY);
         sessionStorage.removeItem(STORAGE_SESSION_KEY);
+        clearLastActivityAt();
         return null;
       }
     } catch (e) {
@@ -148,6 +154,7 @@ export const authService = {
         // Security Standard: Only store public profile metadata; sessionToken is handled strictly by HttpOnly cookie
         const user: User = json.user;
         persistUserProfileStorage(user, credentials.rememberMe !== false);
+        recordUserActivity();
 
         if (Array.isArray(json.bots)) {
           saveConfigs(json.bots, user.id);
@@ -201,6 +208,7 @@ export const authService = {
       if (response.ok && json?.success && json.user) {
         const user: User = json.user;
         localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+        recordUserActivity();
 
         if (json.bots && Array.isArray(json.bots)) {
           saveConfigs(json.bots, user.id);
@@ -305,6 +313,7 @@ export const authService = {
           emailVerified: true
         };
         localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+        recordUserActivity();
 
         if (data.bots && Array.isArray(data.bots)) {
           saveConfigs(data.bots, user.id);
@@ -379,6 +388,7 @@ export const authService = {
         if (json.success && json.user) {
           const user: User = json.user;
           localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          recordUserActivity();
           if (json.bots && Array.isArray(json.bots)) {
             saveConfigs(json.bots, user.id);
           }
@@ -402,6 +412,7 @@ export const authService = {
       bcsConnected: true,
     };
     localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(demoUser));
+    recordUserActivity();
     return demoUser;
   },
 
@@ -735,6 +746,7 @@ export const authService = {
       if (verifyRes.ok && json?.success && json.user) {
         const user: User = json.user;
         persistUserProfileStorage(user, rememberMe);
+        recordUserActivity();
         if (Array.isArray(json.bots)) {
           saveConfigs(json.bots, user.id);
         }
@@ -891,6 +903,7 @@ export const authService = {
       if (response.ok && json?.success && json.user) {
         const user: User = json.user;
         persistUserProfileStorage(user, rememberMe);
+        recordUserActivity();
         if (Array.isArray(json.bots)) {
           saveConfigs(json.bots, user.id);
         }
@@ -915,14 +928,25 @@ export const authService = {
     }
   },
 
-  logout(): void {
+  logout(options?: { reason?: 'manual' | 'idle_timeout' }): void {
+    const reason = options?.reason === 'idle_timeout' ? 'idle_timeout' : 'manual';
     try {
-      fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        keepalive: true,
+        body: JSON.stringify({ reason }),
+      }).catch(() => {});
     } catch (_) {}
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
       sessionStorage.removeItem(STORAGE_SESSION_KEY);
       localStorage.removeItem('botik_registered_users');
+      clearLastActivityAt();
+      if (reason === 'idle_timeout') {
+        broadcastIdleLogout();
+      }
     } catch (e) {
       console.error('Failed to clear session', e);
     }

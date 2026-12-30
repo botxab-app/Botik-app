@@ -3132,23 +3132,33 @@ apiRouter.post('/auth/demo', (req: Request, res: Response) => {
   }
 });
 
-// 14b. Logout user (clears HttpOnly session cookie and increments tokenVersion to revoke all active sessions)
+// 14b. Logout user (manual logout revokes all sessions via tokenVersion; idle_timeout clears current browser session cookie only while keeping trusted-device cookie for fast PIN re-entry)
 apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+  const reason = req.body?.reason === 'idle_timeout' ? 'idle_timeout' : 'manual';
   try {
     const caller = resolveCallerUser(req);
     if (caller.user) {
-      userStore.incrementTokenVersion(caller.user.id);
+      if (reason === 'manual') {
+        userStore.incrementTokenVersion(caller.user.id);
+      }
       auditLogService.record({
-        action: 'auth.logout',
+        action: reason === 'idle_timeout' ? 'auth.idle_logout' : 'auth.logout',
         actorUserId: caller.user.id,
         actorEmail: caller.user.email,
         ip: getClientIp(req),
         outcome: 'success',
+        metadata: { reason },
       });
     }
   } catch (_) {}
   clearSessionCookie(res);
-  res.json({ success: true, message: 'Сессия успешно завершена' });
+  res.json({
+    success: true,
+    reason,
+    message: reason === 'idle_timeout'
+      ? 'Сессия завершена из-за отсутствия активности'
+      : 'Сессия успешно завершена',
+  });
 });
 
 // 14b2. Explicit Panic Revocation: Logout from ALL devices immediately

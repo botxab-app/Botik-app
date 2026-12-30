@@ -750,7 +750,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
             <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-transparent text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Безопасность сессии:</strong> Соединение защищено шифрованием TLS/SSL. Пароли и PIN-коды хранятся в виде солёных хэшей bcrypt, PIN дополнительно привязан к HttpOnly-токену устройства (до 5 попыток), а ключи Passkey проверяются криптографической подписью FIDO2/WebAuthn.
+                <strong>Безопасность сессии:</strong> Соединение защищено шифрованием TLS/SSL. После 60 минут бездействия сессия завершается автоматически (быстрый повторный вход доступен по PIN устройства или Passkey). Пароли и PIN-коды хранятся в виде солёных хэшей bcrypt, PIN привязан к HttpOnly-токену устройства (до 5 попыток), а ключи Passkey проверяются подписью FIDO2/WebAuthn.
               </div>
             </div>
           </div>

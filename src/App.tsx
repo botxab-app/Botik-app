@@ -55,7 +55,9 @@ import { TokenView } from './components/TokenManager/TokenView';
 import { LogsDrawer } from './components/Dashboard/LogsDrawer';
 import { ExportModal } from './components/ExportModal/ExportModal';
 import { isMaskedOrEmptyToken, maskBrokerTokenForClient, stripRawSecretsFromBotConfig } from './utils/tokenSecurity';
-import { AuthLandingPage } from './components/Auth/AuthLandingPage';
+import { AuthLandingPage, SessionNotice } from './components/Auth/AuthLandingPage';
+import { SessionIdleGuard } from './components/Auth/SessionIdleGuard';
+import { computeIdleState, readLastActivityAt, recordUserActivity } from './utils/idleSession';
 import { LegalModal } from './components/Legal/LegalModal';
 import { DonationModal } from './components/Support/DonationModal';
 import { SimulationWarningModal } from './components/Modals/SimulationWarningModal';
@@ -120,6 +122,8 @@ function resolveInitialAppTab(): AppTab {
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
+  const hadInitialCachedUserRef = useRef<boolean>(Boolean(currentUser));
+  const [sessionNotice, setSessionNotice] = useState<SessionNotice | null>(null);
   const [activeTab, setActiveTab] = useState<AppTab>(() => resolveInitialAppTab());
   const [statsFocusBotId, setStatsFocusBotId] = useState<string | null>(null);
   const [backtestFocusConfig, setBacktestFocusConfig] = useState<BotConfig | null>(null);
@@ -144,6 +148,27 @@ export default function App() {
   const handleOpenBonusWallet = () => {
     setProfileSubTab('bonuses');
     setActiveTab('profile');
+  };
+
+  const handleManualLogout = () => {
+    authService.logout({ reason: 'manual' });
+    setSessionNotice(null);
+    setCurrentUser(null);
+    setIsLoadedFromServer(false);
+    setConfigs([]);
+    setBrokerTokens({});
+  };
+
+  const handleIdleLogout = () => {
+    authService.logout({ reason: 'idle_timeout' });
+    setCurrentUser(null);
+    setIsLoadedFromServer(false);
+    setConfigs([]);
+    setBrokerTokens({});
+    setSessionNotice({
+      reason: 'idle',
+      message: 'Сессия завершена после 60 минут бездействия. Войдите снова, чтобы продолжить работу.',
+    });
   };
 
   const handleBannerInternalNavigate = (target: BannerInternalTarget) => {
@@ -383,11 +408,34 @@ export default function App() {
 
   // Verify active server session via HttpOnly cookie on application mount
   useEffect(() => {
+    const hadCachedUser = hadInitialCachedUserRef.current;
+    if (hadCachedUser) {
+      const storedLastActivity = readLastActivityAt();
+      if (storedLastActivity !== null && computeIdleState(storedLastActivity, Date.now()).status === 'expired') {
+        handleIdleLogout();
+        return;
+      }
+    }
+
+    let cancelled = false;
     authService.verifySession().then((verifiedUser) => {
+      if (cancelled) return;
       if (verifiedUser) {
         setCurrentUser(verifiedUser);
+      } else if (hadCachedUser) {
+        setCurrentUser(null);
+        setIsLoadedFromServer(false);
+        setConfigs([]);
+        setBrokerTokens({});
+        setSessionNotice({
+          reason: 'expired',
+          message: 'Срок действия сессии истёк. Войдите снова, чтобы продолжить работу.',
+        });
       }
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 1. Cross-Device Synchronization: Fetch user-specific robots & token from database
@@ -1412,7 +1460,11 @@ export default function App() {
     return (
       <>
         <AuthLandingPage
+          sessionNotice={sessionNotice}
+          onClearSessionNotice={() => setSessionNotice(null)}
           onLoginSuccess={(user) => {
+            recordUserActivity();
+            setSessionNotice(null);
             setCurrentUser(user);
             setIsLoadedFromServer(false);
             const userConfigs = loadSavedConfigs(user.id);
@@ -1479,13 +1531,7 @@ export default function App() {
         currentUser={currentUser}
         onOpenBonusWallet={handleOpenBonusWallet}
         onOpenProfileGeneral={handleOpenProfileGeneral}
-        onLogout={() => {
-          authService.logout();
-          setCurrentUser(null);
-          setIsLoadedFromServer(false);
-          setConfigs([]);
-          setBrokerTokens({});
-        }}
+        onLogout={handleManualLogout}
         onOpenCreateModal={() => {
           setEditingConfig(null);
           setActiveTab('wizard');
@@ -1674,12 +1720,7 @@ export default function App() {
                 currentUser={currentUser}
                 initialTab={profileSubTab}
                 onUserUpdate={(updated) => setCurrentUser(updated)}
-                onLogout={() => {
-                  authService.logout();
-                  setCurrentUser(null);
-                  setIsLoadedFromServer(false);
-                  setConfigs([]);
-                }}
+                onLogout={handleManualLogout}
                 bots={configs}
                 globalRefreshToken={globalRefreshToken}
                 onNavigateToToken={() => setActiveTab('token')}
@@ -1863,6 +1904,12 @@ export default function App() {
           handleCloseSharedBacktest();
           setActiveTab('wizard');
         }}
+      />
+
+      {/* FIXED 60-MINUTE INACTIVITY AUTO-LOGOUT GUARD */}
+      <SessionIdleGuard
+        onIdleLogout={handleIdleLogout}
+        onManualLogout={handleManualLogout}
       />
 
     </div>

@@ -58,15 +58,24 @@ import { DonationModal } from '../Support/DonationModal';
 import { PartnershipModal } from '../Partnership/PartnershipModal';
 import { Heart } from 'lucide-react';
 
+export interface SessionNotice {
+  reason: 'idle' | 'expired';
+  message: string;
+}
+
 interface AuthLandingPageProps {
   onLoginSuccess: (user: User) => void;
   onExploreDemo?: () => void;
+  sessionNotice?: SessionNotice | null;
+  onClearSessionNotice?: () => void;
 }
 
 type AuthTab = 'login' | 'register' | 'register_verify' | 'forgot' | 'verify' | 'reset' | 'reset_success';
 
 export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   onLoginSuccess,
+  sessionNotice,
+  onClearSessionNotice,
 }) => {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authTab, setAuthTab] = useState<AuthTab>('login');
@@ -162,6 +171,13 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
       });
     }
   };
+
+  // Automatically open login modal (ready for Quick PIN / Passkey) after idle auto-logout or session expiration
+  useEffect(() => {
+    if (sessionNotice) {
+      openAuth('login');
+    }
+  }, [sessionNotice]);
 
   // 1. Request Password Reset Code
   const handleSendResetCode = async (e?: React.FormEvent) => {
@@ -1084,7 +1100,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
 
             {/* Close Button */}
             <button
-              onClick={() => setIsAuthModalOpen(false)}
+              type="button"
+              aria-label="Закрыть окно входа"
+              onClick={() => {
+                setIsAuthModalOpen(false);
+                onClearSessionNotice?.();
+              }}
               className="absolute top-4 right-4 sm:top-5 sm:right-5 p-2 rounded-xl text-slate-400 hover:text-white bg-white/5 hover:bg-white/10 transition-colors cursor-pointer z-20"
             >
               <X className="w-5 h-5" />
@@ -1116,6 +1137,15 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
             </div>
 
             {/* Messages */}
+            {sessionNotice && authTab === 'login' && !errorMessage && !successMessage && (
+              <div
+                role="status"
+                className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-amber-200 text-xs flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>{sessionNotice.message}</span>
+              </div>
+            )}
             {errorMessage && (
               <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
