@@ -10,6 +10,7 @@ import {
 import {
   MemoryRateLimitStore,
   isSensitiveSourcePath,
+  resolveFrameAncestors as resolveCoreFrameAncestors,
   verifyBffSecretHeader,
 } from '../src/server/securityMiddleware';
 import {
@@ -18,6 +19,7 @@ import {
   filterDownstreamHeaders,
   isBlockedStaticProbe,
   isSseStreamPath,
+  resolveFrameAncestors,
 } from '../bff/bffPolicy';
 import { createBffApp } from '../bff/server';
 import {
@@ -157,6 +159,7 @@ test('BFF policy blocks /api/internal/* and unknown routes, allows frontend API 
       cookie: 'botik_session=abc',
       'x-internal-secret': 'forged-secret',
       'x-bff-secret': 'forged-bff',
+      'x-forwarded-for': '1.2.3.4, 5.6.7.8',
       origin: 'https://botik.online',
     },
     clientIp: '203.0.113.10',
@@ -168,6 +171,14 @@ test('BFF policy blocks /api/internal/* and unknown routes, allows frontend API 
   assert.equal(up['x-bff-secret'], 'real-bff-secret-12345678901234567890');
   assert.equal(up['cookie'], 'botik_session=abc');
   assert.equal(up['x-forwarded-for'], '203.0.113.10');
+  assert.equal(up['x-real-ip'], '203.0.113.10');
+
+  assert.equal(resolveFrameAncestors(undefined), "'self'");
+  assert.equal(resolveFrameAncestors('   '), "'self'");
+  assert.equal(resolveFrameAncestors("'self' https://partner.example"), "'self' https://partner.example");
+  assert.equal(resolveFrameAncestors("'self'; script-src 'unsafe-inline'\r\nX-Injected: 1"), "'self' script-src 'unsafe-inline' X-Injected: 1");
+  assert.equal(resolveCoreFrameAncestors(undefined), "'self'");
+  assert.equal(resolveCoreFrameAncestors("'self'; evil"), "'self' evil");
 
   const down = filterDownstreamHeaders({
     'content-type': 'application/json',
@@ -241,6 +252,9 @@ test('BFF Gateway live HTTP proxy blocks probes, strips forged secrets, and prox
     assert.equal(botsRes.headers.get('x-powered-by'), null);
     assert.ok(botsRes.headers.get('content-security-policy')?.includes("connect-src 'self' ws: wss:"));
     assert.ok(!botsRes.headers.get('content-security-policy')?.includes('iss.moex.com'));
+    assert.ok(botsRes.headers.get('content-security-policy')?.includes("frame-ancestors 'self'"));
+    assert.ok(!botsRes.headers.get('content-security-policy')?.includes('*.google.com'));
+    assert.ok(!botsRes.headers.get('content-security-policy')?.includes('*.run.app'));
     const body = await botsRes.json();
     assert.equal(body.success, true);
     assert.equal(body.data[0].botId, 'bot-1');

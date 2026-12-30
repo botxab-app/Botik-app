@@ -243,3 +243,15 @@ export function verifyBffSecretHeader(
 
   return crypto.timingSafeEqual(a, b);
 }
+
+/**
+ * Resolves and sanitizes the CSP frame-ancestors directive value for production.
+ * Defaults to 'self' and strips directive delimiters (;, CR, LF) to prevent header/CSP injection.
+ */
+export function resolveFrameAncestors(rawValue?: string): string {
+  const cleaned = String(rawValue || '')
+    .replace(/[;\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || "'self'";
+}

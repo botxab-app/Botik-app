@@ -210,9 +210,8 @@ export function buildUpstreamHeaders(params: {
     out[lower] = val;
   }
 
-  // Preserve/append client IP chain for Core API audit logging & rate limiting
-  const existingXff = typeof out['x-forwarded-for'] === 'string' ? out['x-forwarded-for'].trim() : '';
-  out['x-forwarded-for'] = existingXff ? `${existingXff}, ${params.clientIp}` : params.clientIp;
+  // BFF already resolved the verified client IP; replace X-Forwarded-For cleanly so spoofed client prefixes cannot leak to Core
+  out['x-forwarded-for'] = params.clientIp;
   out['x-real-ip'] = params.clientIp;
 
   if (params.originalHost) {
@@ -242,4 +241,16 @@ export function filterDownstreamHeaders(
     out[key] = val;
   }
   return out;
+}
+
+/**
+ * Resolves and sanitizes the CSP frame-ancestors directive value for production.
+ * Defaults to 'self' and strips directive delimiters (;, CR, LF) to prevent header/CSP injection.
+ */
+export function resolveFrameAncestors(rawValue?: string): string {
+  const cleaned = String(rawValue || '')
+    .replace(/[;\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || "'self'";
 }

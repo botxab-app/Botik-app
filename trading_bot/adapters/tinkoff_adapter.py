@@ -13,6 +13,7 @@ T-Bank (T-Invest API v1 / v2) Hybrid Adapter
 import json
 import logging
 import math
+import re
 import threading
 import time as time_module
 import uuid
@@ -226,6 +227,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         self._suppressed_auth_errors: int = 0
         self._last_grpc_attempt_time: float = 0.0
         self._last_account_recovery_ts: float = 0.0
+        self._account_mismatch: bool = False
+        self._last_mismatch_recheck_ts: float = 0.0
         self.available_accounts: List[Dict[str, Any]] = []
         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -236,6 +239,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
     PORTFOLIO_CACHE_TTL = 2.5
     AUTH_BACKOFF_STEPS = (5.0, 15.0, 30.0, 60.0)
     AUTH_ERROR_LOG_INTERVAL = 300.0
+    ACCOUNT_MISMATCH_RECHECK_INTERVAL = 30.0
 
     @property
     def broker_id(self) -> str:
@@ -488,6 +492,8 @@ class TinkoffAdapter(BaseExchangeAdapter):
         valid = [a for a in self.available_accounts if str(a.get("id") or "").strip()]
         if not valid:
             return None
+        # Сбрасываем флаг при каждой проверке: если права токена исправили, торговля возобновится
+        self._account_mismatch = False
 
         requested = str(self.account_id or "").strip()
         if requested:
@@ -508,12 +514,27 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     self.account_id = resolved_id
                     return acc
 
-            fallback = self._select_preferred_account(valid) or valid[0]
-            fallback_id = str(fallback.get("id") or "").strip()
             avail_desc = ", ".join(
                 f"{str(a.get('id') or '').strip()} ({a.get('name', 'Основной')})"
                 for a in valid[:5]
             )
+            # Явно заданный НОМЕР счёта Т-Банка (или UUID песочницы), которого нет у токена
+            # (нет доступа, счёт закрыт, временный сбой GetAccounts), — не повод торговать на
+            # ДРУГОМ счёте пользователя (основной, ИИС): заявки уйдут не туда, где выделен капитал.
+            # Переключаемся только с «метки» (например, название счёта БКС «фьюч»).
+            if self._looks_like_tinkoff_account_id(requested):
+                logger.error(
+                    f"⛔ [Т-Банк Adapter] Счёт {requested} не найден среди счетов этого токена Т-Банка "
+                    f"(доступно: {avail_desc}). Торговля остановлена: робот не будет переключаться на другой "
+                    f"счёт сам. Проверьте номер счёта в настройках робота и права токена."
+                )
+                self.account_id = requested
+                self._account_mismatch = True
+                self._last_mismatch_recheck_ts = time_module.time()
+                return None
+
+            fallback = self._select_preferred_account(valid) or valid[0]
+            fallback_id = str(fallback.get("id") or "").strip()
             logger.warning(
                 f"⚠️ [Т-Банк Adapter] Заданный счёт '{requested}' не найден среди счетов этого токена Т-Банка "
                 f"(доступно: {avail_desc}). Автоматически выбран счёт {fallback_id} ({fallback.get('name', 'Основной')})."
@@ -524,6 +545,20 @@ class TinkoffAdapter(BaseExchangeAdapter):
         preferred = self._select_preferred_account(valid) or valid[0]
         self.account_id = str(preferred.get("id") or "").strip()
         return preferred
+
+    _SANDBOX_UUID_RE = re.compile(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+
+    @classmethod
+    def _looks_like_tinkoff_account_id(cls, value: Any) -> bool:
+        """Номер счёта Т-Инвестиций — строка из цифр (обычно 10) либо UUID песочницы. Метка вида «фьюч» — не номер."""
+        v = str(value or "").strip()
+        if not v:
+            return False
+        if v.isdigit() and len(v) >= 6:
+            return True
+        return bool(cls._SANDBOX_UUID_RE.match(v))
 
     @staticmethod
     def _is_account_not_found_error(err: Any) -> bool:
@@ -539,6 +574,15 @@ class TinkoffAdapter(BaseExchangeAdapter):
             if current_id == failed_id and (now - self._last_account_recovery_ts) < 10.0:
                 return False
             self._last_account_recovery_ts = now
+            if self._looks_like_tinkoff_account_id(failed_id):
+                logger.error(
+                    f"⛔ [Т-Банк Adapter] Ошибка [50004] Account not found для счёта {failed_id}. "
+                    f"Автопереключение на другой счёт отключено для явно заданного номера счёта — "
+                    f"проверьте номер счёта и права токена."
+                )
+                self._account_mismatch = True
+                self._last_mismatch_recheck_ts = now
+                return False
             logger.warning(
                 f"⚠️ [Т-Банк Adapter] Ошибка [50004] Account not found для счёта '{failed_id}'. "
                 f"Перезапрашиваем список счетов (GetAccounts) для автокоррекции..."
@@ -554,9 +598,16 @@ class TinkoffAdapter(BaseExchangeAdapter):
         with self._auth_lock:
             now = time_module.time()
             if self._auth_verified and self.account_id:
-                if not self._use_grpc and GRPC_AVAILABLE:
-                    self.probe_or_restore_grpc(force=False)
-                return True
+                if self._account_mismatch:
+                    # Периодически перепроверяем GetAccounts, чтобы при исправлении прав токена
+                    # или завершении временного сбоя торговля восстановилась без перезапуска робота
+                    if (now - self._last_mismatch_recheck_ts) < self.ACCOUNT_MISMATCH_RECHECK_INTERVAL:
+                        return True
+                    self._last_mismatch_recheck_ts = now
+                else:
+                    if not self._use_grpc and GRPC_AVAILABLE:
+                        self.probe_or_restore_grpc(force=False)
+                    return True
 
             if self._auth_fail_count > 0 and now < self._auth_backoff_until:
                 return False
@@ -568,7 +619,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
                     data = self._grpc_client.get_accounts(timeout=10.0)
                     accounts = data.get("accounts", [])
                     if accounts:
-                        selected = self._match_or_select_account_id(accounts) or accounts[0]
+                        selected = self._match_or_select_account_id(accounts) or {
+                            "name": "НЕ НАЙДЕН у этого токена — торговля остановлена"
+                        }
                         self._use_grpc = True
                         self._auth_verified = True
                         self._broker_name = "Т-Банк (T-Invest gRPC API)"
@@ -591,7 +644,9 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 if status_code == 200:
                     accounts = data.get("accounts", [])
                     if accounts:
-                        selected = self._match_or_select_account_id(accounts) or accounts[0]
+                        selected = self._match_or_select_account_id(accounts) or {
+                            "name": "НЕ НАЙДЕН у этого токена — торговля остановлена"
+                        }
                         self._auth_verified = True
                         self._reset_auth_backoff()
                         logger.info(
@@ -599,6 +654,13 @@ class TinkoffAdapter(BaseExchangeAdapter):
                         )
                         return True
                     elif self.account_id:
+                        if self._looks_like_tinkoff_account_id(self.account_id):
+                            logger.error(
+                                f"⛔ [Т-Банк Adapter] GetAccounts вернул пустой список счетов — счёт {self.account_id} "
+                                f"не подтверждён. Торговля остановлена до восстановления списка счетов."
+                            )
+                            self._account_mismatch = True
+                            self._last_mismatch_recheck_ts = now
                         self._auth_verified = True
                         self._reset_auth_backoff()
                         return True
@@ -892,7 +954,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 ):
                     return self._balance_cache
 
-        if not self.authenticate() or not self.account_id:
+        if not self.authenticate() or not self.account_id or self._account_mismatch:
             return None
         used_account_id = self.account_id
         try:
@@ -980,7 +1042,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 ):
                     return list(self._positions_cache)
 
-        if not self.authenticate() or not self.account_id:
+        if not self.authenticate() or not self.account_id or self._account_mismatch:
             return None
         used_account_id = self.account_id
         try:
@@ -1465,6 +1527,19 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 error_message="Не удалось авторизоваться в Т-Банк Invest API",
                 broker=self._broker_id,
             )
+        if self._account_mismatch:
+            # Номер счёта из настроек не найден у токена — заявку не отправляем вовсе (см. _match_or_select_account_id)
+            return OrderResult(
+                success=False,
+                order_id="",
+                client_order_id=client_order_id or "",
+                status=OrderStatus.REJECTED,
+                error_message=(
+                    f"Счёт {self.account_id} не найден у токена Т-Банка. Заявка не отправлена: "
+                    f"проверьте номер счёта в настройках робота."
+                ),
+                broker=self._broker_id,
+            )
 
         clean = (ticker or "").strip().upper()
         instrument_id = self.resolve_instrument_id(clean)
@@ -1627,6 +1702,12 @@ class TinkoffAdapter(BaseExchangeAdapter):
         """
         if not self.authenticate() or not self.account_id or (not order_id and not client_order_id):
             return False
+        if self._account_mismatch:
+            logger.error(
+                f"⛔ [Т-Банк Adapter] Счёт {self.account_id} не найден у токена Т-Банка. "
+                f"Отмена заявки {order_id or client_order_id} заблокирована."
+            )
+            return False
 
         candidates: List[Tuple[str, int]] = []
         for raw_id in (order_id, client_order_id):
@@ -1710,6 +1791,18 @@ class TinkoffAdapter(BaseExchangeAdapter):
                 client_order_id=cid,
                 status=OrderStatus.REJECTED,
                 error_message="Не удалось авторизоваться или пустой order_id для ReplaceOrder",
+                broker=self._broker_id,
+            )
+        if self._account_mismatch:
+            return OrderResult(
+                success=False,
+                order_id=str(order_id),
+                client_order_id=cid,
+                status=OrderStatus.REJECTED,
+                error_message=(
+                    f"Счёт {self.account_id} не найден у токена Т-Банка. Изменение заявки не выполнено: "
+                    f"проверьте номер счёта в настройках робота."
+                ),
                 broker=self._broker_id,
             )
 
@@ -1962,7 +2055,7 @@ class TinkoffAdapter(BaseExchangeAdapter):
         return None
 
     def get_active_orders(self, ticker: Optional[str] = None, _retry_account: bool = True) -> List[OrderResult]:
-        if not self.authenticate() or not self.account_id:
+        if not self.authenticate() or not self.account_id or self._account_mismatch:
             return []
         clean = (ticker or "").strip().upper()
         target_iid = self.resolve_instrument_id(clean) if clean else None

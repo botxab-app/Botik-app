@@ -40,6 +40,7 @@ services:
       - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
       - BFF_RATE_LIMIT_PER_MIN=${BFF_RATE_LIMIT_PER_MIN:-240}
       - BFF_AUTH_RATE_LIMIT_PER_MIN=${BFF_AUTH_RATE_LIMIT_PER_MIN:-30}
+      - FRAME_ANCESTORS=${FRAME_ANCESTORS:-}
     depends_on:
       - trading-core
     networks:
@@ -61,7 +62,7 @@ services:
       - NODE_ENV=production
       - PORT=4000
       - CORE_ONLY_MODE=true
-      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-2}
+      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-1}
       - BFF_SHARED_SECRET=${BFF_SHARED_SECRET}
       - APP_SECRET_KEY=${APP_SECRET_KEY}
       - INTERNAL_API_SECRET=${INTERNAL_API_SECRET}

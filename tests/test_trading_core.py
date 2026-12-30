@@ -533,11 +533,19 @@ class TestMartingaleBotCore(unittest.TestCase):
                 self.assertTrue(ok2, f"Expected Tick 2 open, got closed: {reason2}")
                 self.assertTrue(bot._rest_request_allowed(current_now[0]))
 
+    @staticmethod
+    def _fixed_daytime_datetime(fixed_dt: datetime = datetime(2026, 11, 16, 10, 0, 0, tzinfo=timezone.utc)):
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_dt.astimezone(tz) if tz is not None else fixed_dt
+        return FixedDatetime
+
     def test_pending_averaging_order_blocks_duplicates_and_cancels_before_tp(self):
         fake = FakeBrokerAdapter(price=100.0)
         fake.lot_size = 1
         fake.price_step = 0.05
-        with self._isolated_dir() as tmpdir:
+        with self._isolated_dir() as tmpdir, patch("martingale_v3.datetime", self._fixed_daytime_datetime()):
             bot = self._create_bot(tmpdir, fake, order_type="limit")
             # Existing step-0 open position: 10 shares @ 100.00 (in both bot and broker)
             bot.position_open = True
@@ -596,7 +604,7 @@ class TestMartingaleBotCore(unittest.TestCase):
         fake = FakeBrokerAdapter(price=100.0)
         fake.lot_size = 1
         fake.price_step = 0.01
-        with self._isolated_dir() as tmpdir:
+        with self._isolated_dir() as tmpdir, patch("martingale_v3.datetime", self._fixed_daytime_datetime()):
             bot = self._create_bot(tmpdir, fake, order_type="limit")
             # Suppose Step 1 is already active: 10 shares @ avg 99.0, last buy was 5 shares @ 98.0
             bot.position_open = True
@@ -645,7 +653,7 @@ class TestMartingaleBotCore(unittest.TestCase):
 
     def test_step_0_chasing_and_no_phantom_profit_on_new_tp(self):
         fake = FakeBrokerAdapter(price=100.0)
-        with self._isolated_dir() as tmpdir:
+        with self._isolated_dir() as tmpdir, patch("martingale_v3.datetime", self._fixed_daytime_datetime()):
             bot = self._create_bot(tmpdir, fake, order_type="limit")
             bot.position_open = True
             bot.current_step = 0

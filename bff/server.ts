@@ -10,6 +10,7 @@ import {
   filterDownstreamHeaders,
   isBlockedStaticProbe,
   isSseStreamPath,
+  resolveFrameAncestors,
 } from './bffPolicy.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -107,7 +108,10 @@ export function createBffApp(options: BffServerOptions): express.Express {
     "font-src 'self' data: https://fonts.gstatic.com",
     "img-src 'self' data: blob: https://images.unsplash.com",
     "connect-src 'self' ws: wss:",
-    isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
+    // В production по умолчанию запрещаем встраивание в сторонние страницы (кликджекинг); исключения — через FRAME_ANCESTORS
+    isProd
+      ? `frame-ancestors ${resolveFrameAncestors(process.env.FRAME_ANCESTORS)}`
+      : "frame-ancestors 'self' https: http:",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru",

@@ -1196,15 +1196,21 @@ def make_proxy_class(registry: HubRegistry):
                         )
                     )
             if self.on_order_state_update or self.on_trades_update:
+                account_mismatch = False
                 if self.adapter is not None:
                     try:
                         self.adapter.authenticate()
+                        account_mismatch = bool(getattr(self.adapter, "_account_mismatch", False))
                         resolved_acc = getattr(self.adapter, "account_id", None)
                         if resolved_acc:
                             self.account_id = resolved_acc
                     except Exception:
                         pass
-                if self.account_id:
+                if account_mismatch:
+                    log.warning(
+                        f"⛔ [TBankHub] Счёт {self.account_id} не найден у токена — подписка на OrderStateStream пропущена."
+                    )
+                elif self.account_id:
                     self._orders_hub = registry.orders_hub(self.client, self.token, self.account_id, self.adapter)
                     self._orders_hub.register(self)
             log.info(

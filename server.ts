@@ -21,7 +21,7 @@ import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
 import { dailyDigestService } from './src/server/notifications/dailyDigestService.js';
 import { getMasterKey, isUsingEnvMasterKey } from './src/server/cryptoService.js';
-import { isSensitiveSourcePath, verifyBffSecretHeader } from './src/server/securityMiddleware.js';
+import { isSensitiveSourcePath, resolveFrameAncestors, verifyBffSecretHeader } from './src/server/securityMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,7 +42,10 @@ const CSP_POLICY = [
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob: https://images.unsplash.com",
   "connect-src 'self' ws: wss:",
-  isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
+  // В production по умолчанию запрещаем встраивание в сторонние страницы (кликджекинг); исключения — через FRAME_ANCESTORS
+  isProd
+    ? `frame-ancestors ${resolveFrameAncestors(process.env.FRAME_ANCESTORS)}`
+    : "frame-ancestors 'self' https: http:",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru"

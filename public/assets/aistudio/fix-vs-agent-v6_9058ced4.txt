@@ -1,0 +1,219 @@
+diff -ruN -x docs-2026-12-30-v6 -x РЕВЬЮ-BFF-и-счета-Т-Банка-2026-12-30.md x/Botik-app-main-full/.env.example fix/.env.example
+--- a/.env.example	2026-12-30 00:18:33.000000000 +0400
++++ b/.env.example	2026-12-30 06:19:29.618548040 +0400
+@@ -237,3 +237,5 @@
+ BFF_RATE_LIMIT_PER_MIN=240
+ BFF_AUTH_RATE_LIMIT_PER_MIN=30
+ 
++# Кому разрешено встраивать сайт во фрейм (CSP frame-ancestors) в production. По умолчанию только сам сайт:
++# FRAME_ANCESTORS='self'
+diff -ruN -x docs-2026-12-30-v6 -x РЕВЬЮ-BFF-и-счета-Т-Банка-2026-12-30.md x/Botik-app-main-full/bff/server.ts fix/bff/server.ts
+--- a/bff/server.ts	2026-12-30 00:18:33.000000000 +0400
++++ b/bff/server.ts	2026-12-30 06:19:14.019584050 +0400
+@@ -107,7 +107,11 @@
+     "font-src 'self' data: https://fonts.gstatic.com",
+     "img-src 'self' data: blob: https://images.unsplash.com",
+     "connect-src 'self' ws: wss:",
+-    isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
++    // В production встраивать сайт в чужие страницы нельзя (кликджекинг): раньше разрешались *.google.com и
++    // *.run.app — любой мог встроить сайт в страницу Google Sites. Нужны исключения — FRAME_ANCESTORS.
++    isProd
++      ? `frame-ancestors ${(process.env.FRAME_ANCESTORS || "'self'").trim()}`
++      : "frame-ancestors 'self' https: http:",
+     "object-src 'none'",
+     "base-uri 'self'",
+     "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru",
+diff -ruN -x docs-2026-12-30-v6 -x РЕВЬЮ-BFF-и-счета-Т-Банка-2026-12-30.md x/Botik-app-main-full/server.ts fix/server.ts
+--- a/server.ts	2026-12-30 00:18:33.000000000 +0400
++++ b/server.ts	2026-12-30 06:19:14.019344485 +0400
+@@ -42,7 +42,11 @@
+   "font-src 'self' data: https://fonts.gstatic.com",
+   "img-src 'self' data: blob: https://images.unsplash.com",
+   "connect-src 'self' ws: wss:",
+-  isProd ? "frame-ancestors 'self' https://*.google.com https://*.run.app" : "frame-ancestors 'self' https: http:",
++  // В production встраивать сайт в чужие страницы нельзя (кликджекинг): раньше разрешались *.google.com и
++    // *.run.app — любой мог встроить сайт в страницу Google Sites. Нужны исключения — FRAME_ANCESTORS.
++    isProd
++      ? `frame-ancestors ${(process.env.FRAME_ANCESTORS || "'self'").trim()}`
++      : "frame-ancestors 'self' https: http:",
+   "object-src 'none'",
+   "base-uri 'self'",
+   "form-action 'self' https://auth.robokassa.ru https://*.robokassa.ru"
+diff -ruN -x docs-2026-12-30-v6 -x РЕВЬЮ-BFF-и-счета-Т-Банка-2026-12-30.md x/Botik-app-main-full/trading_bot/adapters/tinkoff_adapter.py fix/trading_bot/adapters/tinkoff_adapter.py
+--- a/trading_bot/adapters/tinkoff_adapter.py	2026-12-30 00:18:33.000000000 +0400
++++ b/trading_bot/adapters/tinkoff_adapter.py	2026-12-30 06:14:20.762089681 +0400
+@@ -226,6 +226,7 @@
+         self._suppressed_auth_errors: int = 0
+         self._last_grpc_attempt_time: float = 0.0
+         self._last_account_recovery_ts: float = 0.0
++        self._account_mismatch: bool = False
+         self.available_accounts: List[Dict[str, Any]] = []
+         self._status_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+         self._schedule_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+@@ -488,6 +489,8 @@
+         valid = [a for a in self.available_accounts if str(a.get("id") or "").strip()]
+         if not valid:
+             return None
++        # Сбрасываем флаг при каждой проверке: если права токена исправили, торговля возобновится
++        self._account_mismatch = False
+ 
+         requested = str(self.account_id or "").strip()
+         if requested:
+@@ -508,12 +511,25 @@
+                     self.account_id = resolved_id
+                     return acc
+ 
+-            fallback = self._select_preferred_account(valid) or valid[0]
+-            fallback_id = str(fallback.get("id") or "").strip()
+             avail_desc = ", ".join(
+                 f"{str(a.get('id') or '').strip()} ({a.get('name', 'Основной')})"
+                 for a in valid[:5]
+             )
++            # Явно заданный НОМЕР счёта Т-Банка, которого нет у токена (нет доступа, счёт закрыт, временный
++            # сбой GetAccounts), — не повод торговать на ДРУГОМ счёте пользователя (основной, ИИС): заявки
++            # уйдут не туда, где пользователь выделил капитал. Переключаемся только с «метки» (например,
++            # название счёта БКС «фьюч», ошибочно попавшее в поле счёта Т-Банка).
++            if self._looks_like_tinkoff_account_id(requested):
++                logger.error(
++                    f"⛔ [Т-Банк Adapter] Счёт {requested} не найден среди счетов этого токена Т-Банка "
++                    f"(доступно: {avail_desc}). Торговля остановлена: робот не будет переключаться на другой "
++                    f"счёт сам. Проверьте номер счёта в настройках робота и права токена."
++                )
++                self.account_id = requested
++                self._account_mismatch = True
++                return None
++            fallback = self._select_preferred_account(valid) or valid[0]
++            fallback_id = str(fallback.get("id") or "").strip()
+             logger.warning(
+                 f"⚠️ [Т-Банк Adapter] Заданный счёт '{requested}' не найден среди счетов этого токена Т-Банка "
+                 f"(доступно: {avail_desc}). Автоматически выбран счёт {fallback_id} ({fallback.get('name', 'Основной')})."
+@@ -526,6 +542,12 @@
+         return preferred
+ 
+     @staticmethod
++    def _looks_like_tinkoff_account_id(value: Any) -> bool:
++        """Номер счёта Т-Инвестиций — строка из цифр (обычно 10). Метка вида «фьюч» — не номер."""
++        v = str(value or "").strip()
++        return v.isdigit() and len(v) >= 6
++
++    @staticmethod
+     def _is_account_not_found_error(err: Any) -> bool:
+         txt = str(err or "").lower()
+         return ("50004" in txt) or ("account not found" in txt) or ("account_not_found" in txt)
+@@ -539,6 +561,14 @@
+             if current_id == failed_id and (now - self._last_account_recovery_ts) < 10.0:
+                 return False
+             self._last_account_recovery_ts = now
++            if self._looks_like_tinkoff_account_id(failed_id):
++                logger.error(
++                    f"⛔ [Т-Банк Adapter] Ошибка [50004] Account not found для счёта {failed_id}. "
++                    f"Автопереключение на другой счёт отключено для явно заданного номера счёта — "
++                    f"проверьте номер счёта и права токена."
++                )
++                self._account_mismatch = True
++                return False
+             logger.warning(
+                 f"⚠️ [Т-Банк Adapter] Ошибка [50004] Account not found для счёта '{failed_id}'. "
+                 f"Перезапрашиваем список счетов (GetAccounts) для автокоррекции..."
+@@ -568,7 +598,7 @@
+                     data = self._grpc_client.get_accounts(timeout=10.0)
+                     accounts = data.get("accounts", [])
+                     if accounts:
+-                        selected = self._match_or_select_account_id(accounts) or accounts[0]
++                        selected = self._match_or_select_account_id(accounts) or {"name": "НЕ НАЙДЕН у этого токена — торговля остановлена"}
+                         self._use_grpc = True
+                         self._auth_verified = True
+                         self._broker_name = "Т-Банк (T-Invest gRPC API)"
+@@ -591,7 +621,7 @@
+                 if status_code == 200:
+                     accounts = data.get("accounts", [])
+                     if accounts:
+-                        selected = self._match_or_select_account_id(accounts) or accounts[0]
++                        selected = self._match_or_select_account_id(accounts) or {"name": "НЕ НАЙДЕН у этого токена — торговля остановлена"}
+                         self._auth_verified = True
+                         self._reset_auth_backoff()
+                         logger.info(
+@@ -1456,6 +1486,19 @@
+         price: Optional[float] = None,
+         client_order_id: Optional[str] = None,
+     ) -> OrderResult:
++        if self._account_mismatch:
++            # Номер счёта из настроек не найден у токена — заявку не отправляем вовсе (см. _match_or_select_account_id)
++            return OrderResult(
++                success=False,
++                order_id="",
++                client_order_id=client_order_id or "",
++                status=OrderStatus.REJECTED,
++                error_message=(
++                    f"Счёт {self.account_id} не найден у токена Т-Банка. Заявка не отправлена: "
++                    f"проверьте номер счёта в настройках робота."
++                ),
++                broker="tinkoff",
++            )
+         if not self.authenticate() or not self.account_id:
+             return OrderResult(
+                 success=False,
+diff -ruN -x docs-2026-12-30-v6 -x РЕВЬЮ-BFF-и-счета-Т-Банка-2026-12-30.md x/Botik-app-main-full/trading_bot/tests/test_stage8_tinkoff_account_resolution.py fix/trading_bot/tests/test_stage8_tinkoff_account_resolution.py
+--- a/trading_bot/tests/test_stage8_tinkoff_account_resolution.py	2026-12-30 06:14:42.526079385 +0400
++++ b/trading_bot/tests/test_stage8_tinkoff_account_resolution.py	2026-12-30 06:14:35.254537513 +0400
+@@ -288,3 +288,60 @@
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class TestExplicitAccountIdIsNeverSwitched(TestTinkoffAccountResolution):
++    """
++    Явно заданный НОМЕР счёта, которого нет у токена, не должен молча подменяться другим счётом
++    пользователя (основным, ИИС) — иначе заявки уйдут не на тот счёт. Метки («фьюч») — исправляются.
++    """
++
++    ACCOUNTS = [
++        {
++            "id": "2035662321",
++            "name": "Брокерский счет",
++            "status": "ACCOUNT_STATUS_OPEN",
++            "accessLevel": "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS",
++            "type": "ACCOUNT_TYPE_TINKOFF",
++        },
++        {
++            "id": "2099999999",
++            "name": "ИИС",
++            "status": "ACCOUNT_STATUS_OPEN",
++            "accessLevel": "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS",
++            "type": "ACCOUNT_TYPE_TINKOFF_IIS",
++        },
++    ]
++
++    def test_unknown_numeric_account_is_kept_and_orders_are_blocked(self):
++        fake = FakeGrpcClient(accounts=self.ACCOUNTS)
++        adapter = self._make_adapter("2011111111", fake)
++        self.assertTrue(adapter.authenticate())
++        self.assertEqual(adapter.account_id, "2011111111", "номер счёта не подменяется")
++        res = adapter.place_market_order("SBER", tinkoff_adapter_mod.OrderSide.BUY, 1)
++        self.assertFalse(res.success)
++        self.assertIn("не найден", res.error_message or "")
++
++    def test_runtime_50004_does_not_switch_numeric_account(self):
++        fake = FakeGrpcClient(accounts=self.ACCOUNTS, positions_by_account={"2035662321": {"money": [], "blocked": []}})
++        adapter = self._make_adapter("2011111111", fake)
++        adapter._auth_verified = True
++        adapter.get_balance(force_refresh=True)
++        self.assertEqual(adapter.account_id, "2011111111")
++
++    def test_label_is_still_auto_corrected(self):
++        fake = FakeGrpcClient(accounts=self.ACCOUNTS)
++        adapter = self._make_adapter("фьюч", fake)
++        self.assertTrue(adapter.authenticate())
++        self.assertEqual(adapter.account_id, "2035662321")
++        self.assertFalse(adapter._account_mismatch)
++
++    def test_mismatch_clears_when_account_becomes_available(self):
++        fake = FakeGrpcClient(accounts=self.ACCOUNTS)
++        adapter = self._make_adapter("2011111111", fake)
++        adapter.authenticate()
++        self.assertTrue(adapter._account_mismatch)
++        fake.accounts = self.ACCOUNTS + [dict(self.ACCOUNTS[0], id="2011111111", name="Новый")]
++        adapter._match_or_select_account_id(fake.accounts)
++        self.assertFalse(adapter._account_mismatch)
++        self.assertEqual(adapter.account_id, "2011111111")
