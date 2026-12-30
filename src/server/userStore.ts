@@ -1831,6 +1831,9 @@ class UserStore {
       if (fullStateFallback.P !== undefined) stateRecovered.P = Number(fullStateFallback.P);
       if (fullStateFallback.Z !== undefined) stateRecovered.Z = Number(fullStateFallback.Z);
       if (fullStateFallback.C !== undefined) stateRecovered.C = Number(fullStateFallback.C);
+      if (fullStateFallback.risk_mode === 'high' || fullStateFallback.risk_mode === 'low') {
+        stateRecovered.riskMode = fullStateFallback.risk_mode;
+      }
       if (fullStateFallback.order_type) stateRecovered.orderType = fullStateFallback.order_type;
       if (fullStateFallback.start_amount !== undefined && Number(fullStateFallback.start_amount) > 0) {
         stateRecovered.startAmountM = Number(fullStateFallback.start_amount);
@@ -2081,11 +2084,13 @@ class UserStore {
         });
       }
     } else {
+      const riskMode = String(bot.riskMode || bot.risk_mode || 'low').trim().toLowerCase() === 'high' ? 'high' : 'low';
       Object.assign(sigObj, {
+        riskMode,
         E: num(bot.E, 50000),
-        C: num(bot.C, 0.8),
-        P: num(bot.P, 1.5),
-        Z: num(bot.Z, 0.8),
+        C: riskMode === 'high' ? 1.0 : num(bot.C, 0.8),
+        P: num(bot.P, riskMode === 'high' ? 5.0 : 1.5),
+        Z: num(bot.Z, riskMode === 'high' ? 5.0 : 0.8),
         startAmountM: num(bot.startAmountM, 0),
         startLots: num(bot.startLots, 0),
       });
@@ -2266,6 +2271,27 @@ class UserStore {
     const beforeNormalized = existingIdx !== -1 ? this.mergeBotConfigPreservingDefined({}, existingBot, botId) : null;
     const mergedBot = this.mergeBotConfigPreservingDefined(existingBot, botConfig, botId);
 
+    const isAntigeilBot = mergedBot.botType !== 'multik' && mergedBot.botType !== 'futures';
+    const resolvedRiskMode: 'low' | 'high' =
+      String(mergedBot.riskMode || (mergedBot as any).risk_mode || 'low').trim().toLowerCase() === 'high'
+        ? 'high'
+        : 'low';
+    const rawC = Number(mergedBot.C);
+    const rawP = Number(mergedBot.P);
+    const rawZ = Number(mergedBot.Z);
+    const sanitizedC =
+      isAntigeilBot && resolvedRiskMode === 'high'
+        ? 1.0
+        : (Number.isFinite(rawC) && rawC > 0 ? rawC : 0.8);
+    const sanitizedP =
+      isAntigeilBot && resolvedRiskMode === 'high'
+        ? Math.min(20, Math.max(5, Number.isFinite(rawP) ? rawP : 5))
+        : (Number.isFinite(rawP) && rawP > 0 ? rawP : 1.5);
+    const sanitizedZ =
+      isAntigeilBot && resolvedRiskMode === 'high'
+        ? Math.min(30, Math.max(5, Number.isFinite(rawZ) ? rawZ : 5))
+        : (Number.isFinite(rawZ) && rawZ > 0 ? rawZ : 0.8);
+
     const sanitizedBot: Record<string, any> = {
       ...mergedBot,
       id: botId,
@@ -2273,10 +2299,11 @@ class UserStore {
       userEmail: users[idx].email,
       name: String(mergedBot.name || `Робот ${mergedBot.ticker || 'SBER'}`).trim(),
       ticker: String(mergedBot.ticker || 'SBER').trim().toUpperCase(),
-      E: (mergedBot.botType === 'multik' || mergedBot.botType === 'futures') ? 0 : (mergedBot.E !== undefined && !isNaN(Number(mergedBot.E)) ? Number(mergedBot.E) : 50000),
-      C: Number(mergedBot.C) || 0.8,
-      P: Number(mergedBot.P) || 1.5,
-      Z: Number(mergedBot.Z) || 0.8,
+      ...(isAntigeilBot ? { riskMode: resolvedRiskMode } : {}),
+      E: !isAntigeilBot ? 0 : (mergedBot.E !== undefined && !isNaN(Number(mergedBot.E)) ? Number(mergedBot.E) : 50000),
+      C: sanitizedC,
+      P: sanitizedP,
+      Z: sanitizedZ,
       orderType: mergedBot.orderType === 'limit' ? 'limit' : 'market',
       color: mergedBot.color || '#10b981',
       notes: mergedBot.notes || '',

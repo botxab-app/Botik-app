@@ -64,6 +64,7 @@ const SNAKE_TO_CAMEL_PARAM_MAP: Record<string, string> = {
   spread_steps: 'spreadSteps',
   respect_moex_schedule: 'respectMoexSchedule',
   order_type: 'orderType',
+  risk_mode: 'riskMode',
   start_lots: 'startLots',
   max_position_percent: 'maxPositionPercent',
   signal_combine_mode: 'signalCombineMode',

@@ -243,6 +243,7 @@ export interface NormalizedBacktestPayload {
   bot_id?: string;
   name?: string;
   // Antigeil parameters
+  risk_mode: 'low' | 'high';
   E: number;
   P: number;
   Z: number;
@@ -815,10 +816,34 @@ export function validateAndNormalizeBacktestRequest(
     ...(rawBotId ? { bot_id: String(rawBotId).trim() } : {}),
     ...(cleanName ? { name: cleanName } : {}),
     // Antigeil
-    E: walletE,
-    P: toBoundedNumber(pick(merged, 'P', 'drop', 'dropPercent'), 'P', 1.0, 0, 99, false),
-    Z: toBoundedNumber(pick(merged, 'Z', 'tp', 'takeProfit', 'tpPercent'), 'Z', 0.8, 0, 500, false),
-    C: toBoundedNumber(pick(merged, 'C', 'multiplier'), 'C', 0.8, 0.01, 10, true),
+    ...(() => {
+      const rawRiskMode = String(pick(merged, 'riskMode', 'risk_mode') ?? 'low').trim().toLowerCase();
+      const risk_mode: 'low' | 'high' = rawRiskMode === 'high' ? 'high' : 'low';
+      const parsedP = toBoundedNumber(
+        pick(merged, 'P', 'drop', 'dropPercent'),
+        'P',
+        risk_mode === 'high' ? 5.0 : 1.0,
+        0,
+        99,
+        false
+      );
+      const parsedZ = toBoundedNumber(
+        pick(merged, 'Z', 'tp', 'takeProfit', 'tpPercent'),
+        'Z',
+        risk_mode === 'high' ? 5.0 : 0.8,
+        0,
+        500,
+        false
+      );
+      const parsedC = toBoundedNumber(pick(merged, 'C', 'multiplier'), 'C', 0.8, 0.01, 10, true);
+      return {
+        risk_mode,
+        E: walletE,
+        P: strategy === 'antigeil' && risk_mode === 'high' ? Math.min(20, Math.max(5, parsedP)) : parsedP,
+        Z: strategy === 'antigeil' && risk_mode === 'high' ? Math.min(30, Math.max(5, parsedZ)) : parsedZ,
+        C: strategy === 'antigeil' && risk_mode === 'high' ? 1.0 : parsedC,
+      };
+    })(),
     order_type: rawOrderType as 'market' | 'limit',
     startAmountM: toBoundedNumber(pick(merged, 'startAmountM', 'startAmount', 'start_amount'), 'startAmountM', 0, 0, 1_000_000_000, true),
     start_lots: toBoundedInt(pick(merged, 'startLots', 'start_lots'), 'startLots', 0, 0, 1_000_000),

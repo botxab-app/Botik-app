@@ -11,8 +11,13 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react';
-import { BotConfig, PresetConfig } from '../../types/bot';
+import { AntigeilRiskMode, BotConfig, PresetConfig } from '../../types/bot';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
+import {
+  ANTIGEIL_RISK_LIMITS,
+  normalizeAntigeilRiskMode,
+  normalizeAntigeilParamsForRiskMode,
+} from '../../services/martingaleCalculator';
 import { POPULAR_MOEX_FUTURES, POPULAR_MOEX_STOCKS } from '../../services/moexApi';
 import { BacktestModal } from '../Modals/BacktestModal';
 import { MartingaleVisualizer } from '../Calculator/MartingaleVisualizer';
@@ -87,15 +92,23 @@ function buildConfigFromPreset(preset: PresetConfig): Partial<BotConfig> {
         : 'antigeil';
   const isFutures = botType === 'futures';
 
+  const presetRiskMode = normalizeAntigeilRiskMode(preset.riskMode);
+  const antigeilNorm = normalizeAntigeilParamsForRiskMode(presetRiskMode, {
+    C: preset.C,
+    P: preset.P,
+    Z: preset.Z,
+  });
+
   return hydrateFlagsFromConfig({
     name: preset.name,
     ticker: preset.ticker || (isFutures ? 'CNYRUBF' : 'SBER'),
     botType,
+    riskMode: botType === 'antigeil' ? presetRiskMode : undefined,
     classCode: preset.classCode || (isFutures ? 'SPBFUT' : 'TQBR'),
     E: preset.recommendedWallet || 50000,
-    C: preset.C ?? 0.8,
-    P: preset.P ?? 1.5,
-    Z: preset.Z ?? 0.8,
+    C: botType === 'antigeil' ? antigeilNorm.C : (preset.C ?? 0.8),
+    P: botType === 'antigeil' ? antigeilNorm.P : (preset.P ?? 1.5),
+    Z: botType === 'antigeil' ? antigeilNorm.Z : (preset.Z ?? 0.8),
     orderType: preset.orderType || 'market',
     tradeMode: preset.tradeMode || 'both',
     timeframe: preset.timeframe || 'M5',
@@ -165,6 +178,7 @@ function buildCustomDefaults(kind: StrategyKind): Partial<BotConfig> {
           ? 'Тест Мультик'
           : 'Тест Антигейл',
     botType: kind,
+    ...(kind === 'antigeil' ? { riskMode: 'low' as AntigeilRiskMode } : {}),
     ticker: isFutures ? 'CNYRUBF' : 'SBER',
     classCode: isFutures ? 'SPBFUT' : 'TQBR',
     broker: 'bcs',
@@ -604,7 +618,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({
         <span aria-hidden="true">·</span>
         {activeKind === 'antigeil' ? (
           <span className="font-mono tabular-nums text-gray-700 dark:text-slate-300">
-            −{workingConfig.P ?? 1.5}% / {workingConfig.C ?? 0.8}x / +{workingConfig.Z ?? 0.8}% ·{' '}
+            {workingConfig.riskMode === 'high' ? 'Высокий риск (20%×5) · ' : 'Низкий риск · '}
+            −{workingConfig.P ?? 1.5}% / {workingConfig.riskMode === 'high' ? 1.0 : (workingConfig.C ?? 0.8)}x / +{workingConfig.Z ?? 0.8}% ·{' '}
             {workingConfig.orderType === 'limit' ? 'Лимит' : 'Рынок'}
           </span>
         ) : (
@@ -670,55 +685,105 @@ export const BacktestView: React.FC<BacktestViewProps> = ({
               </div>
             </div>
 
-            {activeKind === 'antigeil' ? (
+            {activeKind === 'antigeil' ? (() => {
+              const agRiskMode = normalizeAntigeilRiskMode(workingConfig.riskMode);
+              const agLimits = ANTIGEIL_RISK_LIMITS[agRiskMode];
+              const handleBacktestRiskModeChange = (nextMode: AntigeilRiskMode) => {
+                if (nextMode === agRiskMode) return;
+                const norm = normalizeAntigeilParamsForRiskMode(
+                  nextMode,
+                  { P: workingConfig.P, C: workingConfig.C, Z: workingConfig.Z },
+                  { resetLowCFromLocked: agRiskMode === 'high' && nextMode === 'low' }
+                );
+                patchWorkingConfig({
+                  riskMode: nextMode,
+                  P: norm.P,
+                  C: norm.C,
+                  Z: norm.Z,
+                });
+              };
+              return (
               <>
                 <div>
                   <label className="block text-xs font-medium text-gray-600 dark:text-slate-400 mb-1">
-                    Шаг падения P (%)
+                    Режим риска
                   </label>
-                  <input
-                    type="number"
-                    min={0.1}
-                    max={25}
-                    step={0.1}
-                    value={workingConfig.P ?? 1.5}
-                    onChange={(e) =>
-                      patchWorkingConfig({ P: Math.max(0.1, Number(e.target.value) || 0.1) })
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
-                  />
+                  <select
+                    aria-label="Режим риска Антигейл"
+                    value={agRiskMode}
+                    onChange={(e) => handleBacktestRiskModeChange(e.target.value as AntigeilRiskMode)}
+                    className="w-full px-3 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-semibold text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="low">Низкий риск (Авто 5–20%)</option>
+                    <option value="high">Высокий риск (20% × 5, C=1.0)</option>
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-gray-600 dark:text-slate-400 mb-1">
-                    Множитель лотности C
+                    Шаг падения P ({agLimits.pMin}–{agLimits.pMax}%)
                   </label>
                   <input
                     type="number"
-                    min={0.05}
-                    max={2}
-                    step={0.05}
-                    value={workingConfig.C ?? 0.8}
-                    onChange={(e) =>
-                      patchWorkingConfig({ C: Math.max(0.05, Number(e.target.value) || 0.05) })
-                    }
+                    aria-label="Шаг падения P"
+                    min={agLimits.pMin}
+                    max={agLimits.pMax}
+                    step={agRiskMode === 'high' ? 0.5 : 0.1}
+                    value={workingConfig.P ?? agLimits.pDefault}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      patchWorkingConfig({
+                        P: Number.isFinite(v)
+                          ? Math.min(agLimits.pMax, Math.max(agLimits.pMin, v))
+                          : agLimits.pDefault,
+                      });
+                    }}
                     className="w-full px-3 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="block text-xs font-medium text-gray-600 dark:text-slate-400 mb-1">
-                      Тейк Z (%)
+                      {agRiskMode === 'high' ? 'C (фикс.)' : 'Множ. C'}
                     </label>
                     <input
                       type="number"
+                      aria-label="Множитель лотности C"
                       min={0.1}
-                      max={25}
-                      step={0.1}
-                      value={workingConfig.Z ?? 0.8}
-                      onChange={(e) =>
-                        patchWorkingConfig({ Z: Math.max(0.1, Number(e.target.value) || 0.1) })
-                      }
-                      className="w-full px-2.5 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+                      max={1.0}
+                      step={0.05}
+                      disabled={agRiskMode === 'high'}
+                      value={agRiskMode === 'high' ? 1.0 : (workingConfig.C ?? 0.8)}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        patchWorkingConfig({
+                          C: Number.isFinite(v) ? Math.min(1.0, Math.max(0.1, v)) : 0.8,
+                        });
+                      }}
+                      className={`w-full px-2 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white ${
+                        agRiskMode === 'high' ? 'opacity-60 cursor-not-allowed' : ''
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 dark:text-slate-400 mb-1">
+                      Тейк Z ({agLimits.zMin}–{agLimits.zMax}%)
+                    </label>
+                    <input
+                      type="number"
+                      aria-label="Тейк-профит Z"
+                      min={agLimits.zMin}
+                      max={agLimits.zMax}
+                      step={agRiskMode === 'high' ? 0.5 : 0.1}
+                      value={workingConfig.Z ?? agLimits.zDefault}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        patchWorkingConfig({
+                          Z: Number.isFinite(v)
+                            ? Math.min(agLimits.zMax, Math.max(agLimits.zMin, v))
+                            : agLimits.zDefault,
+                        });
+                      }}
+                      className="w-full px-2 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
                     />
                   </div>
                   <div>
@@ -730,7 +795,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({
                       onChange={(e) =>
                         patchWorkingConfig({ orderType: e.target.value as 'market' | 'limit' })
                       }
-                      className="w-full px-2 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
+                      className="w-full px-1.5 py-2 rounded-lg bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-xs text-gray-900 dark:text-white"
                     >
                       <option value="market">Рынок</option>
                       <option value="limit">Лимит</option>
@@ -738,7 +803,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({
                   </div>
                 </div>
               </>
-            ) : (
+              );
+            })() : (
               <>
                 <div>
                   <label className="block text-xs font-medium text-gray-600 dark:text-slate-400 mb-1">

@@ -609,15 +609,18 @@ def _enrich_longbot_trades(
 
 def _build_antigeil_config(config: Dict[str, Any]) -> Dict[str, Any]:
     wallet_e = float(_pick(config, "E", "wallet", "budget", default=50000.0))
+    raw_risk_mode = str(_pick(config, "riskMode", "risk_mode", default="low") or "low").strip().lower()
+    risk_mode = "high" if raw_risk_mode == "high" else "low"
     return {
         "id": str(_pick(config, "bot_id", "botId", "id", default="backtest_long")),
         "name": str(_pick(config, "name", default=f"Бэктест {config.get('ticker', 'SBER')}")),
         "ticker": str(_pick(config, "ticker", default="SBER")).strip().upper(),
         "broker": "backtest",
+        "riskMode": risk_mode,
         "E": wallet_e,
-        "P": float(_pick(config, "P", "drop", "dropPercent", default=1.0)),
-        "Z": float(_pick(config, "Z", "tp", "takeProfit", "tpPercent", default=0.8)),
-        "C": float(_pick(config, "C", "multiplier", default=0.8)),
+        "P": float(_pick(config, "P", "drop", "dropPercent", default=5.0 if risk_mode == "high" else 1.0)),
+        "Z": float(_pick(config, "Z", "tp", "takeProfit", "tpPercent", default=5.0 if risk_mode == "high" else 0.8)),
+        "C": 1.0 if risk_mode == "high" else float(_pick(config, "C", "multiplier", default=0.8)),
         "orderType": str(_pick(config, "orderType", "order_type", default="market")).strip().lower(),
         "startAmountM": float(_pick(config, "startAmountM", "startAmount", "start_amount", default=0.0)),
         "startLots": int(_pick(config, "startLots", "start_lots", default=0)),
@@ -1514,7 +1517,9 @@ def run_backtest(
                         if not need_sub_ag and getattr(bot_obj, "position_open", False) and float(getattr(bot_obj, "average_price", 0.0) or 0.0) > 0:
                             tp_price = float(bot_obj.average_price) * (1.0 + float(bot_obj.Z) / 100.0)
                             drop_price = float(bot_obj.last_trade_price or bot_obj.average_price) * (1.0 - float(bot_obj.P) / 100.0)
-                            need_sub_ag = (main_high >= tp_price) or (main_low <= drop_price)
+                            max_steps_ag = int(getattr(bot_obj, "max_steps", 0) or 0)
+                            can_avg_ag = not (max_steps_ag > 0 and int(getattr(bot_obj, "current_step", 0) or 0) >= max_steps_ag)
+                            need_sub_ag = (main_high >= tp_price) or (can_avg_ag and main_low <= drop_price)
 
                         if need_sub_ag:
                             sub_tf_descents += 1

@@ -33,10 +33,15 @@ import {
   FlaskConical
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { BotConfig, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
+import { BotConfig, AntigeilRiskMode, MoexSecurity, SimulationResult, BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile } from '../../types/bot';
 import { User } from '../../types/auth';
 import { POPULAR_MOEX_STOCKS, POPULAR_MOEX_FUTURES, fetchMoexTickerInfo, fetchMoexFuturesCatalog, searchMoexSecurities, MoexSearchResult } from '../../services/moexApi';
-import { simulateMartingaleGrid, calculateInitialCapital } from '../../services/martingaleCalculator';
+import {
+  simulateMartingaleGrid,
+  ANTIGEIL_RISK_LIMITS,
+  normalizeAntigeilRiskMode,
+  normalizeAntigeilParamsForRiskMode,
+} from '../../services/martingaleCalculator';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import {
   isSameBroker,
@@ -373,9 +378,35 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     if (liveBotState?.E !== undefined) return String(liveBotState.E);
     return (initialConfig?.botType === 'multik' || initialConfig?.botType === 'futures') ? '0' : '50000';
   });
-  const [C, setC] = useState<number>(initialConfig?.C ?? liveBotState?.C ?? 0.8);
-  const [P, setP] = useState<number>(initialConfig?.P ?? liveBotState?.P ?? 1.5);
-  const [Z, setZ] = useState<number>(initialConfig?.Z ?? liveBotState?.Z ?? 0.8);
+  const [riskMode, setRiskMode] = useState<AntigeilRiskMode>(() =>
+    normalizeAntigeilRiskMode(initialConfig?.riskMode ?? liveBotState?.risk_mode)
+  );
+  const initialAntigeilNorm = normalizeAntigeilParamsForRiskMode(
+    normalizeAntigeilRiskMode(initialConfig?.riskMode ?? liveBotState?.risk_mode),
+    {
+      C: initialConfig?.C ?? liveBotState?.C,
+      P: initialConfig?.P ?? liveBotState?.P,
+      Z: initialConfig?.Z ?? liveBotState?.Z,
+    }
+  );
+  const [C, setC] = useState<number>(initialAntigeilNorm.C);
+  const [P, setP] = useState<number>(initialAntigeilNorm.P);
+  const [Z, setZ] = useState<number>(initialAntigeilNorm.Z);
+  const antigeilLimits = ANTIGEIL_RISK_LIMITS[riskMode];
+
+  const handleSelectRiskMode = (nextMode: AntigeilRiskMode) => {
+    if (nextMode === riskMode) return;
+    const normalized = normalizeAntigeilParamsForRiskMode(
+      nextMode,
+      { P, C, Z },
+      { resetLowCFromLocked: riskMode === 'high' && nextMode === 'low' }
+    );
+    setRiskMode(nextMode);
+    setP(normalized.P);
+    setC(normalized.C);
+    setZ(normalized.Z);
+  };
+
   const [orderType, setOrderType] = useState<'market' | 'limit'>(
     initialConfig?.orderType || liveBotState?.order_type || 'market'
   );
@@ -678,15 +709,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       const sim = simulateMartingaleGrid(
         ticker,
         validE,
-        C,
+        riskMode === 'high' ? 1.0 : C,
         P,
         Z,
         price,
-        selectedSecurity.lotSize || 1
+        selectedSecurity.lotSize || 1,
+        riskMode
       );
       setSimulation(sim);
     }
-  }, [ticker, E, C, P, Z, selectedSecurity]);
+  }, [ticker, E, C, P, Z, riskMode, selectedSecurity]);
 
   const handleSelectPopular = (sec: MoexSecurity) => {
     setTicker(sec.ticker);
@@ -788,7 +820,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
       keyId: tradingMode === 'live' && effectiveBroker !== 'paper' && selectedKeyId ? selectedKeyId : '',
       brokerAccountId: tradingMode === 'live' && effectiveBroker !== 'paper' ? brokerAccountId.trim() : '',
       E: isTrendBot ? 0 : E,
-      C,
+      ...(!isTrendBot ? { riskMode } : {}),
+      C: !isTrendBot && riskMode === 'high' ? 1.0 : C,
       P,
       Z,
       orderType,
@@ -870,7 +903,8 @@ export const StepWizard: React.FC<StepWizardProps> = ({
     broker: tradingMode === 'simulation' ? 'paper' : broker,
     classCode: isFutures ? (classCode || 'SPBFUT') : 'TQBR',
     E,
-    C,
+    ...(!isTrendBot ? { riskMode } : {}),
+    C: !isTrendBot && riskMode === 'high' ? 1.0 : C,
     P,
     Z,
     orderType,
@@ -1597,17 +1631,82 @@ export const StepWizard: React.FC<StepWizardProps> = ({
           />
         )}
 
-        {/* STEP 2: ANTIGEIL (WALLET E) */}
+        {/* STEP 2: ANTIGEIL (RISK MODE & WALLET E) */}
         {currentStep === 2 && botType === 'antigeil' && (
           <div className="space-y-6">
             <div>
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800/80 text-xs font-medium mb-2">
                 Шаг 2 из 5
               </div>
-              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Кошелек робота (E)</h2>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">Режим риска и кошелек робота (E)</h2>
               <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
-                Укажите, какую максимальную сумму в рублях вы выделяете этому роботу. Робот никогда не потратит больше этой суммы!
+                Выберите профиль риска стратегии и укажите максимальную сумму в рублях, которую выделяете этому роботу.
               </p>
+            </div>
+
+            {/* Risk Mode Selector (Low vs High) */}
+            <div className="space-y-2.5">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
+                Профиль риска Мартингейла:
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Профиль риска Мартингейла">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={riskMode === 'low'}
+                  onClick={() => handleSelectRiskMode('low')}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    riskMode === 'low'
+                      ? 'bg-emerald-50/80 dark:bg-emerald-950/40 border-emerald-500 dark:border-emerald-500 ring-1 ring-emerald-500/30 shadow-2xs'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-gray-900 dark:text-white">
+                      Низкий риск
+                    </span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                      riskMode === 'low'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-gray-200/80 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+                    }`}>
+                      {riskMode === 'low' ? 'Выбран' : 'Стандарт'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 dark:text-slate-400 mt-1.5 leading-relaxed">
+                    Авто-вход 5–20% от E, регулируемый C (0.1–1.0), шаг падения P 0.5–5%, тейк Z 0.2–5%, длинная сетка усреднений.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={riskMode === 'high'}
+                  onClick={() => handleSelectRiskMode('high')}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    riskMode === 'high'
+                      ? 'bg-amber-50/80 dark:bg-amber-950/40 border-amber-500 dark:border-amber-500 ring-1 ring-amber-500/30 shadow-2xs'
+                      : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700 hover:bg-gray-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-gray-900 dark:text-white flex items-center gap-1.5">
+                      <Zap className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                      <span>Высокий риск</span>
+                    </span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                      riskMode === 'high'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-gray-200/80 dark:bg-slate-700 text-gray-600 dark:text-slate-300'
+                    }`}>
+                      {riskMode === 'high' ? 'Выбран' : '20% × 5'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 dark:text-slate-400 mt-1.5 leading-relaxed">
+                    Стартовый вход 20% от E, C = 1.0 (фикс.), Старт + 4 усреднения, шаг падения P 5–20%, тейк Z 5–30%.
+                  </p>
+                </button>
+              </div>
             </div>
 
             {/* Wallet Quick Select */}
@@ -1688,7 +1787,13 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                     {simulation.initialM ? `${simulation.initialM.toFixed(2)} ₽` : 'Рассчитывается...'}
                   </div>
                   <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
-                    {E >= 50000 ? '5% от кошелька E' : E >= 10000 ? '10% от кошелька E' : '20% от кошелька E'}
+                    {riskMode === 'high'
+                      ? '20% от кошелька E (Высокий риск)'
+                      : E >= 50000
+                        ? '5% от кошелька E'
+                        : E >= 10000
+                          ? '10% от кошелька E'
+                          : '20% от кошелька E'}
                   </div>
                 </div>
 
@@ -1718,7 +1823,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900/50 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
               <Wallet className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Зачем нужен параметр E?</strong> Это ваш щит. Робот не покупает сразу на все деньги. Он берет только маленькую часть (5%), а остальные 95% оставляет, чтобы докупать акцию, если она пойдет вниз.
+                {riskMode === 'high' ? (
+                  <>
+                    <strong>Режим «Высокий риск»:</strong> кошелёк E делится на 5 равных покупок по 20% (Стартовый вход + 4 усреднения с фиксированным C = 1.0). Потенциал прибыли за цикл выше, но запас на просадку ограничен 4 усреднениями.
+                  </>
+                ) : (
+                  <>
+                    <strong>Зачем нужен параметр E?</strong> Это ваш щит. Робот не покупает сразу на все деньги. Он берет только маленькую часть ({E >= 50000 ? '5%' : E >= 10000 ? '10%' : '20%'}), а остальной бюджет оставляет в резерве, чтобы докупать акцию, если она пойдет вниз.
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1805,7 +1918,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <div className="flex items-center justify-between">
                 <div>
                   <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Процент падения для докупки (P%):</span>
-                  <p className="text-xs text-gray-500 dark:text-slate-400">На сколько процентов цена должна упасть от прошлой покупки</p>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    На сколько процентов цена должна упасть от прошлой покупки ({antigeilLimits.pMin}%–{antigeilLimits.pMax}%)
+                  </p>
                 </div>
                 <div className="text-xl font-bold text-rose-600 dark:text-rose-400 font-mono">
                   -{P.toFixed(1)}%
@@ -1814,47 +1929,80 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
               <input
                 type="range"
-                min={0.5}
-                max={5.0}
-                step={0.1}
+                aria-label="Процент падения для докупки P"
+                min={antigeilLimits.pMin}
+                max={antigeilLimits.pMax}
+                step={riskMode === 'high' ? 0.5 : 0.1}
                 value={P}
                 onChange={(e) => setP(Number(e.target.value))}
                 className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-rose-600"
               />
 
               <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
-                <span>0.5% (Очень частые докупки)</span>
-                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">1.5% (Стандарт)</span>
-                <span>5.0% (Редкие глубокие входы)</span>
+                {riskMode === 'high' ? (
+                  <>
+                    <span>5.0% (Умеренный шаг)</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">10.0% (Глубокие проливы)</span>
+                    <span>20.0% (Макс. дистанция)</span>
+                  </>
+                ) : (
+                  <>
+                    <span>0.5% (Очень частые докупки)</span>
+                    <span className="text-indigo-600 dark:text-indigo-400 font-semibold">1.5% (Стандарт)</span>
+                    <span>5.0% (Редкие глубокие входы)</span>
+                  </>
+                )}
               </div>
             </div>
 
             {/* Slider C: Martingale Multiplier */}
-            <div className="p-5 rounded-2xl bg-gray-50 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 space-y-3">
-              <div className="flex items-center justify-between">
+            <div className={`p-5 rounded-2xl border space-y-3 ${
+              riskMode === 'high'
+                ? 'bg-amber-50/50 dark:bg-amber-950/20 border-amber-200/80 dark:border-amber-900/50'
+                : 'bg-gray-50 dark:bg-slate-800/70 border-gray-200 dark:border-slate-700'
+            }`}>
+              <div className="flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Коэффициент Мартингейла (C):</span>
-                  <p className="text-xs text-gray-500 dark:text-slate-400">Множитель капитала для каждого следующего шага</p>
+                  <span className="text-sm font-semibold text-gray-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <span>Коэффициент Мартингейла (C):</span>
+                    {riskMode === 'high' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300">
+                        <Lock className="w-3 h-3" />
+                        <span>Зафиксирован</span>
+                      </span>
+                    )}
+                  </span>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    {riskMode === 'high'
+                      ? 'В режиме «Высокий риск» множитель жёстко зафиксирован на 1.0x (5 равных покупок по 20%: Старт + 4 усреднения)'
+                      : 'Множитель капитала для каждого следующего шага'}
+                  </p>
                 </div>
-                <div className="text-xl font-bold text-amber-600 dark:text-amber-400 font-mono">
-                  {C.toFixed(2)}x
+                <div className="text-xl font-bold text-amber-600 dark:text-amber-400 font-mono shrink-0">
+                  {(riskMode === 'high' ? 1.0 : C).toFixed(2)}x
                 </div>
               </div>
 
               <input
                 type="range"
+                aria-label="Коэффициент Мартингейла C"
                 min={0.1}
                 max={1.0}
                 step={0.05}
-                value={C}
+                value={riskMode === 'high' ? 1.0 : C}
+                disabled={riskMode === 'high'}
                 onChange={(e) => setC(Number(e.target.value))}
-                className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-amber-600"
+                className={`w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none accent-amber-600 ${
+                  riskMode === 'high' ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                }`}
               />
 
               <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
                 <span>0.1 (Мягкое усреднение)</span>
                 <span className="text-indigo-600 dark:text-indigo-400 font-semibold">0.8 (Рекомендуемый)</span>
-                <span>1.0 (Равные доли)</span>
+                <span className={riskMode === 'high' ? 'text-amber-700 dark:text-amber-400 font-semibold' : ''}>
+                  1.0 (Равные доли{riskMode === 'high' ? ' · Высокий риск' : ''})
+                </span>
               </div>
             </div>
 
@@ -1960,7 +2108,9 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               <div className="flex items-center justify-between">
                 <div>
                   <span className="text-sm font-semibold text-gray-800 dark:text-slate-200">Процент прибыли для закрытия (Z%):</span>
-                  <p className="text-xs text-gray-500 dark:text-slate-400">Профит от средней цены всех открытых лотов</p>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    Профит от средней цены всех открытых лотов ({antigeilLimits.zMin}%–{antigeilLimits.zMax}%)
+                  </p>
                 </div>
                 <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">
                   +{Z.toFixed(1)}%
@@ -1969,18 +2119,29 @@ export const StepWizard: React.FC<StepWizardProps> = ({
 
               <input
                 type="range"
-                min={0.2}
-                max={5.0}
-                step={0.1}
+                aria-label="Процент прибыли для закрытия Z"
+                min={antigeilLimits.zMin}
+                max={antigeilLimits.zMax}
+                step={riskMode === 'high' ? 0.5 : 0.1}
                 value={Z}
                 onChange={(e) => setZ(Number(e.target.value))}
                 className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-600"
               />
 
               <div className="flex justify-between text-[11px] text-gray-400 dark:text-slate-500">
-                <span>0.2% (Сверхбыстрый скальпинг)</span>
-                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">0.8% (Стандарт v3)</span>
-                <span>3.0%+ (Крупный замах)</span>
+                {riskMode === 'high' ? (
+                  <>
+                    <span>5.0% (Умеренная цель)</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">15.0% (Среднесрочный отскок)</span>
+                    <span>30.0% (Максимальная цель)</span>
+                  </>
+                ) : (
+                  <>
+                    <span>0.2% (Сверхбыстрый скальпинг)</span>
+                    <span className="text-indigo-600 dark:text-indigo-400 font-semibold">0.8% (Стандарт v3)</span>
+                    <span>5.0% (Крупный замах)</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -2023,7 +2184,15 @@ export const StepWizard: React.FC<StepWizardProps> = ({
             <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-100 dark:border-emerald-900/50 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2.5">
               <DollarSign className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Почему маленькие +0.8% лучше огромных +20%?</strong> Робот делает сделки автоматически круглые сутки во время торгов. Если брать по +0.8% много раз в неделю, суммарная прибыль накапливается быстрее, а риск застрять в позиции снижается в разы!
+                {riskMode === 'high' ? (
+                  <>
+                    <strong>Высокий риск (Z = 5–30%):</strong> робот рассчитан на крупные ценовые движения и более редкие, но объёмные фиксации прибыли. Рекомендуем предварительно прогнать выбранные P и Z на истории в Бэктестере.
+                  </>
+                ) : (
+                  <>
+                    <strong>Почему маленькие +0.8% лучше огромных +20%?</strong> Робот делает сделки автоматически круглые сутки во время торгов. Если брать по +0.8% много раз в неделю, суммарная прибыль накапливается быстрее, а риск застрять в позиции снижается в разы!
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -2552,7 +2721,16 @@ export const StepWizard: React.FC<StepWizardProps> = ({
               </div>
             ) : (
               <div className="p-4 rounded-2xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
-                <div className="font-bold text-sm text-gray-900 dark:text-white mb-2">Итоговая конфигурация для Антимартингейл:</div>
+                <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+                  <div className="font-bold text-sm text-gray-900 dark:text-white">Итоговая конфигурация для Антимартингейл:</div>
+                  <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                    riskMode === 'high'
+                      ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300'
+                      : 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                  }`}>
+                    {riskMode === 'high' ? 'Высокий риск · 20% × 5 (Старт + 4)' : 'Низкий риск · Авто 5–20%'}
+                  </span>
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-gray-800 dark:text-slate-200">
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
                     <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тикер:</span>
@@ -2564,7 +2742,7 @@ export const StepWizard: React.FC<StepWizardProps> = ({
                   </div>
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
                     <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Шаг P / Множитель C:</span>
-                    <strong className="text-gray-900 dark:text-white text-sm">-{P}% / {C}x</strong>
+                    <strong className="text-gray-900 dark:text-white text-sm">-{P}% / {riskMode === 'high' ? '1.0' : C}x</strong>
                   </div>
                   <div className="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-gray-200/80 dark:border-slate-700 shadow-2xs">
                     <span className="text-gray-400 dark:text-slate-400 block text-[10px] uppercase font-sans">Тейк-профит Z:</span>

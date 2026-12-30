@@ -12,11 +12,17 @@ import {
   DollarSign,
   Play,
   Layers,
-  FlaskConical
+  FlaskConical,
+  Lock,
+  Zap
 } from 'lucide-react';
 import { POPULAR_MOEX_STOCKS, fetchMoexTickerInfo } from '../../services/moexApi';
-import { simulateMartingaleGrid } from '../../services/martingaleCalculator';
-import { MoexSecurity, BotConfig } from '../../types/bot';
+import {
+  simulateMartingaleGrid,
+  ANTIGEIL_RISK_LIMITS,
+  normalizeAntigeilParamsForRiskMode,
+} from '../../services/martingaleCalculator';
+import { AntigeilRiskMode, MoexSecurity, BotConfig } from '../../types/bot';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { BacktestModal } from '../Modals/BacktestModal';
 
@@ -36,9 +42,25 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
   const [lotSize, setLotSize] = useState(1);
   const [tickerScale, setTickerScale] = useState<number | undefined>(undefined);
   const [E, setE] = useState(50000);
+  const [riskMode, setRiskMode] = useState<AntigeilRiskMode>('low');
   const [C, setC] = useState(0.8);
   const [P, setP] = useState(1.5);
   const [Z, setZ] = useState(0.8);
+
+  const limits = ANTIGEIL_RISK_LIMITS[riskMode];
+
+  const handleSelectRiskMode = (nextMode: AntigeilRiskMode) => {
+    if (nextMode === riskMode) return;
+    const normalized = normalizeAntigeilParamsForRiskMode(
+      nextMode,
+      { P, C, Z },
+      { resetLowCFromLocked: riskMode === 'high' && nextMode === 'low' }
+    );
+    setRiskMode(nextMode);
+    setP(normalized.P);
+    setC(normalized.C);
+    setZ(normalized.Z);
+  };
 
   const [hypotheticalDropPct, setHypotheticalDropPct] = useState(6.0);
   const [showBacktestModal, setShowBacktestModal] = useState(false);
@@ -65,20 +87,22 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
   const simulation = simulateMartingaleGrid(
     selectedTicker,
     E,
-    C,
+    riskMode === 'high' ? 1.0 : C,
     P,
     Z,
     currentPrice,
-    lotSize
+    lotSize,
+    riskMode
   );
 
   const handleRunHistoryCheck = () => {
     const calcConfig: Partial<BotConfig> = {
       ticker: selectedTicker,
       botType: 'antigeil',
+      riskMode,
       name: `Калькулятор ${selectedTicker}`,
       E,
-      C,
+      C: riskMode === 'high' ? 1.0 : C,
       P,
       Z,
       orderType: 'market',
@@ -126,8 +150,9 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
             onClick={() =>
               onUseConfig({
                 ticker: selectedTicker,
+                riskMode,
                 E,
-                C,
+                C: riskMode === 'high' ? 1.0 : C,
                 P,
                 Z,
                 name: `Робот ${selectedTicker} (${E.toLocaleString()} ₽)`
@@ -137,6 +162,45 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
           >
             <Sparkles className="w-4 h-4" />
             <span>Создать робота с этими параметрами</span>
+          </button>
+        </div>
+      </div>
+
+      {/* RISK MODE SELECTOR */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-2xl shadow-xs">
+        <div className="text-xs text-gray-600 dark:text-slate-400">
+          <span className="font-semibold text-gray-900 dark:text-white">Профиль риска:</span>{' '}
+          {riskMode === 'high'
+            ? 'Старт 20% от E · C = 1.0 (фикс.) · Старт + 4 усреднения · P: 5–20% · Z: 5–30%'
+            : 'Авто-вход 5–20% от E · C: 0.1–1.0 · P: 0.5–5% · Z: 0.2–5%'}
+        </div>
+        <div className="inline-flex items-center p-1 rounded-xl bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shrink-0" role="radiogroup" aria-label="Режим риска калькулятора">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={riskMode === 'low'}
+            onClick={() => handleSelectRiskMode('low')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              riskMode === 'low'
+                ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-2xs'
+                : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+            }`}
+          >
+            Низкий риск
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={riskMode === 'high'}
+            onClick={() => handleSelectRiskMode('high')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1 ${
+              riskMode === 'high'
+                ? 'bg-amber-500 text-white shadow-2xs'
+                : 'text-gray-600 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>Высокий риск</span>
           </button>
         </div>
       </div>
@@ -202,40 +266,46 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
           </div>
           <input
             type="range"
-            min={0.5}
-            max={5.0}
-            step={0.1}
+            aria-label="Шаг падения P"
+            min={limits.pMin}
+            max={limits.pMax}
+            step={riskMode === 'high' ? 0.5 : 0.1}
             value={P}
             onChange={(e) => setP(Number(e.target.value))}
             className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-rose-600"
           />
           <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
-            <span>0.5%</span>
-            <span>5.0%</span>
+            <span>{limits.pMin.toFixed(1)}%</span>
+            <span>{limits.pMax.toFixed(1)}%</span>
           </div>
         </div>
 
         {/* Multiplier C */}
         <div>
           <div className="flex justify-between items-center mb-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
-              Множитель (C):
+            <label className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400 flex items-center gap-1">
+              <span>Множитель (C):</span>
+              {riskMode === 'high' && <Lock className="w-3 h-3 text-amber-500" />}
             </label>
             <span className="text-xs font-bold text-amber-600 dark:text-amber-400 font-mono">
-              {C.toFixed(2)}x
+              {(riskMode === 'high' ? 1.0 : C).toFixed(2)}x
             </span>
           </div>
           <input
             type="range"
+            aria-label="Множитель C"
             min={0.1}
             max={1.0}
             step={0.05}
-            value={C}
+            value={riskMode === 'high' ? 1.0 : C}
+            disabled={riskMode === 'high'}
             onChange={(e) => setC(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-amber-600"
+            className={`w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none accent-amber-600 ${
+              riskMode === 'high' ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+            }`}
           />
           <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
-            <span>0.1x</span>
+            <span>{riskMode === 'high' ? 'Зафиксирован' : '0.1x'}</span>
             <span>1.0x</span>
           </div>
         </div>
@@ -252,16 +322,17 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
           </div>
           <input
             type="range"
-            min={0.2}
-            max={5.0}
-            step={0.1}
+            aria-label="Тейк-профит Z"
+            min={limits.zMin}
+            max={limits.zMax}
+            step={riskMode === 'high' ? 0.5 : 0.1}
             value={Z}
             onChange={(e) => setZ(Number(e.target.value))}
             className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-600"
           />
           <div className="flex justify-between text-[10px] text-gray-400 dark:text-slate-400 mt-1">
-            <span>0.2%</span>
-            <span>5.0%</span>
+            <span>{limits.zMin.toFixed(1)}%</span>
+            <span>{limits.zMax.toFixed(1)}%</span>
           </div>
         </div>
 
@@ -384,9 +455,10 @@ export const MartingaleVisualizer: React.FC<MartingaleVisualizerProps> = ({
           config={{
             ticker: selectedTicker,
             botType: 'antigeil',
+            riskMode,
             name: `Калькулятор ${selectedTicker}`,
             E,
-            C,
+            C: riskMode === 'high' ? 1.0 : C,
             P,
             Z,
             orderType: 'market',

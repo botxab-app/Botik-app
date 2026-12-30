@@ -1,44 +1,135 @@
-import { GridProjectionStep, SimulationResult } from '../types/bot';
+import { AntigeilRiskMode, GridProjectionStep, SimulationResult } from '../types/bot';
+
+export const ANTIGEIL_RISK_LIMITS = {
+  low: {
+    pMin: 0.5,
+    pMax: 5.0,
+    pDefault: 1.5,
+    zMin: 0.2,
+    zMax: 5.0,
+    zDefault: 0.8,
+    cMin: 0.1,
+    cMax: 1.0,
+    cDefault: 0.8,
+    maxSteps: 0, // без искусственного ограничения — до исчерпания кошелька E
+  },
+  high: {
+    pMin: 5.0,
+    pMax: 20.0,
+    pDefault: 5.0,
+    zMin: 5.0,
+    zMax: 30.0,
+    zDefault: 5.0,
+    cMin: 1.0,
+    cMax: 1.0,
+    cDefault: 1.0,
+    maxSteps: 4, // Старт + 4 усреднения = 5 покупок по 20%
+    startPct: 0.20,
+  },
+} as const;
+
+export function normalizeAntigeilRiskMode(raw: unknown): AntigeilRiskMode {
+  return String(raw ?? '').trim().toLowerCase() === 'high' ? 'high' : 'low';
+}
+
+export function getAntigeilStartPercent(E: number, riskMode: AntigeilRiskMode = 'low'): number {
+  if (riskMode === 'high') {
+    return ANTIGEIL_RISK_LIMITS.high.startPct;
+  }
+  if (E >= 50000) {
+    return 0.05;
+  }
+  if (E >= 10000) {
+    return 0.10;
+  }
+  return 0.20;
+}
+
+function clampRounded(val: number, min: number, max: number, decimals: number = 2): number {
+  const clamped = Math.min(max, Math.max(min, val));
+  const factor = 10 ** decimals;
+  return Math.round(clamped * factor) / factor;
+}
 
 /**
- * Calculates initial capital M in rubles based on wallet E, price, and lot size.
+ * Clamps and normalizes Antigeil P / C / Z parameters to the selected risk mode's bounds.
+ * In 'high' mode, C is strictly locked to 1.0, P is within [5, 20], and Z is within [5, 30].
+ */
+export function normalizeAntigeilParamsForRiskMode(
+  riskMode: AntigeilRiskMode,
+  params: { P?: number; C?: number; Z?: number },
+  options?: { resetLowCFromLocked?: boolean }
+): { riskMode: AntigeilRiskMode; P: number; C: number; Z: number } {
+  const mode = normalizeAntigeilRiskMode(riskMode);
+  const limits = ANTIGEIL_RISK_LIMITS[mode];
+
+  const rawP = Number.isFinite(Number(params.P)) ? Number(params.P) : limits.pDefault;
+  const rawZ = Number.isFinite(Number(params.Z)) ? Number(params.Z) : limits.zDefault;
+  const rawC = Number.isFinite(Number(params.C)) ? Number(params.C) : limits.cDefault;
+
+  if (mode === 'high') {
+    return {
+      riskMode: 'high',
+      P: clampRounded(rawP, limits.pMin, limits.pMax, 2),
+      C: 1.0,
+      Z: clampRounded(rawZ, limits.zMin, limits.zMax, 2),
+    };
+  }
+
+  const nextC =
+    options?.resetLowCFromLocked && Math.abs(rawC - 1.0) < 1e-6
+      ? limits.cDefault
+      : clampRounded(rawC, limits.cMin, limits.cMax, 2);
+
+  return {
+    riskMode: 'low',
+    P: clampRounded(rawP, limits.pMin, limits.pMax, 2),
+    C: nextC,
+    Z: clampRounded(rawZ, limits.zMin, limits.zMax, 2),
+  };
+}
+
+/**
+ * Calculates initial capital M in rubles based on wallet E, price, lot size, and risk mode.
  * Matches Python LongBot.calculate_initial_m() internal Martingale mathematics.
  */
 export function calculateInitialCapital(
   E: number,
   currentPrice: number,
-  lotSize: number = 1
+  lotSize: number = 1,
+  riskMode: AntigeilRiskMode = 'low'
 ): number | null {
   if (E <= 0 || currentPrice <= 0 || lotSize <= 0) return null;
 
-  let pct = 0.20;
-  if (E >= 50000) {
-    pct = 0.05;
-  } else if (E >= 10000) {
-    pct = 0.10;
-  } else {
-    pct = 0.20;
-  }
-
+  const pct = getAntigeilStartPercent(E, riskMode);
   const target = E * pct;
   const oneLotCost = lotSize * currentPrice;
   if (oneLotCost <= 0) return null;
   if (oneLotCost > E) return null;
 
-  const lots = Math.max(1, Math.round(target / oneLotCost));
+  let lots = Math.max(1, Math.round(target / oneLotCost));
+  if (lots * oneLotCost > E) {
+    lots = Math.floor(E / oneLotCost);
+    if (lots <= 0) return null;
+  }
   return lots * oneLotCost;
 }
 
 /**
  * Calculates the exact minimum wallet budget E required to purchase at least 1 lot
- * within the strategy's risk rules (5% for E >= 50k, 10% for 10k <= E < 50k, 20% for E < 10k).
+ * within the strategy's risk rules.
  */
 export function calculateMinRequiredBudget(
   currentPrice: number,
-  lotSize: number = 1
+  lotSize: number = 1,
+  riskMode: AntigeilRiskMode = 'low'
 ): number {
   const minLotCost = currentPrice * lotSize;
   if (minLotCost <= 0) return 0;
+
+  if (riskMode === 'high') {
+    return Math.ceil(minLotCost / ANTIGEIL_RISK_LIMITS.high.startPct);
+  }
 
   // Tier 1: E < 10000, 20% limit -> requires E >= minLotCost / 0.20
   const reqTier1 = minLotCost / 0.20;
@@ -68,8 +159,11 @@ export function simulateMartingaleGrid(
   P: number,
   Z: number,
   currentPrice: number,
-  lotSize: number = 1
+  lotSize: number = 1,
+  riskMode: AntigeilRiskMode = 'low'
 ): SimulationResult {
+  const mode = normalizeAntigeilRiskMode(riskMode);
+
   if (E <= 0 || currentPrice <= 0 || lotSize <= 0) {
     return {
       maxSteps: 0,
@@ -97,17 +191,14 @@ export function simulateMartingaleGrid(
     };
   }
 
-  let pct = 0.20;
-  if (E >= 50000) {
-    pct = 0.05;
-  } else if (E >= 10000) {
-    pct = 0.10;
-  } else {
-    pct = 0.20;
-  }
+  const pct = getAntigeilStartPercent(E, mode);
+  const effectiveBaseC = mode === 'high' ? 1.0 : C;
 
   const target = E * pct;
-  const firstLots = Math.max(1, Math.round(target / minLotCost));
+  let firstLots = Math.max(1, Math.round(target / minLotCost));
+  if (firstLots * minLotCost > E) {
+    firstLots = Math.floor(E / minLotCost);
+  }
   const firstQuantity = firstLots * lotSize;
   const firstCost = firstQuantity * currentPrice;
   const initialM = firstCost;
@@ -154,19 +245,20 @@ export function simulateMartingaleGrid(
   });
 
   let stepNumber = 1;
-  const maxSimulationIterations = 20;
+  const maxSimulationIterations = mode === 'high' ? ANTIGEIL_RISK_LIMITS.high.maxSteps : 20;
 
   while (stepNumber <= maxSimulationIterations) {
     // Price drops by P% from last trade price
     simPrice = lastTradePrice * (1 - P / 100.0);
+    if (simPrice <= 0) break;
     const minRequiredInvest = lotSize * simPrice;
 
     if (lastTradeCapital <= 0) break;
 
     const C_min = minRequiredInvest / lastTradeCapital;
-    let effective_C = C;
+    let effective_C = effectiveBaseC;
 
-    if (C < C_min) {
+    if (effectiveBaseC < C_min) {
       if (C_min <= 1.0) {
         effective_C = C_min;
       } else {
@@ -189,6 +281,9 @@ export function simulateMartingaleGrid(
     }
 
     let possibleLots = Math.floor(newCapital / (lotSize * simPrice));
+    if (possibleLots <= 0) {
+      possibleLots = 1;
+    }
     possibleLots = Math.min(possibleLots, maxLotsByE);
 
     if (possibleLots <= 0) {

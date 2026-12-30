@@ -77,6 +77,8 @@ export const SUPPORTED_BROKERS: Record<BrokerType, BrokerInfo> = {
   },
 };
 
+export type AntigeilRiskMode = 'low' | 'high';
+
 export interface BotConfig {
   id: string;
   name: string;
@@ -86,10 +88,11 @@ export interface BotConfig {
   brokerAccountId?: string;
   brokerToken?: string;
   botType?: 'antigeil' | 'multik' | 'futures'; // 'antigeil' (default), 'multik' (акции MA/MACD/RSI) или 'futures' (фьючерсы FORTS)
+  riskMode?: AntigeilRiskMode; // Режим риска Antigeil: 'low' (по умолчанию) или 'high' (20% старт, C=1.0, до 4 усреднений)
   E: number; // Общий кошелек E (RUB)
   C: number; // Коэффициент мартингейла (0.1 - 1.0)
-  P: number; // Процент падения для докупки (0.1 - 50.0%)
-  Z: number; // Процент тейк-профита (0.1 - 100.0%)
+  P: number; // Процент падения для докупки (0.5 - 5% low / 5 - 20% high)
+  Z: number; // Процент тейк-профита (0.2 - 5% low / 5 - 30% high)
   orderType: 'market' | 'limit';
   startAmountM?: number; // Стартовая сумма первого шага M (RUB)
   startLots?: number; // Стартовое количество лотов первой покупки
@@ -309,6 +312,7 @@ export interface PresetConfig {
   createdAt?: string;
   userId?: string;
   botType?: 'antigeil' | 'multik' | 'futures';
+  riskMode?: AntigeilRiskMode;
   // Multik & Futures configuration properties
   tradeMode?: 'long' | 'short' | 'both';
   timeframe?: 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D' | 'W';

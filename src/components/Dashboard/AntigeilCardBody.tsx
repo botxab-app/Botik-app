@@ -32,11 +32,19 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   const avg = processInfo?.state?.average_price || state?.averagePrice || price;
   const scale = processInfo?.state?.scale ?? state?.scale;
 
+  const effectiveRiskMode = (processInfo?.state?.risk_mode || config.riskMode || 'low') === 'high' ? 'high' : 'low';
+  const currentStep = Number(processInfo?.state?.current_step ?? 0);
+  const maxSteps = Number(processInfo?.state?.max_steps ?? (effectiveRiskMode === 'high' ? 4 : 0));
+  const isMaxStepsReached = maxSteps > 0 && currentStep >= maxSteps;
+
   const targetTp = processInfo?.state?.take_profit_price || state?.targetTakeProfitPrice || (avg * (1 + config.Z / 100));
-  const dropThresh = processInfo?.state?.next_drop_price || state?.dropThreshold || (state?.lastTradePrice ? state.lastTradePrice * (1 - config.P / 100) : price * (1 - config.P / 100));
+  const rawDropThresh = processInfo?.state?.next_drop_price;
+  const dropThresh = isMaxStepsReached
+    ? 0
+    : (rawDropThresh !== undefined ? rawDropThresh : (state?.dropThreshold || (state?.lastTradePrice ? state.lastTradePrice * (1 - config.P / 100) : price * (1 - config.P / 100))));
 
   const distanceToTpPct = price > 0 && avg > 0 ? ((targetTp - price) / price) * 100 : config.Z;
-  const distanceToDropPct = price > 0 ? ((price - dropThresh) / price) * 100 : config.P;
+  const distanceToDropPct = dropThresh > 0 && price > 0 ? ((price - dropThresh) / price) * 100 : config.P;
 
   const currentInvested = processInfo?.state?.current_invested ?? state?.currentInvested ?? 0;
   const currentQuantity = processInfo?.state?.current_quantity ?? state?.currentQuantity ?? 0;
@@ -47,7 +55,7 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
   const walletUsedPct = config.E > 0 ? (currentInvested / config.E) * 100 : 0;
 
   // Linear position of price between drop threshold and take profit (0% = at dropThresh, 100% = at targetTp)
-  const ladderRange = targetTp - dropThresh;
+  const ladderRange = dropThresh > 0 ? targetTp - dropThresh : 0;
   const ladderPricePos = ladderRange > 0 ? Math.min(100, Math.max(0, ((price - dropThresh) / ladderRange) * 100)) : 50;
 
   // ==========================================
@@ -104,14 +112,18 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
             <div className="flex items-center justify-between text-rose-700 dark:text-rose-400 font-semibold">
               <span className="flex items-center gap-1">
                 <TrendingDown className="w-3.5 h-3.5" />
-                <span>Докупка (-{config.P}%):</span>
+                <span>{isMaxStepsReached ? `Лимит (${currentStep}/${maxSteps})` : `Докупка (-${config.P}%):`}</span>
               </span>
             </div>
             <div className="text-sm font-bold text-gray-900 dark:text-white font-mono mt-1">
-              {formatMoexPrice(dropThresh, scale)} ₽
+              {isMaxStepsReached ? '—' : `${formatMoexPrice(dropThresh, scale)} ₽`}
             </div>
             <span className="text-[10px] text-rose-700 dark:text-rose-400 font-medium mt-0.5">
-              {distanceToDropPct > 0 ? `Запас -${distanceToDropPct.toFixed(2)}%` : '⚡ Порог усреднения!'}
+              {isMaxStepsReached
+                ? 'Ждём тейк-профит'
+                : distanceToDropPct > 0
+                  ? `Запас -${distanceToDropPct.toFixed(2)}%`
+                  : '⚡ Порог усреднения!'}
             </span>
           </div>
         </div>
@@ -194,7 +206,11 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
         <div className="flex items-center justify-between text-xs font-semibold">
           <span className="text-rose-600 dark:text-rose-400 flex items-center gap-1">
             <TrendingDown className="w-3.5 h-3.5" />
-            <span>Докупка (-{config.P}%): <strong className="font-mono">{formatMoexPrice(dropThresh, scale)} ₽</strong></span>
+            {isMaxStepsReached ? (
+              <span>Лимит усреднений ({currentStep}/{maxSteps})</span>
+            ) : (
+              <span>Докупка (-{config.P}%): <strong className="font-mono">{formatMoexPrice(dropThresh, scale)} ₽</strong></span>
+            )}
           </span>
           <span className="text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
             <Target className="w-3.5 h-3.5" />
@@ -211,7 +227,13 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
             />
           </div>
           <div className="flex items-center justify-between text-[10px] text-gray-400 dark:text-slate-400 font-medium font-mono">
-            <span>{distanceToDropPct > 0 ? `Запас: -${distanceToDropPct.toFixed(2)}%` : '⚡ Порог докупки!'}</span>
+            <span>
+              {isMaxStepsReached
+                ? 'Докупки завершены'
+                : distanceToDropPct > 0
+                  ? `Запас: -${distanceToDropPct.toFixed(2)}%`
+                  : '⚡ Порог докупки!'}
+            </span>
             <span>{distanceToTpPct > 0 ? `До тейка: +${distanceToTpPct.toFixed(2)}%` : '🎯 Достигнут!'}</span>
           </div>
         </div>
@@ -222,6 +244,9 @@ export const AntigeilCardBody: React.FC<AntigeilCardBodyProps> = ({
         <div className="flex justify-between text-xs">
           <span className="text-gray-500 dark:text-slate-400 text-[11px]">
             Занято в позиции: <strong className="text-gray-900 dark:text-slate-200 font-mono">{currentInvested.toFixed(0)} ₽</strong> из {config.E.toLocaleString('ru-RU')} ₽
+            {effectiveRiskMode === 'high' && (
+              <span className="ml-1.5 text-amber-600 dark:text-amber-400 font-semibold">· Высокий риск ({currentStep}/{maxSteps})</span>
+            )}
           </span>
           <span className="font-bold text-gray-700 dark:text-slate-300 font-mono text-xs">
             {walletUsedPct.toFixed(1)}%

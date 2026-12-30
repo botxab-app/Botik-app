@@ -31,6 +31,7 @@ import {
   setBrokerKeysCache
 } from './services/botStorage';
 import { POPULAR_MOEX_STOCKS, POPULAR_MOEX_FUTURES, fetchBatchMoexQuotes } from './services/moexApi';
+import { calculateInitialCapital } from './services/martingaleCalculator';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard/Dashboard';
 import { 
@@ -294,9 +295,10 @@ export default function App() {
       ticker: partial.ticker || (isFutures ? 'CNYRUBF' : 'SBER'),
       broker: partial.broker || 'bcs',
       botType: partial.botType || 'antigeil',
+      ...(!isFutures && !isMultik ? { riskMode: partial.riskMode === 'high' ? 'high' : 'low' } : {}),
       classCode: partial.classCode || (isFutures ? 'SPBFUT' : 'TQBR'),
       E: partial.E ?? (isFutures || isMultik ? 0 : 50000),
-      C: partial.C ?? 0.8,
+      C: !isFutures && !isMultik && partial.riskMode === 'high' ? 1.0 : (partial.C ?? 0.8),
       P: partial.P ?? 1.5,
       Z: partial.Z ?? 0.8,
       orderType: partial.orderType || 'market',
@@ -846,7 +848,8 @@ export default function App() {
       const lotSize = popStock?.lotSize || 1;
       const lotCost = lotSize * price;
 
-      const initialLots = Math.max(1, Math.floor((cfg.E * 0.05) / lotCost));
+      const initialCap = calculateInitialCapital(cfg.E, price, lotSize, cfg.riskMode || 'low') ?? lotCost;
+      const initialLots = Math.max(1, Math.round(initialCap / lotCost));
       const firstQty = initialLots * lotSize;
       const firstCost = firstQty * price;
       const dropThresh = price * (1 - cfg.P / 100);
@@ -1041,7 +1044,9 @@ export default function App() {
         // Reset position and re-enter initial
         const popStock = POPULAR_MOEX_STOCKS.find((s) => s.ticker === cfg.ticker);
         const lotSize = popStock?.lotSize || 1;
-        const initialLots = Math.max(1, Math.floor((cfg.E * 0.05) / (lotSize * newPrice)));
+        const lotCost = lotSize * newPrice;
+        const initialCap = calculateInitialCapital(cfg.E, newPrice, lotSize, cfg.riskMode || 'low') ?? lotCost;
+        const initialLots = Math.max(1, Math.round(initialCap / lotCost));
         nextQuantity = initialLots * lotSize;
         nextInvested = nextQuantity * newPrice;
         nextAvgPrice = newPrice;
@@ -1233,9 +1238,10 @@ export default function App() {
       botType: isFutures ? 'futures' : isMultik ? 'multik' : 'antigeil',
       classCode: preset.classCode || (isFutures ? 'SPBFUT' : 'TQBR'),
       E: isFutures || isMultik ? (preset.recommendedWallet || 0) : preset.recommendedWallet,
-      C: preset.C ?? 0.8,
-      P: preset.P ?? 1.5,
-      Z: preset.Z ?? 0.8,
+      riskMode: !isFutures && !isMultik ? (preset.riskMode === 'high' ? 'high' : 'low') : undefined,
+      C: !isFutures && !isMultik && preset.riskMode === 'high' ? 1.0 : (preset.C ?? 0.8),
+      P: preset.P ?? (preset.riskMode === 'high' ? 5.0 : 1.5),
+      Z: preset.Z ?? (preset.riskMode === 'high' ? 5.0 : 0.8),
       orderType: preset.orderType || 'market',
       color: isFutures ? '#0891b2' : isMultik ? '#9333ea' : '#10b981',
       // Multik & Futures strategy configuration:

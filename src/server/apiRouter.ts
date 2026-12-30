@@ -1429,6 +1429,7 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
       P: body.P !== undefined ? body.P : savedBot?.P,
       Z: body.Z !== undefined ? body.Z : savedBot?.Z,
       C: body.C !== undefined ? body.C : savedBot?.C,
+      riskMode: body.riskMode !== undefined ? body.riskMode : savedBot?.riskMode,
       orderType: body.orderType || savedBot?.orderType,
       broker: resolvedBroker,
       keyId: resolvedKeyId,

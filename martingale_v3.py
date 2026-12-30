@@ -687,6 +687,14 @@ class LongBot:
         self.P = float(config.get('P', 1.0))
         self.C = float(config.get('C', 0.8))
         self.Z = float(config.get('Z', 0.8))
+        raw_risk_mode = str(config.get('riskMode') or config.get('risk_mode') or 'low').strip().lower()
+        self.risk_mode: str = 'high' if raw_risk_mode == 'high' else 'low'
+        self.max_steps: int = 4 if self.risk_mode == 'high' else 0
+        if self.risk_mode == 'high':
+            # Высокий риск: фиксированный множитель C=1.0 (5 равных долей по 20%), P в [5..20%], Z в [5..30%]
+            self.C = 1.0
+            self.P = min(20.0, max(5.0, self.P))
+            self.Z = min(30.0, max(5.0, self.Z))
         raw_ot = str(config.get('orderType', 'market') or 'market').strip().lower()
         self._configured_order_type: str = raw_ot if raw_ot in ('market', 'limit') else 'market'
         self._session_limit_override: bool = False
@@ -1887,12 +1895,16 @@ class LongBot:
     def calculate_initial_m(self, price: float) -> float:
         """
         Внутренняя математика Мартингейла (Antigeil):
-        Расчет стартового капитала первого шага в зависимости от бюджета E:
-        - E >= 50 000 ₽: 5% (широкий запас на длинную сетку усреднений)
-        - 10 000 <= E < 50 000 ₽: 10%
-        - E < 10 000 ₽: 20% (достаточный стартовый объем в лотах для геометрического сжатия сетки C=0.8)
+        Расчет стартового капитала первого шага в зависимости от режима риска и бюджета E:
+        - Режим 'high' (Высокий риск): жёстко 20% от E (5 равных шагов по 20%: Старт + 4 усреднения при C=1.0)
+        - Режим 'low' (Низкий риск, по умолчанию):
+          - E >= 50 000 ₽: 5% (широкий запас на длинную сетку усреднений)
+          - 10 000 <= E < 50 000 ₽: 10%
+          - E < 10 000 ₽: 20%
         """
-        if self.E >= 50000:
+        if getattr(self, 'risk_mode', 'low') == 'high':
+            pct = 0.20
+        elif self.E >= 50000:
             pct = 0.05
         elif self.E >= 10000:
             pct = 0.10
@@ -2708,6 +2720,15 @@ class LongBot:
             return
         if getattr(self, 'pending_averaging_order', None) or getattr(self, 'pending_tp_order', None):
             return
+        max_steps = int(getattr(self, 'max_steps', 0) or 0)
+        if max_steps > 0 and self.current_step >= max_steps:
+            if now - getattr(self, '_last_max_steps_warn', 0.0) > 1800.0:
+                self._last_max_steps_warn = now
+                logger.info(
+                    f"🛑 [{self.name}] Достигнут лимит шагов усреднения ({self.current_step}/{max_steps}, режим «Высокий риск»). "
+                    f"Новые докупки приостановлены до закрытия позиции по тейк-профиту."
+                )
+            return
 
         order_price = self.adjust_price_to_step(price) if self.effective_order_type() == "limit" else price
 
@@ -3305,9 +3326,14 @@ class LongBot:
             scale_val = getattr(self, 'scale', 2) or 2
             round_digits = max(4, scale_val)
 
+            max_steps_val = int(getattr(self, 'max_steps', 0) or 0)
+            averaging_allowed = self.position_open and not (max_steps_val > 0 and self.current_step >= max_steps_val)
+
             state_data = {
                 "bot_id": self.bot_id,
                 "bot_type": "antigeil",
+                "risk_mode": getattr(self, 'risk_mode', 'low'),
+                "max_steps": max_steps_val,
                 "ticker": self.ticker,
                 "name": self.name,
                 "E": self.E,
@@ -3327,7 +3353,7 @@ class LongBot:
                 "last_trade_price": round(self.last_trade_price, round_digits),
                 "last_trade_quantity": int(getattr(self, 'last_trade_quantity', 0) or 0),
                 "take_profit_price": round(self.average_price * (1 + self.Z / 100.0), round_digits) if self.position_open else 0.0,
-                "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), round_digits) if self.position_open else 0.0,
+                "next_drop_price": round(self.last_trade_price * (1 - self.P / 100.0), round_digits) if averaging_allowed else 0.0,
                 "total_realized_profit": round(self.total_realized_profit, 2),
                 "cycles_completed": self.cycles_completed,
                 "last_price": round(self.cached_price, round_digits),
@@ -3507,9 +3533,13 @@ class LongBot:
                 self.save_state()
             return 3.0
 
+        max_steps_lim = int(getattr(self, 'max_steps', 0) or 0)
+        averaging_allowed = not (max_steps_lim > 0 and self.current_step >= max_steps_lim)
+
         # Пока висит pending_tp_order (Вариант Б): при уходе вниз к drop_price снимаем её и переходим к добору
+        # Если лимит шагов усреднения уже исчерпан — заявку ТП НЕ снимаем.
         if getattr(self, 'pending_tp_order', None):
-            if price <= drop_price:
+            if averaging_allowed and price <= drop_price:
                 if not self._cancel_and_reconcile_pending_tp():
                     self.save_state()
                     return 3.0
@@ -3523,7 +3553,7 @@ class LongBot:
 
         if price >= tp_price:
             self.execute_take_profit(price)
-        elif price <= drop_price:
+        elif averaging_allowed and price <= drop_price:
             self.execute_averaging_trade(price)
         else:
             self.save_state()
@@ -3580,6 +3610,7 @@ def main():
     parser.add_argument("--drop", type=float, default=1.0, help="Шаг падения P (%%)")
     parser.add_argument("--tp", type=float, default=0.8, help="Тейк-профит Z (%%)")
     parser.add_argument("--multiplier", type=float, default=0.8, help="Множитель C")
+    parser.add_argument("--risk-mode", type=str, default="low", help="Режим риска: low или high")
     parser.add_argument("--order-type", type=str, default="market", help="market или limit")
     parser.add_argument("--start-amount", type=float, default=0.0, help="Стартовая сумма покупки M (₽)")
     parser.add_argument("--start-lots", type=int, default=0, help="Стартовое количество лотов для покупки")
@@ -3674,6 +3705,7 @@ def main():
         "P": args.drop if has_cli("--drop") else float(persisted_cfg.get("P", args.drop)),
         "Z": args.tp if has_cli("--tp") else float(persisted_cfg.get("Z", args.tp)),
         "C": args.multiplier if has_cli("--multiplier") else float(persisted_cfg.get("C", args.multiplier)),
+        "riskMode": args.risk_mode if has_cli("--risk-mode") else (persisted_cfg.get("riskMode") or persisted_cfg.get("risk_mode") or args.risk_mode),
         "orderType": args.order_type if has_cli("--order-type") else (persisted_cfg.get("orderType") or args.order_type),
         "startAmount": args.start_amount if has_cli("--start-amount") else float(persisted_cfg.get("startAmountM") or persisted_cfg.get("startAmount") or args.start_amount or 0.0),
         "startLots": args.start_lots if has_cli("--start-lots") else int(persisted_cfg.get("startLots") or args.start_lots or 0),

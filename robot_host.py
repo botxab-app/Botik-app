@@ -571,11 +571,13 @@ def api_config_to_robot_spec(
                 "params": params,
             }
     else:
+        raw_risk_mode = str(cfg.get("riskMode") or cfg.get("risk_mode") or "low").strip().lower()
         mg_params: Dict[str, Any] = {
             "E": float(cfg.get("E") if cfg.get("E") is not None else 50000),
             "P": float(cfg.get("P") if cfg.get("P") is not None else 1.5),
             "Z": float(cfg.get("Z") if cfg.get("Z") is not None else 0.8),
             "C": float(cfg.get("C") if cfg.get("C") is not None else 0.8),
+            "riskMode": "high" if raw_risk_mode == "high" else "low",
             "orderType": str(cfg.get("orderType") or cfg.get("order_type") or "market").strip().lower(),
         }
         start_amt = cfg.get("startAmountM") if cfg.get("startAmountM") is not None else cfg.get("startAmount")

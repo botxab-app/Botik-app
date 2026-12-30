@@ -70,6 +70,7 @@ export interface ActiveBotConfig {
   brokerAccountId?: string;
   brokerToken?: string;
   botType?: 'antigeil' | 'multik' | 'futures';
+  riskMode?: 'low' | 'high';
   E?: number;
   P?: number;
   Z?: number;
@@ -1530,15 +1531,18 @@ class BotProcessManager {
         }
       } else {
         // Antigeil (default)
+        const resolvedRiskMode = String(config.riskMode || (config as any).risk_mode || 'low').trim().toLowerCase() === 'high' ? 'high' : 'low';
+        const resolvedC = resolvedRiskMode === 'high' ? 1.0 : (config.C ?? 0.8);
         args = [
           'martingale_v3.py',
           '--bot-id', botId,
           '--ticker', config.ticker || 'SBER',
           '--name', config.name || `Робот ${config.ticker || 'SBER'}`,
           '--wallet', String(config.E ?? 50000),
-          '--drop', String(config.P ?? 1.5),
-          '--tp', String(config.Z ?? 0.8),
-          '--multiplier', String(config.C ?? 0.8),
+          '--drop', String(config.P ?? (resolvedRiskMode === 'high' ? 5.0 : 1.5)),
+          '--tp', String(config.Z ?? (resolvedRiskMode === 'high' ? 5.0 : 0.8)),
+          '--multiplier', String(resolvedC),
+          '--risk-mode', resolvedRiskMode,
           '--order-type', config.orderType || 'market',
           '--workdir', workdir,
           '--broker', broker,

@@ -313,6 +313,7 @@ export interface BacktestRunRequest {
   spreadSteps?: number;
   respectMoexSchedule?: boolean;
   // Antigeil
+  riskMode?: 'low' | 'high';
   E?: number;
   P?: number;
   Z?: number;

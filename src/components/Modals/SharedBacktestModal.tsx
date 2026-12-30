@@ -82,7 +82,8 @@ export function buildBotConfigFromBacktestParams(
       ? { classCode: p.classCode || record.dataset?.class_code || 'SPBFUT' }
       : {}),
     E: Number(p.E ?? p.initialCash ?? 50000),
-    C: Number(p.C ?? 0.8),
+    ...(!isFutures && !isMultik ? { riskMode: p.riskMode === 'high' ? 'high' : 'low' } : {}),
+    C: !isFutures && !isMultik && p.riskMode === 'high' ? 1.0 : Number(p.C ?? 0.8),
     P: Number(p.P ?? 1.5),
     Z: Number(p.Z ?? 0.8),
     orderType: p.orderType === 'limit' ? 'limit' : 'market',
