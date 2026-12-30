@@ -182,7 +182,7 @@ function buildCustomDefaults(kind: StrategyKind): Partial<BotConfig> {
     ticker: isFutures ? 'CNYRUBF' : 'SBER',
     classCode: isFutures ? 'SPBFUT' : 'TQBR',
     broker: 'bcs',
-    timeframe: 'M5',
+    timeframe: kind === 'antigeil' ? 'H1' : 'M5',
     E: 50000,
     C: 0.8,
     P: 1.5,

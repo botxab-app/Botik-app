@@ -437,7 +437,137 @@ class TestBacktestEngine(unittest.TestCase):
         self.assertAlmostEqual(last_candle["macd_hist"], round(macd_last["histogram"], 6), places=6)
         self.assertAlmostEqual(last_candle["rsi"], round(rsi_last, 4), places=4)
 
+    def test_antigeil_h1_ohlc_single_tf_cascade_and_no_freeze(self):
+        """
+        Вариант А: Antigeil в режиме tf_closed на чистых H1-свечах (без младшего ТФ и прогрева)
+        должен проходить каскад усреднений -P% внутри бара, фиксировать TP без «заморозки»
+        до конца свечи и учитывать длительность открытой позиции в max_hold_duration_hours.
+        """
+        start_dt = datetime(2026, 11, 10, 7, 0, 0, tzinfo=timezone.utc)  # 10:00 MSK
+        h1_bars = [
+            # Бар 0 (зелёный O->L->H->C): старт 100 -> пролив до 95.5 (каскад >= 2 шагов при P=1.5%) -> отскок до 101.5 (TP!) -> close 101.0 (новый цикл)
+            {
+                "time": (start_dt + timedelta(hours=0)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "open": 100.0,
+                "high": 101.5,
+                "low": 95.5,
+                "close": 101.0,
+                "volume": 50000,
+            },
+            # Бары 1..8: плавное снижение без отскока до TP, позиция остаётся открытой на конец теста
+            *[
+                {
+                    "time": (start_dt + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "open": round(101.0 - (i - 1) * 0.6, 2),
+                    "high": round(101.1 - (i - 1) * 0.6, 2),
+                    "low": round(100.2 - i * 0.6, 2),
+                    "close": round(100.4 - i * 0.6, 2),
+                    "volume": 30000,
+                }
+                for i in range(1, 9)
+            ],
+        ]
+
+        dataset = HistoricalDataset(
+            ticker="SBER",
+            ticker_info=self.info,
+            timeframe="H1",
+            interval_minutes=60,
+            start_dt_utc=start_dt,
+            end_dt_utc=start_dt + timedelta(hours=len(h1_bars)),
+            warmup_m1_candles=[],
+            m1_candles=h1_bars,
+            warmup_tf_candles=[],
+            tf_candles=h1_bars,
+            sub_timeframe="H1",
+            sub_interval_minutes=60,
+            sub_tf_candles=[],
+            sub_candles_by_main_time={},
+            ticks=[],
+            ticks_source="h1_ohlc",
+        )
+
+        report = run_backtest(
+            {
+                "strategy": "antigeil",
+                "ticker": "SBER",
+                "mode": "tf_closed",
+                "timeframe": "H1",
+                "warmup_bars": 0,
+                "E": 50000.0,
+                "P": 1.5,
+                "Z": 0.8,
+                "C": 0.8,
+                "orderType": "market",
+                "commission_rate": 0.0003,
+            },
+            dataset=dataset,
+        )
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["dataset"]["ticks_source"], "h1_ohlc")
+        self.assertEqual(report["dataset"]["warmup_tf_count"], 0)
+        s = report["summary"]
+        # Внутри бара 0 прошёл каскад усреднений (минимум 2 шага на падении -4.5%) и закрылся цикл по TP
+        self.assertGreaterEqual(s["cycles_completed"], 1)
+        self.assertGreaterEqual(s["max_step_reached"], 2)
+        # На конец теста осталась открытая позиция, и max_hold_duration_hours учитывает её длительность (~7-8 ч)
+        self.assertIsNotNone(s["open_position_at_end"])
+        self.assertGreaterEqual(s["max_hold_duration_hours"], 6.0)
+        self.assertGreater(s["cycles_per_month"], 0.0)
+        warn_codes = [w["code"] for w in report.get("warnings", [])]
+        self.assertIn("antigeil_h1_stress_test", warn_codes)
+
+    def test_enrich_longbot_trades_partial_tp_and_commission_dedup(self):
+        """
+        Проверяет, что _enrich_longbot_trades:
+          1) не умножает комиссию при нескольких частичных исполнениях одного orderId;
+          2) корректно сохраняет остаток позиции при частичном TP (Вариант Б).
+        """
+        from trading_bot.backtest_engine import _enrich_longbot_trades
+
+        t0 = 1_700_000_000_000
+        fills_log = [
+            {"order_id": "ord_b1", "client_order_id": "cid_b1", "quantity": 5, "commission": 1.5, "ts_ms": t0},
+            {"order_id": "ord_b1", "client_order_id": "cid_b1", "quantity": 5, "commission": 1.5, "ts_ms": t0 + 1000},
+            {"order_id": "ord_tp1", "client_order_id": "cid_tp1", "quantity": 4, "commission": 1.2, "ts_ms": t0 + 3_600_000},
+            {"order_id": "ord_tp2", "client_order_id": "cid_tp2", "quantity": 6, "commission": 1.8, "ts_ms": t0 + 7_200_000},
+        ]
+        raw_trades = [
+            {"orderId": "ord_b1", "side": "BUY", "tradeType": "start", "quantity": 5, "price": 100.0, "step": 0, "createdAt": "2026-11-10T07:00:00Z"},
+            {"orderId": "ord_b1", "side": "BUY", "tradeType": "start", "quantity": 5, "price": 100.0, "step": 0, "createdAt": "2026-11-10T07:00:01Z"},
+            {"orderId": "ord_tp1", "side": "SELL", "tradeType": "take_profit_partial", "quantity": 4, "price": 102.0, "step": 0, "createdAt": "2026-11-10T08:00:00Z"},
+            {"orderId": "ord_tp2", "side": "SELL", "tradeType": "take_profit", "quantity": 6, "price": 103.0, "step": 0, "createdAt": "2026-11-10T09:00:00Z"},
+        ]
+
+        enriched, closed, open_ts = _enrich_longbot_trades(raw_trades, fills_log)
+
+        # Комиссия по двум частям ord_b1 должна быть 1.5 + 1.5 = 3.0 (а не 3.0 + 3.0 = 6.0)
+        self.assertAlmostEqual(enriched[0]["commission"], 1.5, places=4)
+        self.assertAlmostEqual(enriched[1]["commission"], 1.5, places=4)
+        self.assertEqual(len(closed), 2)
+        self.assertIsNone(open_ts)
+
+        # Первый выход — частичный TP (4 из 10 шт.)
+        self.assertTrue(closed[0]["is_partial"])
+        self.assertEqual(closed[0]["exit_reason"], "take_profit_partial")
+        self.assertAlmostEqual(closed[0]["entry_price"], 100.0, places=4)
+        # Пропорциональная комиссия входа: 3.0 * (4/10) = 1.2 + выход 1.2 = 2.4
+        self.assertAlmostEqual(closed[0]["commission"], 2.4, places=4)
+        self.assertAlmostEqual(closed[0]["pnl_rub"], (102.0 - 100.0) * 4 - 2.4, places=2)
+
+        # Второй выход — финальное закрытие остатка (6 шт.) с сохранением себестоимости 100.0
+        self.assertFalse(closed[1]["is_partial"])
+        self.assertEqual(closed[1]["exit_reason"], "take_profit")
+        self.assertAlmostEqual(closed[1]["entry_price"], 100.0, places=4)
+        # Пропорциональная комиссия входа: 3.0 * (6/10) = 1.8 + выход 1.8 = 3.6
+        self.assertAlmostEqual(closed[1]["commission"], 3.6, places=4)
+        self.assertAlmostEqual(closed[1]["pnl_rub"], (103.0 - 100.0) * 6 - 3.6, places=2)
+        # Суммарная комиссия по закрытым частям == суммарной комиссии всех fills (3.0 + 1.2 + 1.8 = 6.0)
+        self.assertAlmostEqual(closed[0]["commission"] + closed[1]["commission"], 6.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

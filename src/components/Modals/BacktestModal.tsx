@@ -41,6 +41,7 @@ import { BacktestPngCardModal } from './BacktestPngCardModal';
 import { formatMoexPrice } from '../../utils/formatPrice';
 import { formatExitReason, formatTradeReason } from '../../utils/backtestReason';
 import { formatElliottPatternName, formatStrategyList } from '../../utils/elliottDisplay';
+import { AntigeilForwardGridCard } from '../Backtest/AntigeilForwardGridCard';
 
 interface BacktestModalProps {
   isOpen: boolean;
@@ -183,6 +184,8 @@ function formatMskFull(isoOrMs: string | number | undefined): string {
 }
 
 const TICKS_SOURCE_LABELS: Record<string, string> = {
+  h1_ohlc: 'Часовые свечи H1 (OHLC, без младшего ТФ)',
+  tf_ohlc: 'Свечи ТФ (OHLC, без младшего ТФ)',
   sub_tf_closed: 'Закрытые свечи ТФ + младший ТФ',
   moex_iss_trades: 'MOEX AllTrades (биржевые сделки)',
   alor_history: 'Алор Open API (AllTrades)',
@@ -216,8 +219,12 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const [capabilities, setCapabilities] = useState<BacktestCapabilities>(FALLBACK_CAPABILITIES);
   const [mode, setMode] = useState<BacktestModeId>('tf_closed');
   const [endDate, setEndDate] = useState<string>(() => getMskDateStr(0));
-  const [startDate, setStartDate] = useState<string>(() => getMskDateStr(-90));
-  const [timeframe, setTimeframe] = useState<string>(() => config.timeframe || 'M5');
+  const [startDate, setStartDate] = useState<string>(() =>
+    getMskDateStr(strategy === 'antigeil' ? -365 : -90)
+  );
+  const [timeframe, setTimeframe] = useState<string>(() =>
+    strategy === 'antigeil' ? 'H1' : config.timeframe || 'M5'
+  );
   const [broker, setBroker] = useState<string>(() => config.broker || 'bcs');
   const [initialCash, setInitialCash] = useState<number>(() =>
     strategy === 'antigeil' ? Math.max(1000, config.E || 50000) : 100000
@@ -377,7 +384,16 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       setModalSection('runner');
     }
     setConfirmDeleteId(null);
-    setTimeframe(config.timeframe || 'M5');
+    if (strategy === 'antigeil') {
+      setMode('tf_closed');
+      setTimeframe('H1');
+      setEndDate(getMskDateStr(0));
+      setStartDate(getMskDateStr(-365));
+    } else {
+      setTimeframe(config.timeframe || 'M5');
+      setEndDate(getMskDateStr(0));
+      setStartDate(getMskDateStr(-90));
+    }
     const b = config.broker || 'bcs';
     setBroker(b);
     setCommissionMode('percent');
@@ -529,10 +545,15 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
   const handleModeChange = (nextMode: BacktestModeId) => {
     setMode(nextMode);
     setErrorMsg(null);
+    if (strategy === 'antigeil' && nextMode === 'tf_closed') {
+      setTimeframe('H1');
+    }
     const meta = capabilities.modes.find((m) => m.id === nextMode);
     if (!meta) return;
-    const nextMax = nextMode === 'tf_closed' && timeframe === 'W' ? 1825 : meta.maxRangeDays;
-    clampDatesToLimit(nextMax, meta.defaultDays);
+    const effectiveTf = strategy === 'antigeil' && nextMode === 'tf_closed' ? 'H1' : timeframe;
+    const nextMax = nextMode === 'tf_closed' && effectiveTf === 'W' ? 1825 : meta.maxRangeDays;
+    const defaultSpan = strategy === 'antigeil' && nextMode === 'tf_closed' ? 365 : meta.defaultDays;
+    clampDatesToLimit(nextMax, defaultSpan);
   };
 
   const handleTimeframeChange = (nextTf: BacktestTimeframe) => {
@@ -621,7 +642,8 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
       mode,
       ticker,
       classCode: isFuturesBot ? config.classCode || 'SPBFUT' : config.classCode || 'TQBR',
-      timeframe,
+      timeframe: strategy === 'antigeil' && mode === 'tf_closed' ? 'H1' : timeframe,
+      ...(strategy === 'antigeil' ? { warmupBars: 0 } : {}),
       broker,
       startDate,
       endDate,
@@ -1591,14 +1613,40 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 )}
               </div>
             )}
+            {/* 0. Role 1 for Antigeil: Forward Averaging Grid from Current Price */}
+            {strategy === 'antigeil' && (
+              <AntigeilForwardGridCard
+                ticker={ticker}
+                E={initialCash}
+                P={config.P ?? (config.riskMode === 'high' ? 5.0 : 1.5)}
+                Z={config.Z ?? (config.riskMode === 'high' ? 5.0 : 0.8)}
+                C={config.riskMode === 'high' ? 1.0 : (config.C ?? 0.8)}
+                riskMode={config.riskMode === 'high' ? 'high' : 'low'}
+                referencePrice={
+                  report?.candles && report.candles.length > 0
+                    ? report.candles[report.candles.length - 1].close
+                    : undefined
+                }
+              />
+            )}
+
             {/* 1. Simulation Modes */}
             <div>
               <div className="text-xs font-semibold text-gray-500 dark:text-slate-400 mb-2">
-                Режим точности симуляции
+                {strategy === 'antigeil'
+                  ? 'Стресс-тест сетки на истории · режим симуляции'
+                  : 'Режим точности симуляции'}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {capabilities.modes.map((m) => {
                   const selected = mode === m.id;
+                  const isAntigeilH1Card = strategy === 'antigeil' && m.id === 'tf_closed';
+                  const displayLabel = isAntigeilH1Card
+                    ? 'Годовой стресс-тест H1 (OHLC)'
+                    : m.label;
+                  const displayDesc = isAntigeilH1Card
+                    ? 'Лёгкий прогон по часовым свечам H1 без младшего ТФ и прогрева (~3 500 свечей). Показывает просадки, макс. шаг и срок зависания.'
+                    : m.description;
                   return (
                     <button
                       key={m.id}
@@ -1613,14 +1661,16 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-sm text-gray-900 dark:text-white">
-                          {m.label}
+                          {displayLabel}
                         </span>
                         <span className="text-[11px] font-mono tabular-nums text-indigo-600 dark:text-indigo-400 shrink-0">
-                          {m.id === 'tf_closed' && timeframe === 'W' ? 'до 5 лет (250 св.)' : `до ${m.maxRangeDays} дн.`}
+                          {m.id === 'tf_closed' && timeframe === 'W' && strategy !== 'antigeil'
+                            ? 'до 5 лет (250 св.)'
+                            : `до ${m.maxRangeDays} дн.`}
                         </span>
                       </div>
                       <p className="text-xs text-gray-500 dark:text-slate-400 mt-1 leading-relaxed">
-                        {m.description}
+                        {displayDesc}
                       </p>
                     </button>
                   );
@@ -1666,18 +1716,30 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                   <label className="block text-xs font-medium text-gray-600 dark:text-slate-300 mb-1">
                     Таймфрейм свечей
                   </label>
-                  <select
-                    value={timeframe}
-                    onChange={(e) => handleTimeframeChange(e.target.value as BacktestTimeframe)}
-                    disabled={isRunning}
-                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono text-gray-900 dark:text-white"
-                  >
-                    {capabilities.timeframes.map((tf) => (
-                      <option key={tf} value={tf}>
-                        {tf}
-                      </option>
-                    ))}
-                  </select>
+                  {strategy === 'antigeil' && mode === 'tf_closed' ? (
+                    <div
+                      title="Для стресс-теста Antigeil используется только часовой таймфрейм H1 (OHLC) без младшего ТФ и прогрева для минимальной нагрузки на CPU"
+                      className="w-full px-3 py-2 rounded-lg bg-gray-100 dark:bg-slate-800/80 border border-gray-200 dark:border-slate-700 text-xs font-mono text-gray-700 dark:text-slate-200 flex items-center justify-between gap-2"
+                    >
+                      <span className="font-semibold">H1</span>
+                      <span className="font-sans text-[11px] text-gray-500 dark:text-slate-400 truncate">
+                        OHLC · без мл. ТФ
+                      </span>
+                    </div>
+                  ) : (
+                    <select
+                      value={timeframe}
+                      onChange={(e) => handleTimeframeChange(e.target.value as BacktestTimeframe)}
+                      disabled={isRunning}
+                      className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-mono text-gray-900 dark:text-white"
+                    >
+                      {capabilities.timeframes.map((tf) => (
+                        <option key={tf} value={tf}>
+                          {tf}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
 
                 <div>
@@ -2233,7 +2295,9 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-gray-800 dark:text-slate-200">
                     {report.dataset.ticker} · {report.dataset.timeframe}
-                    {report.mode === 'tf_closed' && report.dataset.sub_timeframe
+                    {report.mode === 'tf_closed' &&
+                    report.dataset.ticks_source === 'sub_tf_closed' &&
+                    report.dataset.sub_timeframe
                       ? ` → ${report.dataset.sub_timeframe}`
                       : ''}
                   </span>
@@ -2241,11 +2305,14 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
                   <span>{TICKS_SOURCE_LABELS[report.dataset.ticks_source] || report.dataset.ticks_source}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
-                    {report.mode === 'tf_closed'
-                      ? `${report.dataset.timeframe}: ${report.dataset.tf_count.toLocaleString('ru-RU')} · ${report.dataset.sub_timeframe || 'Мл.'}: ${(report.dataset.sub_tf_count ?? report.dataset.m1_count).toLocaleString('ru-RU')}`
-                      : `M1: ${report.dataset.m1_count.toLocaleString('ru-RU')}`}
+                    {report.dataset.ticks_source === 'h1_ohlc' || report.dataset.ticks_source === 'tf_ohlc'
+                      ? `${report.dataset.timeframe}: ${report.dataset.tf_count.toLocaleString('ru-RU')} св. · прогрев: 0`
+                      : report.mode === 'tf_closed'
+                        ? `${report.dataset.timeframe}: ${report.dataset.tf_count.toLocaleString('ru-RU')} · ${report.dataset.sub_timeframe || 'Мл.'}: ${(report.dataset.sub_tf_count ?? report.dataset.m1_count).toLocaleString('ru-RU')}`
+                        : `M1: ${report.dataset.m1_count.toLocaleString('ru-RU')}`}
                     {report.dataset.ticks_count > 0 && ` · Тиков: ${report.dataset.ticks_count.toLocaleString('ru-RU')}`}
                     {typeof summary.sub_tf_descents === 'number' &&
+                      report.dataset.ticks_source === 'sub_tf_closed' &&
                       ` · Спусков: ${summary.sub_tf_descents}/${report.dataset.tf_count}`}
                   </span>
                 </div>
@@ -2363,22 +2430,35 @@ export const BacktestModal: React.FC<BacktestModalProps> = ({
 
               {/* Strategy-specific Summary Line */}
               <div className="px-4 py-2.5 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-                {reportStrategy === 'antigeil' ? (
-                  <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
-                    <span>
-                      Макс. шаг сетки: <strong>#{summary.max_step_reached ?? 0}</strong>
-                    </span>
-                    <span>
-                      Ср. цикл: <strong>{(summary.avg_cycle_duration_hours ?? 0).toFixed(1)} ч</strong>
-                    </span>
-                    <span>
-                      Макс. цикл: <strong>{(summary.max_cycle_duration_hours ?? 0).toFixed(1)} ч</strong>
-                    </span>
-                    <span>
-                      Упираний в бюджет E: <strong>{summary.budget_exhausted_count ?? 0}</strong>
-                    </span>
-                  </div>
-                ) : (
+                {reportStrategy === 'antigeil' ? (() => {
+                  const maxHoldH = summary.max_hold_duration_hours ?? summary.max_cycle_duration_hours ?? 0;
+                  const maxHoldDays = maxHoldH / 24;
+                  const holdLabel =
+                    maxHoldH >= 24
+                      ? `${maxHoldDays.toFixed(1)} дн. (${maxHoldH.toFixed(0)} ч)`
+                      : `${maxHoldH.toFixed(1)} ч`;
+                  return (
+                    <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
+                      <span>
+                        Макс. шаг сетки: <strong>#{summary.max_step_reached ?? 0}</strong>
+                      </span>
+                      <span>
+                        Макс. зависание: <strong>{holdLabel}</strong>
+                      </span>
+                      <span>
+                        Ср. цикл: <strong>{(summary.avg_cycle_duration_hours ?? 0).toFixed(1)} ч</strong>
+                      </span>
+                      {typeof summary.cycles_per_month === 'number' && (
+                        <span>
+                          Циклов/мес: <strong>{summary.cycles_per_month.toFixed(1)}</strong>
+                        </span>
+                      )}
+                      <span>
+                        Упираний в бюджет E: <strong>{summary.budget_exhausted_count ?? 0}</strong>
+                      </span>
+                    </div>
+                  );
+                })() : (
                   <div className="flex flex-wrap items-center gap-4 text-gray-700 dark:text-slate-300 font-mono tabular-nums">
                     <span>
                       LONG: <strong>{summary.long_trades ?? 0}</strong> ({(summary.long_pnl_rub ?? 0) >= 0 ? '+' : ''}

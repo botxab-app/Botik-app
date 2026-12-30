@@ -1778,13 +1778,15 @@ class BacktestDataProvider:
         class_code: str = "TQBR",
         use_cache: bool = True,
         progress_cb: Optional[Callable[[str, int], None]] = None,
+        include_sub_tf: bool = True,
     ) -> HistoricalDataset:
         """
         Формирует полный датасет для бэктеста с использованием общей БД свечей:
           - загружает спецификацию тикера (лот, шаг цены, точность);
-          - загружает прогревочные свечи (warm-up, по умолчанию 600 / до 400 для W) до start_dt;
-          - в режиме 'tf_closed' (упрощённый по закрытым свечам) загружает только свечи старшего ТФ
-            и младшего ТФ (например, D + H1) со строгим выравниванием начальной и конечной свечи;
+          - загружает прогревочные свечи (warm-up, по умолчанию 600 / до 400 для W, либо 0 для безиндикаторных стратегий);
+          - в режиме 'tf_closed' (упрощённый по закрытым свечам) загружает свечи старшего ТФ
+            и (при include_sub_tf=True) младшего ТФ со строгим выравниванием начальной и конечной свечи;
+          - при include_sub_tf=False в 'tf_closed' загружает только один ТФ (например H1 для Antigeil OHLC);
           - в режимах 'm1_fast', 'm1_liquidity', 'ticks_real' загружает M1 и агрегирует в target timeframe.
         """
         clean = str(ticker or "SBER").strip().upper()
@@ -1812,14 +1814,17 @@ class BacktestDataProvider:
         info = self.get_ticker_info(clean, class_code=board)
 
         warmup_end = start_utc - timedelta(seconds=1)
-        req_warmup = max(20, int(warmup_bars if (warmup_bars is not None and int(warmup_bars) > 0) else 600))
-        if canon_tf == "W":
-            req_warmup = min(req_warmup, 400)
+        if warmup_bars is not None and int(warmup_bars) <= 0:
+            req_warmup = 0
+        else:
+            req_warmup = max(20, int(warmup_bars if (warmup_bars is not None and int(warmup_bars) > 0) else 600))
+            if canon_tf == "W":
+                req_warmup = min(req_warmup, 400)
 
-        # ==================== РЕЖИМ 0: УПРОЩЁННЫЙ ПО ЗАКРЫТЫМ СВЕЧАМ (СТАРШИЙ ТФ + МЛАДШИЙ ТФ) ====================
+        # ==================== РЕЖИМ 0: УПРОЩЁННЫЙ ПО ЗАКРЫТЫМ СВЕЧАМ (СТАРШИЙ ТФ + ОПЦИОНАЛЬНО МЛАДШИЙ ТФ) ====================
         if norm_mode == "tf_closed":
             if progress_cb:
-                progress_cb(f"Загрузка старшего таймфрейма ({canon_tf}) из БД / MOEX ISS", 25)
+                progress_cb(f"Загрузка свечей ({canon_tf}) из БД / MOEX ISS", 30)
             raw_main, main_stats = self.fetch_timeframe_candles(
                 clean,
                 timeframe=canon_tf,
@@ -1829,28 +1834,38 @@ class BacktestDataProvider:
                 use_cache=use_cache,
             )
 
-            if progress_cb:
-                progress_cb(f"Загрузка младшего таймфрейма ({sub_tf}) из БД / MOEX ISS", 45)
-            if sub_tf == canon_tf:
-                raw_sub = [dict(c) for c in raw_main]
-                sub_stats = {"db_days_hit": main_stats.get("db_days_hit", 0), "db_days_miss": 0}
+            if not include_sub_tf:
+                aligned_main = [dict(c) for c in raw_main]
+                aligned_sub = []
+                sub_by_main = {}
+                sub_stats = {"db_days_hit": 0, "db_days_miss": 0}
+                sub_tf_out = canon_tf
+                sub_mins_out = tf_mins
             else:
-                raw_sub, sub_stats = self.fetch_timeframe_candles(
-                    clean,
-                    timeframe=sub_tf,
-                    start_dt_utc=start_utc,
-                    end_dt_utc=end_utc,
-                    class_code=board,
-                    use_cache=use_cache,
-                )
+                if progress_cb:
+                    progress_cb(f"Загрузка младшего таймфрейма ({sub_tf}) из БД / MOEX ISS", 45)
+                if sub_tf == canon_tf:
+                    raw_sub = [dict(c) for c in raw_main]
+                    sub_stats = {"db_days_hit": main_stats.get("db_days_hit", 0), "db_days_miss": 0}
+                else:
+                    raw_sub, sub_stats = self.fetch_timeframe_candles(
+                        clean,
+                        timeframe=sub_tf,
+                        start_dt_utc=start_utc,
+                        end_dt_utc=end_utc,
+                        class_code=board,
+                        use_cache=use_cache,
+                    )
 
-            # Синхронизируем время начала и окончания старшего и младшего ТФ
-            aligned_main, aligned_sub, sub_by_main = align_main_and_sub_candles(
-                raw_main,
-                raw_sub,
-                main_minutes=tf_mins,
-                sub_minutes=sub_mins,
-            )
+                # Синхронизируем время начала и окончания старшего и младшего ТФ
+                aligned_main, aligned_sub, sub_by_main = align_main_and_sub_candles(
+                    raw_main,
+                    raw_sub,
+                    main_minutes=tf_mins,
+                    sub_minutes=sub_mins,
+                )
+                sub_tf_out = sub_tf
+                sub_mins_out = sub_mins
 
             # Для недельного ТФ W потолок тестовой выборки — 400 свечей (~7.7-8 лет).
             # Если бумага существует меньше (например, 1 год / ~52 свечи), берутся все доступные свечи.
@@ -1862,17 +1877,20 @@ class BacktestDataProvider:
                 for mc in aligned_main:
                     aligned_sub.extend(sub_by_main.get(str(mc.get("time") or ""), []))
 
-            if progress_cb:
-                progress_cb("Загрузка истории для прогрева индикаторов", 70)
-            warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
-                clean,
-                canon_tf=canon_tf,
-                tf_mins=tf_mins,
-                warmup_end_utc=warmup_end,
-                req_warmup=req_warmup,
-                class_code=board,
-                use_cache=use_cache,
-            )
+            if req_warmup > 0:
+                if progress_cb:
+                    progress_cb("Загрузка истории для прогрева индикаторов", 70)
+                warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
+                    clean,
+                    canon_tf=canon_tf,
+                    tf_mins=tf_mins,
+                    warmup_end_utc=warmup_end,
+                    req_warmup=req_warmup,
+                    class_code=board,
+                    use_cache=use_cache,
+                )
+            else:
+                warmup_m1, warmup_tf, wu_stats = [], [], {"db_days_hit": 0, "db_days_miss": 0}
 
             # Исключаем возможное пересечение последней прогревочной свечи с первой свечой тестового периода
             if aligned_main and warmup_tf:
@@ -1902,8 +1920,10 @@ class BacktestDataProvider:
                                 continue
                     clean_wu.append(wc)
                 warmup_tf = clean_wu[-req_warmup:]
-            else:
+            elif req_warmup > 0:
                 warmup_tf = warmup_tf[-req_warmup:]
+            else:
+                warmup_tf = []
 
             if info.is_futures:
                 self._infer_futures_precision_from_candles(info, aligned_main or raw_main or aligned_sub or warmup_tf)
@@ -1922,6 +1942,12 @@ class BacktestDataProvider:
                 "ticks_days_miss": 0,
             }
 
+            ticks_src = (
+                ("h1_ohlc" if canon_tf == "H1" else "tf_ohlc")
+                if not include_sub_tf
+                else "sub_tf_closed"
+            )
+
             return HistoricalDataset(
                 ticker=clean,
                 ticker_info=info,
@@ -1930,15 +1956,15 @@ class BacktestDataProvider:
                 start_dt_utc=start_utc,
                 end_dt_utc=end_utc,
                 warmup_m1_candles=warmup_m1,
-                m1_candles=aligned_sub,
+                m1_candles=aligned_sub if include_sub_tf else aligned_main,
                 warmup_tf_candles=warmup_tf,
                 tf_candles=aligned_main,
-                sub_timeframe=sub_tf,
-                sub_interval_minutes=sub_mins,
+                sub_timeframe=sub_tf_out,
+                sub_interval_minutes=sub_mins_out,
                 sub_tf_candles=aligned_sub,
                 sub_candles_by_main_time=sub_by_main,
                 ticks=[],
-                ticks_source="sub_tf_closed",
+                ticks_source=ticks_src,
                 cache_hits=cache_hits,
             )
 
@@ -1953,18 +1979,21 @@ class BacktestDataProvider:
             use_cache=use_cache,
         )
 
-        if progress_cb:
-            progress_cb("Загрузка истории для прогрева индикаторов", 50)
-        warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
-            clean,
-            canon_tf=canon_tf,
-            tf_mins=tf_mins,
-            warmup_end_utc=warmup_end,
-            req_warmup=req_warmup,
-            class_code=board,
-            use_cache=use_cache,
-        )
-        warmup_tf = warmup_tf[-req_warmup:]
+        if req_warmup > 0:
+            if progress_cb:
+                progress_cb("Загрузка истории для прогрева индикаторов", 50)
+            warmup_m1, warmup_tf, wu_stats = self._load_warmup_for_timeframe(
+                clean,
+                canon_tf=canon_tf,
+                tf_mins=tf_mins,
+                warmup_end_utc=warmup_end,
+                req_warmup=req_warmup,
+                class_code=board,
+                use_cache=use_cache,
+            )
+            warmup_tf = warmup_tf[-req_warmup:]
+        else:
+            warmup_m1, warmup_tf, wu_stats = [], [], {"db_days_hit": 0, "db_days_miss": 0}
 
         raw_tf_candles = aggregate_candles(m1_candles, tf_mins)
         raw_sub_candles = m1_candles if sub_mins == 1 else aggregate_candles(m1_candles, sub_mins)

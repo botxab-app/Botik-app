@@ -225,6 +225,8 @@ export interface BacktestSummary {
   max_step_reached?: number;
   avg_cycle_duration_hours?: number;
   max_cycle_duration_hours?: number;
+  max_hold_duration_hours?: number;
+  cycles_per_month?: number;
   budget_exhausted_count?: number;
   // Multik specific
   long_trades?: number;

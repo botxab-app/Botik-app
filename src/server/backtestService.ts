@@ -605,9 +605,15 @@ export function validateAndNormalizeBacktestRequest(
     throw new BacktestHttpError(400, 'Некорректный код режима торгов (classCode).', 'INVALID_CLASS_CODE');
   }
 
-  // 4. Timeframe
+  // 4. Timeframe (Antigeil в режиме tf_closed всегда идёт по лёгкому H1 OHLC без младшего ТФ)
   const rawTf = pick(merged, 'timeframe', 'candleTimeframe', 'candle_timeframe');
-  const tfKey = (rawTf !== undefined ? String(rawTf) : 'M5').trim().toUpperCase();
+  const tfKey = (
+    strategy === 'antigeil' && mode === 'tf_closed'
+      ? 'H1'
+      : rawTf !== undefined
+        ? String(rawTf)
+        : 'M5'
+  ).trim().toUpperCase();
   const timeframe = TIMEFRAME_ALIASES[tfKey];
   if (!timeframe) {
     throw new BacktestHttpError(
@@ -641,7 +647,9 @@ export function validateAndNormalizeBacktestRequest(
   if (rawStart !== undefined && String(rawStart).trim() !== '') {
     startStr = String(rawStart).trim();
   } else {
-    const defaultStart = new Date(parsedEnd.utcMs - modeMeta.defaultDays * 86400 * 1000);
+    const defaultSpanDays =
+      strategy === 'antigeil' && mode === 'tf_closed' ? 365 : modeMeta.defaultDays;
+    const defaultStart = new Date(parsedEnd.utcMs - defaultSpanDays * 86400 * 1000);
     startStr = formatMskDate(defaultStart);
   }
   const parsedStart = parseDateInputToUtcMs(startStr, 'startDate');
@@ -796,13 +804,10 @@ export function validateAndNormalizeBacktestRequest(
     broker,
     start_date: parsedStart.normalizedDateStr,
     end_date: parsedEnd.normalizedDateStr,
-    warmup_bars: toBoundedInt(
-      pick(merged, 'warmupBars', 'warmup_bars'),
-      'warmupBars',
-      600,
-      20,
-      1200
-    ),
+    warmup_bars:
+      strategy === 'antigeil'
+        ? toBoundedInt(pick(merged, 'warmupBars', 'warmup_bars'), 'warmupBars', 0, 0, 1200)
+        : toBoundedInt(pick(merged, 'warmupBars', 'warmup_bars'), 'warmupBars', 600, 20, 1200),
     use_cache: toBoolean(pick(merged, 'useCache', 'use_cache'), true),
     respect_moex_schedule: toBoolean(pick(merged, 'respectMoexSchedule', 'respect_moex_schedule'), true),
     ...(commissionRate !== undefined ? { commission_rate: commissionRate } : {}),

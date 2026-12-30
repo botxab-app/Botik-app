@@ -14,6 +14,7 @@ export const INDICATOR_SOURCE_LABELS: Record<string, string> = {
 
 const BASE_EXIT_REASON_LABELS: Record<string, string> = {
   take_profit: 'Тейк-профит',
+  take_profit_partial: 'Частичный TP',
   breakeven: 'Breakeven',
   adverse_exit: 'Защитный стоп',
   trailing_stop: 'Трейлинг-стоп',
