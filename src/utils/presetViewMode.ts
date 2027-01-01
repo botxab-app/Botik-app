@@ -74,6 +74,8 @@ export function formatCyclesCount(n: number): string {
 export interface SparklineGeometry {
   linePath: string;
   areaPath: string;
+  zeroY: number;
+  hasCrossingZero: boolean;
 }
 
 export function buildSparklinePaths(
@@ -84,41 +86,57 @@ export function buildSparklinePaths(
   padTop = 4,
   padBottom = 3
 ): SparklineGeometry {
-  const isNegative = numericPnl < 0;
-  const fallbackPts = isNegative
-    ? [0, -0.2, -0.45, -0.6, -0.8, -1, numericPnl]
-    : [0, 4, 12, 22, 31, 45, 58, 74, 92, numericPnl || 50];
+  const safeTarget = Number.isFinite(numericPnl) ? numericPnl : 0;
+  const fallbackPts = [0, safeTarget];
 
-  const pts =
-    Array.isArray(sparkline) && sparkline.length >= 2 ? sparkline : fallbackPts;
+  const rawPts =
+    Array.isArray(sparkline) && sparkline.length >= 2
+      ? sparkline.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+      : fallbackPts;
+
+  const pts = rawPts.length >= 2 ? rawPts : fallbackPts;
 
   const minVal = Math.min(0, ...pts);
   const maxVal = Math.max(0, ...pts);
-  const range = maxVal - minVal || 1;
+  const isFlat = Math.abs(maxVal - minVal) < 0.0001;
+  const range = isFlat ? 1 : maxVal - minVal;
+  const usableHeight = Math.max(1, height - padTop - padBottom);
+
+  const mapY = (val: number): number => {
+    if (isFlat) {
+      return Number((padTop + usableHeight * 0.55).toFixed(1));
+    }
+    return Number((height - padBottom - ((val - minVal) / range) * usableHeight).toFixed(1));
+  };
 
   const coords = pts.map((val, idx) => {
     const x = (idx / (pts.length - 1)) * width;
-    const y =
-      height - padBottom - ((val - minVal) / range) * (height - padTop - padBottom);
-    return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
+    return { x: Number(x.toFixed(1)), y: mapY(val) };
   });
 
+  const zeroY = mapY(0);
+  const hasCrossingZero = minVal < 0 && maxVal > 0;
+
   if (coords.length === 0) {
-    return { linePath: '', areaPath: '' };
+    return { linePath: '', areaPath: '', zeroY, hasCrossingZero: false };
   }
 
   let d = `M ${coords[0].x},${coords[0].y}`;
-  for (let i = 1; i < coords.length; i++) {
-    const prev = coords[i - 1];
-    const curr = coords[i];
-    const midX = Number(((prev.x + curr.x) / 2).toFixed(1));
-    d += ` Q ${prev.x},${prev.y} ${midX},${Number(((prev.y + curr.y) / 2).toFixed(1))}`;
+  if (coords.length === 2) {
+    d += ` L ${coords[1].x},${coords[1].y}`;
+  } else {
+    for (let i = 1; i < coords.length; i++) {
+      const prev = coords[i - 1];
+      const curr = coords[i];
+      const midX = Number(((prev.x + curr.x) / 2).toFixed(1));
+      d += ` Q ${prev.x},${prev.y} ${midX},${Number(((prev.y + curr.y) / 2).toFixed(1))}`;
+    }
+    const last = coords[coords.length - 1];
+    d += ` T ${last.x},${last.y}`;
   }
-  const last = coords[coords.length - 1];
-  d += ` T ${last.x},${last.y}`;
 
   const area = `${d} L ${width},${height} L 0,${height} Z`;
-  return { linePath: d, areaPath: area };
+  return { linePath: d, areaPath: area, zeroY, hasCrossingZero };
 }
 
 export interface CompactParamItem {

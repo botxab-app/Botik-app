@@ -48,6 +48,7 @@ export function computeAuthorStats(presets: PublicMarketplacePreset[]): Marketpl
   if (!Array.isArray(presets) || presets.length === 0) {
     return {
       totalPresets: 0,
+      activePresets: 0,
       totalPurchases: 0,
       bestPnlPct: 0,
       avgPnlPct: 0,
@@ -56,6 +57,7 @@ export function computeAuthorStats(presets: PublicMarketplacePreset[]): Marketpl
   }
 
   const totalPurchases = presets.reduce((sum, p) => sum + (Number(p.purchasesCount) || 0), 0);
+  const activePresets = presets.filter((p) => p.sourceBotStatus === 'running').length;
   const pnlValues = presets.map((p) => Number(p.pnlPct) || 0);
   const bestPnlPct = Number(Math.max(...pnlValues).toFixed(2));
   const avgPnlPct = Number((pnlValues.reduce((s, v) => s + v, 0) / pnlValues.length).toFixed(2));
@@ -69,6 +71,7 @@ export function computeAuthorStats(presets: PublicMarketplacePreset[]): Marketpl
 
   return {
     totalPresets: presets.length,
+    activePresets,
     totalPurchases,
     bestPnlPct,
     avgPnlPct,

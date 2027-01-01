@@ -397,6 +397,8 @@ export interface PresetFavoritesState {
   };
 }
 
+export type MarketplaceSourceBotStatus = 'running' | 'stopped' | 'archived' | 'unknown';
+
 export interface PublicMarketplacePreset {
   id: string;
   name: string;
@@ -419,6 +421,10 @@ export interface PublicMarketplacePreset {
   favoritesCount?: number;
   isFavorite?: boolean;
   sparkline: number[];
+  sparklineIsEstimated?: boolean;
+  sourceBotStatus?: MarketplaceSourceBotStatus;
+  lastActivityAt?: string;
+  lastTradeAt?: string;
   createdAt: string;
   isPurchased?: boolean;
   isAuthor?: boolean;
@@ -429,6 +435,7 @@ export interface PublicMarketplacePreset {
 
 export interface MarketplaceAuthorStats {
   totalPresets: number;
+  activePresets?: number;
   totalPurchases: number;
   bestPnlPct: number;
   avgPnlPct: number;

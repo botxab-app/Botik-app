@@ -1,11 +1,13 @@
 import React, { useMemo } from 'react';
 import {
+  Archive,
   ArrowRight,
   Check,
   FlaskConical,
   Heart,
   Info,
   Lock,
+  PauseCircle,
   Pencil,
   Scale,
   ShieldCheck,
@@ -27,6 +29,10 @@ import {
   formatCyclesCount,
   formatDealsCount,
 } from '../../utils/presetViewMode';
+import {
+  formatLastActivityRu,
+  getSourceBotStatusMeta,
+} from '../../utils/marketplaceActivity';
 
 const PARAM_TONE_CLASSES: Record<CompactParamItem['tone'], string> = {
   neutral: 'text-gray-900 dark:text-slate-100',
@@ -99,6 +105,8 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
   const isTrendBot = isMultik || isFutures;
   const strategyType = renderStrategyTypeText(item.botType);
   const directionMeta = getTradeDirectionBadgeMeta(item.botType, item.tradeMode);
+  const statusMeta = getSourceBotStatusMeta(item.sourceBotStatus);
+  const lastActivity = formatLastActivityRu(item.lastTradeAt || item.lastActivityAt);
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
   const resolvedIsFavorite = isFavorite !== undefined ? isFavorite : Boolean(item.isFavorite);
   const resolvedFavoritesCount = Math.max(
@@ -109,8 +117,9 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
   const isNegative = numericPnl < 0;
   const formattedPnl = `${numericPnl >= 0 ? '+' : ''}${numericPnl.toFixed(2)}%`;
   const strokeColor = isNegative ? '#F43F5E' : '#16C784';
+  const isSparklineEstimated = Boolean(item.sparklineIsEstimated);
 
-  const { linePath, areaPath } = useMemo(
+  const { linePath, areaPath, zeroY, hasCrossingZero } = useMemo(
     () => buildSparklinePaths(item.sparkline, numericPnl, 76, 28, 3, 2),
     [item.sparkline, numericPnl]
   );
@@ -167,8 +176,11 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
   return (
     <div
       data-testid="marketplace-list-row"
+      data-bot-status={statusMeta.status}
       onClick={() => onSelectCard?.(item)}
-      className="px-4 py-3.5 hover:bg-gray-50/80 dark:hover:bg-[#0D162B]/80 transition-colors cursor-pointer group grid grid-cols-1 lg:grid-cols-[minmax(220px,2fr)_minmax(145px,1.1fr)_minmax(155px,1.1fr)_minmax(220px,1.5fr)_minmax(185px,auto)] items-start lg:items-center gap-3 lg:gap-4"
+      className={`px-4 py-3.5 hover:bg-gray-50/80 dark:hover:bg-[#0D162B]/80 transition-colors cursor-pointer group grid grid-cols-1 lg:grid-cols-[minmax(220px,2fr)_minmax(145px,1.1fr)_minmax(155px,1.1fr)_minmax(220px,1.5fr)_minmax(185px,auto)] items-start lg:items-center gap-3 lg:gap-4 ${
+        statusMeta.isMuted ? 'opacity-85 hover:opacity-100' : ''
+      }`}
     >
       {/* COL 1: AVATAR + NAME + AUTHOR */}
       <div className="flex items-center gap-3 min-w-0">
@@ -233,6 +245,26 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
             ) : (
               <span className="truncate">Автор: {item.authorName}</span>
             )}
+            {statusMeta.status !== 'unknown' && (
+              <>
+                <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
+                  ·
+                </span>
+                <span
+                  title={statusMeta.tooltip}
+                  className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap shrink-0 ${statusMeta.textClassName}`}
+                >
+                  {statusMeta.status === 'running' ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                  ) : statusMeta.status === 'stopped' ? (
+                    <PauseCircle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Archive className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{statusMeta.label}</span>
+                </span>
+              </>
+            )}
             {!isUnlocked && (
               <>
                 <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
@@ -287,24 +319,50 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
           </div>
         </div>
 
-        <div className="w-[76px] h-[28px] shrink-0 overflow-hidden" aria-hidden="true">
+        <div
+          className="w-[76px] h-[28px] shrink-0 overflow-hidden"
+          title={
+            isSparklineEstimated
+              ? 'Ориентировочный тренд: подробная история сделок недоступна'
+              : 'Динамика PNL% по реальным сделкам'
+          }
+        >
           <svg
             viewBox="0 0 76 28"
             className="w-full h-full overflow-visible"
             preserveAspectRatio="none"
+            aria-hidden="true"
           >
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor={strokeColor} stopOpacity="0.38" />
+                <stop
+                  offset="0%"
+                  stopColor={strokeColor}
+                  stopOpacity={isSparklineEstimated ? '0.16' : '0.38'}
+                />
                 <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
               </linearGradient>
             </defs>
+            {hasCrossingZero && (
+              <line
+                x1="0"
+                x2="76"
+                y1={zeroY}
+                y2={zeroY}
+                stroke="currentColor"
+                strokeOpacity="0.16"
+                strokeWidth="1"
+                strokeDasharray="2 2"
+              />
+            )}
             <path d={areaPath} fill={`url(#${gradientId})`} />
             <path
               d={linePath}
               fill="none"
               stroke={strokeColor}
-              strokeWidth="2"
+              strokeWidth={isSparklineEstimated ? '1.75' : '2'}
+              strokeDasharray={isSparklineEstimated ? '3 2.5' : undefined}
+              strokeOpacity={isSparklineEstimated ? '0.78' : '1'}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
@@ -312,7 +370,7 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
         </div>
       </div>
 
-      {/* COL 4: METRICS + BACKTEST + PURCHASES */}
+      {/* COL 4: METRICS + LAST ACTIVITY + BACKTEST + PURCHASES */}
       <div className="flex flex-col gap-1 text-xs min-w-0">
         <div className="flex items-center gap-2 text-gray-700 dark:text-slate-300 flex-wrap">
           <span className="font-mono tabular-nums font-semibold text-gray-900 dark:text-slate-100 whitespace-nowrap">
@@ -328,13 +386,25 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
               ? `${item.maxPositionPercent || 50}% ${isFutures ? 'ГО' : 'депо'}`
               : `${(item.recommendedWallet || 50000).toLocaleString('ru-RU')} ₽`}
           </span>
-          <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
-            ·
-          </span>
+          {lastActivity && (
+            <>
+              <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
+                ·
+              </span>
+              <span
+                title={`${item.lastTradeAt ? 'Последняя сделка' : 'Последняя активность'}: ${lastActivity.fullDate}`}
+                className="tabular-nums text-gray-500 dark:text-slate-400 whitespace-nowrap"
+              >
+                {lastActivity.label}
+              </span>
+            </>
+          )}
+        </div>
+        <div className="flex items-center gap-2.5 text-[11px]">
           <span className="inline-flex items-center gap-2 whitespace-nowrap">
             <span
               className="inline-flex items-center gap-1 font-mono tabular-nums text-gray-500 dark:text-slate-400 whitespace-nowrap"
-              title="Количество покупок и копирований участниками"
+              title="Количество копирований другими участниками"
             >
               <Users className="w-3.5 h-3.5 text-gray-400 dark:text-slate-500" aria-hidden="true" />
               {item.purchasesCount}

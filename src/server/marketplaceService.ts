@@ -9,11 +9,18 @@ import { backtestStore } from './backtestStore';
 import { SavedBacktestMeta, SavedBacktestRecord } from '../types/backtest';
 import {
   MarketplaceAuthorProfile,
+  MarketplaceSourceBotStatus,
   PresetConfig,
   PublicMarketplacePreset,
   VerifiedBacktestSummary
 } from '../types/bot';
 import { resolvePresetTradeMode } from '../utils/presetTradeMode';
+import {
+  buildMarketplaceSparkline,
+  countExternalPurchases,
+  getSourceBotStatusSortWeight,
+  isLegacySyntheticSparkline,
+} from '../utils/marketplaceActivity';
 import { presetFavoritesService } from './presetFavoritesService';
 
 function buildVerifiedBacktestSummary(
@@ -52,6 +59,9 @@ export interface MarketplacePresetRecord {
   cyclesCompleted: number;
   purchasesCount: number;
   sparkline: number[];
+  sparklineIsEstimated?: boolean;
+  lastTradeAt?: string;
+  lastActivityAt?: string;
   presetConfig: PresetConfig;
   purchasedBy: string[];
   createdAt: string;
@@ -60,42 +70,52 @@ export interface MarketplacePresetRecord {
 
 const SEED_MARKETPLACE_PRESETS: MarketplacePresetRecord[] = [];
 
-function buildSmoothSparkline(targetPnl: number, realSeries?: number[]): number[] {
-  const numericTarget = Number(targetPnl) || 0;
+function normalizeIsoTimestamp(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/.test(trimmed)
+    ? trimmed.replace(/\s+UTC$/i, '').replace(' ', 'T') + 'Z'
+    : trimmed;
+  const ms = Date.parse(normalized);
+  if (Number.isNaN(ms)) return undefined;
+  return new Date(ms).toISOString();
+}
 
-  if (Array.isArray(realSeries) && realSeries.length >= 2) {
-    const withOrigin = realSeries[0] === 0 ? [...realSeries] : [0, ...realSeries];
-    withOrigin[withOrigin.length - 1] = Number(numericTarget.toFixed(2));
-    if (withOrigin.length <= 15) {
-      return withOrigin.map((v) => Number(Number(v).toFixed(2)));
+function pickLatestIso(...candidates: Array<string | undefined>): string | undefined {
+  let bestIso: string | undefined;
+  let bestMs = -Infinity;
+  for (const c of candidates) {
+    const iso = normalizeIsoTimestamp(c);
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (ms > bestMs) {
+      bestMs = ms;
+      bestIso = iso;
     }
-    // Downsample to 12 points preserving start and end
-    const sampled: number[] = [0];
-    const targetLen = 12;
-    for (let i = 1; i < targetLen - 1; i++) {
-      const idx = Math.round((i / (targetLen - 1)) * (withOrigin.length - 1));
-      sampled.push(Number(Number(withOrigin[idx]).toFixed(2)));
-    }
-    sampled.push(Number(numericTarget.toFixed(2)));
-    return sampled;
   }
+  return bestIso;
+}
 
-  if (Math.abs(numericTarget) < 0.001) {
-    return Array(11).fill(0);
+function readTailText(filePath: string, maxBytes = 256 * 1024): string {
+  const stat = fs.statSync(filePath);
+  if (!stat.size) return '';
+  if (stat.size <= maxBytes) {
+    return fs.readFileSync(filePath, 'utf-8');
   }
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+    return buf.toString('utf-8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
-  const sign = numericTarget < 0 ? -1 : 1;
-  const absTarget = Math.max(0.05, Math.abs(numericTarget));
-  const pointsCount = 11;
-  const pts: number[] = [];
-  for (let i = 1; i <= pointsCount; i++) {
-    const ratio = i / pointsCount;
-    const wave = Math.sin(i * 1.3) * (absTarget * 0.04);
-    const mag = Math.max(0.01, absTarget * Math.pow(ratio, 1.15) + (i < pointsCount ? wave : 0));
-    pts.push(Number((sign * mag).toFixed(2)));
-  }
-  pts[pointsCount - 1] = Number(numericTarget.toFixed(2));
-  return pts;
+function parseRuNumber(raw: string): number {
+  const cleaned = raw.replace(/\s+/g, '').replace(/,/g, '');
+  const val = Number(cleaned);
+  return Number.isFinite(val) ? val : NaN;
 }
 
 class MarketplaceService {
@@ -317,6 +337,41 @@ class MarketplaceService {
   }
 
   /**
+   * Resolves the current runtime status of the author's source bot without exposing private bot IDs.
+   */
+  private resolveSourceBotStatus(
+    authorId: string,
+    sourceBotId?: string
+  ): MarketplaceSourceBotStatus {
+    const cleanBotId = typeof sourceBotId === 'string' ? sourceBotId.trim() : '';
+    if (!cleanBotId) {
+      return 'unknown';
+    }
+
+    try {
+      const proc = botProcessManager.getBotProcessStatusCached(cleanBotId, '', '', 2000);
+      if (proc?.status === 'running') {
+        return 'running';
+      }
+    } catch (_) {}
+
+    const authorUser = userStore.findById(authorId);
+    if (authorUser && Array.isArray(authorUser.bots)) {
+      const existsOnAuthor = authorUser.bots.some(
+        (b: any) => b && String(b.id) === cleanBotId
+      );
+      return existsOnAuthor ? 'stopped' : 'archived';
+    }
+
+    const foundBot = userStore.findBotById(cleanBotId);
+    if (foundBot) {
+      return 'stopped';
+    }
+
+    return 'unknown';
+  }
+
+  /**
    * Reads strictly real live or disk metrics from the source bot without synthetic fallbacks
    */
   private resolveBotMetrics(
@@ -330,6 +385,8 @@ class MarketplaceService {
     tradesCount: number;
     cyclesCompleted: number;
     sparklineSeries?: number[];
+    lastTradeAt?: string;
+    stateUpdatedAt?: string;
   } {
     const isSyntheticFallback = this.isLegacySyntheticMetrics(
       sourceBotId,
@@ -342,119 +399,225 @@ class MarketplaceService {
     let tradesCount = !isSyntheticFallback && typeof fallbackTrades === 'number' && fallbackTrades >= 0 ? Math.floor(fallbackTrades) : 0;
     let cyclesCompleted = !isSyntheticFallback && typeof fallbackCycles === 'number' && fallbackCycles >= 0 ? Math.floor(fallbackCycles) : 0;
     let sparklineSeries: number[] | undefined = undefined;
+    let lastTradeAt: string | undefined = undefined;
+    let stateUpdatedAt: string | undefined = undefined;
 
     if (sourceBotId) {
       try {
         const statePath = botProcessManager.getBotStatePath(sourceBotId);
         const workdir = path.dirname(statePath);
+        let st: any = undefined;
         if (fs.existsSync(statePath)) {
           const raw = fs.readFileSync(statePath, 'utf-8');
-          const st = JSON.parse(raw);
-          if (st) {
-            const isFuturesBot = st.bot_type === 'futures' || Boolean(st.futures_state);
-            const isMultikBot = st.bot_type === 'multik' || isFuturesBot || Boolean(st.multik_state);
-            const stateMarginPerContract = Number(st.futures_state?.initial_margin || st.initial_margin || 0);
-            const realizedRub = parseFloat(st.total_realized_profit ?? st.totalPnlRub ?? 0) || 0;
-            const investedRub = parseFloat(st.current_invested ?? st.currentInvested ?? 0) || 0;
-            const effectiveCapRub = parseFloat(st.effective_capital ?? st.effectiveCapital ?? 0) || 0;
+          st = JSON.parse(raw);
+        } else {
+          const storedBot = userStore.findBotById(sourceBotId);
+          if (storedBot?.state && typeof storedBot.state === 'object') {
+            st = storedBot.state;
+          }
+        }
 
-            // Check if execution_history in realized_pl_state.json provides exact trade-by-trade PnL %
-            let histPnlPct: number | undefined = undefined;
-            let histAvgCap = 0;
-            const plPath = path.join(workdir, 'realized_pl_state.json');
-            if (fs.existsSync(plPath)) {
-              try {
-                const plData = JSON.parse(fs.readFileSync(plPath, 'utf-8'));
-                const hist = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
-                if (hist.length > 0) {
-                  let sumPct = 0;
-                  let sumRub = 0;
-                  let validCnt = 0;
-                  const caps: number[] = [];
-                  const cumulativeSeries: number[] = [];
-                  for (const item of hist) {
-                    const q = Number(item?.quantity || 0);
-                    const ep = Number(item?.entry_price || item?.price || 0);
-                    const plVal = Number(item?.pl || 0);
-                    const itemCap = Number(item?.capital || 0);
-                    const itemMargin = Number(item?.initial_margin || stateMarginPerContract || 0);
-                    const cap = itemCap > 0 ? itemCap : (isFuturesBot && itemMargin > 0 ? q * itemMargin : q * ep);
-                    sumRub += plVal;
-                    if (!isMultikBot && walletE > 0) {
-                      cumulativeSeries.push(Number(((sumRub / walletE) * 100).toFixed(2)));
-                      validCnt++;
-                    } else if (cap > 0) {
-                      sumPct += (plVal / cap) * 100;
-                      caps.push(cap);
-                      cumulativeSeries.push(Number(sumPct.toFixed(2)));
-                      validCnt++;
-                    }
-                  }
-                  if (validCnt > 0) {
-                    if (caps.length > 0) {
-                      histPnlPct = Number(sumPct.toFixed(2));
-                      histAvgCap = caps.reduce((a, b) => a + b, 0) / caps.length;
-                    }
-                    if (cumulativeSeries.length >= 1) {
-                      sparklineSeries = [0, ...cumulativeSeries];
-                    }
+        if (st && typeof st === 'object') {
+          stateUpdatedAt = normalizeIsoTimestamp(st.updated_at || st.updatedAt);
+
+          const isFuturesBot = st.bot_type === 'futures' || Boolean(st.futures_state);
+          const isMultikBot = st.bot_type === 'multik' || isFuturesBot || Boolean(st.multik_state);
+          const stateMarginPerContract = Number(st.futures_state?.initial_margin || st.initial_margin || 0);
+          const realizedRub = parseFloat(st.total_realized_profit ?? st.totalPnlRub ?? 0) || 0;
+          const investedRub = parseFloat(st.current_invested ?? st.currentInvested ?? 0) || 0;
+          const effectiveCapRub = parseFloat(st.effective_capital ?? st.effectiveCapital ?? 0) || 0;
+
+          // 1. Check execution_history in realized_pl_state.json (Multik / Futures exact trade-by-trade PnL%)
+          let histPnlPct: number | undefined = undefined;
+          let histAvgCap = 0;
+          const plPath = path.join(workdir, 'realized_pl_state.json');
+          if (fs.existsSync(plPath)) {
+            try {
+              const plData = JSON.parse(fs.readFileSync(plPath, 'utf-8'));
+              const hist = Array.isArray(plData?.execution_history) ? plData.execution_history : [];
+              if (hist.length > 0) {
+                let sumPct = 0;
+                let sumRub = 0;
+                let validCnt = 0;
+                const caps: number[] = [];
+                const cumulativeSeries: number[] = [];
+                for (const item of hist) {
+                  lastTradeAt = pickLatestIso(lastTradeAt, item?.timestamp || item?.createdAt || item?.time);
+                  const q = Number(item?.quantity || 0);
+                  const ep = Number(item?.entry_price || item?.price || 0);
+                  const plVal = Number(item?.pl || 0);
+                  const itemCap = Number(item?.capital || 0);
+                  const itemMargin = Number(item?.initial_margin || stateMarginPerContract || 0);
+                  const cap = itemCap > 0 ? itemCap : (isFuturesBot && itemMargin > 0 ? q * itemMargin : q * ep);
+                  sumRub += plVal;
+                  if (!isMultikBot && walletE > 0) {
+                    cumulativeSeries.push(Number(((sumRub / walletE) * 100).toFixed(2)));
+                    validCnt++;
+                  } else if (cap > 0) {
+                    sumPct += (plVal / cap) * 100;
+                    caps.push(cap);
+                    cumulativeSeries.push(Number(sumPct.toFixed(2)));
+                    validCnt++;
                   }
                 }
-              } catch (_) {}
-            }
-
-            if (!isMultikBot && walletE > 0 && realizedRub !== 0) {
-              // Classic Antigeil with fixed budget E
-              pnlPct = Number(((realizedRub / walletE) * 100).toFixed(2));
-            } else if (typeof st.total_pnl_pct === 'number' && st.total_pnl_pct !== 0) {
-              // Exact PnL % computed by Python bot from trade history
-              pnlPct = Number(st.total_pnl_pct.toFixed(2));
-            } else if (histPnlPct !== undefined && histPnlPct !== 0) {
-              // Retroactively computed exact PnL % from realized_pl_state.json execution_history
-              pnlPct = histPnlPct;
-            } else if (realizedRub !== 0) {
-              const baseCap =
-                walletE > 0
-                  ? walletE
-                  : effectiveCapRub > 0
-                    ? effectiveCapRub
-                    : histAvgCap > 0
-                      ? histAvgCap
-                      : investedRub > 0
-                        ? investedRub
-                        : 0;
-              if (baseCap > 0) {
-                pnlPct = Number(((realizedRub / baseCap) * 100).toFixed(2));
-              } else if (typeof st.totalPnlPct === 'number') {
-                pnlPct = Number(st.totalPnlPct.toFixed(2));
+                if (validCnt > 0) {
+                  if (caps.length > 0) {
+                    histPnlPct = Number(sumPct.toFixed(2));
+                    histAvgCap = caps.reduce((a, b) => a + b, 0) / caps.length;
+                  }
+                  if (cumulativeSeries.length >= 1) {
+                    sparklineSeries = [0, ...cumulativeSeries];
+                  }
+                }
               }
+            } catch (_) {}
+          }
+
+          // 2. Check trades_history.json (Antigeil & synced closed trades)
+          const tradesHistPath = path.join(workdir, 'trades_history.json');
+          if ((!sparklineSeries || !lastTradeAt) && fs.existsSync(tradesHistPath)) {
+            try {
+              const list = JSON.parse(fs.readFileSync(tradesHistPath, 'utf-8'));
+              if (Array.isArray(list) && list.length > 0) {
+                const sorted = [...list].sort((a, b) => {
+                  const ta = Date.parse(normalizeIsoTimestamp(a?.createdAt || a?.timestamp) || '') || 0;
+                  const tb = Date.parse(normalizeIsoTimestamp(b?.createdAt || b?.timestamp) || '') || 0;
+                  return ta - tb;
+                });
+
+                let sumRub = 0;
+                let sumPct = 0;
+                const cumulativeSeries: number[] = [];
+                for (const item of sorted) {
+                  const itemTs = normalizeIsoTimestamp(item?.createdAt || item?.timestamp);
+                  const pnlRub = Number(item?.realizedPnlRub ?? item?.realized_pnl_rub ?? 0);
+                  const pnlPctVal = Number(item?.realizedPnlPct ?? item?.realized_pnl_pct ?? 0);
+                  const isCloseTrade =
+                    item?.side === 'SELL' ||
+                    item?.tradeType === 'take_profit' ||
+                    item?.trade_type === 'take_profit' ||
+                    Math.abs(pnlRub) > 0.0001 ||
+                    Math.abs(pnlPctVal) > 0.0001;
+
+                  if (itemTs) {
+                    lastTradeAt = pickLatestIso(lastTradeAt, itemTs);
+                  }
+                  if (!isCloseTrade) continue;
+
+                  if (!isMultikBot && walletE > 0 && Math.abs(pnlRub) > 0.0001) {
+                    sumRub += pnlRub;
+                    cumulativeSeries.push(Number(((sumRub / walletE) * 100).toFixed(2)));
+                  } else if (Math.abs(pnlPctVal) > 0.0001) {
+                    sumPct += pnlPctVal;
+                    cumulativeSeries.push(Number(sumPct.toFixed(2)));
+                  } else if (effectiveCapRub > 0 && Math.abs(pnlRub) > 0.0001) {
+                    sumRub += pnlRub;
+                    cumulativeSeries.push(Number(((sumRub / effectiveCapRub) * 100).toFixed(2)));
+                  }
+                }
+
+                if (!sparklineSeries && cumulativeSeries.length >= 1) {
+                  sparklineSeries = [0, ...cumulativeSeries];
+                }
+              }
+            } catch (_) {}
+          }
+
+          // 3. Fallback for Antigeil bots: extract real closed cycles & timestamps from tail of bot.log
+          const botLogPath = path.join(workdir, 'bot.log');
+          if ((!sparklineSeries || !lastTradeAt) && fs.existsSync(botLogPath)) {
+            try {
+              const tail = readTailText(botLogPath, 256 * 1024);
+              const lines = tail.split(/\r?\n/);
+              const cumulativeSeries: number[] = [];
+              let runningRub = 0;
+              const baseCapForLog = walletE > 0 ? walletE : effectiveCapRub > 0 ? effectiveCapRub : investedRub;
+
+              for (const line of lines) {
+                if (!line.includes('ТЕЙК-ПРОФИТ ВЫПОЛНЕН') && !line.includes('Всего накоплено:')) {
+                  continue;
+                }
+                const tsMatch = line.match(/(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})/);
+                if (tsMatch) {
+                  lastTradeAt = pickLatestIso(lastTradeAt, tsMatch[1]);
+                }
+
+                const totalMatch = line.match(/Всего накоплено:\s*([+-]?[\d\s,.]+)\s*₽/i);
+                if (totalMatch && baseCapForLog > 0) {
+                  const totalRub = parseRuNumber(totalMatch[1]);
+                  if (Number.isFinite(totalRub)) {
+                    cumulativeSeries.push(Number(((totalRub / baseCapForLog) * 100).toFixed(2)));
+                    continue;
+                  }
+                }
+
+                const cycleMatch = line.match(/Профит(?:\s+цикла)?:\s*([+-]?[\d\s,.]+)\s*₽/i);
+                if (cycleMatch && baseCapForLog > 0) {
+                  const deltaRub = parseRuNumber(cycleMatch[1]);
+                  if (Number.isFinite(deltaRub)) {
+                    runningRub += deltaRub;
+                    cumulativeSeries.push(Number(((runningRub / baseCapForLog) * 100).toFixed(2)));
+                  }
+                }
+              }
+
+              if (!sparklineSeries && cumulativeSeries.length >= 1) {
+                sparklineSeries = [0, ...cumulativeSeries];
+              }
+            } catch (_) {}
+          }
+
+          if (!isMultikBot && walletE > 0 && realizedRub !== 0) {
+            // Classic Antigeil with fixed budget E
+            pnlPct = Number(((realizedRub / walletE) * 100).toFixed(2));
+          } else if (typeof st.total_pnl_pct === 'number' && st.total_pnl_pct !== 0) {
+            // Exact PnL % computed by Python bot from trade history
+            pnlPct = Number(st.total_pnl_pct.toFixed(2));
+          } else if (histPnlPct !== undefined && histPnlPct !== 0) {
+            // Retroactively computed exact PnL % from realized_pl_state.json execution_history
+            pnlPct = histPnlPct;
+          } else if (realizedRub !== 0) {
+            const baseCap =
+              walletE > 0
+                ? walletE
+                : effectiveCapRub > 0
+                  ? effectiveCapRub
+                  : histAvgCap > 0
+                    ? histAvgCap
+                    : investedRub > 0
+                      ? investedRub
+                      : 0;
+            if (baseCap > 0) {
+              pnlPct = Number(((realizedRub / baseCap) * 100).toFixed(2));
             } else if (typeof st.totalPnlPct === 'number') {
               pnlPct = Number(st.totalPnlPct.toFixed(2));
-            } else {
-              pnlPct = 0;
             }
+          } else if (typeof st.totalPnlPct === 'number') {
+            pnlPct = Number(st.totalPnlPct.toFixed(2));
+          } else {
+            pnlPct = 0;
+          }
 
-            if (typeof st.cycles_completed === 'number') {
-              cyclesCompleted = Math.max(0, Math.floor(st.cycles_completed));
-            } else {
-              cyclesCompleted = 0;
-            }
+          if (typeof st.cycles_completed === 'number') {
+            cyclesCompleted = Math.max(0, Math.floor(st.cycles_completed));
+          } else {
+            cyclesCompleted = 0;
+          }
 
-            if (typeof st.trades_count === 'number') {
-              tradesCount = Math.max(0, Math.floor(st.trades_count));
-            } else if (st.multik_state && typeof st.multik_state.trades_count === 'number') {
-              tradesCount = Math.max(0, Math.floor(st.multik_state.trades_count));
-            } else if (typeof st.cycles_completed === 'number') {
-              tradesCount = Math.max(0, Math.floor(st.cycles_completed));
-            } else {
-              tradesCount = 0;
-            }
+          if (typeof st.trades_count === 'number') {
+            tradesCount = Math.max(0, Math.floor(st.trades_count));
+          } else if (st.multik_state && typeof st.multik_state.trades_count === 'number') {
+            tradesCount = Math.max(0, Math.floor(st.multik_state.trades_count));
+          } else if (typeof st.cycles_completed === 'number') {
+            tradesCount = Math.max(0, Math.floor(st.cycles_completed));
+          } else {
+            tradesCount = 0;
           }
         }
       } catch (_) {}
     }
 
-    return { pnlPct, tradesCount, cyclesCompleted, sparklineSeries };
+    return { pnlPct, tradesCount, cyclesCompleted, sparklineSeries, lastTradeAt, stateUpdatedAt };
   }
 
   /**
@@ -501,21 +664,52 @@ class MarketplaceService {
           continue;
         }
 
-        const nextSparkline = buildSmoothSparkline(realMetrics.pnlPct, realMetrics.sparklineSeries);
-        const sparklineOutdated =
-          JSON.stringify(rec.sparkline) !== JSON.stringify(nextSparkline);
+        const existingHasRealSeries =
+          Array.isArray(rec.sparkline) &&
+          rec.sparkline.length > 2 &&
+          !rec.sparklineIsEstimated &&
+          !isLegacySyntheticSparkline(rec.sparkline, rec.pnlPct);
 
-        // Update showcase record if real bot metrics or sparkline changed
+        const sparklineRes = realMetrics.sparklineSeries
+          ? buildMarketplaceSparkline(realMetrics.pnlPct, realMetrics.sparklineSeries)
+          : existingHasRealSeries
+            ? { points: rec.sparkline, isEstimated: false }
+            : buildMarketplaceSparkline(realMetrics.pnlPct);
+
+        const normalizedPurchasesCount = countExternalPurchases(
+          rec.purchasedBy,
+          rec.authorId,
+          rec.purchasesCount
+        );
+        const nextLastTradeAt = pickLatestIso(rec.lastTradeAt, realMetrics.lastTradeAt);
+        const nextLastActivityAt = pickLatestIso(
+          rec.lastActivityAt,
+          nextLastTradeAt,
+          realMetrics.stateUpdatedAt
+        );
+
+        const sparklineOutdated =
+          JSON.stringify(rec.sparkline) !== JSON.stringify(sparklineRes.points) ||
+          Boolean(rec.sparklineIsEstimated) !== sparklineRes.isEstimated;
+
+        // Update showcase record if real bot metrics, sparkline, activity date, or copy counter changed
         if (
           rec.pnlPct !== realMetrics.pnlPct ||
           rec.tradesCount !== realMetrics.tradesCount ||
           rec.cyclesCompleted !== realMetrics.cyclesCompleted ||
+          rec.purchasesCount !== normalizedPurchasesCount ||
+          rec.lastTradeAt !== nextLastTradeAt ||
+          rec.lastActivityAt !== nextLastActivityAt ||
           sparklineOutdated
         ) {
           rec.pnlPct = realMetrics.pnlPct;
           rec.tradesCount = realMetrics.tradesCount;
           rec.cyclesCompleted = realMetrics.cyclesCompleted;
-          rec.sparkline = nextSparkline;
+          rec.purchasesCount = normalizedPurchasesCount;
+          rec.sparkline = sparklineRes.points;
+          rec.sparklineIsEstimated = sparklineRes.isEstimated;
+          rec.lastTradeAt = nextLastTradeAt;
+          rec.lastActivityAt = nextLastActivityAt;
           rec.presetConfig = {
             ...rec.presetConfig,
             pnlPct: realMetrics.pnlPct,
@@ -624,6 +818,7 @@ class MarketplaceService {
               verifiedBacktestSummary: ownedBt ? buildVerifiedBacktestSummary(ownedBt) : undefined,
             };
 
+            const initialSparkline = buildMarketplaceSparkline(metrics.pnlPct, metrics.sparklineSeries);
             const rec: MarketplacePresetRecord = {
               id: mktId,
               authorId: u.id,
@@ -632,10 +827,13 @@ class MarketplaceService {
               pnlPct: metrics.pnlPct,
               tradesCount: metrics.tradesCount,
               cyclesCompleted: metrics.cyclesCompleted,
-              purchasesCount: preset.purchasesCount || 1,
-              sparkline: buildSmoothSparkline(metrics.pnlPct, metrics.sparklineSeries),
+              purchasesCount: 0,
+              sparkline: initialSparkline.points,
+              sparklineIsEstimated: initialSparkline.isEstimated,
+              lastTradeAt: metrics.lastTradeAt,
+              lastActivityAt: pickLatestIso(metrics.lastTradeAt, metrics.stateUpdatedAt, now),
               presetConfig: enrichedPreset,
-              purchasedBy: [u.id],
+              purchasedBy: [],
               createdAt: now,
               updatedAt: new Date().toISOString(),
             };
@@ -709,11 +907,7 @@ class MarketplaceService {
       ? rawList.filter((rec) => rec.authorId === normalizedAuthorId)
       : rawList;
 
-    const list = filteredList.sort(
-      (a, b) => b.purchasesCount - a.purchasesCount || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-    return list.map((rec) => {
+    const enriched = filteredList.map((rec) => {
       const isAuthor = Boolean(callerUserId && rec.authorId === callerUserId);
       const isPurchased = Boolean(callerUserId && (isAuthor || rec.purchasedBy.includes(callerUserId)));
       const cfg = rec.presetConfig;
@@ -722,6 +916,42 @@ class MarketplaceService {
 
       const resolvedBotType =
         cfg.botType === 'futures' ? 'futures' : cfg.botType === 'multik' ? 'multik' : 'antigeil';
+
+      const sourceBotStatus = this.resolveSourceBotStatus(rec.authorId, cfg.sourceBotId);
+      const externalPurchasesCount = countExternalPurchases(
+        rec.purchasedBy,
+        rec.authorId,
+        rec.purchasesCount
+      );
+
+      const legacySynthetic = isLegacySyntheticSparkline(rec.sparkline, rec.pnlPct);
+      const resolvedSparkline =
+        !legacySynthetic && Array.isArray(rec.sparkline) && rec.sparkline.length >= 2
+          ? {
+              points: rec.sparkline,
+              isEstimated:
+                rec.sparklineIsEstimated !== undefined
+                  ? rec.sparklineIsEstimated
+                  : rec.sparkline.length <= 2,
+            }
+          : buildMarketplaceSparkline(rec.pnlPct);
+
+      let liveStateUpdatedAt: string | undefined = undefined;
+      if (cfg.sourceBotId) {
+        try {
+          const proc = botProcessManager.getBotProcessStatusCached(cfg.sourceBotId, '', '', 2000);
+          liveStateUpdatedAt = normalizeIsoTimestamp(proc?.state?.updated_at);
+        } catch (_) {}
+      }
+
+      const lastTradeAt = normalizeIsoTimestamp(rec.lastTradeAt);
+      const lastActivityAt = pickLatestIso(
+        lastTradeAt,
+        liveStateUpdatedAt,
+        rec.lastActivityAt,
+        rec.updatedAt,
+        rec.createdAt
+      );
 
       const pub: PublicMarketplacePreset = {
         id: rec.id,
@@ -741,10 +971,14 @@ class MarketplaceService {
         cyclesCompleted: rec.cyclesCompleted,
         recommendedWallet: cfg.recommendedWallet || 50000,
         maxPositionPercent: cfg.maxPositionPercent || 50,
-        purchasesCount: rec.purchasesCount,
+        purchasesCount: externalPurchasesCount,
         favoritesCount: presetFavoritesService.getFavoritesCount('marketplace', rec.id),
         isFavorite: presetFavoritesService.isFavorite(callerUserId, 'marketplace', rec.id),
-        sparkline: Array.isArray(rec.sparkline) && rec.sparkline.length > 2 ? rec.sparkline : buildSmoothSparkline(rec.pnlPct),
+        sparkline: resolvedSparkline.points,
+        sparklineIsEstimated: resolvedSparkline.isEstimated,
+        sourceBotStatus,
+        lastActivityAt,
+        ...(lastTradeAt ? { lastTradeAt } : {}),
         createdAt: rec.createdAt,
         isPurchased,
         isAuthor,
@@ -766,6 +1000,14 @@ class MarketplaceService {
 
       return pub;
     });
+
+    return enriched.sort(
+      (a, b) =>
+        getSourceBotStatusSortWeight(b.sourceBotStatus) - getSourceBotStatusSortWeight(a.sourceBotStatus) ||
+        b.purchasesCount - a.purchasesCount ||
+        b.pnlPct - a.pnlPct ||
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 
   /**
@@ -800,6 +1042,7 @@ class MarketplaceService {
     const primary = presets[0];
 
     const totalPurchases = presets.reduce((sum, p) => sum + (Number(p.purchasesCount) || 0), 0);
+    const activePresets = presets.filter((p) => p.sourceBotStatus === 'running').length;
     const pnlValues = presets.map((p) => Number(p.pnlPct) || 0);
     const bestPnlPct = Number(Math.max(...pnlValues).toFixed(2));
     const avgPnlPct = Number((pnlValues.reduce((s, v) => s + v, 0) / pnlValues.length).toFixed(2));
@@ -820,6 +1063,7 @@ class MarketplaceService {
       isCurrentUser: Boolean(callerUserId && callerUserId === cleanAuthorId),
       stats: {
         totalPresets: presets.length,
+        activePresets,
         totalPurchases,
         bestPnlPct,
         avgPnlPct,
@@ -937,6 +1181,8 @@ class MarketplaceService {
       verifiedBacktestSummary,
     };
 
+    const publishSparkline = buildMarketplaceSparkline(metrics.pnlPct, metrics.sparklineSeries);
+    const existingPurchasedBy = existingRecord ? existingRecord.purchasedBy : [];
     const rec: MarketplacePresetRecord = {
       id: mktId,
       authorId: userId,
@@ -945,10 +1191,13 @@ class MarketplaceService {
       pnlPct: metrics.pnlPct,
       tradesCount: metrics.tradesCount,
       cyclesCompleted: metrics.cyclesCompleted,
-      purchasesCount: existingRecord ? existingRecord.purchasesCount : 1,
-      sparkline: buildSmoothSparkline(metrics.pnlPct, metrics.sparklineSeries),
+      purchasesCount: countExternalPurchases(existingPurchasedBy, userId),
+      sparkline: publishSparkline.points,
+      sparklineIsEstimated: publishSparkline.isEstimated,
+      lastTradeAt: pickLatestIso(existingRecord?.lastTradeAt, metrics.lastTradeAt),
+      lastActivityAt: pickLatestIso(existingRecord?.lastActivityAt, metrics.lastTradeAt, metrics.stateUpdatedAt, now),
       presetConfig: enrichedPreset,
-      purchasedBy: existingRecord ? existingRecord.purchasedBy : [userId],
+      purchasedBy: existingPurchasedBy,
       createdAt: existingRecord ? existingRecord.createdAt : now,
       updatedAt: now
     };
@@ -1063,6 +1312,11 @@ class MarketplaceService {
             saleIdemKey
           );
 
+          const projectedExternalCopies = countExternalPurchases(
+            [...rec.purchasedBy, buyerUserId],
+            rec.authorId
+          );
+
           if (!creditRes.deduplicated) {
             notificationDispatcher.emitEvent({
               botId: `mkt-${rec.id}`,
@@ -1077,17 +1331,17 @@ class MarketplaceService {
                 'Шаблон': rec.presetConfig.name,
                 'Тикер': rec.presetConfig.ticker || 'SBER',
                 'Начислено': `+${price} бонусов`,
-                'Всего покупок': String(rec.purchasesCount + 1)
+                'Всего покупок': String(projectedExternalCopies)
               }
             }).catch(() => {});
           }
         }
       }
 
-      // 3. Record purchase and increment counter (deduplicated)
+      // 3. Record purchase and recalculate external buyers counter (deduplicated, excludes author)
       if (!rec.purchasedBy.includes(buyerUserId)) {
         rec.purchasedBy.push(buyerUserId);
-        rec.purchasesCount = (rec.purchasesCount || 0) + 1;
+        rec.purchasesCount = countExternalPurchases(rec.purchasedBy, rec.authorId);
         rec.updatedAt = new Date().toISOString();
         this.cache.set(rec.id, rec);
         this.saveToDisk();

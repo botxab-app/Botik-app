@@ -116,6 +116,14 @@ export const AuthorShowcaseHeader: React.FC<AuthorShowcaseHeaderProps> = ({
               <span className="font-medium text-gray-700 dark:text-slate-300">
                 {formatRuPlural(profile.stats.totalPresets, 'опубликованная настройка', 'опубликованные настройки', 'опубликованных настроек')}
               </span>
+              {typeof profile.stats.activePresets === 'number' && profile.stats.activePresets > 0 && (
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                  <span>
+                    {formatRuPlural(profile.stats.activePresets, 'активна', 'активны', 'активных')}
+                  </span>
+                </span>
+              )}
               {memberSinceLabel && (
                 <span className="inline-flex items-center gap-1">
                   <Calendar className="w-3.5 h-3.5 text-gray-400 dark:text-slate-500 shrink-0" />

@@ -12,10 +12,21 @@ import {
   Lock,
   Info,
   FlaskConical,
-  Heart
+  Heart,
+  PauseCircle,
+  Archive
 } from 'lucide-react';
 import { PublicMarketplacePreset } from '../../types/bot';
 import { getTradeDirectionBadgeMeta } from '../../utils/presetTradeMode';
+import {
+  buildSparklinePaths,
+  formatCyclesCount,
+  formatDealsCount,
+} from '../../utils/presetViewMode';
+import {
+  formatLastActivityRu,
+  getSourceBotStatusMeta,
+} from '../../utils/marketplaceActivity';
 
 interface MarketplacePresetCardProps {
   item: PublicMarketplacePreset;
@@ -50,6 +61,8 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const isFutures = item.botType === 'futures';
   const isTrendBot = isMultik || isFutures;
   const directionMeta = getTradeDirectionBadgeMeta(item.botType, item.tradeMode);
+  const statusMeta = getSourceBotStatusMeta(item.sourceBotStatus);
+  const lastActivity = formatLastActivityRu(item.lastTradeAt || item.lastActivityAt);
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
   const resolvedIsFavorite = isFavorite !== undefined ? isFavorite : Boolean(item.isFavorite);
   const resolvedFavoritesCount = Math.max(
@@ -60,49 +73,12 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const isNegative = numericPnl < 0;
   const formattedPnl = `${numericPnl >= 0 ? '+' : ''}${numericPnl.toFixed(2)}%`;
   const strokeColor = isNegative ? '#F43F5E' : '#16C784';
+  const isSparklineEstimated = Boolean(item.sparklineIsEstimated);
 
-  // Generate SVG path for the PnL area chart (supports both positive and negative real PnL curves)
-  const { linePath, areaPath } = useMemo(() => {
-    const fallbackPts = isNegative
-      ? [0, -0.2, -0.45, -0.6, -0.8, -1, numericPnl]
-      : [0, 4, 12, 22, 31, 45, 58, 74, 92, numericPnl || 50];
-
-    const pts = Array.isArray(item.sparkline) && item.sparkline.length >= 2
-      ? item.sparkline
-      : fallbackPts;
-
-    const width = 156;
-    const height = 56;
-    const padTop = 6;
-    const padBottom = 4;
-
-    const minVal = Math.min(0, ...pts);
-    const maxVal = Math.max(0, ...pts);
-    const range = maxVal - minVal || 1;
-
-    const coords = pts.map((val, idx) => {
-      const x = (idx / (pts.length - 1)) * width;
-      const y = height - padBottom - ((val - minVal) / range) * (height - padTop - padBottom);
-      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
-    });
-
-    if (coords.length === 0) {
-      return { linePath: '', areaPath: '' };
-    }
-
-    let d = `M ${coords[0].x},${coords[0].y}`;
-    for (let i = 1; i < coords.length; i++) {
-      const prev = coords[i - 1];
-      const curr = coords[i];
-      const midX = Number(((prev.x + curr.x) / 2).toFixed(1));
-      d += ` Q ${prev.x},${prev.y} ${midX},${Number(((prev.y + curr.y) / 2).toFixed(1))}`;
-    }
-    const last = coords[coords.length - 1];
-    d += ` T ${last.x},${last.y}`;
-
-    const area = `${d} L ${width},${height} L 0,${height} Z`;
-    return { linePath: d, areaPath: area };
-  }, [item.sparkline, numericPnl, isNegative]);
+  const { linePath, areaPath, zeroY, hasCrossingZero } = useMemo(
+    () => buildSparklinePaths(item.sparkline, numericPnl, 156, 56, 6, 4),
+    [item.sparkline, numericPnl]
+  );
 
   const isAvatarIcon =
     item.icon === 'UserAvatar' ||
@@ -123,6 +99,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
           <img
             src={avatarSrc}
             alt={item.authorName || 'Автор'}
+            referrerPolicy="no-referrer"
             className="w-full h-full rounded-full object-cover"
           />
         );
@@ -148,35 +125,63 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
     }
   };
 
-  const formatDealsCount = (n: number) => {
-    const abs = Math.abs(n) % 100;
-    const n1 = abs % 10;
-    if (abs > 10 && abs < 20) return `${n} сделок`;
-    if (n1 > 1 && n1 < 5) return `${n} сделки`;
-    if (n1 === 1) return `${n} сделка`;
-    return `${n} сделок`;
-  };
-
-  const formatCyclesCount = (n: number) => {
-    const abs = Math.abs(n) % 100;
-    const n1 = abs % 10;
-    if (abs > 10 && abs < 20) return `${n} циклов`;
-    if (n1 > 1 && n1 < 5) return `${n} цикла`;
-    if (n1 === 1) return `${n} цикл`;
-    return `${n} циклов`;
+  const renderStatusIndicator = () => {
+    if (statusMeta.status === 'running') {
+      return (
+        <span
+          data-testid={`preset-status-${item.id}`}
+          title={statusMeta.tooltip}
+          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 ${statusMeta.badgeClassName}`}
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+          <span>{statusMeta.label}</span>
+        </span>
+      );
+    }
+    if (statusMeta.status === 'stopped') {
+      return (
+        <span
+          data-testid={`preset-status-${item.id}`}
+          title={statusMeta.tooltip}
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 ${statusMeta.badgeClassName}`}
+        >
+          <PauseCircle className="w-3 h-3 shrink-0" aria-hidden="true" />
+          <span>{statusMeta.label}</span>
+        </span>
+      );
+    }
+    if (statusMeta.status === 'archived') {
+      return (
+        <span
+          data-testid={`preset-status-${item.id}`}
+          title={statusMeta.tooltip}
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 ${statusMeta.badgeClassName}`}
+        >
+          <Archive className="w-3 h-3 shrink-0" aria-hidden="true" />
+          <span>{statusMeta.label}</span>
+        </span>
+      );
+    }
+    return null;
   };
 
   const gradientId = `pnl-grad-${item.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <div
+      data-testid={`marketplace-card-${item.id}`}
+      data-bot-status={statusMeta.status}
       onClick={() => onSelectCard?.(item)}
-      className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] hover:border-indigo-300 dark:hover:border-[#24355A] rounded-[24px] overflow-hidden shadow-xs hover:shadow-md dark:shadow-lg transition-all duration-200 flex flex-col justify-between select-none group cursor-pointer"
+      className={`border rounded-[24px] overflow-hidden shadow-xs hover:shadow-md dark:shadow-lg transition-all duration-200 flex flex-col justify-between select-none group cursor-pointer ${
+        statusMeta.isMuted
+          ? 'bg-gray-50/50 dark:bg-[#080D1A]/85 border-gray-200/80 dark:border-[#162038]/80 hover:border-gray-300 dark:hover:border-[#24355A] opacity-90 hover:opacity-100'
+          : 'bg-white dark:bg-[#080D1A] border-gray-200/90 dark:border-[#162038] hover:border-indigo-300 dark:hover:border-[#24355A]'
+      }`}
     >
       {/* TOP & MIDDLE BODY */}
       <div className="p-5 pb-4 space-y-4">
-        {/* ROW 1: ICON + NAME + INFO / UNPUBLISH */}
-        <div className="flex items-center justify-between gap-2">
+        {/* ROW 1: ICON + NAME + LIVE STATUS + UNPUBLISH */}
+        <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             {onSelectAuthor && !isAuthorFiltered ? (
               <button
@@ -231,26 +236,30 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
                 )}
                 {!isUnlocked && (
                   <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400/90 font-medium shrink-0">
-                    • <Lock className="w-2.5 h-2.5 inline" /> Параметры скрыты
+                    • <Lock className="w-2.5 h-2.5 inline" /> Скрыто
                   </span>
                 )}
               </div>
             </div>
           </div>
 
-          {item.isAuthor && onUnpublish && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onUnpublish(item.id);
-              }}
-              title="Снять шаблон с продажи в Маркетплейсе"
-              className="p-1.5 rounded-lg text-gray-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-          )}
+          <div className="flex items-center gap-1 shrink-0 pt-0.5">
+            {renderStatusIndicator()}
+            {item.isAuthor && onUnpublish && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUnpublish(item.id);
+                }}
+                title="Снять шаблон с продажи в Маркетплейсе"
+                aria-label={`Снять «${item.name}» с продажи`}
+                className="p-1.5 rounded-lg text-gray-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* ROW 2: BADGES (FUTURES / MULTIK / ANTIGEIL + TICKER + DIRECTION) AND PURCHASES COUNTER */}
@@ -316,10 +325,11 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
               </button>
             )}
             <div
+              data-testid={`copies-count-${item.id}`}
               className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm tabular-nums"
-              title="Количество покупок и копирований участниками"
+              title="Количество копирований другими участниками"
             >
-              <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" />
+              <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" aria-hidden="true" />
               <span>{item.purchasesCount}</span>
             </div>
           </div>
@@ -329,7 +339,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         <div className="flex items-end justify-between gap-3 pt-1 pb-2">
           <div>
             <div
-              className={`text-[30px] leading-none font-extrabold tracking-tight ${
+              className={`text-[30px] leading-none font-extrabold tracking-tight tabular-nums ${
                 isNegative
                   ? 'text-rose-600 dark:text-[#F43F5E]'
                   : 'text-emerald-600 dark:text-[#16C784]'
@@ -343,24 +353,52 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
           </div>
 
           {/* RIGHT SPARKLINE */}
-          <div className="w-[156px] h-[56px] shrink-0 overflow-hidden">
+          <div
+            data-testid={`sparkline-${item.id}`}
+            data-estimated={isSparklineEstimated ? 'true' : 'false'}
+            title={
+              isSparklineEstimated
+                ? 'Ориентировочный тренд: подробная история сделок недоступна'
+                : 'Динамика PNL% по реальным сделкам'
+            }
+            className="w-[156px] h-[56px] shrink-0 overflow-hidden"
+          >
             <svg
               viewBox="0 0 156 56"
               className="w-full h-full overflow-visible"
               preserveAspectRatio="none"
+              aria-hidden="true"
             >
               <defs>
                 <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={strokeColor} stopOpacity="0.45" />
+                  <stop
+                    offset="0%"
+                    stopColor={strokeColor}
+                    stopOpacity={isSparklineEstimated ? '0.18' : '0.42'}
+                  />
                   <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
                 </linearGradient>
               </defs>
+              {hasCrossingZero && (
+                <line
+                  x1="0"
+                  x2="156"
+                  y1={zeroY}
+                  y2={zeroY}
+                  stroke="currentColor"
+                  strokeOpacity="0.16"
+                  strokeWidth="1"
+                  strokeDasharray="2 3"
+                />
+              )}
               <path d={areaPath} fill={`url(#${gradientId})`} />
               <path
                 d={linePath}
                 fill="none"
                 stroke={strokeColor}
-                strokeWidth="2.4"
+                strokeWidth={isSparklineEstimated ? '2' : '2.4'}
+                strokeDasharray={isSparklineEstimated ? '4 3' : undefined}
+                strokeOpacity={isSparklineEstimated ? '0.78' : '1'}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -371,36 +409,72 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* DIVIDER */}
         <div className="border-t border-gray-100 dark:border-[#152036]" />
 
-        {/* ROW 4: POLYMORPHIC METRICS (MULTIK / FUTURES VS ANTIGEIL) */}
+        {/* ROW 4: POLYMORPHIC METRICS (MULTIK / FUTURES VS ANTIGEIL) + LAST ACTIVITY */}
         {isTrendBot ? (
           <div className="space-y-1.5 text-[13px]">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-gray-500 dark:text-slate-400">Исполнено сделок:</span>
-              <span className="text-gray-900 dark:text-slate-100 font-semibold">
+              <span className="text-gray-900 dark:text-slate-100 font-semibold tabular-nums">
                 {formatDealsCount(item.tradesCount)}
               </span>
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-gray-500 dark:text-slate-400">Лимит:</span>
-              <span className="text-gray-900 dark:text-slate-100 font-semibold">
+              <span className="text-gray-900 dark:text-slate-100 font-semibold tabular-nums">
                 {item.maxPositionPercent || 50}% {isFutures ? 'ГО депо' : 'депозита'}
               </span>
             </div>
+            {lastActivity && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-gray-500 dark:text-slate-400">
+                  {item.lastTradeAt ? 'Последняя сделка:' : 'Активность:'}
+                </span>
+                <span
+                  data-testid={`last-activity-${item.id}`}
+                  title={lastActivity.fullDate}
+                  className={`font-semibold tabular-nums ${
+                    statusMeta.isMuted || lastActivity.isStale
+                      ? 'text-gray-500 dark:text-slate-400'
+                      : 'text-gray-900 dark:text-slate-100'
+                  }`}
+                >
+                  {lastActivity.label}
+                </span>
+              </div>
+            )}
           </div>
         ) : (
           <div className="space-y-1.5 text-[13px]">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-gray-500 dark:text-slate-400">Закрыто циклов:</span>
-              <span className="text-gray-900 dark:text-slate-100 font-semibold">
+              <span className="text-gray-900 dark:text-slate-100 font-semibold tabular-nums">
                 {formatCyclesCount(item.cyclesCompleted)}
               </span>
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-gray-500 dark:text-slate-400">Бюджет (E):</span>
-              <span className="text-gray-900 dark:text-slate-100 font-semibold">
+              <span className="text-gray-900 dark:text-slate-100 font-semibold tabular-nums">
                 {(item.recommendedWallet || 50000).toLocaleString('ru-RU')}
               </span>
             </div>
+            {lastActivity && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-gray-500 dark:text-slate-400">
+                  {item.lastTradeAt ? 'Последний цикл:' : 'Активность:'}
+                </span>
+                <span
+                  data-testid={`last-activity-${item.id}`}
+                  title={lastActivity.fullDate}
+                  className={`font-semibold tabular-nums ${
+                    statusMeta.isMuted || lastActivity.isStale
+                      ? 'text-gray-500 dark:text-slate-400'
+                      : 'text-gray-900 dark:text-slate-100'
+                  }`}
+                >
+                  {lastActivity.label}
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -421,7 +495,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
               </span>
             </span>
             <span
-              className={`font-mono font-bold shrink-0 ${
+              className={`font-mono font-bold tabular-nums shrink-0 ${
                 item.verifiedBacktest.netProfitPct >= 0
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
@@ -454,7 +528,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         ) : item.priceBonus > 0 ? (
           <>
             <span>СКОПИРОВАТЬ</span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 normal-case">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 normal-case tabular-nums">
               <Sparkles className="w-3 h-3 text-amber-500 dark:text-amber-400" />
               {item.priceBonus}
             </span>
@@ -466,3 +540,4 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
     </div>
   );
 };
+
