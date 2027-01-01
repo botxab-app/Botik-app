@@ -4,7 +4,7 @@ import {
   PlusCircle, 
   Layers, 
   FlaskConical, 
-  Sliders, 
+  Store, 
   BookOpen, 
   KeyRound,
   ChevronLeft,
@@ -217,7 +217,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     : 'text-gray-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-gray-50 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <Sliders className="w-4 h-4" />
+                <Store className="w-4 h-4" />
                 <span>Маркетплейс</span>
               </button>
 

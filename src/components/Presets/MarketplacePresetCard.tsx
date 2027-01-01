@@ -11,7 +11,8 @@ import {
   Trash2,
   Lock,
   Info,
-  FlaskConical
+  FlaskConical,
+  Heart
 } from 'lucide-react';
 import { PublicMarketplacePreset } from '../../types/bot';
 import { getTradeDirectionBadgeMeta } from '../../utils/presetTradeMode';
@@ -25,6 +26,9 @@ interface MarketplacePresetCardProps {
   isAuthorFiltered?: boolean;
   onViewBacktest?: (item: PublicMarketplacePreset) => void;
   onUnpublish?: (marketplaceId: string) => void;
+  isFavorite?: boolean;
+  favoritesCount?: number;
+  onToggleFavorite?: (item: PublicMarketplacePreset) => void;
   isBuying?: boolean;
 }
 
@@ -37,6 +41,9 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   isAuthorFiltered = false,
   onViewBacktest,
   onUnpublish,
+  isFavorite,
+  favoritesCount,
+  onToggleFavorite,
   isBuying = false
 }) => {
   const isMultik = item.botType === 'multik';
@@ -44,6 +51,11 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const isTrendBot = isMultik || isFutures;
   const directionMeta = getTradeDirectionBadgeMeta(item.botType, item.tradeMode);
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
+  const resolvedIsFavorite = isFavorite !== undefined ? isFavorite : Boolean(item.isFavorite);
+  const resolvedFavoritesCount = Math.max(
+    0,
+    Math.floor(favoritesCount !== undefined ? favoritesCount : Number(item.favoritesCount ?? 0))
+  );
   const numericPnl = Number(item.pnlPct || 0);
   const isNegative = numericPnl < 0;
   const formattedPnl = `${numericPnl >= 0 ? '+' : ''}${numericPnl.toFixed(2)}%`;
@@ -268,12 +280,48 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
             </span>
           </div>
 
-          <div
-            className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm shrink-0"
-            title="Количество покупок и копирований участниками"
-          >
-            <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" />
-            <span>{item.purchasesCount}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleFavorite && (
+              <button
+                type="button"
+                data-testid={`favorite-marketplace-${item.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleFavorite(item);
+                }}
+                aria-pressed={resolvedIsFavorite}
+                aria-label={
+                  resolvedIsFavorite
+                    ? `Убрать «${item.name}» из избранного`
+                    : `Добавить «${item.name}» в избранное`
+                }
+                title={
+                  resolvedIsFavorite
+                    ? `Убрать из избранного (в избранном у ${resolvedFavoritesCount})`
+                    : `Добавить в избранное (в избранном у ${resolvedFavoritesCount})`
+                }
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-sm font-semibold tabular-nums transition-colors cursor-pointer ${
+                  resolvedIsFavorite
+                    ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/80'
+                    : 'text-gray-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/35'
+                }`}
+              >
+                <Heart
+                  className={`w-4 h-4 stroke-[1.9] transition-transform ${
+                    resolvedIsFavorite ? 'fill-rose-500 text-rose-500' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>{resolvedFavoritesCount}</span>
+              </button>
+            )}
+            <div
+              className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm tabular-nums"
+              title="Количество покупок и копирований участниками"
+            >
+              <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" />
+              <span>{item.purchasesCount}</span>
+            </div>
           </div>
         </div>
 

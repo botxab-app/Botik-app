@@ -1,4 +1,14 @@
-import { BotConfig, BrokerApiKeyProfile, BrokerType, MarketplaceAuthorProfile, PresetConfig, PublicMarketplacePreset } from '../types/bot';
+import {
+  BotConfig,
+  BrokerApiKeyProfile,
+  BrokerType,
+  MarketplaceAuthorProfile,
+  PresetConfig,
+  PresetFavoriteScope,
+  PresetFavoritesState,
+  PublicMarketplacePreset
+} from '../types/bot';
+import { createEmptyFavoritesState } from '../utils/presetFavorites';
 import { isMaskedOrEmptyToken, stripRawSecretsFromBotConfig } from '../utils/tokenSecurity';
 import { fetchWithPow } from './powClient';
 import {
@@ -662,6 +672,75 @@ export const botApiService = {
       return { success: true, data: json.data as MarketplaceAuthorProfile };
     } catch (e: any) {
       return { success: false, error: e?.message || 'Ошибка сети при загрузке витрины автора' };
+    }
+  },
+
+  // 16c. Get caller's preset favorites (marketplace, custom, system) and public counts
+  async getPresetFavorites(userId?: string): Promise<PresetFavoritesState> {
+    try {
+      const res = await fetch('/api/marketplace/favorites', {
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      if (!res.ok) return createEmptyFavoritesState();
+      const json = await res.json();
+      if (json?.success && json?.data) {
+        return {
+          marketplace: Array.isArray(json.data.marketplace) ? json.data.marketplace : [],
+          custom: Array.isArray(json.data.custom) ? json.data.custom : [],
+          system: Array.isArray(json.data.system) ? json.data.system : [],
+          counts: {
+            marketplace: json.data.counts?.marketplace || {},
+            system: json.data.counts?.system || {},
+          },
+        };
+      }
+      return createEmptyFavoritesState();
+    } catch (e) {
+      console.warn('API /api/marketplace/favorites error:', e);
+      return createEmptyFavoritesState();
+    }
+  },
+
+  // 16d. Toggle favorite status for a marketplace, custom, or system preset
+  async togglePresetFavorite(
+    scope: PresetFavoriteScope,
+    presetId: string,
+    userId?: string
+  ): Promise<{
+    success: boolean;
+    status?: number;
+    isFavorite?: boolean;
+    favoritesCount?: number;
+    data?: PresetFavoritesState;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/marketplace/favorites/toggle', {
+        method: 'POST',
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include',
+        body: JSON.stringify({ scope, presetId })
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          status: res.status,
+          error: json?.error || `Ошибка обновления избранного (${res.status})`
+        };
+      }
+      return {
+        success: true,
+        isFavorite: Boolean(json.isFavorite),
+        favoritesCount: typeof json.favoritesCount === 'number' ? json.favoritesCount : 0,
+        data: json.data as PresetFavoritesState,
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        error: e?.message || 'Ошибка сети при обновлении избранного'
+      };
     }
   },
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   ShieldCheck, 
   Scale, 
@@ -22,12 +22,17 @@ import {
   Check,
   FlaskConical,
   UserRound,
-  ArrowLeft
+  ArrowLeft,
+  LayoutGrid,
+  List,
+  Heart
 } from 'lucide-react';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
 import {
   MarketplaceAuthorProfile,
   PresetConfig,
+  PresetFavoriteScope,
+  PresetFavoritesState,
   PublicMarketplacePreset,
   VerifiedBacktestSummary
 } from '../../types/bot';
@@ -35,6 +40,11 @@ import { SavedBacktestMeta } from '../../types/backtest';
 import { User } from '../../types/auth';
 import { botApiService } from '../../services/botApiService';
 import { MarketplacePresetCard } from './MarketplacePresetCard';
+import {
+  CustomPresetListRow,
+  MarketplacePresetListRow,
+  SystemPresetListRow
+} from './PresetListRows';
 import { AuthorShowcaseHeader } from './AuthorShowcaseHeader';
 import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
 import { BannerInternalTarget } from '../../types/banner';
@@ -51,6 +61,20 @@ import {
   TRADE_DIRECTION_OPTIONS,
   TradeDirectionFilter
 } from '../../utils/presetTradeMode';
+import {
+  loadPresetViewMode,
+  PresetViewMode,
+  savePresetViewMode
+} from '../../utils/presetViewMode';
+import {
+  applyOptimisticFavoriteToggle,
+  buildFavoriteKey,
+  countFavoritesForTab,
+  createEmptyFavoritesState,
+  getPresetFavoritesCount,
+  isPresetFavorited,
+  mergeServerFavoritesWithPending
+} from '../../utils/presetFavorites';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -91,8 +115,17 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'futures' | 'antigeil'>('all');
   const [tradeModeFilter, setTradeModeFilter] = useState<TradeDirectionFilter>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'purchased' | 'on_sale'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'favorites' | 'purchased' | 'on_sale'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
+  const [viewMode, setViewMode] = useState<PresetViewMode>(() => loadPresetViewMode());
+  const [favoritesState, setFavoritesState] = useState<PresetFavoritesState>(() =>
+    createEmptyFavoritesState()
+  );
+  const pendingFavoriteKeysRef = useRef<Set<string>>(new Set());
+
+  const handleChangeViewMode = (mode: PresetViewMode) => {
+    setViewMode(savePresetViewMode(mode));
+  };
   const [marketplacePresets, setMarketplacePresets] = useState<PublicMarketplacePreset[]>([]);
   const [isLoadingMarketplace, setIsLoadingMarketplace] = useState<boolean>(true);
   const [authorProfile, setAuthorProfile] = useState<MarketplaceAuthorProfile | null>(null);
@@ -124,7 +157,11 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     if (!silent) {
       setIsLoadingMarketplace(true);
     }
-    let items = await botApiService.getMarketplacePresets(currentUser?.id);
+    const [initialItems, serverFavs] = await Promise.all([
+      botApiService.getMarketplacePresets(currentUser?.id),
+      botApiService.getPresetFavorites(currentUser?.id),
+    ]);
+    let items = initialItems;
 
     // Reconcile any local customPresets that have isMarketplace: true
     // if they have at least 1 completed trade/cycle (positive or negative PnL)
@@ -178,6 +215,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       }
     }
 
+    setFavoritesState((prev) =>
+      mergeServerFavoritesWithPending(serverFavs, prev, pendingFavoriteKeysRef.current)
+    );
     setMarketplacePresets(items);
     if (!silent) {
       setIsLoadingMarketplace(false);
@@ -240,7 +280,109 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       setAuthorFilter(null);
       setAuthorProfileError(null);
     }
+    if (tab === 'system' && (statusFilter === 'purchased' || statusFilter === 'on_sale')) {
+      setStatusFilter('all');
+    }
     setActiveFilter(tab);
+  };
+
+  const handleToggleFavorite = async (
+    scope: PresetFavoriteScope,
+    presetId: string,
+    fallbackCount = 0
+  ) => {
+    if (!currentUser?.id) {
+      setStatusBanner({
+        type: 'error',
+        message: 'Войдите в аккаунт, чтобы сохранять понравившиеся настройки в «Избранное»',
+      });
+      return;
+    }
+
+    const pendingKey = buildFavoriteKey(scope, presetId);
+    if (pendingFavoriteKeysRef.current.has(pendingKey)) {
+      return;
+    }
+
+    pendingFavoriteKeysRef.current.add(pendingKey);
+    const prevSnapshot = favoritesState;
+    const optimistic = applyOptimisticFavoriteToggle(prevSnapshot, scope, presetId, fallbackCount);
+    setFavoritesState(optimistic.nextState);
+
+    if (scope === 'marketplace') {
+      setMarketplacePresets((prev) =>
+        prev.map((m) =>
+          m.id === presetId
+            ? { ...m, isFavorite: optimistic.isFavorite, favoritesCount: optimistic.favoritesCount }
+            : m
+        )
+      );
+      setSelectedDetailsItem((prev) =>
+        prev && prev.id === presetId
+          ? { ...prev, isFavorite: optimistic.isFavorite, favoritesCount: optimistic.favoritesCount }
+          : prev
+      );
+    }
+
+    const res = await botApiService.togglePresetFavorite(scope, presetId, currentUser.id);
+    pendingFavoriteKeysRef.current.delete(pendingKey);
+
+    if (!res.success || !res.data) {
+      setFavoritesState((curr) =>
+        mergeServerFavoritesWithPending(prevSnapshot, curr, pendingFavoriteKeysRef.current)
+      );
+      if (scope === 'marketplace') {
+        const revertedFav = isPresetFavorited(prevSnapshot, 'marketplace', presetId);
+        const revertedCount = getPresetFavoritesCount(
+          prevSnapshot,
+          'marketplace',
+          presetId,
+          fallbackCount
+        );
+        setMarketplacePresets((prev) =>
+          prev.map((m) =>
+            m.id === presetId
+              ? { ...m, isFavorite: revertedFav, favoritesCount: revertedCount }
+              : m
+          )
+        );
+        setSelectedDetailsItem((prev) =>
+          prev && prev.id === presetId
+            ? { ...prev, isFavorite: revertedFav, favoritesCount: revertedCount }
+            : prev
+        );
+      }
+      setStatusBanner({
+        type: 'error',
+        message: res.error || 'Не удалось обновить «Избранное»',
+      });
+      return;
+    }
+
+    const serverSnapshot = res.data;
+    setFavoritesState((curr) =>
+      mergeServerFavoritesWithPending(serverSnapshot, curr, pendingFavoriteKeysRef.current)
+    );
+
+    if (scope === 'marketplace') {
+      const confirmedFav = Boolean(res.isFavorite);
+      const confirmedCount =
+        typeof res.favoritesCount === 'number'
+          ? res.favoritesCount
+          : getPresetFavoritesCount(serverSnapshot, 'marketplace', presetId, 0);
+      setMarketplacePresets((prev) =>
+        prev.map((m) =>
+          m.id === presetId
+            ? { ...m, isFavorite: confirmedFav, favoritesCount: confirmedCount }
+            : m
+        )
+      );
+      setSelectedDetailsItem((prev) =>
+        prev && prev.id === presetId
+          ? { ...prev, isFavorite: confirmedFav, favoritesCount: confirmedCount }
+          : prev
+      );
+    }
   };
 
   // Keep activeFilter on 'marketplace' when deep-linked directly to /presets?author=<id>
@@ -323,6 +465,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       if (!matchesTradeModeFilter(item.botType, item.tradeMode, tradeModeFilter)) {
         return false;
       }
+      if (statusFilter === 'favorites') {
+        return isPresetFavorited(favoritesState, 'marketplace', item.id);
+      }
       if (statusFilter === 'purchased') {
         return Boolean(item.isPurchased);
       }
@@ -350,6 +495,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     resolvedAuthorProfile,
     activeAuthorId,
     customPresets,
+    favoritesState,
     botTypeFilter,
     tradeModeFilter,
     statusFilter,
@@ -364,6 +510,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       }
       if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
         return false;
+      }
+      if (statusFilter === 'favorites') {
+        return isPresetFavorited(favoritesState, 'custom', preset.id);
       }
       const isPurchasedCopy = Boolean(
         (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
@@ -384,7 +533,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       return [...list].sort((a, b) => (b.pnlPct ?? -Infinity) - (a.pnlPct ?? -Infinity));
     }
     return list;
-  }, [customPresets, botTypeFilter, tradeModeFilter, statusFilter, sortBy, currentUser?.id]);
+  }, [customPresets, favoritesState, botTypeFilter, tradeModeFilter, statusFilter, sortBy, currentUser?.id]);
 
   const filteredSystemPresets = useMemo(() => {
     return DEFAULT_PRESETS.filter((preset) => {
@@ -395,9 +544,27 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
         return false;
       }
+      if (statusFilter === 'favorites') {
+        return isPresetFavorited(favoritesState, 'system', preset.id);
+      }
       return true;
     });
-  }, [botTypeFilter, tradeModeFilter]);
+  }, [favoritesState, botTypeFilter, tradeModeFilter, statusFilter]);
+
+  const tabFavoritesCount = useMemo(() => {
+    const activeMarketplaceSource = activeAuthorId
+      ? resolvedAuthorProfile?.presets ||
+        marketplacePresets.filter((item) => item.authorId === activeAuthorId)
+      : marketplacePresets;
+
+    return countFavoritesForTab({
+      state: favoritesState,
+      activeTab: activeFilter,
+      marketplaceIds: new Set(activeMarketplaceSource.map((m) => m.id)),
+      customIds: new Set(customPresets.map((p) => p.id)),
+      systemIds: new Set(DEFAULT_PRESETS.map((p) => p.id)),
+    });
+  }, [favoritesState, activeFilter, activeAuthorId, resolvedAuthorProfile, marketplacePresets, customPresets]);
 
   const getIcon = (
     iconName: string,
@@ -720,19 +887,57 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           </p>
         </div>
 
-        {onOpenCreatePreset && availableBotsCount > 0 && (
-          <div className="flex items-center shrink-0">
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
+          {/* View Mode Toggle (Grid / List) */}
+          <div
+            className="inline-flex items-center p-1 rounded-xl bg-gray-100 dark:bg-slate-800/90 border border-gray-200/80 dark:border-slate-700/70 shrink-0"
+            role="group"
+            aria-label="Режим отображения шаблонов"
+          >
+            <button
+              type="button"
+              onClick={() => handleChangeViewMode('grid')}
+              aria-pressed={viewMode === 'grid'}
+              title="Отображение плиткой (карточки)"
+              aria-label="Отображение плиткой"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                viewMode === 'grid'
+                  ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-2xs'
+                  : 'text-gray-500 hover:text-gray-800 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Плитка</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleChangeViewMode('list')}
+              aria-pressed={viewMode === 'list'}
+              title="Отображение списком"
+              aria-label="Отображение списком"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                viewMode === 'list'
+                  ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-2xs'
+                  : 'text-gray-500 hover:text-gray-800 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <List className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Список</span>
+            </button>
+          </div>
+
+          {onOpenCreatePreset && availableBotsCount > 0 && (
             <button
               type="button"
               onClick={onOpenCreatePreset}
               title="Продать или сохранить шаблон из настроек вашего робота"
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-600 dark:hover:bg-indigo-600 text-indigo-700 dark:text-indigo-300 hover:text-white dark:hover:text-white border border-indigo-200 dark:border-indigo-800/80 hover:border-indigo-600 font-bold text-xs shadow-2xs transition-all cursor-pointer whitespace-nowrap"
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-600 dark:hover:bg-indigo-600 text-indigo-700 dark:text-indigo-300 hover:text-white dark:hover:text-white border border-indigo-200 dark:border-indigo-800/80 hover:border-indigo-600 font-bold text-xs shadow-2xs transition-all cursor-pointer whitespace-nowrap"
             >
               <BookmarkPlus className="w-4 h-4 shrink-0" />
               <span>+ Продать / Сохранить</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* PROMO BANNER CAROUSEL (hidden in dedicated Author Showcase mode so author header is above the fold) */}
@@ -773,13 +978,13 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       )}
 
       {/* MAIN TABS BAR & SUB-FILTERS */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-gray-200 dark:border-slate-800 pb-3">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 xl:gap-3 border-b border-gray-200 dark:border-slate-800 pb-3">
         {/* 1st Level Tabs: Compact Variant A (fits 1 row on mobile without scroll), borderless in dark mode */}
-        <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 w-full sm:w-auto">
+        <div className="grid grid-cols-4 sm:flex sm:items-center gap-1 sm:gap-1.5 w-full sm:w-auto shrink-0">
           <button
             type="button"
             onClick={() => handleSwitchMainTab('marketplace')}
-            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'marketplace'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                 : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
@@ -791,7 +996,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           <button
             type="button"
             onClick={() => handleSwitchMainTab('custom')}
-            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'custom'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                 : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
@@ -803,7 +1008,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           <button
             type="button"
             onClick={() => handleSwitchMainTab('system')}
-            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'system'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                 : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
@@ -815,7 +1020,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           <button
             type="button"
             onClick={() => handleSwitchMainTab('all')}
-            className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'all'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
                 : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
@@ -826,8 +1031,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         </div>
 
         {/* SUB-FILTERS & SORTING (VISIBLE ON ALL TABS) */}
-        <div className="flex flex-wrap items-center justify-between sm:justify-start lg:justify-end gap-1.5 sm:gap-2">
-          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold" role="group" aria-label="Фильтр по типу стратегии">
+        <div className="flex flex-wrap items-center justify-between sm:justify-start xl:justify-end gap-1.5 xl:gap-1">
+          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0" role="group" aria-label="Фильтр по типу стратегии">
             <button
               type="button"
               onClick={() => {
@@ -836,7 +1041,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 setStatusFilter('all');
               }}
               aria-pressed={botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all'}
-              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all'
                   ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
                   : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
@@ -848,7 +1053,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'multik' ? 'all' : 'multik')}
               aria-pressed={botTypeFilter === 'multik'}
-              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'multik'
                   ? 'bg-purple-600 text-white'
                   : 'text-purple-600 dark:text-purple-400 hover:text-purple-700'
@@ -860,7 +1065,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'futures' ? 'all' : 'futures')}
               aria-pressed={botTypeFilter === 'futures'}
-              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'futures'
                   ? 'bg-cyan-600 text-white'
                   : 'text-cyan-700 dark:text-cyan-400 hover:text-cyan-800'
@@ -872,7 +1077,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'antigeil' ? 'all' : 'antigeil')}
               aria-pressed={botTypeFilter === 'antigeil'}
-              className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'antigeil'
                   ? 'bg-blue-600 text-white'
                   : 'text-blue-600 dark:text-blue-400 hover:text-blue-700'
@@ -882,10 +1087,10 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             </button>
           </div>
 
-          <span className="hidden sm:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80" aria-hidden="true" />
+          <span className="hidden sm:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80 shrink-0" aria-hidden="true" />
 
           <div
-            className="inline-flex items-center gap-0.5 text-[11px] font-bold"
+            className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0"
             role="group"
             aria-label="Фильтр по направлению торговли"
           >
@@ -899,7 +1104,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   title={meta.tooltip}
                   aria-pressed={isActive}
                   onClick={() => setTradeModeFilter(isActive ? 'all' : dir)}
-                  className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                  className={`px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
                     isActive ? meta.filterActiveClassName : meta.filterIdleClassName
                   }`}
                 >
@@ -909,41 +1114,69 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             })}
           </div>
 
-          {activeFilter !== 'system' && (
-            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
-              <button
-                type="button"
-                onClick={() => setStatusFilter(statusFilter === 'purchased' ? 'all' : 'purchased')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  statusFilter === 'purchased'
-                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+          <span className="hidden xl:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80 shrink-0" aria-hidden="true" />
+
+          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0" role="group" aria-label="Фильтр по статусу">
+            <button
+              type="button"
+              data-testid="filter-favorites-btn"
+              aria-pressed={statusFilter === 'favorites'}
+              onClick={() => setStatusFilter(statusFilter === 'favorites' ? 'all' : 'favorites')}
+              className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                statusFilter === 'favorites'
+                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
+                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+              }`}
+            >
+              <Heart
+                className={`w-3 h-3 shrink-0 ${
+                  statusFilter === 'favorites' ? 'fill-rose-500 text-rose-500' : 'text-rose-500'
                 }`}
-              >
-                <CheckCircle2 className="w-3 h-3 shrink-0 text-amber-500" />
-                <span>Куплено</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setStatusFilter(statusFilter === 'on_sale' ? 'all' : 'on_sale')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  statusFilter === 'on_sale'
-                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              >
-                <Sparkles className="w-3 h-3 shrink-0 text-amber-500" />
-                <span>На продаже</span>
-              </button>
-            </div>
-          )}
+                aria-hidden="true"
+              />
+              <span>
+                Избранное{tabFavoritesCount > 0 ? ` (${tabFavoritesCount})` : ''}
+              </span>
+            </button>
+
+            {activeFilter !== 'system' && (
+              <>
+                <button
+                  type="button"
+                  aria-pressed={statusFilter === 'purchased'}
+                  onClick={() => setStatusFilter(statusFilter === 'purchased' ? 'all' : 'purchased')}
+                  className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    statusFilter === 'purchased'
+                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3 h-3 shrink-0 text-amber-500" />
+                  <span>Куплено</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={statusFilter === 'on_sale'}
+                  onClick={() => setStatusFilter(statusFilter === 'on_sale' ? 'all' : 'on_sale')}
+                  className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    statusFilter === 'on_sale'
+                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3 shrink-0 text-amber-500" />
+                  <span>На продаже</span>
+                </button>
+              </>
+            )}
+          </div>
 
           {activeFilter !== 'system' && (
-            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
+            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0">
               <button
                 type="button"
                 onClick={() => setSortBy('popular')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                   sortBy === 'popular'
                     ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
                     : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
@@ -955,7 +1188,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setSortBy('pnl')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                   sortBy === 'pnl'
                     ? 'bg-gray-200/70 dark:bg-slate-800 text-emerald-600 dark:text-emerald-400'
                     : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
@@ -1027,25 +1260,40 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               </div>
 
               {isLoadingMarketplace && !resolvedAuthorProfile ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {[1, 2, 3].map((n) => (
-                    <div
-                      key={n}
-                      className="h-[270px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5"
-                    />
-                  ))}
-                </div>
+                viewMode === 'list' ? (
+                  <div className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] rounded-2xl overflow-hidden divide-y divide-gray-100 dark:divide-[#152036]">
+                    {[1, 2, 3].map((n) => (
+                      <div
+                        key={n}
+                        className="h-[72px] bg-gray-50/70 dark:bg-slate-900/50 animate-pulse px-4 py-3.5"
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {[1, 2, 3].map((n) => (
+                      <div
+                        key={n}
+                        className="h-[270px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5"
+                      />
+                    ))}
+                  </div>
+                )
               ) : filteredMarketplace.length === 0 ? (
                 <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
                   <p className="text-sm font-bold text-gray-900 dark:text-white">
-                    {resolvedAuthorProfile
-                      ? `У автора ${resolvedAuthorProfile.authorName} нет настроек по выбранному фильтру`
-                      : 'В этой категории пока нет шаблонов'}
+                    {statusFilter === 'favorites'
+                      ? 'В избранном на витрине пока нет настроек'
+                      : resolvedAuthorProfile
+                        ? `У автора ${resolvedAuthorProfile.authorName} нет настроек по выбранному фильтру`
+                        : 'В этой категории пока нет шаблонов'}
                   </p>
                   <p className="text-xs text-gray-500 dark:text-slate-400">
-                    {resolvedAuthorProfile
-                      ? 'Сбросьте фильтр стратегии, направления или статуса, чтобы увидеть все опубликованные сетапы автора.'
-                      : 'Попробуйте изменить фильтр стратегии или направления, либо станьте первым, кто выставит свой сетап на продажу за бонусы!'}
+                    {statusFilter === 'favorites'
+                      ? 'Нажмите на иконку сердца на понравившейся карточке витрины, чтобы быстро возвращаться к ней позже.'
+                      : resolvedAuthorProfile
+                        ? 'Сбросьте фильтр стратегии, направления или статуса, чтобы увидеть все опубликованные сетапы автора.'
+                        : 'Попробуйте изменить фильтр стратегии или направления, либо станьте первым, кто выставит свой сетап на продажу за бонусы!'}
                   </p>
                   {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
                     <button
@@ -1061,24 +1309,81 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     </button>
                   )}
                 </div>
+              ) : viewMode === 'list' ? (
+                <div
+                  data-testid="marketplace-list-container"
+                  className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-[#152036]"
+                >
+                  <div className="hidden lg:grid lg:grid-cols-[minmax(220px,2fr)_minmax(145px,1.1fr)_minmax(155px,1.1fr)_minmax(220px,1.5fr)_minmax(185px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-[#0B1324] text-[11px] font-semibold text-gray-500 dark:text-slate-400">
+                    <div>Стратегия и автор</div>
+                    <div>Тип · Тикер · Режим</div>
+                    <div>Доходность</div>
+                    <div>Метрики</div>
+                    <div className="text-right">Действие</div>
+                  </div>
+                  {filteredMarketplace.map((item) => {
+                    const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
+                    const itemFavCount = getPresetFavoritesCount(
+                      favoritesState,
+                      'marketplace',
+                      item.id,
+                      item.favoritesCount ?? 0
+                    );
+                    return (
+                      <MarketplacePresetListRow
+                        key={item.id}
+                        item={item}
+                        onCopyOrBuy={handleCardCopyOrBuy}
+                        onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                        onSelectAuthor={handleOpenAuthorShowcase}
+                        authorPresetsCount={authorPresetCounts[item.authorId] || 1}
+                        isAuthorFiltered={Boolean(activeAuthorId)}
+                        onViewBacktest={(clickedItem) =>
+                          setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                        }
+                        onUnpublish={handleUnpublishFromMarketplace}
+                        isFavorite={isItemFav}
+                        favoritesCount={itemFavCount}
+                        onToggleFavorite={(target) =>
+                          handleToggleFavorite('marketplace', target.id, itemFavCount)
+                        }
+                        isBuying={buyingId === item.id}
+                      />
+                    );
+                  })}
+                </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {filteredMarketplace.map((item) => (
-                    <MarketplacePresetCard
-                      key={item.id}
-                      item={item}
-                      onCopyOrBuy={handleCardCopyOrBuy}
-                      onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
-                      onSelectAuthor={handleOpenAuthorShowcase}
-                      authorPresetsCount={authorPresetCounts[item.authorId] || 1}
-                      isAuthorFiltered={Boolean(activeAuthorId)}
-                      onViewBacktest={(clickedItem) =>
-                        setInspectBacktestTarget({ marketplaceId: clickedItem.id })
-                      }
-                      onUnpublish={handleUnpublishFromMarketplace}
-                      isBuying={buyingId === item.id}
-                    />
-                  ))}
+                  {filteredMarketplace.map((item) => {
+                    const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
+                    const itemFavCount = getPresetFavoritesCount(
+                      favoritesState,
+                      'marketplace',
+                      item.id,
+                      item.favoritesCount ?? 0
+                    );
+                    return (
+                      <MarketplacePresetCard
+                        key={item.id}
+                        item={item}
+                        onCopyOrBuy={handleCardCopyOrBuy}
+                        onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                        onSelectAuthor={handleOpenAuthorShowcase}
+                        authorPresetsCount={authorPresetCounts[item.authorId] || 1}
+                        isAuthorFiltered={Boolean(activeAuthorId)}
+                        onViewBacktest={(clickedItem) =>
+                          setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                        }
+                        onUnpublish={handleUnpublishFromMarketplace}
+                        isFavorite={isItemFav}
+                        favoritesCount={itemFavCount}
+                        onToggleFavorite={(target) =>
+                          handleToggleFavorite('marketplace', target.id, itemFavCount)
+                        }
+                        isBuying={buyingId === item.id}
+                      />
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -1125,9 +1430,15 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             </div>
           ) : filteredCustomPresets.length === 0 ? (
             <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
-              <p className="text-sm font-bold text-gray-900 dark:text-white">По выбранному фильтру шаблонов не найдено</p>
+              <p className="text-sm font-bold text-gray-900 dark:text-white">
+                {statusFilter === 'favorites'
+                  ? 'В избранном среди ваших шаблонов пока ничего нет'
+                  : 'По выбранному фильтру шаблонов не найдено'}
+              </p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Попробуйте переключить фильтр типа стратегии, направления или статуса («Куплено» / «На продаже»).
+                {statusFilter === 'favorites'
+                  ? 'Отметьте сердечком нужные шаблоны в разделе «Мои», чтобы закрепить их в избранном.'
+                  : 'Попробуйте переключить фильтр типа стратегии, направления или статуса («Избранное» / «Куплено» / «На продаже»).'}
               </p>
               {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
                 <button
@@ -1142,6 +1453,58 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   Сбросить фильтры
                 </button>
               )}
+            </div>
+          ) : viewMode === 'list' ? (
+            <div
+              data-testid="custom-presets-list-container"
+              className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-slate-800/70"
+            >
+              <div className="hidden lg:grid lg:grid-cols-[minmax(230px,2.1fr)_minmax(150px,1.15fr)_minmax(240px,1.9fr)_minmax(195px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-slate-800/50 text-[11px] font-semibold text-gray-500 dark:text-slate-400">
+                <div>Шаблон</div>
+                <div>Тип · Тикер · Режим</div>
+                <div>Параметры и публикация</div>
+                <div className="text-right">Действия</div>
+              </div>
+              {filteredCustomPresets.map((preset) => {
+                const isPurchasedCopy = Boolean(
+                  (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
+                    preset.id?.startsWith('purchased-')
+                );
+                const isCustomFav = isPresetFavorited(favoritesState, 'custom', preset.id);
+                return (
+                  <CustomPresetListRow
+                    key={preset.id}
+                    preset={preset}
+                    iconNode={getIcon(preset.icon, true, preset)}
+                    isPurchasedCopy={isPurchasedCopy}
+                    authorPresetsCount={preset.authorId ? authorPresetCounts[preset.authorId] || 0 : 0}
+                    publishPrice={publishPriceMap[preset.id] ?? 25}
+                    isPublishing={publishingPresetId === preset.id}
+                    onPublishPriceChange={(price) =>
+                      setPublishPriceMap((prev) => ({
+                        ...prev,
+                        [preset.id]: price
+                      }))
+                    }
+                    onPublish={handlePublishExistingCustomPreset}
+                    onOpenAuthor={handleOpenAuthorShowcase}
+                    onInspectBacktest={(targetPreset, purchased) => {
+                      if (purchased && targetPreset.purchasedFromId) {
+                        setInspectBacktestTarget({ marketplaceId: targetPreset.purchasedFromId });
+                      } else if (targetPreset.isMarketplace && targetPreset.marketplaceId) {
+                        setInspectBacktestTarget({ marketplaceId: targetPreset.marketplaceId });
+                      } else if (targetPreset.verifiedBacktestId) {
+                        setInspectBacktestTarget({ savedBacktestId: targetPreset.verifiedBacktestId });
+                      }
+                    }}
+                    onEdit={handleOpenEditCustomPreset}
+                    onDelete={onDeleteCustomPreset}
+                    isFavorite={isCustomFav}
+                    onToggleFavorite={(target) => handleToggleFavorite('custom', target.id)}
+                    onApply={onApplyPreset}
+                  />
+                );
+              })}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1190,6 +1553,34 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {(() => {
+                            const isCustomFav = isPresetFavorited(favoritesState, 'custom', preset.id);
+                            return (
+                              <button
+                                type="button"
+                                data-testid={`favorite-custom-${preset.id}`}
+                                onClick={() => handleToggleFavorite('custom', preset.id)}
+                                aria-pressed={isCustomFav}
+                                aria-label={
+                                  isCustomFav
+                                    ? `Убрать «${preset.name}» из избранного`
+                                    : `Добавить «${preset.name}» в избранное`
+                                }
+                                title={isCustomFav ? 'Убрать из избранного' : 'Добавить в избранное'}
+                                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                  isCustomFav
+                                    ? 'text-rose-500 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-950/70'
+                                    : 'text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                                }`}
+                              >
+                                <Heart
+                                  className={`w-4 h-4 ${isCustomFav ? 'fill-rose-500 text-rose-500' : ''}`}
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            );
+                          })()}
+
                           <button
                             type="button"
                             onClick={() => handleOpenEditCustomPreset(preset)}
@@ -1469,16 +1860,23 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
           {filteredSystemPresets.length === 0 ? (
             <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
-              <p className="text-sm font-bold text-gray-900 dark:text-white">В базовых шаблонах нет стратегий по выбранному фильтру</p>
-              <p className="text-xs text-gray-500 dark:text-slate-400">
-                Базовые шаблоны работают в режиме ANTIGEIL (LONG). Сбросьте фильтры или загляните на «Витрину».
+              <p className="text-sm font-bold text-gray-900 dark:text-white">
+                {statusFilter === 'favorites'
+                  ? 'В избранном среди базовых шаблонов пока ничего нет'
+                  : 'В базовых шаблонах нет стратегий по выбранному фильтру'}
               </p>
-              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all') && (
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                {statusFilter === 'favorites'
+                  ? 'Нажмите на сердце в карточке базового шаблона, чтобы сохранить его в «Избранное».'
+                  : 'Базовые шаблоны работают в режиме ANTIGEIL (LONG). Сбросьте фильтры или загляните на «Витрину».'}
+              </p>
+              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
                 <button
                   type="button"
                   onClick={() => {
                     setBotTypeFilter('all');
                     setTradeModeFilter('all');
+                    setStatusFilter('all');
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
                 >
@@ -1486,10 +1884,41 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 </button>
               )}
             </div>
+          ) : viewMode === 'list' ? (
+            <div
+              data-testid="system-presets-list-container"
+              className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-slate-800/70"
+            >
+              <div className="hidden lg:grid lg:grid-cols-[minmax(230px,2.2fr)_minmax(150px,1.15fr)_minmax(240px,1.9fr)_minmax(140px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-slate-800/50 text-[11px] font-semibold text-gray-500 dark:text-slate-400">
+                <div>Базовый шаблон</div>
+                <div>Тип · Режим · Профиль</div>
+                <div>Параметры</div>
+                <div className="text-right">Действие</div>
+              </div>
+              {filteredSystemPresets.map((preset) => {
+                const isSysFav = isPresetFavorited(favoritesState, 'system', preset.id);
+                const sysFavCount = getPresetFavoritesCount(favoritesState, 'system', preset.id, 0);
+                return (
+                  <SystemPresetListRow
+                    key={preset.id}
+                    preset={preset}
+                    iconNode={getIcon(preset.icon)}
+                    isFavorite={isSysFav}
+                    favoritesCount={sysFavCount}
+                    onToggleFavorite={(target) =>
+                      handleToggleFavorite('system', target.id, sysFavCount)
+                    }
+                    onApply={onApplyPreset}
+                  />
+                );
+              })}
+            </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
               {filteredSystemPresets.map((preset) => {
                 const directionMeta = getTradeDirectionBadgeMeta(preset.botType, preset.tradeMode);
+                const isSysFav = isPresetFavorited(favoritesState, 'system', preset.id);
+                const sysFavCount = getPresetFavoritesCount(favoritesState, 'system', preset.id, 0);
                 return (
                 <div
                   key={preset.id}
@@ -1497,7 +1926,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 >
                   <div className="space-y-3">
                     
-                    {/* TOP ROW: ICON + TITLE */}
+                    {/* TOP ROW: ICON + TITLE + FAVORITE */}
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-100 dark:border-transparent flex items-center justify-center shrink-0">
@@ -1508,6 +1937,34 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <span className="text-xs text-gray-500 dark:text-slate-400 line-clamp-2">{preset.description}</span>
                         </div>
                       </div>
+
+                      <button
+                        type="button"
+                        data-testid={`favorite-system-${preset.id}`}
+                        onClick={() => handleToggleFavorite('system', preset.id, sysFavCount)}
+                        aria-pressed={isSysFav}
+                        aria-label={
+                          isSysFav
+                            ? `Убрать «${preset.name}» из избранного`
+                            : `Добавить «${preset.name}» в избранное`
+                        }
+                        title={
+                          isSysFav
+                            ? `Убрать из избранного (в избранном у ${sysFavCount})`
+                            : `Добавить в избранное (в избранном у ${sysFavCount})`
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold tabular-nums transition-colors cursor-pointer shrink-0 ${
+                          isSysFav
+                            ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/80'
+                            : 'text-gray-400 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/35'
+                        }`}
+                      >
+                        <Heart
+                          className={`w-4 h-4 ${isSysFav ? 'fill-rose-500 text-rose-500' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>{sysFavCount}</span>
+                      </button>
                     </div>
 
                     {/* BADGES ROW */}
@@ -1593,7 +2050,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           onClick={() => setSelectedDetailsItem(null)}
         >
           <div
-            className="bg-white dark:bg-[#0B1120] border border-gray-200 dark:border-[#1E2D4A] rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-5 text-gray-900 dark:text-white"
+            className="bg-white dark:bg-[#0B1120] border border-gray-200 dark:border-[#1E2D4A] rounded-3xl shadow-2xl max-w-lg w-full p-6 space-y-5 text-gray-900 dark:text-white"
             onClick={(e) => e.stopPropagation()}
           >
             {/* MODAL HEADER */}
@@ -1774,37 +2231,82 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             )}
 
             {/* FOOTER ACTIONS */}
-            <div className="flex items-center justify-end gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => setSelectedDetailsItem(null)}
-                className="px-4 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                Закрыть
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = selectedDetailsItem;
-                  setSelectedDetailsItem(null);
-                  handleCardCopyOrBuy(target);
-                }}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-all cursor-pointer shadow-sm flex items-center gap-1.5"
-              >
-                {selectedDetailsItem.isPurchased || selectedDetailsItem.isAuthor ? (
-                  <span>Скопировать сетап</span>
-                ) : selectedDetailsItem.priceBonus > 0 ? (
-                  <>
-                    <span>Скопировать за</span>
-                    <span className="inline-flex items-center gap-0.5 font-extrabold text-amber-300">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      {selectedDetailsItem.priceBonus}
-                    </span>
-                  </>
-                ) : (
-                  <span>Скопировать (Бесплатно)</span>
-                )}
-              </button>
+            <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 pt-1">
+              {(() => {
+                const detailsIsFav = isPresetFavorited(
+                  favoritesState,
+                  'marketplace',
+                  selectedDetailsItem.id
+                );
+                const detailsFavCount = getPresetFavoritesCount(
+                  favoritesState,
+                  'marketplace',
+                  selectedDetailsItem.id,
+                  selectedDetailsItem.favoritesCount ?? 0
+                );
+                return (
+                  <button
+                    type="button"
+                    data-testid="details-modal-favorite-btn"
+                    onClick={() =>
+                      handleToggleFavorite('marketplace', selectedDetailsItem.id, detailsFavCount)
+                    }
+                    aria-pressed={detailsIsFav}
+                    aria-label={
+                      detailsIsFav
+                        ? `Убрать «${selectedDetailsItem.name}» из избранного`
+                        : `Добавить «${selectedDetailsItem.name}» в избранное`
+                    }
+                    className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      detailsIsFav
+                        ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200/80 dark:border-rose-900/60 hover:bg-rose-100 dark:hover:bg-rose-950/80'
+                        : 'bg-gray-100 hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/40 text-gray-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 border border-transparent'
+                    }`}
+                  >
+                    <Heart
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        detailsIsFav ? 'fill-rose-500 text-rose-500' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{detailsIsFav ? 'В избранном' : 'В избранное'}</span>
+                    <span className="font-mono opacity-80">({detailsFavCount})</span>
+                  </button>
+                );
+              })()}
+
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDetailsItem(null)}
+                  className="px-4 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                >
+                  Закрыть
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = selectedDetailsItem;
+                    setSelectedDetailsItem(null);
+                    handleCardCopyOrBuy(target);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs whitespace-nowrap shrink-0 transition-all cursor-pointer shadow-sm inline-flex items-center justify-center gap-1.5"
+                >
+                  {selectedDetailsItem.isPurchased || selectedDetailsItem.isAuthor ? (
+                    <span>Скопировать сетап</span>
+                  ) : selectedDetailsItem.priceBonus > 0 ? (
+                    <>
+                      <span>Скопировать за</span>
+                      <span className="inline-flex items-center gap-0.5 font-extrabold text-amber-300">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {selectedDetailsItem.priceBonus}
+                      </span>
+                    </>
+                  ) : (
+                    <span>Скопировать (Бесплатно)</span>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </div>

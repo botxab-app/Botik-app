@@ -23,6 +23,7 @@ import { telegramService } from './notifications/telegramService';
 import { bonusService } from './bonusService';
 import { dailyDigestService } from './notifications/dailyDigestService';
 import { marketplaceService } from './marketplaceService';
+import { presetFavoritesService } from './presetFavoritesService';
 import { statisticsService } from './statisticsService';
 import { bannerService } from './bannerService';
 import { robokassaService } from './robokassaService';
@@ -1883,9 +1884,17 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Пользователь не найден. Пожалуйста, выполните вход' });
     }
 
-    if (Array.isArray(customPresets) && customPresets.length > 0) {
-      bonusService.awardActivity(updated.id, 'CREATE_PRESET').catch(() => {});
-      marketplaceService.syncUserMarketplacePresets(updated.id);
+    if (Array.isArray(customPresets)) {
+      if (customPresets.length > 0) {
+        bonusService.awardActivity(updated.id, 'CREATE_PRESET').catch(() => {});
+        marketplaceService.syncUserMarketplacePresets(updated.id);
+      }
+      const validCustomIds = new Set<string>(
+        customPresets
+          .map((p: any) => (p && typeof p.id === 'string' ? p.id.trim() : ''))
+          .filter(Boolean)
+      );
+      presetFavoritesService.pruneUserCustomFavorites(updated.id, validCustomIds).catch(() => {});
     }
 
     // Sync to long_bot_config.json for active Python runners (with AES-256-GCM encrypted token & 0600 permissions)
@@ -5167,6 +5176,79 @@ apiRouter.get('/marketplace/authors/:authorId', (req: Request, res: Response) =>
     res.json({ success: true, data: result.data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки витрины автора' });
+  }
+});
+
+// 1c. Get caller's preset favorites (marketplace, custom, system) and public aggregate counts (marketplace, system)
+apiRouter.get('/marketplace/favorites', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    const validMarketplaceIds = marketplaceService.getExistingMarketplaceIds();
+    const validCustomIds = caller.user
+      ? new Set<string>(
+          (Array.isArray(caller.user.customPresets) ? caller.user.customPresets : [])
+            .map((p: any) => (p && typeof p.id === 'string' ? p.id.trim() : ''))
+            .filter(Boolean)
+        )
+      : undefined;
+
+    const snapshot = presetFavoritesService.getFavoritesSnapshot(caller.user?.id, {
+      validMarketplaceIds,
+      validCustomIds,
+    });
+    res.json({ success: true, data: snapshot });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки избранного' });
+  }
+});
+
+// 1d. Toggle a preset favorite (marketplace, custom, or system) for the authenticated user
+apiRouter.post('/marketplace/favorites/toggle', async (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    if (!caller.user) {
+      return res.status(401).json({
+        success: false,
+        error: 'Войдите в аккаунт, чтобы сохранять настройки в «Избранное»',
+      });
+    }
+
+    const { scope, presetId } = req.body || {};
+    const freshUser = userStore.findById(caller.user.id) || caller.user;
+    const userCustomIds = new Set<string>(
+      (Array.isArray(freshUser.customPresets) ? freshUser.customPresets : [])
+        .map((p: any) => (p && typeof p.id === 'string' ? p.id.trim() : ''))
+        .filter(Boolean)
+    );
+    const validMarketplaceIds = marketplaceService.getExistingMarketplaceIds();
+
+    const result = await presetFavoritesService.toggleFavorite(
+      caller.user.id,
+      scope,
+      presetId,
+      {
+        marketplaceExists: (id) => marketplaceService.hasPreset(id),
+        customExists: (id) => userCustomIds.has(id),
+        validMarketplaceIds,
+        validCustomIds: userCustomIds,
+      }
+    );
+
+    if (!result.success) {
+      return res.status(result.status || 400).json({
+        success: false,
+        error: result.error || 'Не удалось обновить избранное',
+      });
+    }
+
+    res.json({
+      success: true,
+      isFavorite: result.isFavorite,
+      favoritesCount: result.favoritesCount,
+      data: result.snapshot,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка сохранения избранного' });
   }
 });
 

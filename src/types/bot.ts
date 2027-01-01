@@ -385,6 +385,18 @@ export interface PresetConfig {
   verifiedBacktestSummary?: VerifiedBacktestSummary;
 }
 
+export type PresetFavoriteScope = 'marketplace' | 'custom' | 'system';
+
+export interface PresetFavoritesState {
+  marketplace: string[];
+  custom: string[];
+  system: string[];
+  counts: {
+    marketplace: Record<string, number>;
+    system: Record<string, number>;
+  };
+}
+
 export interface PublicMarketplacePreset {
   id: string;
   name: string;
@@ -404,6 +416,8 @@ export interface PublicMarketplacePreset {
   recommendedWallet: number;
   maxPositionPercent: number;
   purchasesCount: number;
+  favoritesCount?: number;
+  isFavorite?: boolean;
   sparkline: number[];
   createdAt: string;
   isPurchased?: boolean;

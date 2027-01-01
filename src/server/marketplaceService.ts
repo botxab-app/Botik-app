@@ -14,6 +14,7 @@ import {
   VerifiedBacktestSummary
 } from '../types/bot';
 import { resolvePresetTradeMode } from '../utils/presetTradeMode';
+import { presetFavoritesService } from './presetFavoritesService';
 
 function buildVerifiedBacktestSummary(
   rec: Pick<
@@ -682,6 +683,15 @@ class MarketplaceService {
     }
   }
 
+  public hasPreset(marketplaceId: string): boolean {
+    if (!marketplaceId || typeof marketplaceId !== 'string') return false;
+    return this.cache.has(marketplaceId.trim());
+  }
+
+  public getExistingMarketplaceIds(): Set<string> {
+    return new Set(this.cache.keys());
+  }
+
   /**
    * Returns public marketplace presets with sensitive parameters stripped for unpurchased items.
    * Optionally filtered by exact authorId.
@@ -732,6 +742,8 @@ class MarketplaceService {
         recommendedWallet: cfg.recommendedWallet || 50000,
         maxPositionPercent: cfg.maxPositionPercent || 50,
         purchasesCount: rec.purchasesCount,
+        favoritesCount: presetFavoritesService.getFavoritesCount('marketplace', rec.id),
+        isFavorite: presetFavoritesService.isFavorite(callerUserId, 'marketplace', rec.id),
         sparkline: Array.isArray(rec.sparkline) && rec.sparkline.length > 2 ? rec.sparkline : buildSmoothSparkline(rec.pnlPct),
         createdAt: rec.createdAt,
         isPurchased,
@@ -1140,6 +1152,7 @@ class MarketplaceService {
 
     this.cache.delete(marketplaceId);
     this.saveToDisk();
+    await presetFavoritesService.removeTargetFavorites('marketplace', marketplaceId);
 
     if (isPostgresConfigured()) {
       try {

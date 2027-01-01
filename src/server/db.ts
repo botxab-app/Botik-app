@@ -237,6 +237,14 @@ export async function initPostgresSchema(): Promise<boolean> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS preset_favorites (
+        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        scope VARCHAR(24) NOT NULL,
+        preset_id VARCHAR(160) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, scope, preset_id)
+      );
+
       CREATE TABLE IF NOT EXISTS bot_trades (
         id VARCHAR(128) PRIMARY KEY,
         user_id VARCHAR(128) NOT NULL,
@@ -400,6 +408,8 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
       CREATE INDEX IF NOT EXISTS idx_marketplace_presets_created ON marketplace_presets(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_marketplace_presets_author_id ON marketplace_presets(author_id);
+      CREATE INDEX IF NOT EXISTS idx_preset_favorites_user ON preset_favorites(user_id);
+      CREATE INDEX IF NOT EXISTS idx_preset_favorites_target ON preset_favorites(scope, preset_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_user_id ON bot_trades(user_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_bot_id ON bot_trades(bot_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_created_at ON bot_trades(created_at DESC);
