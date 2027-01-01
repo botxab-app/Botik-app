@@ -1756,6 +1756,8 @@ export default function App() {
                 }}
                 userId={currentUser?.id}
                 bots={configs}
+                twoFactorEnabled={Boolean(currentUser?.twoFactorEnabled)}
+                twoFactorMethod={currentUser?.twoFactorMethod ?? null}
               />
             )}
 

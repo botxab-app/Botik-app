@@ -15,6 +15,16 @@ import {
   extractDeviceTokenFromCookieHeader,
   hashDeviceToken,
 } from './devicePinService';
+import {
+  twoFactorService,
+  TwoFactorError,
+  getTwoFactorMethodLabel,
+  isValidTwoFactorMethod,
+  isValidActionPurpose,
+  maskEmailFor2FA,
+  TwoFactorMethod,
+  TwoFactorActionPurpose,
+} from './twoFactorService';
 import { emailService } from './emailService';
 import { analyticsStore } from './analyticsStore';
 import { signSessionToken, verifySessionToken, getSessionTtlSeconds, SHORT_SESSION_TTL_MS, encryptSensitive, decryptSensitive, maskToken } from './cryptoService';
@@ -2115,8 +2125,119 @@ apiRouter.get('/user/broker-keys', (req: Request, res: Response) => {
   }
 });
 
-// 9f3. Save or update named broker key (AES-256-GCM encrypted on server)
-apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
+// Helper: deliver 6-digit OTP via Email or Telegram for 2FA
+async function deliverTwoFactorOtp(
+  user: { id: string; email: string; name?: string; telegramChatId?: string },
+  method: TwoFactorMethod,
+  code: string,
+  purpose: 'login' | 'setup' | 'broker_token' | 'disable_2fa' | 'regenerate_recovery'
+): Promise<{ delivered: boolean; simulated: boolean; rateLimited?: boolean; error?: string }> {
+  if (method === 'email') {
+    const emailRes = await emailService.sendTwoFactorCode(user.email, code, purpose, user.name);
+    if (emailRes.rateLimited) {
+      return { delivered: false, simulated: true, rateLimited: true, error: emailRes.error };
+    }
+    return { delivered: !emailRes.simulated, simulated: Boolean(emailRes.simulated) };
+  }
+  if (method === 'telegram') {
+    if (!user.telegramChatId) {
+      return { delivered: false, simulated: true, error: 'Telegram не привязан к аккаунту' };
+    }
+    const tgRes = await telegramService.sendTwoFactorCode(user.telegramChatId, code, purpose);
+    return { delivered: tgRes.delivered, simulated: tgRes.simulated };
+  }
+  return { delivered: true, simulated: false };
+}
+
+// Helper: enforce 2FA step-up when modifying broker API keys / tokens if the user has 2FA enabled
+async function enforceBrokerTokenTwoFactor(
+  req: Request,
+  res: Response,
+  callerUser: { id: string; email: string; role: string }
+): Promise<boolean> {
+  if (!twoFactorService.isEnabled(callerUser.id)) {
+    return true;
+  }
+
+  const method = twoFactorService.getEnabledMethod(callerUser.id);
+  const headerStepUp = typeof req.headers['x-2fa-step-up-token'] === 'string' ? req.headers['x-2fa-step-up-token'].trim() : '';
+  const bodyStepUp = typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken.trim() : '';
+  const stepUpToken = bodyStepUp || headerStepUp;
+
+  if (stepUpToken && twoFactorService.validateStepUpToken({ userId: callerUser.id, purpose: 'broker_token', stepUpToken })) {
+    return true;
+  }
+
+  const headerCode = typeof req.headers['x-2fa-code'] === 'string' ? req.headers['x-2fa-code'].trim() : '';
+  const bodyCode = typeof req.body?.twoFactorCode === 'string' ? req.body.twoFactorCode.trim() : '';
+  const twoFactorCode = bodyCode || headerCode;
+
+  const headerChallengeId = typeof req.headers['x-2fa-challenge-id'] === 'string' ? req.headers['x-2fa-challenge-id'].trim() : '';
+  const bodyChallengeId = typeof req.body?.twoFactorChallengeId === 'string' ? req.body.twoFactorChallengeId.trim() : '';
+  const challengeId = bodyChallengeId || headerChallengeId || undefined;
+
+  if (!twoFactorCode) {
+    res.status(403).json({
+      success: false,
+      requires2FA: true,
+      twoFactorMethod: method,
+      code: 'TWO_FACTOR_REQUIRED',
+      error: 'Для добавления, изменения или удаления брокерских API-токенов требуется подтверждение 2FA.',
+    });
+    return false;
+  }
+
+  if (!checkKeyRateLimit(`2fa_broker:${callerUser.id}`, 10, 15 * 60 * 1000)) {
+    res.status(429).json({
+      success: false,
+      requires2FA: true,
+      twoFactorMethod: method,
+      code: 'RATE_LIMITED',
+      error: 'Слишком много попыток подтверждения 2FA. Подождите 15 минут.',
+    });
+    return false;
+  }
+
+  try {
+    const verified = await twoFactorService.verifyActionCode({
+      userId: callerUser.id,
+      purpose: 'broker_token',
+      code: twoFactorCode,
+      challengeId,
+    });
+    auditLogService.record({
+      action: 'auth.2fa.broker_token.verified',
+      actorUserId: callerUser.id,
+      actorEmail: callerUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { method, usedRecoveryCode: verified.usedRecoveryCode },
+    });
+    return true;
+  } catch (err: any) {
+    auditLogService.record({
+      action: 'auth.2fa.broker_token.failed',
+      actorUserId: callerUser.id,
+      actorEmail: callerUser.email,
+      ip: getClientIp(req),
+      outcome: 'failure',
+      metadata: { method, reason: err instanceof TwoFactorError ? err.code : 'UNKNOWN' },
+    });
+    const status = err instanceof TwoFactorError ? err.status : 403;
+    res.status(status).json({
+      success: false,
+      requires2FA: true,
+      twoFactorMethod: method,
+      code: err instanceof TwoFactorError ? err.code : 'TWO_FACTOR_INVALID',
+      remainingAttempts: err instanceof TwoFactorError ? err.remainingAttempts : undefined,
+      error: err?.message || 'Неверный код подтверждения 2FA.',
+    });
+    return false;
+  }
+}
+
+// 9f3. Save or update named broker key (AES-256-GCM encrypted on server; 2FA step-up enforced when enabled)
+apiRouter.post('/user/broker-keys', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -2131,6 +2252,10 @@ apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
     const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
     if (!broker || typeof broker !== 'string') {
       return res.status(400).json({ success: false, error: 'Укажите наименование брокера' });
+    }
+
+    if (!(await enforceBrokerTokenTwoFactor(req, res, caller.user))) {
+      return;
     }
 
     const result = userStore.saveBrokerKey(userId, {
@@ -2168,8 +2293,8 @@ apiRouter.post('/user/broker-keys', (req: Request, res: Response) => {
   }
 });
 
-// 9f4. Delete named broker key
-apiRouter.delete('/user/broker-keys/:id', (req: Request, res: Response) => {
+// 9f4. Delete named broker key (2FA step-up enforced when enabled)
+apiRouter.delete('/user/broker-keys/:id', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -2180,6 +2305,10 @@ apiRouter.delete('/user/broker-keys/:id', (req: Request, res: Response) => {
     const requestedId = req.query.userId as string;
     if (caller.user.role !== 'admin' && requestedId && requestedId !== caller.user.id) {
       return res.status(403).json({ success: false, error: 'Запрещено удалять ключи другого пользователя' });
+    }
+
+    if (!(await enforceBrokerTokenTwoFactor(req, res, caller.user))) {
+      return;
     }
 
     const userId = (caller.user.role === 'admin' && requestedId) ? requestedId : caller.user.id;
@@ -2209,8 +2338,8 @@ apiRouter.delete('/user/broker-keys/:id', (req: Request, res: Response) => {
   }
 });
 
-// 9f5. Set key as default for its broker
-apiRouter.post('/user/broker-keys/:id/default', (req: Request, res: Response) => {
+// 9f5. Set key as default for its broker (2FA step-up enforced when enabled)
+apiRouter.post('/user/broker-keys/:id/default', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -2221,6 +2350,10 @@ apiRouter.post('/user/broker-keys/:id/default', (req: Request, res: Response) =>
     const { userId: targetId } = req.body || {};
     if (caller.user.role !== 'admin' && targetId && targetId !== caller.user.id) {
       return res.status(403).json({ success: false, error: 'Запрещено изменять настройки другого пользователя' });
+    }
+
+    if (!(await enforceBrokerTokenTwoFactor(req, res, caller.user))) {
+      return;
     }
 
     const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
@@ -2240,8 +2373,8 @@ apiRouter.post('/user/broker-keys/:id/default', (req: Request, res: Response) =>
   }
 });
 
-// 9g. Save broker token (AES-256-GCM encrypted on server)
-apiRouter.post('/user/broker-tokens', (req: Request, res: Response) => {
+// 9g. Save broker token (AES-256-GCM encrypted on server; 2FA step-up enforced when enabled)
+apiRouter.post('/user/broker-tokens', async (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
     if (!caller.user) {
@@ -2256,6 +2389,10 @@ apiRouter.post('/user/broker-tokens', (req: Request, res: Response) => {
     const userId = (caller.user.role === 'admin' && targetId) ? targetId : caller.user.id;
     if (!broker || typeof broker !== 'string') {
       return res.status(400).json({ success: false, error: 'Укажите наименование брокера' });
+    }
+
+    if (!(await enforceBrokerTokenTwoFactor(req, res, caller.user))) {
+      return;
     }
 
     const saved = userStore.saveBrokerToken(userId, broker, token || '');
@@ -2606,6 +2743,49 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
     const rememberMe = req.body?.rememberMe !== false;
     const freshUser = userStore.findById(user.id) || user;
+
+    // 2FA enforcement: if user enabled 2FA, hold back HttpOnly session cookie and return a short-lived challenge
+    if (twoFactorService.isEnabled(freshUser.id)) {
+      const challenge = twoFactorService.beginLoginChallenge({
+        userId: freshUser.id,
+        email: freshUser.email,
+        rememberMe,
+        hasTelegram: Boolean(freshUser.telegramChatId),
+        telegramUsername: freshUser.telegramUsername,
+      });
+
+      let simulated = false;
+      if (challenge.otpCodeToSend) {
+        const delivery = await deliverTwoFactorOtp(freshUser, challenge.method, challenge.otpCodeToSend, 'login');
+        if (delivery.rateLimited) {
+          return res.status(429).json({
+            success: false,
+            error: delivery.error || 'Почтовый сервис временно перегружен. Повторите попытку через минуту.',
+          });
+        }
+        simulated = delivery.simulated;
+      }
+
+      auditLogService.record({
+        action: 'auth.login.2fa_required',
+        actorUserId: freshUser.id,
+        actorEmail: freshUser.email,
+        ip: getClientIp(req),
+        outcome: 'success',
+        metadata: { method: challenge.method },
+      });
+
+      return res.json({
+        success: true,
+        requires2FA: true,
+        challengeToken: challenge.challengeToken,
+        method: challenge.method,
+        maskedDestination: challenge.maskedDestination,
+        expiresInSeconds: challenge.expiresInSeconds,
+        simulated,
+      });
+    }
+
     const userData = userStore.getUserData(freshUser.id);
     const sessionToken = signSessionToken(
       freshUser.id,
@@ -2636,6 +2816,543 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка сервера при авторизации' });
+  }
+});
+
+// 13a1. Two-Factor Authentication (2FA): Verify login challenge & issue HttpOnly session cookie
+apiRouter.post('/auth/2fa/verify', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, '2fa_login_verify')) return;
+  try {
+    const { challengeToken, code } = req.body || {};
+    if (!challengeToken || typeof challengeToken !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует токен сессии 2FA. Выполните вход заново.' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ success: false, error: 'Введите код подтверждения 2FA или резервный код.' });
+    }
+
+    const challengeKey = `2fa_login:${challengeToken.slice(0, 24)}`;
+    if (!checkKeyRateLimit(challengeKey, 8, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Слишком много попыток ввода кода 2FA. Выполните вход заново.',
+      });
+    }
+
+    const verified = await twoFactorService.verifyLoginChallenge({
+      challengeToken: challengeToken.trim(),
+      code: code.trim(),
+    });
+
+    const freshUser = userStore.findById(verified.userId);
+    if (!freshUser) {
+      return res.status(401).json({ success: false, error: 'Пользователь не найден.' });
+    }
+
+    const userData = userStore.getUserData(freshUser.id);
+    const sessionToken = signSessionToken(
+      freshUser.id,
+      freshUser.email,
+      freshUser.role,
+      freshUser.tokenVersion || 0,
+      verified.rememberMe ? undefined : { ttlMs: SHORT_SESSION_TTL_MS }
+    );
+    setSessionCookie(res, sessionToken, { persistent: verified.rememberMe });
+
+    auditLogService.record({
+      action: 'auth.login.2fa.success',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: {
+        method: verified.method,
+        usedRecoveryCode: verified.usedRecoveryCode,
+        recoveryCodesRemaining: verified.recoveryCodesRemaining,
+      },
+    });
+
+    return res.json({
+      success: true,
+      user: userStore.sanitize(freshUser),
+      bots: userData?.bots || [],
+      globalRefreshToken: userData?.globalRefreshToken || '',
+      hasToken: userData?.hasToken || false,
+      maskedToken: userData?.maskedToken || '',
+      customPresets: userData?.customPresets || [],
+      usedRecoveryCode: verified.usedRecoveryCode,
+      recoveryCodesRemaining: verified.recoveryCodesRemaining,
+    });
+  } catch (err: any) {
+    auditLogService.record({
+      action: 'auth.login.2fa.failed',
+      ip: getClientIp(req),
+      outcome: 'failure',
+      metadata: { reason: err instanceof TwoFactorError ? err.code : 'UNKNOWN' },
+    });
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      remainingAttempts: err instanceof TwoFactorError ? err.remainingAttempts : undefined,
+      error: err?.message || 'Не удалось проверить код 2FA.',
+    });
+  }
+});
+
+// 13a2. Two-Factor Authentication (2FA): Resend Email/Telegram OTP during login
+apiRouter.post('/auth/2fa/resend', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 6, 60000, '2fa_login_resend')) return;
+  try {
+    const { challengeToken } = req.body || {};
+    if (!challengeToken || typeof challengeToken !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует токен сессии 2FA.' });
+    }
+
+    const resent = twoFactorService.resendLoginChallenge({ challengeToken: challengeToken.trim() });
+    const freshUser = userStore.findById(resent.userId);
+    if (!freshUser) {
+      return res.status(401).json({ success: false, error: 'Пользователь не найден.' });
+    }
+
+    const delivery = await deliverTwoFactorOtp(freshUser, resent.method, resent.otpCodeToSend, 'login');
+    if (delivery.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: delivery.error || 'Почтовый сервис временно перегружен. Повторите попытку позже.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      method: resent.method,
+      maskedDestination: resent.maskedDestination,
+      cooldownSeconds: resent.cooldownSeconds,
+      simulated: delivery.simulated,
+      message: resent.method === 'telegram' ? 'Новый код отправлен в Telegram.' : `Новый код отправлен на ${resent.maskedDestination}.`,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      cooldownSeconds: err instanceof TwoFactorError ? err.cooldownSeconds : undefined,
+      error: err?.message || 'Не удалось повторно отправить код 2FA.',
+    });
+  }
+});
+
+// 13a3. Two-Factor Authentication (2FA): Get current user's 2FA status (authenticated)
+apiRouter.get('/auth/2fa/status', (req: Request, res: Response) => {
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+  const status = twoFactorService.getStatus(caller.user.id);
+  return res.json({
+    success: true,
+    status: {
+      ...status,
+      hasTelegram: Boolean(caller.user.telegramChatId && caller.user.telegramChatId.trim().length > 0),
+      telegramUsername: caller.user.telegramUsername || '',
+      emailMasked: maskEmailFor2FA(caller.user.email),
+    },
+  });
+});
+
+// 13a4. Two-Factor Authentication (2FA): Start setup (requires current password)
+apiRouter.post('/auth/2fa/setup/start', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, '2fa_setup_start')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация для настройки 2FA' });
+  }
+
+  try {
+    const { method, currentPassword } = req.body || {};
+    if (!isValidTwoFactorMethod(method)) {
+      return res.status(400).json({ success: false, error: 'Выберите метод 2FA: приложение-аутентификатор (TOTP), Email или Telegram.' });
+    }
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите текущий пароль для подтверждения подключения 2FA.' });
+    }
+
+    const passwordOk = await userStore.verifyPasswordAsync(currentPassword.trim(), caller.user.passwordHash);
+    if (!passwordOk) {
+      return res.status(401).json({ success: false, error: 'Неверный текущий пароль.' });
+    }
+
+    const setup = await twoFactorService.beginSetup({
+      userId: caller.user.id,
+      email: caller.user.email,
+      method,
+      hasTelegram: Boolean(caller.user.telegramChatId && caller.user.telegramChatId.trim().length > 0),
+      telegramUsername: caller.user.telegramUsername,
+    });
+
+    let simulated = false;
+    if (setup.otpCodeToSend) {
+      const delivery = await deliverTwoFactorOtp(caller.user, setup.method, setup.otpCodeToSend, 'setup');
+      if (delivery.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          error: delivery.error || 'Почтовый сервис временно перегружен. Повторите попытку позже.',
+        });
+      }
+      simulated = delivery.simulated;
+    }
+
+    return res.json({
+      success: true,
+      setupToken: setup.setupToken,
+      method: setup.method,
+      manualSecret: setup.manualSecret,
+      otpauthUri: setup.otpauthUri,
+      qrDataUrl: setup.qrDataUrl,
+      maskedDestination: setup.maskedDestination,
+      expiresInSeconds: setup.expiresInSeconds,
+      simulated,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      error: err?.message || 'Не удалось начать настройку 2FA.',
+    });
+  }
+});
+
+// 13a5. Two-Factor Authentication (2FA): Resend OTP during setup
+apiRouter.post('/auth/2fa/setup/resend', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 6, 60000, '2fa_setup_resend')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const { setupToken } = req.body || {};
+    if (!setupToken || typeof setupToken !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует токен настройки 2FA.' });
+    }
+
+    const resent = twoFactorService.resendSetupCode({
+      userId: caller.user.id,
+      setupToken: setupToken.trim(),
+    });
+    const delivery = await deliverTwoFactorOtp(caller.user, resent.method, resent.otpCodeToSend, 'setup');
+    if (delivery.rateLimited) {
+      return res.status(429).json({
+        success: false,
+        error: delivery.error || 'Почтовый сервис временно перегружен.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      cooldownSeconds: resent.cooldownSeconds,
+      maskedDestination: resent.maskedDestination,
+      simulated: delivery.simulated,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      cooldownSeconds: err instanceof TwoFactorError ? err.cooldownSeconds : undefined,
+      error: err?.message || 'Не удалось повторно отправить код.',
+    });
+  }
+});
+
+// 13a6. Two-Factor Authentication (2FA): Confirm setup & activate 2FA
+apiRouter.post('/auth/2fa/setup/confirm', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, '2fa_setup_confirm')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const { setupToken, code } = req.body || {};
+    if (!setupToken || typeof setupToken !== 'string') {
+      return res.status(400).json({ success: false, error: 'Отсутствует токен настройки 2FA.' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ success: false, error: 'Введите 6-значный код подтверждения.' });
+    }
+
+    const result = await twoFactorService.confirmSetup({
+      userId: caller.user.id,
+      setupToken: setupToken.trim(),
+      code: code.trim(),
+    });
+
+    // Rotate session tokenVersion to invalidate other sessions while keeping current browser authenticated
+    const nextVersion = userStore.incrementTokenVersion(caller.user.id);
+    const freshUser = userStore.findById(caller.user.id) || caller.user;
+    const newSessionToken = signSessionToken(freshUser.id, freshUser.email, freshUser.role, nextVersion);
+    setSessionCookie(res, newSessionToken);
+
+    auditLogService.record({
+      action: 'auth.2fa.enabled',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { method: result.status.method },
+    });
+
+    emailService
+      .sendTwoFactorSecurityNotice(freshUser.email, 'enabled', getTwoFactorMethodLabel(result.status.method), freshUser.name)
+      .catch(() => {});
+
+    return res.json({
+      success: true,
+      status: {
+        ...result.status,
+        hasTelegram: Boolean(freshUser.telegramChatId && freshUser.telegramChatId.trim().length > 0),
+        telegramUsername: freshUser.telegramUsername || '',
+        emailMasked: maskEmailFor2FA(freshUser.email),
+      },
+      recoveryCodes: result.recoveryCodes,
+      user: userStore.sanitize(freshUser),
+      message: `Двухфакторная аутентификация (${getTwoFactorMethodLabel(result.status.method)}) успешно включена!`,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      remainingAttempts: err instanceof TwoFactorError ? err.remainingAttempts : undefined,
+      error: err?.message || 'Не удалось подтвердить подключение 2FA.',
+    });
+  }
+});
+
+// 13a7. Two-Factor Authentication (2FA): Issue step-up challenge for sensitive actions (broker tokens, disable, recovery regen)
+apiRouter.post('/auth/2fa/action-challenge', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 10, 60000, '2fa_action_challenge')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const purposeRaw = req.body?.purpose || 'broker_token';
+    if (!isValidActionPurpose(purposeRaw)) {
+      return res.status(400).json({ success: false, error: 'Некорректное назначение подтверждения 2FA.' });
+    }
+
+    const challenge = twoFactorService.beginActionChallenge({
+      userId: caller.user.id,
+      email: caller.user.email,
+      purpose: purposeRaw,
+      telegramUsername: caller.user.telegramUsername,
+    });
+
+    let simulated = false;
+    if (challenge.otpCodeToSend) {
+      const delivery = await deliverTwoFactorOtp(caller.user, challenge.method, challenge.otpCodeToSend, purposeRaw);
+      if (delivery.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          error: delivery.error || 'Почтовый сервис временно перегружен. Повторите попытку позже.',
+        });
+      }
+      simulated = delivery.simulated;
+    }
+
+    return res.json({
+      success: true,
+      challengeId: challenge.challengeId,
+      method: challenge.method,
+      purpose: challenge.purpose,
+      maskedDestination: challenge.maskedDestination,
+      expiresInSeconds: challenge.expiresInSeconds,
+      simulated,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      cooldownSeconds: err instanceof TwoFactorError ? err.cooldownSeconds : undefined,
+      error: err?.message || 'Не удалось создать запрос подтверждения 2FA.',
+    });
+  }
+});
+
+// 13a8. Two-Factor Authentication (2FA): Verify step-up code and issue short-lived action token
+apiRouter.post('/auth/2fa/action-verify', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 12, 60000, '2fa_action_verify')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const { purpose = 'broker_token', code, challengeId } = req.body || {};
+    if (!isValidActionPurpose(purpose)) {
+      return res.status(400).json({ success: false, error: 'Некорректное назначение подтверждения 2FA.' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ success: false, error: 'Введите код подтверждения 2FA.' });
+    }
+
+    const result = await twoFactorService.verifyActionCode({
+      userId: caller.user.id,
+      purpose,
+      code: code.trim(),
+      challengeId: typeof challengeId === 'string' ? challengeId.trim() : undefined,
+      issueStepUpToken: true,
+    });
+
+    auditLogService.record({
+      action: 'auth.2fa.step_up.verified',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { purpose, usedRecoveryCode: result.usedRecoveryCode },
+    });
+
+    return res.json({
+      success: true,
+      stepUpToken: result.stepUpToken,
+      expiresInSeconds: result.expiresInSeconds,
+      usedRecoveryCode: result.usedRecoveryCode,
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 403;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : 'TWO_FACTOR_INVALID',
+      remainingAttempts: err instanceof TwoFactorError ? err.remainingAttempts : undefined,
+      error: err?.message || 'Неверный код подтверждения 2FA.',
+    });
+  }
+});
+
+// 13a9. Two-Factor Authentication (2FA): Disable 2FA (requires current password + active 2FA/recovery code)
+apiRouter.post('/auth/2fa/disable', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 8, 60000, '2fa_disable')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const { currentPassword, code, challengeId } = req.body || {};
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите текущий пароль для отключения 2FA.' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ success: false, error: 'Введите код подтверждения 2FA или резервный код.' });
+    }
+
+    const passwordOk = await userStore.verifyPasswordAsync(currentPassword.trim(), caller.user.passwordHash);
+    if (!passwordOk) {
+      return res.status(401).json({ success: false, error: 'Неверный текущий пароль.' });
+    }
+
+    const { previousMethod } = await twoFactorService.disableTwoFactor({
+      userId: caller.user.id,
+      code: code.trim(),
+      challengeId: typeof challengeId === 'string' ? challengeId.trim() : undefined,
+    });
+
+    const freshUser = userStore.findById(caller.user.id) || caller.user;
+    auditLogService.record({
+      action: 'auth.2fa.disabled',
+      actorUserId: freshUser.id,
+      actorEmail: freshUser.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { previousMethod },
+    });
+
+    emailService
+      .sendTwoFactorSecurityNotice(freshUser.email, 'disabled', getTwoFactorMethodLabel(previousMethod), freshUser.name)
+      .catch(() => {});
+
+    return res.json({
+      success: true,
+      status: {
+        ...twoFactorService.getStatus(freshUser.id),
+        hasTelegram: Boolean(freshUser.telegramChatId && freshUser.telegramChatId.trim().length > 0),
+        telegramUsername: freshUser.telegramUsername || '',
+        emailMasked: maskEmailFor2FA(freshUser.email),
+      },
+      user: userStore.sanitize(freshUser),
+      message: 'Двухфакторная аутентификация отключена.',
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      remainingAttempts: err instanceof TwoFactorError ? err.remainingAttempts : undefined,
+      error: err?.message || 'Не удалось отключить 2FA.',
+    });
+  }
+});
+
+// 13a10. Two-Factor Authentication (2FA): Regenerate recovery codes (requires current password + 2FA code)
+apiRouter.post('/auth/2fa/recovery-codes/regenerate', async (req: Request, res: Response) => {
+  if (!checkAuthRateLimit(req, res, 6, 60000, '2fa_recovery_regen')) return;
+  const caller = resolveCallerUser(req);
+  if (!caller.user) {
+    return res.status(401).json({ success: false, error: 'Требуется авторизация' });
+  }
+
+  try {
+    const { currentPassword, code, challengeId } = req.body || {};
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ success: false, error: 'Введите текущий пароль.' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ success: false, error: 'Введите код подтверждения 2FA.' });
+    }
+
+    const passwordOk = await userStore.verifyPasswordAsync(currentPassword.trim(), caller.user.passwordHash);
+    if (!passwordOk) {
+      return res.status(401).json({ success: false, error: 'Неверный текущий пароль.' });
+    }
+
+    const result = await twoFactorService.regenerateRecoveryCodes({
+      userId: caller.user.id,
+      code: code.trim(),
+      challengeId: typeof challengeId === 'string' ? challengeId.trim() : undefined,
+    });
+
+    auditLogService.record({
+      action: 'auth.2fa.recovery_regenerated',
+      actorUserId: caller.user.id,
+      actorEmail: caller.user.email,
+      ip: getClientIp(req),
+      outcome: 'success',
+    });
+
+    return res.json({
+      success: true,
+      recoveryCodes: result.recoveryCodes,
+      status: {
+        ...result.status,
+        hasTelegram: Boolean(caller.user.telegramChatId && caller.user.telegramChatId.trim().length > 0),
+        telegramUsername: caller.user.telegramUsername || '',
+        emailMasked: maskEmailFor2FA(caller.user.email),
+      },
+      message: 'Выпущен новый набор резервных кодов. Предыдущие коды аннулированы.',
+    });
+  } catch (err: any) {
+    const status = err instanceof TwoFactorError ? err.status : 400;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof TwoFactorError ? err.code : undefined,
+      error: err?.message || 'Не удалось обновить резервные коды.',
+    });
   }
 });
 
@@ -4155,6 +4872,48 @@ apiRouter.post('/admin/users/:id/balance', (req: Request, res: Response) => {
   }
 });
 
+// 33b. Admin: Emergency Reset User 2FA
+apiRouter.post('/admin/users/:id/reset-2fa', async (req: Request, res: Response) => {
+  if (!verifyAdminAuth(req, res)) return;
+
+  try {
+    const userId = req.params.id;
+    const targetUser = userStore.findById(userId);
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: 'Пользователь не найден' });
+    }
+
+    const result = await twoFactorService.adminResetTwoFactor(targetUser.id);
+    userStore.incrementTokenVersion(targetUser.id);
+
+    const adminCaller = resolveCallerUser(req).user;
+    auditLogService.record({
+      action: 'admin.user.2fa_reset',
+      actorUserId: adminCaller?.id,
+      actorEmail: adminCaller?.email,
+      targetId: targetUser.id,
+      ip: getClientIp(req),
+      outcome: 'success',
+      metadata: { targetEmail: targetUser.email, wasEnabled: result.wasEnabled, previousMethod: result.previousMethod },
+    });
+
+    if (result.wasEnabled) {
+      emailService.sendTwoFactorSecurityNotice(targetUser.email, 'reset_by_admin', undefined, targetUser.name).catch(() => {});
+    }
+
+    res.json({
+      success: true,
+      wasEnabled: result.wasEnabled,
+      user: userStore.sanitize(targetUser),
+      message: result.wasEnabled
+        ? `2FA для пользователя ${targetUser.email} сброшена, активные сессии завершены.`
+        : `У пользователя ${targetUser.email} 2FA не была активна.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Ошибка сброса 2FA' });
+  }
+});
+
 // 34. Admin: Delete User
 apiRouter.delete('/admin/users/:id', async (req: Request, res: Response) => {
   if (!verifyAdminAuth(req, res)) return;
@@ -4598,6 +5357,13 @@ apiRouter.post('/notifications/telegram/unbind', (req: Request, res: Response) =
   }
 
   try {
+    if (twoFactorService.getEnabledMethod(user.id) === 'telegram') {
+      return res.status(400).json({
+        success: false,
+        code: 'TELEGRAM_2FA_ACTIVE',
+        error: 'Telegram используется для двухфакторной аутентификации (2FA). Сначала отключите 2FA или переключите её на другой способ в разделе «Безопасность».',
+      });
+    }
     userStore.unbindTelegram(user.id);
     res.json({ success: true, message: 'Telegram-аккаунт успешно отвязан' });
   } catch (err: any) {

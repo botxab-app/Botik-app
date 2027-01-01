@@ -12,6 +12,8 @@ const HKDF_SALT = Buffer.from('botik-fintech-kdf-salt-2026', 'utf-8');
 const INFO_BROKER_ENC = Buffer.from('botik:broker-token-encryption:v2', 'utf-8');
 const INFO_SESSION_SIGN = Buffer.from('botik:session-hmac-signing:v2', 'utf-8');
 const INFO_AUDIT_HMAC = Buffer.from('botik:audit-log-hmac:v1', 'utf-8');
+const INFO_TWO_FACTOR_ENC = Buffer.from('botik:two-factor-secret-encryption:v1', 'utf-8');
+const INFO_TWO_FACTOR_RECOVERY = Buffer.from('botik:two-factor-recovery-hmac:v1', 'utf-8');
 
 let masterKey: Buffer | null = null;
 let cachedEnvSecret: string | null = null;
@@ -246,6 +248,68 @@ export function decryptSensitive(payload: string | null | undefined): string | n
   }
 
   console.error(`[CryptoService] Decryption failed or payload tampered (${version})`);
+  return null;
+}
+
+/**
+ * Derives the dedicated HMAC key for 2FA recovery code hashes (supports key rotation).
+ */
+export function getTwoFactorRecoveryHmacKey(): Buffer {
+  return deriveDomainKey(ensureMasterKey(), INFO_TWO_FACTOR_RECOVERY);
+}
+
+export function getTwoFactorRecoveryHmacCandidateKeys(): Buffer[] {
+  const primaryRoot = ensureMasterKey();
+  const prevRoot = getPreviousMasterKey();
+  const fileRoot = legacyFileKey && !legacyFileKey.equals(primaryRoot) ? legacyFileKey : null;
+  const roots: Buffer[] = [primaryRoot, ...(prevRoot ? [prevRoot] : []), ...(fileRoot ? [fileRoot] : [])];
+  return roots.map((r) => deriveDomainKey(r, INFO_TWO_FACTOR_RECOVERY));
+}
+
+/**
+ * Encrypts a TOTP secret using a domain-separated AES-256-GCM key ("enc:2fa:v1:<iv>:<tag>:<cipher>").
+ */
+export function encryptTwoFactorSecret(plaintext: string): string {
+  const clean = String(plaintext || '').trim();
+  if (!clean) {
+    throw new Error('[CryptoService] Cannot encrypt empty 2FA secret');
+  }
+  if (clean.startsWith('enc:2fa:v1:')) return clean;
+
+  const key = deriveDomainKey(ensureMasterKey(), INFO_TWO_FACTOR_ENC);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  let encrypted = cipher.update(clean, 'utf-8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+  return `enc:2fa:v1:${iv.toString('hex')}:${authTag}:${encrypted}`;
+}
+
+/**
+ * Decrypts a 2FA TOTP secret with zero-downtime key rotation fallback. Fail-closed (returns null on tamper).
+ */
+export function decryptTwoFactorSecret(payload: string | null | undefined): string | null {
+  if (!payload || typeof payload !== 'string') return null;
+  const trimmed = payload.trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('enc:2fa:v1:')) return null;
+
+  const parts = trimmed.split(':');
+  if (parts.length !== 6) return null;
+  const [, , , ivHex, authTagHex, ciphertextHex] = parts;
+
+  const primaryRoot = ensureMasterKey();
+  const prevRoot = getPreviousMasterKey();
+  const fileRoot = legacyFileKey && !legacyFileKey.equals(primaryRoot) ? legacyFileKey : null;
+  const roots: Buffer[] = [primaryRoot, ...(prevRoot ? [prevRoot] : []), ...(fileRoot ? [fileRoot] : [])];
+
+  for (const root of roots) {
+    const key = deriveDomainKey(root, INFO_TWO_FACTOR_ENC);
+    const plain = tryAesGcmDecrypt(key, ivHex, authTagHex, ciphertextHex);
+    if (plain !== null) {
+      return plain;
+    }
+  }
   return null;
 }
 

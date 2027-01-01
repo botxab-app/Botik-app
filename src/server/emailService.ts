@@ -321,6 +321,137 @@ class EmailService {
   }
 
   /**
+   * Send 6-digit 2FA confirmation code for login, 2FA setup/disable, or broker token changes
+   */
+  public async sendTwoFactorCode(
+    to: string,
+    code: string,
+    purpose: 'login' | 'setup' | 'broker_token' | 'disable_2fa' | 'regenerate_recovery',
+    name?: string
+  ): Promise<EmailSendResult> {
+    const cleanTo = to.trim().toLowerCase();
+    const recipientName = String(name || '').trim().slice(0, 80) || 'Трейдер';
+
+    const metaMap: Record<typeof purpose, { subject: string; title: string; body: string }> = {
+      login: {
+        subject: `Код входа (2FA) в BOTIK: ${code}`,
+        title: 'Подтверждение входа в аккаунт',
+        body: 'Для завершения входа в личный кабинет BOTIK введите следующий одноразовый код двухфакторной аутентификации:',
+      },
+      setup: {
+        subject: `Код подключения 2FA в BOTIK: ${code}`,
+        title: 'Подключение двухфакторной аутентификации',
+        body: 'Чтобы активировать двухфакторную аутентификацию (Email OTP) для вашего аккаунта BOTIK, введите код подтверждения:',
+      },
+      broker_token: {
+        subject: `Подтверждение изменения API-токена брокера: ${code}`,
+        title: 'Подтверждение операции с ключами брокера',
+        body: 'Получен запрос на добавление, изменение или удаление API-ключа брокера в вашем аккаунте BOTIK. Введите код для подтверждения операции:',
+      },
+      disable_2fa: {
+        subject: `Код отключения 2FA в BOTIK: ${code}`,
+        title: 'Отключение двухфакторной аутентификации',
+        body: 'Получен запрос на отключение 2FA для вашего аккаунта BOTIK. Если это вы, введите код подтверждения:',
+      },
+      regenerate_recovery: {
+        subject: `Код обновления резервных кодов BOTIK: ${code}`,
+        title: 'Обновление резервных кодов 2FA',
+        body: 'Чтобы выпустить новый набор одноразовых резервных кодов 2FA, введите код подтверждения:',
+      },
+    };
+
+    const meta = metaMap[purpose] || metaMap.login;
+    const htmlContent = `
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(meta.title)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#0b1329;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#f8fafc;">
+  <div style="max-width:540px;margin:30px auto;background-color:#111e3b;border-radius:16px;border:1px solid #1e3a6a;overflow:hidden;box-shadow:0 10px 25px rgba(0,0,0,0.45);">
+    <div style="padding:26px 28px 18px;text-align:center;background:linear-gradient(180deg,rgba(6,182,212,0.16) 0%,rgba(17,30,59,0) 100%);border-bottom:1px solid #1e3a6a;">
+      <div style="margin-bottom:8px;">
+        <img src="cid:botiklogo" alt="BOTIK" height="28" style="height:28px;width:auto;max-width:160px;display:inline-block;border:0;" />
+      </div>
+      <div style="font-size:12px;font-weight:700;letter-spacing:1px;color:#38bdf8;text-transform:uppercase;">Двухфакторная защита (2FA)</div>
+    </div>
+    <div style="padding:26px 32px 32px;">
+      <div style="font-size:17px;font-weight:700;color:#ffffff;margin-bottom:12px;">Здравствуйте, ${escapeHtml(recipientName)}!</div>
+      <p style="font-size:14px;line-height:1.6;color:#cbd5e1;margin:0 0 20px;">${escapeHtml(meta.body)}</p>
+      <div style="background-color:#070d1f;border:1px solid #0284c7;border-radius:12px;padding:18px;text-align:center;margin:20px 0;">
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#38bdf8;margin-bottom:8px;font-weight:600;">Одноразовый код 2FA</div>
+        <div style="font-size:34px;font-weight:800;letter-spacing:8px;color:#00f0ff;font-family:monospace;">${escapeHtml(code)}</div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:10px;">Код действителен 5 минут</div>
+      </div>
+      <p style="font-size:12px;line-height:1.5;color:#94a3b8;margin:0;">
+        Никому не сообщайте этот код. Если вы не инициировали это действие, немедленно смените пароль и завершите все активные сессии в личном кабинете BOTIK.
+      </p>
+    </div>
+    <div style="padding:16px 28px;background-color:#0a1122;border-top:1px solid #1e293b;text-align:center;font-size:11px;color:#64748b;">
+      Автоматическое уведомление безопасности • BOTIK Platform
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const textContent = `Здравствуйте, ${recipientName}!\n\n${meta.title}\nВаш одноразовый код 2FA: ${code}\nКод действителен 5 минут.\n\nЕсли вы не запрашивали этот код, немедленно смените пароль в BOTIK.`;
+
+    const quota = this.consumePublicSmtpQuota();
+    if (!quota.allowed) {
+      return {
+        success: false,
+        simulated: true,
+        rateLimited: true,
+        error: quota.reason,
+      };
+    }
+
+    return this.sendMail({
+      to: cleanTo,
+      subject: meta.subject,
+      text: textContent,
+      html: htmlContent,
+    });
+  }
+
+  /**
+   * Send security notification when 2FA is enabled, disabled, or reset
+   */
+  public async sendTwoFactorSecurityNotice(
+    to: string,
+    event: 'enabled' | 'disabled' | 'reset_by_admin',
+    methodLabel?: string,
+    name?: string
+  ): Promise<EmailSendResult> {
+    const cleanTo = to.trim().toLowerCase();
+    const recipientName = String(name || '').trim().slice(0, 80) || 'Трейдер';
+
+    const title =
+      event === 'enabled'
+        ? 'Двухфакторная аутентификация (2FA) включена'
+        : event === 'disabled'
+        ? 'Двухфакторная аутентификация (2FA) отключена'
+        : '2FA сброшена администратором платформы';
+
+    const detailsText =
+      event === 'enabled'
+        ? `Для вашего аккаунта BOTIK активирована двухфакторная аутентификация (${methodLabel || '2FA'}). Теперь вход по паролю и изменение брокерских API-токенов защищены дополнительным кодом.`
+        : event === 'disabled'
+        ? 'Двухфакторная аутентификация для вашего аккаунта BOTIK была отключена. Если вы не выполняли это действие, немедленно смените пароль и обратитесь в поддержку.'
+        : 'Администратор платформы сбросил настройки двухфакторной аутентификации для вашего аккаунта по запросу восстановления доступа.';
+
+    return this.sendTradingAlertEmail({
+      to: cleanTo,
+      recipientName,
+      title,
+      message: detailsText,
+      severity: event === 'enabled' ? 'success' : 'warn',
+    });
+  }
+
+  /**
    * Send user support/feedback message to info@ralys.ru with direct Reply-To to the user
    */
   public async sendFeedbackEmail(params: {

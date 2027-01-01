@@ -439,14 +439,24 @@ export const botApiService = {
   },
 
   // 12c. Save server-stored encrypted broker token
-  async saveBrokerToken(broker: string, token: string, userId: string): Promise<boolean> {
+  async saveBrokerToken(
+    broker: string,
+    token: string,
+    userId: string,
+    twoFactor?: { twoFactorCode?: string; twoFactorChallengeId?: string; stepUpToken?: string }
+  ): Promise<boolean> {
     if (!userId || !broker) return false;
     try {
+      const headers = new Headers(getClientAuthHeaders(userId));
+      if (twoFactor?.stepUpToken) headers.set('X-2FA-Step-Up-Token', twoFactor.stepUpToken);
+      if (twoFactor?.twoFactorCode) headers.set('X-2FA-Code', twoFactor.twoFactorCode);
+      if (twoFactor?.twoFactorChallengeId) headers.set('X-2FA-Challenge-Id', twoFactor.twoFactorChallengeId);
+
       const res = await fetch('/api/user/broker-tokens', {
         method: 'POST',
-        headers: getClientAuthHeaders(userId),
+        headers,
         credentials: 'include',
-        body: JSON.stringify({ userId, broker, token })
+        body: JSON.stringify({ userId, broker, token, ...twoFactor })
       });
       return res.ok;
     } catch (_) {
@@ -471,28 +481,44 @@ export const botApiService = {
   },
 
   // 12e. Save or update named broker key
-  async saveBrokerKey(key: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string }, userId?: string): Promise<{
+  async saveBrokerKey(
+    key: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string },
+    userId?: string,
+    twoFactor?: { twoFactorCode?: string; twoFactorChallengeId?: string; stepUpToken?: string }
+  ): Promise<{
     success: boolean;
     key?: BrokerApiKeyProfile;
     data?: BrokerApiKeyProfile[];
     message?: string;
+    requires2FA?: boolean;
+    twoFactorMethod?: 'totp' | 'email' | 'telegram' | null;
+    code?: string;
   }> {
     try {
+      const headers = new Headers(getClientAuthHeaders(userId));
+      if (twoFactor?.stepUpToken) headers.set('X-2FA-Step-Up-Token', twoFactor.stepUpToken);
+      if (twoFactor?.twoFactorCode) headers.set('X-2FA-Code', twoFactor.twoFactorCode);
+      if (twoFactor?.twoFactorChallengeId) headers.set('X-2FA-Challenge-Id', twoFactor.twoFactorChallengeId);
+
       const res = await fetch('/api/user/broker-keys', {
         method: 'POST',
-        headers: getClientAuthHeaders(userId),
+        headers,
         credentials: 'include',
         body: JSON.stringify({
           ...key,
-          userId
+          userId,
+          ...twoFactor,
         })
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       return {
-        success: res.ok && json.success,
+        success: res.ok && Boolean(json.success),
         key: json.key,
         data: json.data,
-        message: json.message || json.error
+        message: json.message || json.error,
+        requires2FA: Boolean(json.requires2FA),
+        twoFactorMethod: json.twoFactorMethod ?? null,
+        code: json.code,
       };
     } catch (e: any) {
       return { success: false, message: e.message || 'Ошибка сохранения ключа' };
@@ -500,23 +526,38 @@ export const botApiService = {
   },
 
   // 12f. Delete named broker key
-  async deleteBrokerKey(keyId: string, userId?: string): Promise<{
+  async deleteBrokerKey(
+    keyId: string,
+    userId?: string,
+    twoFactor?: { twoFactorCode?: string; twoFactorChallengeId?: string; stepUpToken?: string }
+  ): Promise<{
     success: boolean;
     data?: BrokerApiKeyProfile[];
     message?: string;
+    requires2FA?: boolean;
+    twoFactorMethod?: 'totp' | 'email' | 'telegram' | null;
+    code?: string;
   }> {
     try {
+      const headers = new Headers(getClientAuthHeaders(userId));
+      if (twoFactor?.stepUpToken) headers.set('X-2FA-Step-Up-Token', twoFactor.stepUpToken);
+      if (twoFactor?.twoFactorCode) headers.set('X-2FA-Code', twoFactor.twoFactorCode);
+      if (twoFactor?.twoFactorChallengeId) headers.set('X-2FA-Challenge-Id', twoFactor.twoFactorChallengeId);
+
       const url = `/api/user/broker-keys/${encodeURIComponent(keyId)}${userId ? `?userId=${encodeURIComponent(userId)}` : ''}`;
       const res = await fetch(url, {
         method: 'DELETE',
-        headers: getClientAuthHeaders(userId),
+        headers,
         credentials: 'include'
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       return {
-        success: res.ok && json.success,
+        success: res.ok && Boolean(json.success),
         data: json.data,
-        message: json.message || json.error
+        message: json.message || json.error,
+        requires2FA: Boolean(json.requires2FA),
+        twoFactorMethod: json.twoFactorMethod ?? null,
+        code: json.code,
       };
     } catch (e: any) {
       return { success: false, message: e.message || 'Ошибка удаления ключа' };
@@ -524,23 +565,38 @@ export const botApiService = {
   },
 
   // 12g. Set named broker key as default
-  async setDefaultBrokerKey(keyId: string, userId?: string): Promise<{
+  async setDefaultBrokerKey(
+    keyId: string,
+    userId?: string,
+    twoFactor?: { twoFactorCode?: string; twoFactorChallengeId?: string; stepUpToken?: string }
+  ): Promise<{
     success: boolean;
     data?: BrokerApiKeyProfile[];
     message?: string;
+    requires2FA?: boolean;
+    twoFactorMethod?: 'totp' | 'email' | 'telegram' | null;
+    code?: string;
   }> {
     try {
+      const headers = new Headers(getClientAuthHeaders(userId));
+      if (twoFactor?.stepUpToken) headers.set('X-2FA-Step-Up-Token', twoFactor.stepUpToken);
+      if (twoFactor?.twoFactorCode) headers.set('X-2FA-Code', twoFactor.twoFactorCode);
+      if (twoFactor?.twoFactorChallengeId) headers.set('X-2FA-Challenge-Id', twoFactor.twoFactorChallengeId);
+
       const res = await fetch(`/api/user/broker-keys/${encodeURIComponent(keyId)}/default`, {
         method: 'POST',
-        headers: getClientAuthHeaders(userId),
+        headers,
         credentials: 'include',
-        body: JSON.stringify({ userId })
+        body: JSON.stringify({ userId, ...twoFactor })
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       return {
-        success: res.ok && json.success,
+        success: res.ok && Boolean(json.success),
         data: json.data,
-        message: json.message || json.error
+        message: json.message || json.error,
+        requires2FA: Boolean(json.requires2FA),
+        twoFactorMethod: json.twoFactorMethod ?? null,
+        code: json.code,
       };
     } catch (e: any) {
       return { success: false, message: e.message || 'Ошибка назначения ключа по умолчанию' };

@@ -1,4 +1,15 @@
-import { User, LoginCredentials, RegisterCredentials, PasskeyInfo, TrustedDeviceInfo, DevicePinStatus } from '../types/auth';
+import {
+  User,
+  LoginCredentials,
+  RegisterCredentials,
+  PasskeyInfo,
+  TrustedDeviceInfo,
+  DevicePinStatus,
+  TwoFactorMethod,
+  TwoFactorActionPurpose,
+  TwoFactorStatusInfo,
+  TwoFactorLoginChallenge,
+} from '../types/auth';
 import { saveConfigs, saveGlobalRefreshToken } from './botStorage';
 import { fetchWithPow } from './powClient';
 import {
@@ -67,6 +78,11 @@ export function sanitizeUserForClientStorage(raw: any): User {
     maskedToken,
     hasTelegram: Boolean(raw?.hasTelegram),
     telegramUsername: typeof raw?.telegramUsername === 'string' ? raw.telegramUsername : '',
+    twoFactorEnabled: Boolean(raw?.twoFactorEnabled),
+    twoFactorMethod:
+      raw?.twoFactorEnabled && (raw?.twoFactorMethod === 'totp' || raw?.twoFactorMethod === 'email' || raw?.twoFactorMethod === 'telegram')
+        ? raw.twoFactorMethod
+        : null,
     notificationPreferences: raw?.notificationPreferences,
   };
 
@@ -173,7 +189,13 @@ export const authService = {
     return this.getCurrentUser();
   },
 
-  async login(credentials: LoginCredentials): Promise<{ success: boolean; user?: User; error?: string }> {
+  async login(credentials: LoginCredentials): Promise<{
+    success: boolean;
+    user?: User;
+    requires2FA?: boolean;
+    twoFactorChallenge?: TwoFactorLoginChallenge;
+    error?: string;
+  }> {
     const email = credentials.email.trim().toLowerCase();
     const password = credentials.password.trim();
 
@@ -193,6 +215,20 @@ export const authService = {
       }, 'login');
 
       const json = await response.json().catch(() => null);
+
+      if (response.ok && json?.success && json.requires2FA && json.challengeToken) {
+        return {
+          success: true,
+          requires2FA: true,
+          twoFactorChallenge: {
+            challengeToken: json.challengeToken,
+            method: json.method,
+            maskedDestination: json.maskedDestination || '',
+            expiresInSeconds: Number(json.expiresInSeconds || 300),
+            simulated: Boolean(json.simulated),
+          },
+        };
+      }
 
       if (response.ok && json?.success && json.user) {
         // Security Standard: Only store public profile metadata; sessionToken is handled strictly by HttpOnly cookie
@@ -220,6 +256,362 @@ export const authService = {
         success: false,
         error: 'Сервер авторизации временно недоступен. Проверьте интернет-соединение.'
       };
+    }
+  },
+
+  async verifyTwoFactorLogin(
+    challengeToken: string,
+    code: string,
+    rememberMe: boolean = true
+  ): Promise<{
+    success: boolean;
+    user?: User;
+    usedRecoveryCode?: boolean;
+    recoveryCodesRemaining?: number;
+    remainingAttempts?: number;
+    code?: string;
+    error?: string;
+  }> {
+    try {
+      const response = await fetchWithPow('/api/auth/2fa/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ challengeToken, code: code.trim() }),
+      }, 'login');
+
+      const json = await response.json().catch(() => null);
+      if (response.ok && json?.success && json.user) {
+        const user: User = json.user;
+        persistUserProfileStorage(user, rememberMe);
+        recordUserActivity();
+
+        if (Array.isArray(json.bots)) {
+          saveConfigs(json.bots, user.id);
+        }
+        if (typeof json.globalRefreshToken === 'string') {
+          saveGlobalRefreshToken(json.globalRefreshToken, user.id);
+        }
+        return {
+          success: true,
+          user,
+          usedRecoveryCode: Boolean(json.usedRecoveryCode),
+          recoveryCodesRemaining: typeof json.recoveryCodesRemaining === 'number' ? json.recoveryCodesRemaining : undefined,
+        };
+      }
+
+      return {
+        success: false,
+        code: json?.code,
+        remainingAttempts: typeof json?.remainingAttempts === 'number' ? json.remainingAttempts : undefined,
+        error: json?.error || 'Неверный код подтверждения 2FA',
+      };
+    } catch {
+      return { success: false, error: 'Ошибка сети при проверке кода 2FA.' };
+    }
+  },
+
+  async resendTwoFactorLoginCode(challengeToken: string): Promise<{
+    success: boolean;
+    cooldownSeconds?: number;
+    message?: string;
+    simulated?: boolean;
+    error?: string;
+  }> {
+    try {
+      const response = await fetchWithPow('/api/auth/2fa/resend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ challengeToken }),
+      }, 'auth');
+      const json = await response.json().catch(() => null);
+      if (response.ok && json?.success) {
+        return {
+          success: true,
+          cooldownSeconds: Number(json.cooldownSeconds || 30),
+          message: json.message,
+          simulated: Boolean(json.simulated),
+        };
+      }
+      return {
+        success: false,
+        cooldownSeconds: typeof json?.cooldownSeconds === 'number' ? json.cooldownSeconds : undefined,
+        error: json?.error || 'Не удалось повторно отправить код',
+      };
+    } catch {
+      return { success: false, error: 'Ошибка сети при повторной отправке кода.' };
+    }
+  },
+
+  async getTwoFactorStatus(): Promise<{ success: boolean; status?: TwoFactorStatusInfo; error?: string }> {
+    try {
+      const res = await fetch('/api/auth/2fa/status', {
+        method: 'GET',
+        credentials: 'include',
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json.status) {
+        return { success: true, status: json.status };
+      }
+      return { success: false, error: json?.error || 'Не удалось загрузить статус 2FA' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при загрузке статуса 2FA' };
+    }
+  },
+
+  async startTwoFactorSetup(
+    method: TwoFactorMethod,
+    currentPassword: string
+  ): Promise<{
+    success: boolean;
+    setupToken?: string;
+    method?: TwoFactorMethod;
+    manualSecret?: string;
+    otpauthUri?: string;
+    qrDataUrl?: string;
+    maskedDestination?: string;
+    expiresInSeconds?: number;
+    simulated?: boolean;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/setup/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ method, currentPassword }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return {
+          success: true,
+          setupToken: json.setupToken,
+          method: json.method,
+          manualSecret: json.manualSecret,
+          otpauthUri: json.otpauthUri,
+          qrDataUrl: json.qrDataUrl,
+          maskedDestination: json.maskedDestination,
+          expiresInSeconds: json.expiresInSeconds,
+          simulated: Boolean(json.simulated),
+        };
+      }
+      return { success: false, error: json?.error || 'Не удалось начать настройку 2FA' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при запуске настройки 2FA' };
+    }
+  },
+
+  async resendTwoFactorSetupCode(setupToken: string): Promise<{
+    success: boolean;
+    cooldownSeconds?: number;
+    simulated?: boolean;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/setup/resend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ setupToken }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return {
+          success: true,
+          cooldownSeconds: Number(json.cooldownSeconds || 30),
+          simulated: Boolean(json.simulated),
+        };
+      }
+      return {
+        success: false,
+        cooldownSeconds: typeof json?.cooldownSeconds === 'number' ? json.cooldownSeconds : undefined,
+        error: json?.error || 'Не удалось отправить код повторно',
+      };
+    } catch {
+      return { success: false, error: 'Ошибка сети при отправке кода' };
+    }
+  },
+
+  async confirmTwoFactorSetup(
+    setupToken: string,
+    code: string
+  ): Promise<{
+    success: boolean;
+    status?: TwoFactorStatusInfo;
+    recoveryCodes?: string[];
+    user?: User;
+    message?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/setup/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ setupToken, code: code.trim() }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        if (json.user) {
+          persistUserProfileStorage(json.user);
+        }
+        return {
+          success: true,
+          status: json.status,
+          recoveryCodes: Array.isArray(json.recoveryCodes) ? json.recoveryCodes : [],
+          user: json.user,
+          message: json.message,
+        };
+      }
+      return { success: false, error: json?.error || 'Неверный код подтверждения' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при подтверждении 2FA' };
+    }
+  },
+
+  async requestTwoFactorActionChallenge(purpose: TwoFactorActionPurpose): Promise<{
+    success: boolean;
+    challengeId?: string;
+    method?: TwoFactorMethod;
+    maskedDestination?: string;
+    expiresInSeconds?: number;
+    cooldownSeconds?: number;
+    simulated?: boolean;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/action-challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ purpose }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return {
+          success: true,
+          challengeId: json.challengeId,
+          method: json.method,
+          maskedDestination: json.maskedDestination,
+          expiresInSeconds: json.expiresInSeconds,
+          simulated: Boolean(json.simulated),
+        };
+      }
+      return {
+        success: false,
+        cooldownSeconds: typeof json?.cooldownSeconds === 'number' ? json.cooldownSeconds : undefined,
+        error: json?.error || 'Не удалось запросить код подтверждения 2FA',
+      };
+    } catch {
+      return { success: false, error: 'Ошибка сети при запросе кода 2FA' };
+    }
+  },
+
+  async verifyTwoFactorActionCode(
+    purpose: TwoFactorActionPurpose,
+    code: string,
+    challengeId?: string
+  ): Promise<{
+    success: boolean;
+    stepUpToken?: string;
+    expiresInSeconds?: number;
+    usedRecoveryCode?: boolean;
+    remainingAttempts?: number;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/action-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ purpose, code: code.trim(), challengeId }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json.stepUpToken) {
+        return {
+          success: true,
+          stepUpToken: json.stepUpToken,
+          expiresInSeconds: Number(json.expiresInSeconds || 300),
+          usedRecoveryCode: Boolean(json.usedRecoveryCode),
+        };
+      }
+      return {
+        success: false,
+        remainingAttempts: typeof json?.remainingAttempts === 'number' ? json.remainingAttempts : undefined,
+        error: json?.error || 'Неверный код подтверждения 2FA',
+      };
+    } catch {
+      return { success: false, error: 'Ошибка сети при проверке кода 2FA' };
+    }
+  },
+
+  async disableTwoFactor(
+    currentPassword: string,
+    code: string,
+    challengeId?: string
+  ): Promise<{
+    success: boolean;
+    status?: TwoFactorStatusInfo;
+    user?: User;
+    message?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/disable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ currentPassword, code: code.trim(), challengeId }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        if (json.user) {
+          persistUserProfileStorage(json.user);
+        }
+        return {
+          success: true,
+          status: json.status,
+          user: json.user,
+          message: json.message,
+        };
+      }
+      return { success: false, error: json?.error || 'Не удалось отключить 2FA' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при отключении 2FA' };
+    }
+  },
+
+  async regenerateTwoFactorRecoveryCodes(
+    currentPassword: string,
+    code: string,
+    challengeId?: string
+  ): Promise<{
+    success: boolean;
+    recoveryCodes?: string[];
+    status?: TwoFactorStatusInfo;
+    message?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/2fa/recovery-codes/regenerate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ currentPassword, code: code.trim(), challengeId }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return {
+          success: true,
+          recoveryCodes: Array.isArray(json.recoveryCodes) ? json.recoveryCodes : [],
+          status: json.status,
+          message: json.message,
+        };
+      }
+      return { success: false, error: json?.error || 'Не удалось обновить резервные коды' };
+    } catch {
+      return { success: false, error: 'Ошибка сети при обновлении резервных кодов' };
     }
   },
 

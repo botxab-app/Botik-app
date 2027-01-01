@@ -12,6 +12,7 @@ import {
   sanitizePublicUser,
   safeMaskedTokenForClient,
 } from './responseSanitizer';
+import { twoFactorService } from './twoFactorService';
 
 export interface BrokerApiKeyRecord {
   id: string;
@@ -2636,10 +2637,13 @@ class UserStore {
     const masked = decryptedGlobal.trim().length > 0
       ? safeMaskedTokenForClient(decryptedGlobal, maskToken)
       : (isEncryptedPayload(storedGlobal) ? '••••••••' : '');
+    const twoFactorStatus = twoFactorService.getStatus(user.id);
     return sanitizePublicUser(user, {
       hasToken,
       maskedToken: masked,
       defaultNotificationPreferences: DEFAULT_NOTIFICATION_PREFERENCES,
+      twoFactorEnabled: twoFactorStatus.enabled,
+      twoFactorMethod: twoFactorStatus.method,
     });
   }
 

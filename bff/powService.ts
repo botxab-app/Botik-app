@@ -96,14 +96,16 @@ export function resolveRequiredPowScope(method: string, rawPath: string): PowSco
     stripped === '/auth/register-request' ||
     stripped === '/auth/resend-code' ||
     stripped === '/auth/forgot-password' ||
-    stripped === '/auth/send-verification-email'
+    stripped === '/auth/send-verification-email' ||
+    stripped === '/auth/2fa/resend'
   ) {
     return 'auth';
   }
   if (
     stripped === '/auth/login' ||
     stripped === '/auth/passkey/login/verify' ||
-    stripped === '/auth/pin/login'
+    stripped === '/auth/pin/login' ||
+    stripped === '/auth/2fa/verify'
   ) {
     return 'login';
   }

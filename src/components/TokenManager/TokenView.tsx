@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   KeyRound, 
   CheckCircle2, 
@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BrokerType, SUPPORTED_BROKERS, BrokerApiKeyProfile, BotConfig } from '../../types/bot';
+import { TwoFactorMethod, TwoFactorStepUpPayload } from '../../types/auth';
 import { 
   loadBrokerTokens, 
   saveBrokerToken, 
@@ -32,6 +33,7 @@ import {
   setBrokerKeysCache
 } from '../../services/botStorage';
 import { botApiService } from '../../services/botApiService';
+import { TwoFactorStepUpModal } from '../Modals/TwoFactorStepUpModal';
 
 interface TokenViewProps {
   token?: string;
@@ -42,6 +44,8 @@ interface TokenViewProps {
   onBrokerKeysUpdate?: (keys: BrokerApiKeyProfile[]) => void;
   userId?: string;
   bots?: BotConfig[];
+  twoFactorEnabled?: boolean;
+  twoFactorMethod?: TwoFactorMethod | null;
 }
 
 const BROKER_GUIDES: Record<BrokerType, { title: string; steps: string[]; lifespan: string }> = {
@@ -97,7 +101,9 @@ export const TokenView: React.FC<TokenViewProps> = ({
   onSaveBrokerToken,
   onBrokerKeysUpdate,
   userId,
-  bots = []
+  bots = [],
+  twoFactorEnabled = false,
+  twoFactorMethod = null,
 }) => {
   const [keysList, setKeysList] = useState<BrokerApiKeyProfile[]>(() => {
     if (initialBrokerKeys && initialBrokerKeys.length > 0) {
@@ -110,6 +116,18 @@ export const TokenView: React.FC<TokenViewProps> = ({
   const [activeFilter, setActiveFilter] = useState<'all' | BrokerType>('all');
   const [isLoading, setIsLoading] = useState(false);
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<string | null>(null);
+  const [deletingKeyId, setDeletingKeyId] = useState<string | null>(null);
+  const [settingDefaultKeyId, setSettingDefaultKeyId] = useState<string | null>(null);
+
+  // In-memory 5-minute 2FA step-up token for broker token mutations
+  const stepUpSessionRef = useRef<{ token: string; expiresAt: number } | null>(null);
+  const [pendingTwoFactorAction, setPendingTwoFactorAction] = useState<{
+    description: string;
+    method: TwoFactorMethod | null;
+    execute: (twoFactor: TwoFactorStepUpPayload) => Promise<void>;
+  } | null>(null);
 
   // Modal State for Add / Edit
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -126,6 +144,20 @@ export const TokenView: React.FC<TokenViewProps> = ({
   // Testing token state
   const [checkingKeyId, setCheckingKeyId] = useState<string | null>(null);
   const [keyTestResults, setKeyTestResults] = useState<Record<string, { valid: boolean; message: string }>>({});
+
+  // Clear cached step-up token if user switches accounts or disables 2FA
+  useEffect(() => {
+    stepUpSessionRef.current = null;
+  }, [userId, twoFactorEnabled]);
+
+  const getCachedTwoFactorPayload = (): TwoFactorStepUpPayload | undefined => {
+    const cached = stepUpSessionRef.current;
+    if (cached && cached.expiresAt > Date.now() + 5000) {
+      return { stepUpToken: cached.token };
+    }
+    stepUpSessionRef.current = null;
+    return undefined;
+  };
 
   // Sync if brokerKeys prop changes
   useEffect(() => {
@@ -190,40 +222,31 @@ export const TokenView: React.FC<TokenViewProps> = ({
     setIsModalOpen(true);
   };
 
-  // Handle save in modal
-  const handleSaveModalKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!userId) {
-      setModalError('Необходима авторизация');
-      return;
-    }
-
-    const trimmedName = formName.trim();
-    if (!trimmedName) {
-      setModalError('Укажите понятное имя для этого ключа (например, «Основной счёт», «ИИС»)');
-      return;
-    }
-
-    const trimmedToken = formToken.trim();
-    if (!editingKey && (!trimmedToken || trimmedToken.length < 5)) {
-      setModalError('Введите действующий API-токен брокера');
-      return;
-    }
-
+  // Execute save key with optional 2FA step-up token
+  const executeSaveModalKey = async (
+    payload: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string },
+    twoFactor?: TwoFactorStepUpPayload
+  ) => {
+    if (!userId) return;
     setIsSavingKey(true);
     setModalError(null);
 
     try {
-      const payload: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string } = {
-        id: editingKey ? editingKey.id : undefined,
-        broker: formBroker,
-        name: trimmedName,
-        token: trimmedToken,
-        accountId: formAccountId.trim(),
-        isDefault: formIsDefault
-      };
+      const res = await botApiService.saveBrokerKey(payload, userId, twoFactor);
+      if (res.requires2FA) {
+        stepUpSessionRef.current = null;
+        setPendingTwoFactorAction({
+          description: payload.id
+            ? `Сохранение изменений API-ключа «${payload.name}»`
+            : `Добавление нового API-ключа «${payload.name}»`,
+          method: res.twoFactorMethod ?? twoFactorMethod ?? 'totp',
+          execute: async (verifiedTwoFactor) => {
+            await executeSaveModalKey(payload, verifiedTwoFactor);
+          },
+        });
+        return;
+      }
 
-      const res = await botApiService.saveBrokerKey(payload, userId);
       if (res.success && res.data) {
         setFormToken('');
         setShowFormToken(false);
@@ -244,43 +267,155 @@ export const TokenView: React.FC<TokenViewProps> = ({
     }
   };
 
-  // Handle delete key
-  const handleDeleteKey = async (key: BrokerApiKeyProfile) => {
-    if (!userId) return;
-    const confirmDelete = window.confirm(
-      `Вы уверены, что хотите удалить ключ «${key.name}» (${SUPPORTED_BROKERS[key.broker].shortName})?`
-    );
-    if (!confirmDelete) return;
+  // Handle save in modal
+  const handleSaveModalKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userId) {
+      setModalError('Необходима авторизация');
+      return;
+    }
 
+    const trimmedName = formName.trim();
+    if (!trimmedName) {
+      setModalError('Укажите понятное имя для этого ключа (например, «Основной счёт», «ИИС»)');
+      return;
+    }
+
+    const trimmedToken = formToken.trim();
+    if (!editingKey && (!trimmedToken || trimmedToken.length < 5)) {
+      setModalError('Введите действующий API-токен брокера');
+      return;
+    }
+
+    const payload: Partial<BrokerApiKeyProfile> & { broker: BrokerType; name: string } = {
+      id: editingKey ? editingKey.id : undefined,
+      broker: formBroker,
+      name: trimmedName,
+      token: trimmedToken,
+      accountId: formAccountId.trim(),
+      isDefault: formIsDefault
+    };
+
+    const cachedTwoFactor = getCachedTwoFactorPayload();
+    if (twoFactorEnabled && !cachedTwoFactor) {
+      setPendingTwoFactorAction({
+        description: payload.id
+          ? `Сохранение изменений API-ключа «${payload.name}»`
+          : `Добавление нового API-ключа «${payload.name}»`,
+        method: twoFactorMethod ?? 'totp',
+        execute: async (verifiedTwoFactor) => {
+          await executeSaveModalKey(payload, verifiedTwoFactor);
+        },
+      });
+      return;
+    }
+
+    await executeSaveModalKey(payload, cachedTwoFactor);
+  };
+
+  // Execute delete key with optional 2FA step-up token
+  const executeDeleteKey = async (key: BrokerApiKeyProfile, twoFactor?: TwoFactorStepUpPayload) => {
+    if (!userId) return;
+    setActionError(null);
+    setDeletingKeyId(key.id);
     try {
-      const res = await botApiService.deleteBrokerKey(key.id, userId);
+      const res = await botApiService.deleteBrokerKey(key.id, userId, twoFactor);
+      if (res.requires2FA) {
+        stepUpSessionRef.current = null;
+        setPendingTwoFactorAction({
+          description: `Удаление API-ключа «${key.name}» (${SUPPORTED_BROKERS[key.broker].shortName})`,
+          method: res.twoFactorMethod ?? twoFactorMethod ?? 'totp',
+          execute: async (verifiedTwoFactor) => {
+            await executeDeleteKey(key, verifiedTwoFactor);
+          },
+        });
+        return;
+      }
+
+      if (res.success && res.data) {
+        setConfirmDeleteKeyId(null);
+        setKeysList(res.data);
+        setBrokerKeysCache(res.data, userId);
+        if (onBrokerKeysUpdate) {
+          onBrokerKeysUpdate(res.data);
+        }
+      } else {
+        setActionError(res.message || 'Не удалось удалить API-ключ');
+      }
+    } catch (e: any) {
+      setActionError(e?.message || 'Ошибка при удалении API-ключа');
+    } finally {
+      setDeletingKeyId(null);
+    }
+  };
+
+  // Handle delete key (after inline confirmation)
+  const handleConfirmDeleteKey = async (key: BrokerApiKeyProfile) => {
+    if (!userId) return;
+    const cachedTwoFactor = getCachedTwoFactorPayload();
+    if (twoFactorEnabled && !cachedTwoFactor) {
+      setPendingTwoFactorAction({
+        description: `Удаление API-ключа «${key.name}» (${SUPPORTED_BROKERS[key.broker].shortName})`,
+        method: twoFactorMethod ?? 'totp',
+        execute: async (verifiedTwoFactor) => {
+          await executeDeleteKey(key, verifiedTwoFactor);
+        },
+      });
+      return;
+    }
+    await executeDeleteKey(key, cachedTwoFactor);
+  };
+
+  // Execute set default with optional 2FA step-up token
+  const executeSetDefault = async (key: BrokerApiKeyProfile, twoFactor?: TwoFactorStepUpPayload) => {
+    if (!userId) return;
+    setActionError(null);
+    setSettingDefaultKeyId(key.id);
+    try {
+      const res = await botApiService.setDefaultBrokerKey(key.id, userId, twoFactor);
+      if (res.requires2FA) {
+        stepUpSessionRef.current = null;
+        setPendingTwoFactorAction({
+          description: `Назначение ключа «${key.name}» основным для ${SUPPORTED_BROKERS[key.broker].shortName}`,
+          method: res.twoFactorMethod ?? twoFactorMethod ?? 'totp',
+          execute: async (verifiedTwoFactor) => {
+            await executeSetDefault(key, verifiedTwoFactor);
+          },
+        });
+        return;
+      }
+
       if (res.success && res.data) {
         setKeysList(res.data);
         setBrokerKeysCache(res.data, userId);
         if (onBrokerKeysUpdate) {
           onBrokerKeysUpdate(res.data);
         }
+      } else {
+        setActionError(res.message || 'Не удалось назначить основной ключ');
       }
-    } catch (e) {
-      console.error('Failed to delete broker key:', e);
+    } catch (e: any) {
+      setActionError(e?.message || 'Ошибка при обновлении основного ключа');
+    } finally {
+      setSettingDefaultKeyId(null);
     }
   };
 
   // Handle set default
   const handleSetDefault = async (key: BrokerApiKeyProfile) => {
     if (!userId) return;
-    try {
-      const res = await botApiService.setDefaultBrokerKey(key.id, userId);
-      if (res.success && res.data) {
-        setKeysList(res.data);
-        setBrokerKeysCache(res.data, userId);
-        if (onBrokerKeysUpdate) {
-          onBrokerKeysUpdate(res.data);
-        }
-      }
-    } catch (e) {
-      console.error('Failed to set default key:', e);
+    const cachedTwoFactor = getCachedTwoFactorPayload();
+    if (twoFactorEnabled && !cachedTwoFactor) {
+      setPendingTwoFactorAction({
+        description: `Назначение ключа «${key.name}» основным для ${SUPPORTED_BROKERS[key.broker].shortName}`,
+        method: twoFactorMethod ?? 'totp',
+        execute: async (verifiedTwoFactor) => {
+          await executeSetDefault(key, verifiedTwoFactor);
+        },
+      });
+      return;
     }
+    await executeSetDefault(key, cachedTwoFactor);
   };
 
   // Handle test key
@@ -343,12 +478,37 @@ export const TokenView: React.FC<TokenViewProps> = ({
           <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span>
             <strong>Изолированное хранение:</strong> Все API-ключи шифруются на сервере <strong><span className="whitespace-nowrap">256-битным</span> алгоритмом</strong> и передаются роботам через защищенные изолированные процессы.
+            {twoFactorEnabled && (
+              <>
+                {' '}
+                <strong className="text-emerald-700 dark:text-emerald-200">
+                  Защита 2FA активна: добавление, редактирование и удаление токенов требует подтверждения кода.
+                </strong>
+              </>
+            )}
           </span>
         </div>
         <span className="text-[11px] text-emerald-700 dark:text-emerald-400/90 font-medium">
           🛡️ <strong>Стандарт безопасности:</strong> Выпускайте токены <em>только с правами чтения и выставления заявок</em>. Никогда не разрешайте вывод средств.
         </span>
       </div>
+
+      {actionError && (
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 cursor-pointer"
+            aria-label="Скрыть ошибку"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* BROKER TABS FILTER */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
@@ -438,14 +598,35 @@ export const TokenView: React.FC<TokenViewProps> = ({
                       >
                         <Edit3 className="w-4 h-4" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteKey(k)}
-                        title="Удалить ключ"
-                        className="p-1.5 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {confirmDeleteKeyId === k.id ? (
+                        <div className="flex items-center gap-1 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 rounded-lg px-2 py-1">
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmDeleteKey(k)}
+                            disabled={deletingKeyId === k.id}
+                            className="text-[11px] font-bold text-rose-700 dark:text-rose-300 hover:underline cursor-pointer disabled:opacity-50"
+                          >
+                            {deletingKeyId === k.id ? '...' : 'Удалить'}
+                          </button>
+                          <span className="text-rose-300 dark:text-rose-700">/</span>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKeyId(null)}
+                            className="text-[11px] font-semibold text-gray-500 dark:text-slate-400 hover:text-gray-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            Нет
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteKeyId(k.id)}
+                          title="Удалить ключ"
+                          className="p-1.5 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -517,10 +698,11 @@ export const TokenView: React.FC<TokenViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSetDefault(k)}
-                      className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center gap-1 transition-colors cursor-pointer"
+                      disabled={settingDefaultKeyId === k.id}
+                      className="text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
                     >
                       <Star className="w-3.5 h-3.5" />
-                      <span>Сделать основным</span>
+                      <span>{settingDefaultKeyId === k.id ? 'Обновление...' : 'Сделать основным'}</span>
                     </button>
                   ) : (
                     <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
@@ -575,7 +757,7 @@ export const TokenView: React.FC<TokenViewProps> = ({
 
       {/* MODAL: ADD / EDIT KEY */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60">
           <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-5 relative">
             
             {/* Modal Header */}
@@ -744,6 +926,25 @@ export const TokenView: React.FC<TokenViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* MODAL: 2FA STEP-UP FOR BROKER TOKEN MUTATIONS */}
+      <TwoFactorStepUpModal
+        isOpen={Boolean(pendingTwoFactorAction)}
+        method={pendingTwoFactorAction?.method ?? twoFactorMethod ?? 'totp'}
+        actionDescription={pendingTwoFactorAction?.description || 'Изменение брокерских API-токенов'}
+        onClose={() => setPendingTwoFactorAction(null)}
+        onVerified={(stepUpToken, expiresInSeconds) => {
+          stepUpSessionRef.current = {
+            token: stepUpToken,
+            expiresAt: Date.now() + expiresInSeconds * 1000,
+          };
+          const action = pendingTwoFactorAction;
+          setPendingTwoFactorAction(null);
+          if (action) {
+            void action.execute({ stepUpToken });
+          }
+        }}
+      />
 
     </div>
   );

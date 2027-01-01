@@ -55,6 +55,8 @@ export interface SanitizedPublicUser {
   maskedToken: string;
   hasTelegram: boolean;
   telegramUsername: string;
+  twoFactorEnabled: boolean;
+  twoFactorMethod: 'totp' | 'email' | 'telegram' | null;
   notificationPreferences: any;
 }
 
@@ -69,6 +71,8 @@ export function sanitizePublicUser(
     hasToken: boolean;
     maskedToken: string;
     defaultNotificationPreferences: any;
+    twoFactorEnabled?: boolean;
+    twoFactorMethod?: 'totp' | 'email' | 'telegram' | null;
   }
 ): SanitizedPublicUser {
   const safe: SanitizedPublicUser = {
@@ -88,6 +92,10 @@ export function sanitizePublicUser(
     maskedToken: safeMaskedTokenForClient(computed.maskedToken),
     hasTelegram: Boolean(typeof user?.telegramChatId === 'string' && user.telegramChatId.trim().length > 0),
     telegramUsername: typeof user?.telegramUsername === 'string' ? user.telegramUsername : '',
+    twoFactorEnabled: Boolean(computed.twoFactorEnabled),
+    twoFactorMethod: computed.twoFactorEnabled && (computed.twoFactorMethod === 'totp' || computed.twoFactorMethod === 'email' || computed.twoFactorMethod === 'telegram')
+      ? computed.twoFactorMethod
+      : null,
     notificationPreferences: user?.notificationPreferences || computed.defaultNotificationPreferences,
   };
 

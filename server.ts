@@ -18,6 +18,7 @@ import { analyticsStore } from './src/server/analyticsStore.js';
 import { userStore } from './src/server/userStore.js';
 import { passkeyService } from './src/server/passkeyService.js';
 import { devicePinService } from './src/server/devicePinService.js';
+import { twoFactorService } from './src/server/twoFactorService.js';
 import { botProcessManager } from './src/server/botProcessManager.js';
 import { backtestService } from './src/server/backtestService.js';
 import { notificationDispatcher } from './src/server/notifications/notificationDispatcher.js';
@@ -201,6 +202,7 @@ userStore
       await Promise.all([
         passkeyService.initializeFromPostgres(),
         devicePinService.initializeFromPostgres(),
+        twoFactorService.initializeFromPostgres(),
       ]);
       return true;
     }

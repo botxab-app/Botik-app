@@ -240,6 +240,40 @@ export class TelegramService {
   }
 
   /**
+   * Sends a 6-digit 2FA OTP code to the user's bound Telegram chat
+   */
+  public async sendTwoFactorCode(
+    chatId: string,
+    code: string,
+    purpose: 'login' | 'setup' | 'broker_token' | 'disable_2fa' | 'regenerate_recovery'
+  ): Promise<{ delivered: boolean; simulated: boolean }> {
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanChatId) {
+      return { delivered: false, simulated: true };
+    }
+    const labels: Record<typeof purpose, string> = {
+      login: 'Вход в личный кабинет BOTIK',
+      setup: 'Подключение 2FA (Telegram OTP)',
+      broker_token: 'Изменение API-ключа брокера',
+      disable_2fa: 'Отключение 2FA',
+      regenerate_recovery: 'Обновление резервных кодов 2FA',
+    };
+    const title = labels[purpose] || labels.login;
+    const msg =
+      `🔐 <b>Двухфакторная защита BOTIK (2FA)</b>\n\n` +
+      `Операция: <b>${title}</b>\n` +
+      `Код подтверждения: <code>${code}</code>\n\n` +
+      `⏱ Действителен 5 минут. Никому не сообщайте этот код.`;
+
+    if (!this.botToken || this.botToken.length <= 10 || cleanChatId.startsWith('mock_')) {
+      return { delivered: false, simulated: true };
+    }
+
+    const delivered = await this.sendMessage(cleanChatId, msg, 'HTML');
+    return { delivered, simulated: !delivered };
+  }
+
+  /**
    * Leaky-bucket queue processor complying with Telegram Bot API limits
    * (30 msgs/sec global, 1 msg/sec per specific chat)
    */

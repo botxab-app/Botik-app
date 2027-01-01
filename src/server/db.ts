@@ -393,6 +393,17 @@ export async function initPostgresSchema(): Promise<boolean> {
         last_used_at TIMESTAMPTZ,
         expires_at TIMESTAMPTZ NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS user_two_factor (
+        user_id VARCHAR(128) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        enabled BOOLEAN NOT NULL DEFAULT false,
+        method VARCHAR(24) NOT NULL DEFAULT 'totp',
+        totp_secret_enc TEXT DEFAULT '',
+        recovery_code_hashes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        last_used_totp_step BIGINT,
+        enabled_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // 2. Create indexes
@@ -428,6 +439,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS idx_trusted_devices_user_id ON trusted_devices(user_id);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_trusted_devices_token_hash ON trusted_devices(token_hash);
       CREATE INDEX IF NOT EXISTS idx_trusted_devices_expires_at ON trusted_devices(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_user_two_factor_enabled ON user_two_factor(enabled);
     `);
 
     isConnected = true;

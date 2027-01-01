@@ -107,6 +107,8 @@ const STRICT_AUTH_MUTATING_PATHS = new Set([
   '/api/auth/passkey/login/options',
   '/api/auth/passkey/login/verify',
   '/api/auth/pin/login',
+  '/api/auth/2fa/verify',
+  '/api/auth/2fa/resend',
 ]);
 
 const LARGE_15MB_PREFIXES = ['/api/admin/banners', '/api/banners', '/api/backtests'];

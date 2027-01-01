@@ -50,7 +50,7 @@ import {
   Fingerprint
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { User, DevicePinStatus } from '../../types/auth';
+import { User, DevicePinStatus, TwoFactorLoginChallenge } from '../../types/auth';
 import { authService } from '../../services/authService';
 import { BrandLogo, BotikRobotMascot } from '../BrandLogo';
 import { LegalModal } from '../Legal/LegalModal';
@@ -70,7 +70,7 @@ interface AuthLandingPageProps {
   onClearSessionNotice?: () => void;
 }
 
-type AuthTab = 'login' | 'register' | 'register_verify' | 'forgot' | 'verify' | 'reset' | 'reset_success';
+type AuthTab = 'login' | 'two_factor' | 'register' | 'register_verify' | 'forgot' | 'verify' | 'reset' | 'reset_success';
 
 export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   onLoginSuccess,
@@ -106,6 +106,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
   const [trustedDeviceStatus, setTrustedDeviceStatus] = useState<DevicePinStatus>({ hasTrustedDevice: false });
   const [loginMethod, setLoginMethod] = useState<'password' | 'pin'>('password');
   const [resendTimer, setResendTimer] = useState(0);
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<TwoFactorLoginChallenge | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState('');
+  const [twoFactorUseRecovery, setTwoFactorUseRecovery] = useState(false);
+  const [twoFactorCooldown, setTwoFactorCooldown] = useState(0);
+  const [isTwoFactorLoading, setIsTwoFactorLoading] = useState(false);
+  const [isTwoFactorResending, setIsTwoFactorResending] = useState(false);
   const isPasskeySupported = authService.isPasskeySupported();
   const [smtpStatus, setSmtpStatus] = useState<{
     tested: boolean;
@@ -127,6 +133,15 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     }
     return () => clearInterval(interval);
   }, [resendTimer]);
+
+  // 2FA OTP resend countdown timer
+  useEffect(() => {
+    if (twoFactorCooldown <= 0) return;
+    const t = setInterval(() => {
+      setTwoFactorCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [twoFactorCooldown]);
 
   // Testimonial auto-rotate
   useEffect(() => {
@@ -163,6 +178,10 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     setDevicePin('');
+    setTwoFactorChallenge(null);
+    setTwoFactorCode('');
+    setTwoFactorUseRecovery(false);
+    setTwoFactorCooldown(0);
     setIsAuthModalOpen(true);
     if (tab === 'login') {
       authService.getDevicePinStatus().then((status) => {
@@ -280,12 +299,85 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
     const res = await authService.login({ email: cleanEmail, password, rememberMe });
     setIsLoading(false);
 
+    if (res.success && res.requires2FA && res.twoFactorChallenge) {
+      setPassword('');
+      setTwoFactorChallenge(res.twoFactorChallenge);
+      setTwoFactorCode('');
+      setTwoFactorUseRecovery(false);
+      setTwoFactorCooldown(res.twoFactorChallenge.method === 'totp' ? 0 : 30);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+      setAuthTab('two_factor');
+      return;
+    }
+
     if (res.success && res.user) {
       confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
       setIsAuthModalOpen(false);
       onLoginSuccess(res.user);
     } else {
       setErrorMessage(res.error || 'Ошибка авторизации');
+    }
+  };
+
+  // 4a. Handle 2FA Login Verification Submit
+  const handleTwoFactorVerifySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!twoFactorChallenge) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const cleanCode = twoFactorCode.trim();
+    if (!cleanCode) {
+      setErrorMessage(twoFactorUseRecovery ? 'Введите резервный код' : 'Введите 6-значный код подтверждения');
+      return;
+    }
+
+    setIsTwoFactorLoading(true);
+    const res = await authService.verifyTwoFactorLogin(twoFactorChallenge.challengeToken, cleanCode);
+    setIsTwoFactorLoading(false);
+
+    if (res.success && res.user) {
+      setTwoFactorChallenge(null);
+      setTwoFactorCode('');
+      setTwoFactorUseRecovery(false);
+      confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+      setIsAuthModalOpen(false);
+      onLoginSuccess(res.user);
+      return;
+    }
+
+    if (res.code === 'CHALLENGE_EXPIRED' || res.code === 'TOO_MANY_ATTEMPTS') {
+      setTwoFactorChallenge(null);
+      setTwoFactorCode('');
+      setAuthTab('login');
+    }
+    setErrorMessage(res.error || 'Неверный код подтверждения 2FA');
+  };
+
+  // 4a-2. Resend 2FA OTP during Login (Email / Telegram)
+  const handleTwoFactorResend = async () => {
+    if (!twoFactorChallenge || twoFactorCooldown > 0 || isTwoFactorResending) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setIsTwoFactorResending(true);
+    const res = await authService.resendTwoFactorLoginCode(twoFactorChallenge.challengeToken);
+    setIsTwoFactorResending(false);
+
+    if (res.success) {
+      setTwoFactorCooldown(30);
+      setTwoFactorChallenge((prev) =>
+        prev
+          ? {
+              ...prev,
+              simulated: res.simulated ?? prev.simulated,
+            }
+          : prev
+      );
+      setSuccessMessage('Новый код подтверждения отправлен');
+    } else {
+      if (res.cooldownSeconds) setTwoFactorCooldown(res.cooldownSeconds);
+      setErrorMessage(res.error || 'Не удалось повторно отправить код');
     }
   };
 
@@ -1118,6 +1210,7 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               <BrandLogo size="md" variant="dark" className="justify-center mb-3" />
               <h2 className="text-xl font-bold text-white">
                 {authTab === 'login' && 'Вход в личный кабинет'}
+                {authTab === 'two_factor' && 'Двухфакторная проверка (2FA)'}
                 {authTab === 'register' && 'Регистрация в BOTIK'}
                 {authTab === 'register_verify' && 'Подтверждение Email'}
                 {authTab === 'forgot' && 'Восстановление доступа'}
@@ -1127,6 +1220,12 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
               </h2>
               <p className="text-xs text-slate-400 mt-1">
                 {authTab === 'login' && 'Управляйте своими AI-роботами и стратегиями'}
+                {authTab === 'two_factor' &&
+                  (twoFactorChallenge?.method === 'totp'
+                    ? 'Откройте приложение-аутентификатор и введите 6-значный код'
+                    : twoFactorChallenge?.method === 'telegram'
+                    ? `Мы отправили 6-значный код в Telegram (${twoFactorChallenge.maskedDestination || 'привязанный бот'})`
+                    : `Мы отправили 6-значный код на ${twoFactorChallenge?.maskedDestination || email}`)}
                 {authTab === 'register' && 'Создайте аккаунт и начните автоматизацию'}
                 {authTab === 'register_verify' && `Мы отправили 6-значный код на ${email}`}
                 {authTab === 'forgot' && 'Мы отправим код для сброса пароля'}
@@ -1396,6 +1495,144 @@ export const AuthLandingPage: React.FC<AuthLandingPageProps> = ({
                     className="font-bold text-[#00F0FF] hover:underline"
                   >
                     Зарегистрироваться
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* 1b. TWO-FACTOR VERIFICATION STEP */}
+            {authTab === 'two_factor' && twoFactorChallenge && (
+              <form onSubmit={handleTwoFactorVerifySubmit} className="space-y-4">
+                <div className="p-3.5 rounded-2xl bg-cyan-500/10 border border-cyan-400/25 flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-cyan-500/20 border border-cyan-400/30 flex items-center justify-center shrink-0">
+                    {twoFactorChallenge.method === 'totp' ? (
+                      <Smartphone className="w-4 h-4 text-[#00F0FF]" />
+                    ) : twoFactorChallenge.method === 'telegram' ? (
+                      <Send className="w-4 h-4 text-[#00F0FF]" />
+                    ) : (
+                      <Mail className="w-4 h-4 text-[#00F0FF]" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">
+                      {twoFactorChallenge.method === 'totp'
+                        ? 'Приложение-аутентификатор (TOTP)'
+                        : twoFactorChallenge.method === 'telegram'
+                        ? 'Код подтверждения в Telegram'
+                        : 'Код подтверждения на Email'}
+                    </div>
+                    <div className="text-[11px] text-slate-300 truncate">
+                      {twoFactorChallenge.method === 'totp'
+                        ? 'Код обновляется каждые 30 секунд'
+                        : twoFactorChallenge.maskedDestination || 'Код действителен 5 минут'}
+                    </div>
+                  </div>
+                </div>
+
+                {twoFactorChallenge.simulated && twoFactorChallenge.method !== 'totp' && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 text-amber-200 text-[11px]">
+                    Почтовый шлюз работает в локальном режиме — проверьте консоль сервера для получения OTP-кода.
+                  </div>
+                )}
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="login-2fa-code-input" className="text-xs font-semibold text-slate-300">
+                      {twoFactorUseRecovery ? 'Одноразовый резервный код' : '6-значный код подтверждения'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTwoFactorUseRecovery((prev) => !prev);
+                        setTwoFactorCode('');
+                        setErrorMessage(null);
+                      }}
+                      className="text-[11px] text-[#00F0FF] hover:underline cursor-pointer"
+                    >
+                      {twoFactorUseRecovery ? 'Ввести 6-значный код' : 'Использовать резервный код'}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    {twoFactorUseRecovery ? (
+                      <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ShieldCheck className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    )}
+                    <input
+                      id="login-2fa-code-input"
+                      type="text"
+                      inputMode={twoFactorUseRecovery ? 'text' : 'numeric'}
+                      autoComplete="one-time-code"
+                      autoFocus
+                      value={twoFactorCode}
+                      onChange={(e) => {
+                        if (twoFactorUseRecovery) {
+                          setTwoFactorCode(e.target.value.toUpperCase().slice(0, 14));
+                        } else {
+                          setTwoFactorCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                        }
+                      }}
+                      placeholder={twoFactorUseRecovery ? 'ABCD-EFGH' : '000000'}
+                      className={`w-full pl-10 pr-4 py-3 rounded-xl bg-white/5 border border-white/15 text-white placeholder-slate-500 text-center font-mono font-bold focus:outline-none focus:border-[#00F0FF] transition-all ${
+                        twoFactorUseRecovery ? 'tracking-[0.2em] text-base uppercase' : 'tracking-[0.35em] text-lg'
+                      }`}
+                      required
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={
+                    isTwoFactorLoading ||
+                    (twoFactorUseRecovery ? twoFactorCode.trim().length < 6 : twoFactorCode.length !== 6)
+                  }
+                  className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wide text-white bg-gradient-to-r from-[#A855F7] via-[#EC4899] to-[#06B6D4] shadow-[0_0_20px_rgba(236,72,153,0.4)] hover:opacity-95 disabled:opacity-60 transition-all cursor-pointer flex items-center justify-center gap-2"
+                >
+                  {isTwoFactorLoading ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Проверка кода...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Подтвердить и войти</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="flex flex-col gap-2 pt-1">
+                  {twoFactorChallenge.method !== 'totp' && !twoFactorUseRecovery && (
+                    <button
+                      type="button"
+                      onClick={handleTwoFactorResend}
+                      disabled={twoFactorCooldown > 0 || isTwoFactorResending}
+                      className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs text-slate-200 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 disabled:opacity-50 transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isTwoFactorResending ? 'animate-spin' : ''}`} />
+                      <span>
+                        {twoFactorCooldown > 0
+                          ? `Отправить код повторно (${twoFactorCooldown} с)`
+                          : 'Отправить код повторно'}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTwoFactorChallenge(null);
+                      setTwoFactorCode('');
+                      setTwoFactorUseRecovery(false);
+                      setErrorMessage(null);
+                      setSuccessMessage(null);
+                      setAuthTab('login');
+                    }}
+                    className="w-full py-2 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Вернуться ко входу</span>
                   </button>
                 </div>
               </form>
