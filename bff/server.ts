@@ -5,6 +5,7 @@ import https from 'https';
 import path from 'path';
 import { Transform } from 'stream';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import {
   buildUpstreamHeaders,
   evaluateApiProxyRoute,
@@ -24,6 +25,11 @@ import {
   normalizePowScope,
   resolveRequiredPowScope,
 } from './powService.js';
+import {
+  applyPrivateApiCacheHeaders,
+  isJsonContentType,
+  scrubBffJsonPayload,
+} from './responseFirewall.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,7 +64,19 @@ interface RateRecord {
 }
 
 const DEFAULT_MAX_RATE_ENTRIES = 50_000;
+const MAX_FIREWALL_JSON_BYTES = 20 * 1024 * 1024; // 20 MiB cap for outbound JSON response firewall inspection
 const STATIC_ASSET_EXT_RE = /\.(js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|json|txt|xml|wasm)$/i;
+
+function decodeUpstreamBody(buf: Buffer, contentEncodingHeader: string | string[] | undefined): Buffer {
+  const enc = (Array.isArray(contentEncodingHeader) ? contentEncodingHeader[0] : String(contentEncodingHeader || ''))
+    .trim()
+    .toLowerCase();
+  if (!enc || enc === 'identity') return buf;
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+  if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  if (enc === 'deflate') return zlib.inflateSync(buf);
+  return buf;
+}
 
 function createBffRateLimiter(maxPerMin: number, maxEntries: number = DEFAULT_MAX_RATE_ENTRIES) {
   const store = new Map<string, RateRecord>();
@@ -207,7 +225,9 @@ export function createBffApp(options: BffServerOptions): BffExpressApp {
         error: 'Слишком много запросов проверки безопасности. Повторите через минуту.',
       });
     }
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const scope = normalizePowScope(typeof req.query.scope === 'string' ? req.query.scope : 'general');
     const challenge = powService.issueChallenge(scope);
     return res.json({
@@ -284,6 +304,10 @@ export function createBffApp(options: BffServerOptions): BffExpressApp {
       bffSecret: options.bffSharedSecret,
       powVerified,
     });
+    if (!isStream) {
+      // Request uncompressed payload on the private BFF -> Core link so outbound JSON firewall inspects without double compression
+      upstreamHeaders['accept-encoding'] = 'identity';
+    }
 
     // Collapse duplicate slashes on the forwarded raw path while preserving valid percent-encoding and query string
     const qIdx = fullUrl.indexOf('?');
@@ -314,10 +338,11 @@ export function createBffApp(options: BffServerOptions): BffExpressApp {
           return;
         }
 
-        const cleanHeaders = filterDownstreamHeaders(upstreamRes.headers);
+        const cleanHeaders = applyPrivateApiCacheHeaders(
+          filterDownstreamHeaders(upstreamRes.headers),
+          { isStream }
+        );
         if (isStream) {
-          cleanHeaders['cache-control'] = 'no-cache, no-transform';
-          cleanHeaders['x-accel-buffering'] = 'no';
           res.socket?.setNoDelay(true);
         }
 
@@ -332,11 +357,75 @@ export function createBffApp(options: BffServerOptions): BffExpressApp {
           }
         });
 
-        res.writeHead(upstreamRes.statusCode || 502, cleanHeaders);
-        if (isStream) {
-          res.flushHeaders?.();
+        const shouldInspectJson = !isStream && req.method !== 'HEAD' && isJsonContentType(upstreamRes.headers['content-type']);
+        if (!shouldInspectJson) {
+          res.writeHead(upstreamRes.statusCode || 502, cleanHeaders);
+          if (isStream) {
+            res.flushHeaders?.();
+          }
+          upstreamRes.pipe(res);
+          return;
         }
-        upstreamRes.pipe(res);
+
+        // Outbound JSON Response Firewall: inspect & scrub every proxied JSON response before it leaves BFF
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let overflowed = false;
+
+        upstreamRes.on('data', (chunk: Buffer) => {
+          if (overflowed) return;
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_FIREWALL_JSON_BYTES) {
+            overflowed = true;
+            upstreamRes.destroy();
+            if (!res.headersSent) {
+              res.status(502).json({
+                success: false,
+                error: 'Ответ внутреннего сервера превышает допустимый размер безопасности.',
+              });
+            }
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        upstreamRes.on('end', () => {
+          if (overflowed || bodyLimitExceeded || res.writableEnded || res.destroyed) return;
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            if (rawBuf.length === 0) {
+              res.writeHead(upstreamRes.statusCode || 204, cleanHeaders);
+              res.end();
+              return;
+            }
+            const decodedBuf = decodeUpstreamBody(rawBuf, upstreamRes.headers['content-encoding']);
+            const parsed = JSON.parse(decodedBuf.toString('utf-8'));
+            const { data: scrubbed } = scrubBffJsonPayload(parsed, { requestPath: rawPathPart });
+            const outBuf = Buffer.from(JSON.stringify(scrubbed), 'utf-8');
+
+            // Remove stale encoding/length headers before emitting scrubbed UTF-8 JSON
+            for (const key of Object.keys(cleanHeaders)) {
+              const lower = key.toLowerCase();
+              if (lower === 'content-length' || lower === 'content-encoding') {
+                delete cleanHeaders[key];
+              }
+            }
+            cleanHeaders['content-type'] = 'application/json; charset=utf-8';
+            cleanHeaders['content-length'] = String(outBuf.length);
+
+            res.writeHead(upstreamRes.statusCode || 200, cleanHeaders);
+            res.end(outBuf);
+          } catch {
+            if (!res.headersSent) {
+              res.status(502).json({
+                success: false,
+                error: 'Внутренний сервер вернул некорректный формат ответа.',
+              });
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+          }
+        });
       }
     );
 

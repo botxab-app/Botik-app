@@ -31,8 +31,27 @@ import { backtestStore } from './backtestStore';
 import { auditLogService } from './auditLogService';
 import { isSameBroker, resolveMergedBrokerAccountId } from '../utils/brokerAccountHelpers';
 import { createRateLimitMiddleware } from './securityMiddleware';
+import {
+  safeMaskedTokenForClient,
+  sanitizeBotActionResponseForClient,
+  sanitizeBotConfigForClient,
+  sanitizeBotConfigsForClient,
+  sanitizeBotProcessStatusForClient,
+  sanitizeBotStateForClient,
+  sanitizePublicBannersConfig,
+  sanitizePublicLogBlock,
+  sanitizePublicLogLine,
+} from './responseSanitizer';
 
 export const apiRouter = express.Router();
+
+// Security: prevent browser/proxy/dump caching of private API responses by default
+apiRouter.use((_req: Request, res: Response, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
 
 // Route-specific large payload parsers (base64 banners, avatars, saved backtest snapshots)
 apiRouter.use('/admin/banners', express.json({ limit: '15mb' }));
@@ -1212,8 +1231,12 @@ apiRouter.get('/bots', (req: Request, res: Response) => {
       }
     }
 
+    const isAdminCaller = caller.user.role === 'admin';
     const statuses = Array.from(userBotMap.values()).map((c) =>
-      botProcessManager.getBotProcessStatusCached(c.id, c.ticker, c.name)
+      sanitizeBotProcessStatusForClient(
+        botProcessManager.getBotProcessStatusCached(c.id, c.ticker, c.name),
+        { isAdmin: isAdminCaller }
+      )
     );
 
     res.json({ success: true, data: statuses });
@@ -1448,7 +1471,7 @@ apiRouter.post('/bots/:id/start', async (req: Request, res: Response) => {
         metadata: { ticker: resolvedTicker, broker: body.broker || savedBot?.broker || 'bcs' },
       });
     }
-    res.json(result);
+    res.json(sanitizeBotActionResponseForClient(result, { isAdmin: caller.user.role === 'admin' }));
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -1487,7 +1510,7 @@ apiRouter.post('/bots/:id/stop', async (req: Request, res: Response) => {
       ip: getClientIp(req),
       outcome: result.success ? 'success' : 'failure',
     });
-    res.json(result);
+    res.json(sanitizeBotActionResponseForClient(result, { isAdmin: caller.user.role === 'admin' }));
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -1576,7 +1599,10 @@ apiRouter.post('/bots/start-all', async (req: Request, res: Response) => {
           bonusService.awardActivity(user.id, 'FIRST_BOT_LAUNCH').catch(() => {});
         }
       }
-      results.push({ id: b.id, ...resStart });
+      results.push({
+        id: b.id,
+        ...sanitizeBotActionResponseForClient(resStart, { isAdmin: caller.user.role === 'admin' }),
+      });
     }
 
     let message = `Запущено процессов: ${results.filter(r => r.success).length}`;
@@ -1638,7 +1664,13 @@ apiRouter.get('/bots/:id/logs', (req: Request, res: Response) => {
     }
 
     const limit = parseInt(req.query.limit as string) || 100;
-    const logs = botProcessManager.getLogs(botId, limit);
+    const rawLogs = botProcessManager.getLogs(botId, limit);
+    const logs = caller.user.role === 'admin'
+      ? rawLogs
+      : rawLogs.map((entry: any) => ({
+          ...entry,
+          message: sanitizePublicLogLine(entry?.message),
+        }));
     res.json({ success: true, data: logs });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1662,12 +1694,15 @@ apiRouter.get('/bots/:id/logs/download', (req: Request, res: Response) => {
       }
     }
 
-    const content = botProcessManager.getFullLogContent(botId);
+    const rawContent = botProcessManager.getFullLogContent(botId);
+    const safeContent = caller.user.role === 'admin'
+      ? rawContent
+      : sanitizePublicLogBlock(rawContent);
     const filename = `bot_${String(botId).replace(/[^a-zA-Z0-9._-]/g, '_')}_full.log`;
 
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(content || `[${new Date().toISOString()}] Журнал выполнения робота ${botId} пуст.`);
+    res.send(safeContent || `[${new Date().toISOString()}] Журнал выполнения робота ${botId} пуст.`);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1878,12 +1913,13 @@ apiRouter.post('/user/data', (req: Request, res: Response) => {
       }
     }
 
-    const safeMasked = maskToken(updated.globalRefreshToken);
+    const decryptedGlobal = userStore.getDecryptedToken(updated.id);
+    const safeMasked = safeMaskedTokenForClient(decryptedGlobal, maskToken);
     res.json({
       success: true,
       message: 'Конфигурация роботов успешно сохранена в базе данных',
-      bots: updated.bots || [],
-      hasToken: Boolean(updated.globalRefreshToken && updated.globalRefreshToken.length > 10),
+      bots: sanitizeBotConfigsForClient(updated.bots),
+      hasToken: Boolean(decryptedGlobal && decryptedGlobal.length > 10),
       maskedToken: safeMasked,
       globalRefreshToken: safeMasked,
       user: userStore.sanitize(updated)
@@ -1947,8 +1983,8 @@ apiRouter.post('/user/bots', (req: Request, res: Response) => {
     res.json({
       success: true,
       message: 'Настройка робота успешно сохранена в базе данных',
-      bot: result.bot,
-      bots: result.bots
+      bot: sanitizeBotConfigForClient(result.bot),
+      bots: sanitizeBotConfigsForClient(result.bots)
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2021,7 +2057,7 @@ apiRouter.delete('/user/bots/:id', async (req: Request, res: Response) => {
     res.json({
       success: true,
       message: 'Робот успешно удален из базы данных',
-      bots: result.bots
+      bots: sanitizeBotConfigsForClient(result.bots)
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2248,10 +2284,10 @@ apiRouter.get('/config/read', (req: Request, res: Response) => {
           refresh_token: ownMasked,
           userId: own.id,
           userEmail: own.email,
-          bots: (Array.isArray(own.bots) ? own.bots : []).map((b: any) => {
-            const { token: _t, refreshToken: _r, ...rest } = b || {};
-            return { ...rest, token: ownMasked };
-          })
+          bots: sanitizeBotConfigsForClient(own.bots).map((b: any) => ({
+            ...b,
+            token: ownMasked
+          }))
         }
       });
     }
@@ -2262,11 +2298,15 @@ apiRouter.get('/config/read', (req: Request, res: Response) => {
       const rawToken = decryptSensitive(data.refresh_token || '') || data.refresh_token || '';
       const safeData = {
         ...data,
-        refresh_token: maskToken(rawToken),
-        bots: Array.isArray(data.bots) ? data.bots.map((b: any) => ({
-          ...b,
-          token: maskToken(decryptSensitive(b.token || '') || b.token || '')
-        })) : []
+        refresh_token: safeMaskedTokenForClient(rawToken, maskToken),
+        bots: Array.isArray(data.bots) ? data.bots.map((b: any) => {
+          const cleanBot = sanitizeBotConfigForClient(b) || {};
+          const rawBotTok = decryptSensitive(b?.token || '') || b?.token || '';
+          return {
+            ...cleanBot,
+            token: safeMaskedTokenForClient(rawBotTok, maskToken)
+          };
+        }) : []
       };
       res.json({ success: true, data: safeData });
     } else {
@@ -3182,7 +3222,6 @@ apiRouter.post('/auth/logout-all', async (req: Request, res: Response) => {
   });
   res.json({
     success: true,
-    tokenVersion: nextVersion,
     message: 'Все активные сессии и доверенные устройства отозваны'
   });
 });
@@ -3794,7 +3833,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
           lastLog: live.lastLog || '',
           cpuPercent: resources.cpuPercent,
           memoryRssMb: resources.memoryRssMb,
-          state: live.state || null
+          state: sanitizeBotStateForClient(live.state)
         });
       }
     }
@@ -3879,7 +3918,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
             lastLog: live.lastLog || '',
             cpuPercent: live.cpuPercent || 0,
             memoryRssMb: live.memoryRssMb || 0,
-            state: live.state || null
+            state: sanitizeBotStateForClient(live.state)
           });
         } else {
           // Unassigned orphan
@@ -3909,7 +3948,7 @@ apiRouter.get('/admin/fleet', (req: Request, res: Response) => {
             lastLog: live.lastLog || '',
             cpuPercent: live.cpuPercent || 0,
             memoryRssMb: live.memoryRssMb || 0,
-            state: live.state || null
+            state: sanitizeBotStateForClient(live.state)
           });
         }
       }
@@ -5252,11 +5291,11 @@ apiRouter.get('/marketplace/:id/backtest', async (req: Request, res: Response) =
 
 // --- Promo Banners & Carousel API Endpoints ---
 
-// 1. Get promo banners config (public for Dashboard & PresetsView)
+// 1. Get promo banners config (public for Dashboard & PresetsView — stripped of admin analytics & disabled items)
 apiRouter.get('/banners', (_req: Request, res: Response) => {
   try {
     const config = bannerService.getConfig();
-    res.json({ success: true, data: config });
+    res.json({ success: true, data: sanitizePublicBannersConfig(config) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки баннеров' });
   }
@@ -5272,8 +5311,8 @@ apiRouter.post('/banners/:id/click', async (req: Request, res: Response) => {
     });
   }
   try {
-    const clicksCount = await bannerService.registerClick(req.params.id);
-    res.json({ success: true, clicksCount });
+    await bannerService.registerClick(req.params.id);
+    res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка учета клика' });
   }

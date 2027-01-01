@@ -12,37 +12,65 @@ export function isMaskedOrEmptyToken(token: string | null | undefined): boolean 
 
 /**
  * Immediately masks a broker token for safe client-side UI display.
- * Ensures raw plaintext tokens are never retained in React state or client memory.
+ * Always returns fixed "••••••••" (zero raw/trailing characters) for any non-empty string.
  */
 export function maskBrokerTokenForClient(token: string | null | undefined): string {
   if (!token || typeof token !== 'string') return '';
   const trimmed = token.trim();
   if (!trimmed) return '';
-  if (trimmed.includes('••••') || trimmed.includes('***')) {
-    return trimmed;
-  }
-  if (trimmed.length <= 4) {
-    return '••••••••';
-  }
-  return `••••••••${trimmed.slice(-4)}`;
+  return '••••••••';
 }
 
+const ENCRYPTED_TOKEN_RE = /^enc:v\d+:/i;
+
 /**
- * Strips raw broker tokens from bot configs before storing in localStorage or React state.
+ * Strips raw/encrypted broker tokens and internal server metadata from bot configs
+ * before storing in localStorage or React state.
  * Preserves keyId and brokerAccountId so the backend securely resolves credentials from the server vault.
  */
 export function stripRawSecretsFromBotConfig<T extends Partial<BotConfig> & Record<string, any>>(cfg: T): T {
   if (!cfg || typeof cfg !== 'object') return cfg;
   const clone: Record<string, any> = { ...cfg };
 
-  if (typeof clone.refreshToken === 'string' && !isMaskedOrEmptyToken(clone.refreshToken)) {
+  const shouldDropToken = (val: unknown) =>
+    typeof val === 'string' && (ENCRYPTED_TOKEN_RE.test(val.trim()) || !isMaskedOrEmptyToken(val));
+
+  if (shouldDropToken(clone.refreshToken)) {
     delete clone.refreshToken;
   }
-  if (typeof clone.token === 'string' && !isMaskedOrEmptyToken(clone.token)) {
+  if (shouldDropToken(clone.token)) {
     delete clone.token;
   }
-  if (typeof clone.brokerToken === 'string' && !isMaskedOrEmptyToken(clone.brokerToken)) {
+  if (shouldDropToken(clone.brokerToken)) {
     delete clone.brokerToken;
+  }
+  if (shouldDropToken(clone.globalRefreshToken)) {
+    delete clone.globalRefreshToken;
+  }
+
+  delete clone.workdir;
+  delete clone.pid;
+  delete clone.shardIndex;
+  delete clone.executionMode;
+  delete clone.userEmail;
+  delete clone.userId;
+
+  if (clone.state && typeof clone.state === 'object') {
+    const cleanState: Record<string, any> = { ...clone.state };
+    delete cleanState.workdir;
+    delete cleanState.pid;
+    delete cleanState.token;
+    delete cleanState.refresh_token;
+    delete cleanState.refreshToken;
+    if (cleanState.multik_state && typeof cleanState.multik_state === 'object') {
+      const cleanMultik: Record<string, any> = { ...cleanState.multik_state };
+      delete cleanMultik.config_signature;
+      delete cleanMultik.tema_startup_bar_key;
+      delete cleanMultik.tema_flat_exit_consumed_bar_key;
+      delete cleanMultik.adverse_exit_bar_key;
+      cleanState.multik_state = cleanMultik;
+    }
+    clone.state = cleanState;
   }
 
   return clone as T;

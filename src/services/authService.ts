@@ -37,28 +37,72 @@ function mapWebAuthnErrorMessage(err: any, mode: 'register' | 'login'): string {
 
 const STORAGE_SESSION_KEY = 'botik_current_session_user';
 
-// Security: permanently purge any legacy plaintext password or token cache from localStorage
+/**
+ * Strict allowlist for client browser storage (localStorage / sessionStorage).
+ * Guarantees that bots, brokerKeys, brokerTokens, ciphertexts, tokenVersion,
+ * telegramChatId, or sessionToken are NEVER persisted in browser storage.
+ */
+export function sanitizeUserForClientStorage(raw: any): User {
+  const maskedToken =
+    typeof raw?.maskedToken === 'string' &&
+    !/^enc:v\d+:/i.test(raw.maskedToken.trim()) &&
+    (raw.maskedToken.includes('••••') || raw.maskedToken.includes('***'))
+      ? '••••••••'
+      : '';
+
+  const safe: User = {
+    id: String(raw?.id || ''),
+    email: String(raw?.email || ''),
+    name: String(raw?.name || ''),
+    createdAt: String(raw?.createdAt || new Date().toISOString()),
+    role: raw?.role === 'admin' || raw?.role === 'pro' || raw?.role === 'plus' ? raw.role : 'trader',
+    demoBalance: typeof raw?.demoBalance === 'number' ? raw.demoBalance : 0,
+    bonusBalance: typeof raw?.bonusBalance === 'number' ? raw.bonusBalance : 0,
+    bcsConnected: Boolean(raw?.bcsConnected),
+    emailVerified: Boolean(raw?.emailVerified),
+    planExpiresAt: raw?.planExpiresAt ?? null,
+    planStartedAt: raw?.planStartedAt ?? null,
+    subscriptionStatus: raw?.subscriptionStatus,
+    hasToken: Boolean(raw?.hasToken),
+    maskedToken,
+    hasTelegram: Boolean(raw?.hasTelegram),
+    telegramUsername: typeof raw?.telegramUsername === 'string' ? raw.telegramUsername : '',
+    notificationPreferences: raw?.notificationPreferences,
+  };
+
+  if (typeof raw?.avatar === 'string' && raw.avatar.length > 0) {
+    safe.avatar = raw.avatar;
+  }
+
+  return safe;
+}
+
+// Security: permanently purge any legacy plaintext password, token cache, or oversized session fields from browser storage
 try {
-  if (typeof window !== 'undefined' && window.localStorage) {
-    localStorage.removeItem('botik_registered_users');
-    localStorage.removeItem('botik_global_refresh_token_v1');
-    localStorage.removeItem('botik_broker_tokens_v1');
-    const rawUser = localStorage.getItem(STORAGE_SESSION_KEY);
-    if (rawUser) {
-      try {
-        const parsed = JSON.parse(rawUser);
-        if (parsed && parsed.sessionToken) {
-          delete parsed.sessionToken;
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(parsed));
-        }
-      } catch (_) {}
+  if (typeof window !== 'undefined') {
+    if (window.localStorage) {
+      localStorage.removeItem('botik_registered_users');
+      localStorage.removeItem('botik_global_refresh_token_v1');
+      localStorage.removeItem('botik_broker_tokens_v1');
+    }
+    for (const storage of [window.localStorage, window.sessionStorage]) {
+      if (!storage) continue;
+      const rawUser = storage.getItem(STORAGE_SESSION_KEY);
+      if (rawUser) {
+        try {
+          const parsed = JSON.parse(rawUser);
+          if (parsed && typeof parsed === 'object') {
+            storage.setItem(STORAGE_SESSION_KEY, JSON.stringify(sanitizeUserForClientStorage(parsed)));
+          }
+        } catch (_) {}
+      }
     }
   }
 } catch (_) {}
 
 function persistUserProfileStorage(user: User, persistent?: boolean): void {
   try {
-    const serialized = JSON.stringify(user);
+    const serialized = JSON.stringify(sanitizeUserForClientStorage(user));
     if (persistent === true) {
       localStorage.setItem(STORAGE_SESSION_KEY, serialized);
       sessionStorage.removeItem(STORAGE_SESSION_KEY);
@@ -85,7 +129,7 @@ export const authService = {
     try {
       const raw = localStorage.getItem(STORAGE_SESSION_KEY) || sessionStorage.getItem(STORAGE_SESSION_KEY);
       if (raw) {
-        return JSON.parse(raw);
+        return sanitizeUserForClientStorage(JSON.parse(raw));
       }
     } catch (e) {
       console.error('Failed to get current user session', e);
@@ -206,8 +250,8 @@ export const authService = {
       const json = await response.json().catch(() => null);
 
       if (response.ok && json?.success && json.user) {
-        const user: User = json.user;
-        localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+        const user: User = sanitizeUserForClientStorage(json.user);
+        persistUserProfileStorage(user, true);
         recordUserActivity();
 
         if (json.bots && Array.isArray(json.bots)) {
@@ -308,11 +352,11 @@ export const authService = {
 
       const data = await response.json().catch(() => null);
       if (response.ok && data?.success && data.user) {
-        const user: User = {
+        const user: User = sanitizeUserForClientStorage({
           ...data.user,
           emailVerified: true
-        };
-        localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+        });
+        persistUserProfileStorage(user, true);
         recordUserActivity();
 
         if (data.bots && Array.isArray(data.bots)) {
@@ -386,8 +430,8 @@ export const authService = {
       if (response.ok) {
         const json = await response.json();
         if (json.success && json.user) {
-          const user: User = json.user;
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          const user: User = sanitizeUserForClientStorage(json.user);
+          persistUserProfileStorage(user, true);
           recordUserActivity();
           if (json.bots && Array.isArray(json.bots)) {
             saveConfigs(json.bots, user.id);
@@ -411,7 +455,7 @@ export const authService = {
       demoBalance: 100000,
       bcsConnected: true,
     };
-    localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(demoUser));
+    persistUserProfileStorage(demoUser, true);
     recordUserActivity();
     return demoUser;
   },
@@ -489,9 +533,9 @@ export const authService = {
 
       const data = await response.json().catch(() => null);
       if (response.ok && data?.success) {
-        const user = data.user;
+        const user = data.user ? sanitizeUserForClientStorage(data.user) : undefined;
         if (user) {
-          localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(user));
+          persistUserProfileStorage(user, true);
         }
         return { success: true, user, message: data.message };
       } else {

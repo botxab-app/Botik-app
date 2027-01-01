@@ -704,7 +704,7 @@ export default function App() {
                 next[proc.botId] = {
                   ...cur,
                   status: 'running',
-                  currentAction: proc.lastLog || `Фоновый процесс Python запущен (PID: ${proc.pid})`
+                  currentAction: proc.lastLog || 'Торговый робот активен на сервере'
                 };
               }
             });
@@ -853,7 +853,7 @@ export default function App() {
     const cleanCfg = stripRawSecretsFromBotConfig(cfg);
     const res = await botApiService.startBot(cleanCfg, undefined, currentUser?.id);
     if (res.success) {
-      addLog(configId, 'info', `🚀 Фоновый процесс Python запущен (PID: ${res.pid || 'active'})`);
+      addLog(configId, 'info', '🚀 Торговый робот успешно запущен на сервере');
     } else {
       addLog(configId, 'error', `Ошибка запуска Python: ${res.message}`);
       alert(res.message || 'Не удалось запустить робота');
@@ -872,7 +872,7 @@ export default function App() {
             status: 'running',
             currentQuantity: bState.currentQuantity || 0,
             currentInvested: bState.currentInvested || 0,
-            currentAction: `Фоновый процесс Python активен (PID: ${res.pid || 'online'}). Ожидание сигналов и рыночных данных...`,
+            currentAction: 'Торговый робот активен на сервере. Ожидание сигналов и рыночных данных...',
             wsConnected: true,
             startedAt: new Date().toISOString(),
           },
@@ -904,7 +904,7 @@ export default function App() {
           dropThreshold: dropThresh,
           targetTakeProfitPrice: targetTp,
           freeCash: cfg.E - firstCost,
-          currentAction: `Фоновый процесс Python активен (PID: ${res.pid || 'online'}). Ожидание рыночных тиков...`,
+          currentAction: 'Торговый робот активен на сервере. Ожидание рыночных тиков...',
           wsConnected: true,
           startedAt: new Date().toISOString(),
         },

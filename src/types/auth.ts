@@ -17,6 +17,9 @@ export interface User {
   planExpiresAt?: string | null;
   planStartedAt?: string | null;
   subscriptionStatus?: 'active' | 'grace_period' | 'expired' | 'free';
+  hasTelegram?: boolean;
+  telegramUsername?: string;
+  notificationPreferences?: Record<string, any>;
 }
 
 export interface AuthState {

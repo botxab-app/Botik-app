@@ -237,8 +237,8 @@ export function setBrokerTokensMap(tokens: BrokerTokensMap, userId?: string): vo
   const key = userId || 'default';
   if (!inMemoryMaskedTokens[key]) inMemoryMaskedTokens[key] = {};
   for (const [broker, token] of Object.entries(tokens)) {
-    if (token) {
-      inMemoryMaskedTokens[key]![broker as BrokerType] = token.includes('••••') ? token : (token.length > 4 ? `••••••••${token.slice(-4)}` : '••••••••');
+    if (token && token.trim()) {
+      inMemoryMaskedTokens[key]![broker as BrokerType] = '••••••••';
     }
   }
 }
@@ -249,11 +249,11 @@ export function loadBrokerTokens(userId?: string): BrokerTokensMap {
 }
 
 export function saveBrokerToken(broker: BrokerType, token: string, userId?: string): void {
-  // In-memory update for session UI only (only masked or empty state)
+  // In-memory update for session UI only (only fixed masked placeholder or empty state)
   const key = userId || 'default';
   if (!inMemoryMaskedTokens[key]) inMemoryMaskedTokens[key] = {};
-  if (token) {
-    inMemoryMaskedTokens[key]![broker] = token.includes('••••') ? token : (token.length > 4 ? `••••••••${token.slice(-4)}` : '••••••••');
+  if (token && token.trim()) {
+    inMemoryMaskedTokens[key]![broker] = '••••••••';
   } else {
     delete inMemoryMaskedTokens[key]![broker];
   }

@@ -31,14 +31,14 @@ export interface PromoBannerItem {
   showOnPresets: boolean;
   allowDismiss: boolean;
   order: number;
-  clicksCount: number;
-  createdAt: string;
-  updatedAt: string;
+  clicksCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface PromoBannersConfig {
   carouselEnabled: boolean;
   autoplaySeconds: number;
   banners: PromoBannerItem[];
-  updatedAt: string;
+  updatedAt?: string;
 }

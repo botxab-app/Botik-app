@@ -6,6 +6,12 @@ import { encryptSensitive, decryptSensitive, maskToken, isEncryptedPayload, need
 import { query, initPostgresSchema, isPostgresConfigured, isDbConnected } from './db';
 import { UserNotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from './notifications/eventTypes';
 import { isSameBroker } from '../utils/brokerAccountHelpers';
+import {
+  sanitizeBotConfigsForClient,
+  sanitizeBrokerKeyForClient,
+  sanitizePublicUser,
+  safeMaskedTokenForClient,
+} from './responseSanitizer';
 
 export interface BrokerApiKeyRecord {
   id: string;
@@ -1346,10 +1352,15 @@ class UserStore {
       return null;
     }
 
-    const bots = Array.isArray(user.bots) ? user.bots : [];
-    const rawToken = decryptSensitive(user.globalRefreshToken) || user.globalRefreshToken || '';
-    const hasToken = rawToken.trim().length > 10;
-    const masked = maskToken(rawToken);
+    const bots = sanitizeBotConfigsForClient(user.bots);
+    const storedGlobal = user.globalRefreshToken || '';
+    const decryptedGlobal = storedGlobal
+      ? (isEncryptedPayload(storedGlobal) ? (decryptSensitive(storedGlobal) || '') : storedGlobal)
+      : '';
+    const hasToken = decryptedGlobal.trim().length > 10 || isEncryptedPayload(storedGlobal);
+    const masked = decryptedGlobal.trim().length > 0
+      ? safeMaskedTokenForClient(decryptedGlobal, maskToken)
+      : (isEncryptedPayload(storedGlobal) ? '••••••••' : '');
 
     const maskedBrokerTokens = this.getMaskedBrokerTokens(user.id);
     if (masked && !maskedBrokerTokens.bcs) {
@@ -1360,7 +1371,7 @@ class UserStore {
 
     return {
       bots,
-      // For security against XSS: NEVER return the raw plaintext token over the API!
+      // For security against XSS: NEVER return the raw plaintext or encrypted token over the API!
       globalRefreshToken: masked,
       hasToken,
       maskedToken: masked,
@@ -1458,11 +1469,12 @@ class UserStore {
     const keys = this.ensureBrokerKeysMigrated(user);
 
     return keys.map((k) => {
-      const dec = decryptSensitive(k.token) || k.token;
-      return {
-        ...k,
-        token: maskToken(dec)
-      };
+      const stored = k.token || '';
+      const dec = stored
+        ? (isEncryptedPayload(stored) ? (decryptSensitive(stored) || '') : stored)
+        : '';
+      const masked = dec ? safeMaskedTokenForClient(dec, maskToken) : (isEncryptedPayload(stored) ? '••••••••' : '');
+      return sanitizeBrokerKeyForClient(k, masked) as BrokerApiKeyRecord;
     });
   }
 
@@ -1613,9 +1625,15 @@ class UserStore {
       console.error(`[UserStore] Ошибка синхронизации ключей в PostgreSQL (${user.email}):`, err.message);
     });
 
+    const storedFinalToken = typeof finalKey.token === 'string' ? finalKey.token.trim() : '';
+    const decFinalToken = storedFinalToken ? decryptSensitive(storedFinalToken) : '';
+    const maskedFinalToken = decFinalToken
+      ? safeMaskedTokenForClient(decFinalToken, maskToken)
+      : (isEncryptedPayload(storedFinalToken) ? '••••••••' : '');
+
     return {
       success: true,
-      key: { ...finalKey, token: maskToken(decryptSensitive(finalKey.token) || finalKey.token) },
+      key: sanitizeBrokerKeyForClient(finalKey, maskedFinalToken) as BrokerApiKeyRecord,
       keys: this.getUserBrokerKeys(user.id)
     };
   }
@@ -1716,9 +1734,13 @@ class UserStore {
     const result: Record<string, string> = {};
     for (const [broker, encToken] of Object.entries(user.brokerTokens)) {
       if (encToken && typeof encToken === 'string') {
-        const dec = decryptSensitive(encToken.trim()) || encToken.trim();
+        const stored = encToken.trim();
+        if (!stored) continue;
+        const dec = decryptSensitive(stored);
         if (dec) {
-          result[broker] = maskToken(dec);
+          result[broker] = safeMaskedTokenForClient(dec, maskToken);
+        } else if (isEncryptedPayload(stored)) {
+          result[broker] = '••••••••';
         }
       }
     }
@@ -2606,20 +2628,19 @@ class UserStore {
   }
 
   public sanitize(user: StoredUser) {
-    const { passwordHash, globalRefreshToken, ...safeUser } = user;
-    const rawToken = decryptSensitive(globalRefreshToken) || globalRefreshToken || '';
-    return {
-      ...safeUser,
-      planExpiresAt: user.planExpiresAt || null,
-      planStartedAt: user.planStartedAt || null,
-      subscriptionStatus: user.subscriptionStatus || (user.role === 'trader' ? 'free' : 'active'),
-      bonusBalance: typeof user.bonusBalance === 'number' ? user.bonusBalance : 0,
-      hasToken: rawToken.trim().length > 10,
-      maskedToken: maskToken(rawToken),
-      hasTelegram: Boolean(user.telegramChatId && user.telegramChatId.trim().length > 0),
-      telegramUsername: user.telegramUsername || '',
-      notificationPreferences: user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES,
-    };
+    const storedGlobal = user.globalRefreshToken || '';
+    const decryptedGlobal = storedGlobal
+      ? (isEncryptedPayload(storedGlobal) ? (decryptSensitive(storedGlobal) || '') : storedGlobal)
+      : '';
+    const hasToken = decryptedGlobal.trim().length > 10 || isEncryptedPayload(storedGlobal);
+    const masked = decryptedGlobal.trim().length > 0
+      ? safeMaskedTokenForClient(decryptedGlobal, maskToken)
+      : (isEncryptedPayload(storedGlobal) ? '••••••••' : '');
+    return sanitizePublicUser(user, {
+      hasToken,
+      maskedToken: masked,
+      defaultNotificationPreferences: DEFAULT_NOTIFICATION_PREFERENCES,
+    });
   }
 
   /**

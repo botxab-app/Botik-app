@@ -280,16 +280,12 @@ export function reencryptSensitive(payload: string | null | undefined): string |
 }
 
 /**
- * Creates a masked representation of a sensitive token (e.g., "••••••••abcd")
+ * Creates a strict fixed-length masked representation of a sensitive token ("••••••••").
+ * Never exposes trailing characters or encrypted ciphertext fragments.
  */
 export function maskToken(token: string | null | undefined): string {
-  if (!token) return '';
-  const raw = decryptSensitive(token) || token;
-  if (raw.length <= 4) {
-    return '••••••••';
-  }
-  const suffix = raw.slice(-4);
-  return `••••••••${suffix}`;
+  if (!token || typeof token !== 'string' || !token.trim()) return '';
+  return '••••••••';
 }
 
 /**

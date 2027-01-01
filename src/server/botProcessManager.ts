@@ -990,11 +990,11 @@ class BotProcessManager {
     if (!rawLine) return '';
     let sanitized = rawLine;
 
-    // Mask JWT tokens (header.payload.signature)
-    sanitized = sanitized.replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*/g, (match) => {
-      if (match.length <= 10) return '***';
-      return `${match.slice(0, 4)}***${match.slice(-4)}`;
-    });
+    // Mask JWT tokens (header.payload.signature) completely without exposing edge characters
+    sanitized = sanitized.replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]*/g, '***MASKED***');
+
+    // Mask encrypted vault ciphertexts (enc:v1:... / enc:v2:...)
+    sanitized = sanitized.replace(/enc:v\d+:[A-Za-z0-9+/=:-]+/gi, '***MASKED***');
 
     // Mask Bearer tokens
     sanitized = sanitized.replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, 'Bearer ***MASKED***');
@@ -1004,6 +1004,10 @@ class BotProcessManager {
 
     // Mask token fields in JSON strings
     sanitized = sanitized.replace(/"(refresh_token|token|access_token|password)":\s*"[^"]+"/gi, '"$1": "***"');
+
+    // Mask absolute Unix/Windows server filesystem paths
+    sanitized = sanitized.replace(/(?:\/(?:home|root|var|etc|srv|opt|usr|app|tmp)\/[^\s"'`<>|;,)]+)/gi, '[path]');
+    sanitized = sanitized.replace(/(?:[A-Z]:\\[^\s"'`<>|;,)]+)/gi, '[path]');
 
     return sanitized;
   }

@@ -873,7 +873,7 @@ export const PromoBannerCarousel: React.FC<PromoBannerCarouselProps> = ({
   };
 
   const handleDismiss = (banner: PromoBannerItem) => {
-    bannerApiService.dismissBanner(banner.id, banner.updatedAt);
+    bannerApiService.dismissBanner(banner.id, banner.updatedAt || 'dismissed');
     setDismissedMap(bannerApiService.getDismissedMap());
   };
 

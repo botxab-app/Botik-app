@@ -41,8 +41,9 @@ test('tokenSecurity masks raw tokens and strips secrets from bot configs', () =>
   assert.equal(isMaskedOrEmptyToken('real_broker_secret_token_9876'), false);
 
   const masked = maskBrokerTokenForClient('eyJhbGciOiJIUzI1NiJ9.secret.9876');
-  assert.equal(masked, '••••••••9876');
+  assert.equal(masked, '••••••••');
   assert.ok(!masked.includes('secret'));
+  assert.ok(!masked.includes('9876'));
 
   const stripped = stripRawSecretsFromBotConfig({
     id: 'bot-1',

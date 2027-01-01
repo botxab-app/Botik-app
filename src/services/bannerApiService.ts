@@ -1,4 +1,4 @@
-import { PromoBannersConfig } from '../types/banner';
+import { PromoBannerItem, PromoBannersConfig } from '../types/banner';
 
 const CACHE_KEY = 'botik_promo_banners_cache_v1';
 const DISMISSED_KEY = 'botik_dismissed_banners_v1';
@@ -6,7 +6,6 @@ const DISMISSED_KEY = 'botik_dismissed_banners_v1';
 export const DEFAULT_CLIENT_BANNERS_CONFIG: PromoBannersConfig = {
   carouselEnabled: true,
   autoplaySeconds: 6,
-  updatedAt: '2026-11-04T00:00:00.000Z',
   banners: [
     {
       id: 'banner-1',
@@ -16,7 +15,7 @@ export const DEFAULT_CLIENT_BANNERS_CONFIG: PromoBannersConfig = {
       buttonText: 'Подробнее',
       showButton: true,
       actionType: 'internal',
-      actionUrl: 'https://t.me/botik_support',
+      actionUrl: '',
       internalTarget: 'bonuses',
       colorTheme: 'purple',
       illustration: 'trophy',
@@ -25,9 +24,6 @@ export const DEFAULT_CLIENT_BANNERS_CONFIG: PromoBannersConfig = {
       showOnPresets: true,
       allowDismiss: false,
       order: 0,
-      clicksCount: 14,
-      createdAt: '2026-11-04T00:00:00.000Z',
-      updatedAt: '2026-11-04T00:00:00.000Z',
     },
     {
       id: 'banner-2',
@@ -46,9 +42,6 @@ export const DEFAULT_CLIENT_BANNERS_CONFIG: PromoBannersConfig = {
       showOnPresets: false,
       allowDismiss: false,
       order: 1,
-      clicksCount: 9,
-      createdAt: '2026-11-04T00:00:00.000Z',
-      updatedAt: '2026-11-04T00:00:00.000Z',
     },
     {
       id: 'banner-3',
@@ -67,33 +60,46 @@ export const DEFAULT_CLIENT_BANNERS_CONFIG: PromoBannersConfig = {
       showOnPresets: true,
       allowDismiss: false,
       order: 2,
-      clicksCount: 6,
-      createdAt: '2026-11-04T00:00:00.000Z',
-      updatedAt: '2026-11-04T00:00:00.000Z',
-    },
-    {
-      id: 'banner-4',
-      titleLine1: 'Безлимитный алготрейдинг с тарифом PRO',
-      titleLine2: 'Мультистратегии Multik и максимум активных ботов',
-      badgeText: '⚡ PRO ДОСТУП',
-      buttonText: 'Открыть PRO',
-      showButton: true,
-      actionType: 'internal',
-      actionUrl: '',
-      internalTarget: 'pro_modal',
-      colorTheme: 'amber',
-      illustration: 'shield',
-      enabled: false,
-      showOnDashboard: true,
-      showOnPresets: true,
-      allowDismiss: true,
-      order: 3,
-      clicksCount: 4,
-      createdAt: '2026-11-04T00:00:00.000Z',
-      updatedAt: '2026-11-04T00:00:00.000Z',
     },
   ],
 };
+
+function sanitizeClientBannersConfig(raw: any): PromoBannersConfig {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.banners)) {
+    return DEFAULT_CLIENT_BANNERS_CONFIG;
+  }
+
+  const banners: PromoBannerItem[] = raw.banners
+    .filter((b: any) => b && typeof b === 'object' && b.enabled === true)
+    .map((b: any, idx: number) => {
+      const actionType = b.actionType === 'url' ? 'url' : 'internal';
+      return {
+        id: String(b.id || `banner-${idx + 1}`),
+        titleLine1: typeof b.titleLine1 === 'string' ? b.titleLine1 : '',
+        titleLine2: typeof b.titleLine2 === 'string' ? b.titleLine2 : '',
+        badgeText: typeof b.badgeText === 'string' ? b.badgeText : '',
+        buttonText: typeof b.buttonText === 'string' ? b.buttonText : 'Подробнее',
+        showButton: b.showButton !== false,
+        actionType,
+        actionUrl: actionType === 'url' && typeof b.actionUrl === 'string' ? b.actionUrl : '',
+        internalTarget: actionType === 'internal' && typeof b.internalTarget === 'string' ? b.internalTarget : 'presets',
+        colorTheme: b.colorTheme || 'purple',
+        illustration: b.illustration || 'trophy',
+        enabled: true,
+        showOnDashboard: b.showOnDashboard !== false,
+        showOnPresets: b.showOnPresets !== false,
+        allowDismiss: Boolean(b.allowDismiss),
+        order: typeof b.order === 'number' && Number.isFinite(b.order) ? b.order : idx,
+      };
+    })
+    .sort((a: PromoBannerItem, b: PromoBannerItem) => a.order - b.order);
+
+  return {
+    carouselEnabled: Boolean(raw.carouselEnabled),
+    autoplaySeconds: typeof raw.autoplaySeconds === 'number' && Number.isFinite(raw.autoplaySeconds) ? raw.autoplaySeconds : 6,
+    banners,
+  };
+}
 
 class BannerApiService {
   public getCachedConfig(): PromoBannersConfig {
@@ -102,7 +108,11 @@ class BannerApiService {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Array.isArray(parsed.banners)) {
-          return parsed;
+          const clean = sanitizeClientBannersConfig(parsed);
+          if (raw.includes('clicksCount') || raw.includes('"enabled":false') || raw.includes('createdAt')) {
+            localStorage.setItem(CACHE_KEY, JSON.stringify(clean));
+          }
+          return clean;
         }
       }
     } catch (_) {}
@@ -111,8 +121,9 @@ class BannerApiService {
 
   public setCachedConfig(config: PromoBannersConfig): void {
     try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify(config));
-      window.dispatchEvent(new CustomEvent('botik-banners-updated', { detail: config }));
+      const clean = sanitizeClientBannersConfig(config);
+      localStorage.setItem(CACHE_KEY, JSON.stringify(clean));
+      window.dispatchEvent(new CustomEvent('botik-banners-updated', { detail: clean }));
     } catch (_) {}
   }
 
@@ -121,8 +132,9 @@ class BannerApiService {
       const res = await fetch('/api/banners', { credentials: 'include' });
       const data = await res.json();
       if (data && data.success && data.data) {
-        this.setCachedConfig(data.data);
-        return data.data;
+        const clean = sanitizeClientBannersConfig(data.data);
+        this.setCachedConfig(clean);
+        return clean;
       }
     } catch (_) {}
     return this.getCachedConfig();
@@ -148,7 +160,7 @@ class BannerApiService {
     return {};
   }
 
-  public dismissBanner(bannerId: string, updatedAt: string): void {
+  public dismissBanner(bannerId: string, updatedAt?: string): void {
     try {
       const map = this.getDismissedMap();
       map[bannerId] = updatedAt || 'dismissed';

@@ -133,7 +133,9 @@ const powChallengeLimiter = createRateLimitMiddleware({
 });
 
 app.get('/api/security/pow-challenge', powChallengeLimiter.middleware, (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   const scope = normalizePowScope(typeof req.query.scope === 'string' ? req.query.scope : 'general');
   const challenge = standalonePowService.issueChallenge(scope);
   return res.json({
