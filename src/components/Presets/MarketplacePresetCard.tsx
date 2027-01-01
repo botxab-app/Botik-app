@@ -33,6 +33,8 @@ interface MarketplacePresetCardProps {
   onCopyOrBuy: (item: PublicMarketplacePreset) => void;
   onSelectCard?: (item: PublicMarketplacePreset) => void;
   onSelectAuthor?: (authorId: string) => void;
+  onSelectTicker?: (ticker: string) => void;
+  activeTicker?: string | null;
   authorPresetsCount?: number;
   isAuthorFiltered?: boolean;
   onViewBacktest?: (item: PublicMarketplacePreset) => void;
@@ -48,6 +50,8 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   onCopyOrBuy,
   onSelectCard,
   onSelectAuthor,
+  onSelectTicker,
+  activeTicker,
   authorPresetsCount = 1,
   isAuthorFiltered = false,
   onViewBacktest,
@@ -278,9 +282,29 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
                 ANTIGEIL
               </span>
             )}
-            <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-gray-100 dark:bg-[#0F1D2E] text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-[#1E344E]">
-              {item.ticker}
-            </span>
+            {onSelectTicker ? (
+              <button
+                type="button"
+                data-testid={`card-ticker-${item.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectTicker(item.ticker);
+                }}
+                title={`Показать все настройки по тикеру ${item.ticker}`}
+                aria-label={`Фильтр по тикеру ${item.ticker}`}
+                className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold font-mono uppercase tracking-wider border transition-colors cursor-pointer ${
+                  activeTicker === item.ticker.toUpperCase()
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-gray-100 hover:bg-indigo-50 dark:bg-[#0F1D2E] dark:hover:bg-indigo-950/70 text-gray-800 hover:text-indigo-700 dark:text-slate-200 dark:hover:text-indigo-300 border-gray-200 hover:border-indigo-300 dark:border-[#1E344E] dark:hover:border-indigo-700'
+                }`}
+              >
+                {item.ticker}
+              </button>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold font-mono uppercase tracking-wider bg-gray-100 dark:bg-[#0F1D2E] text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-[#1E344E]">
+                {item.ticker}
+              </span>
+            )}
             <span
               title={directionMeta.tooltip}
               className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider ${directionMeta.cardClassName}`}

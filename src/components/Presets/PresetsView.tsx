@@ -14,8 +14,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Lock,
-  TrendingUp,
-  Users,
   X,
   FileText,
   Pencil,
@@ -26,10 +24,10 @@ import {
   LayoutGrid,
   List,
   Heart,
-  Activity,
   PauseCircle,
   Archive,
-  Clock
+  Clock,
+  ChevronDown
 } from 'lucide-react';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
 import {
@@ -44,6 +42,7 @@ import { SavedBacktestMeta } from '../../types/backtest';
 import { User } from '../../types/auth';
 import { botApiService } from '../../services/botApiService';
 import { MarketplacePresetCard } from './MarketplacePresetCard';
+import { MarketplaceToolbar } from './MarketplaceToolbar';
 import {
   CustomPresetListRow,
   MarketplacePresetListRow,
@@ -56,13 +55,11 @@ import { SharedBacktestModal } from '../Modals/SharedBacktestModal';
 import {
   buildAuthorPresetCounts,
   buildFallbackAuthorProfile,
+  formatRuPlural,
   normalizeAuthorId
 } from '../../utils/marketplaceAuthor';
 import {
   getTradeDirectionBadgeMeta,
-  matchesTradeModeFilter,
-  TRADE_DIRECTION_BADGE_META,
-  TRADE_DIRECTION_OPTIONS,
   TradeDirectionFilter
 } from '../../utils/presetTradeMode';
 import {
@@ -82,9 +79,27 @@ import {
 import {
   formatLastActivityRu,
   getSourceBotStatusMeta,
-  getSourceBotStatusSortWeight,
   isMarketplacePresetActive
 } from '../../utils/marketplaceActivity';
+import {
+  buildMarketplaceUrl,
+  buildSearchSuggestions,
+  countActiveFilters,
+  DEFAULT_MARKETPLACE_FILTER_STATE,
+  extractPopularTickers,
+  filterAndSortCustomPresets,
+  filterAndSortMarketplacePresets,
+  filterSystemPresets,
+  MARKETPLACE_PAGE_SIZE,
+  MarketplaceBotTypeFilter,
+  MarketplaceMainTab,
+  MarketplacePriceFilter,
+  MarketplaceSortBy,
+  MarketplaceStatusFilter,
+  normalizeTickerFilter,
+  paginateItems,
+  parseMarketplaceUrlState
+} from '../../utils/marketplaceFilters';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -122,12 +137,26 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     selectedAuthorId !== undefined ? selectedAuthorId : internalAuthorId
   );
 
-  const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
-  const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'futures' | 'antigeil'>('all');
-  const [tradeModeFilter, setTradeModeFilter] = useState<TradeDirectionFilter>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'favorites' | 'purchased' | 'on_sale'>('all');
-  const [onlyActive, setOnlyActive] = useState<boolean>(false);
-  const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
+  const initialUrlFilters = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? parseMarketplaceUrlState(window.location.search)
+        : DEFAULT_MARKETPLACE_FILTER_STATE,
+    []
+  );
+
+  const [activeFilter, setActiveFilter] = useState<MarketplaceMainTab>(initialUrlFilters.tab);
+  const [searchQuery, setSearchQuery] = useState<string>(initialUrlFilters.query);
+  const [selectedTicker, setSelectedTicker] = useState<string | null>(initialUrlFilters.ticker);
+  const [botTypeFilter, setBotTypeFilter] = useState<MarketplaceBotTypeFilter>(initialUrlFilters.botType);
+  const [tradeModeFilter, setTradeModeFilter] = useState<TradeDirectionFilter>(initialUrlFilters.tradeMode);
+  const [statusFilter, setStatusFilter] = useState<MarketplaceStatusFilter>(initialUrlFilters.status);
+  const [priceFilter, setPriceFilter] = useState<MarketplacePriceFilter>(initialUrlFilters.price);
+  const [onlyActive, setOnlyActive] = useState<boolean>(initialUrlFilters.onlyActive);
+  const [onlyWithBacktest, setOnlyWithBacktest] = useState<boolean>(initialUrlFilters.onlyWithBacktest);
+  const [sortBy, setSortBy] = useState<MarketplaceSortBy>(initialUrlFilters.sortBy);
+  const [visibleMarketplaceLimit, setVisibleMarketplaceLimit] = useState<number>(MARKETPLACE_PAGE_SIZE);
+  const [visibleCustomLimit, setVisibleCustomLimit] = useState<number>(MARKETPLACE_PAGE_SIZE);
   const [viewMode, setViewMode] = useState<PresetViewMode>(() => loadPresetViewMode());
   const [favoritesState, setFavoritesState] = useState<PresetFavoritesState>(() =>
     createEmptyFavoritesState()
@@ -272,10 +301,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     if (!clean) return;
     setSelectedDetailsItem(null);
     setActiveFilter('marketplace');
+    setSearchQuery('');
+    setSelectedTicker(null);
     setBotTypeFilter('all');
     setTradeModeFilter('all');
     setStatusFilter('all');
+    setPriceFilter('all');
     setOnlyActive(false);
+    setOnlyWithBacktest(false);
     setAuthorFilter(clean);
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -287,18 +320,47 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     setAuthorFilter(null);
   };
 
-  const handleSwitchMainTab = (tab: 'marketplace' | 'custom' | 'system' | 'all') => {
+  const handleSwitchMainTab = (tab: MarketplaceMainTab) => {
     if (activeAuthorId) {
       setAuthorFilter(null);
       setAuthorProfileError(null);
     }
-    if (tab === 'system' && (statusFilter === 'purchased' || statusFilter === 'on_sale')) {
-      setStatusFilter('all');
-    }
-    if (tab === 'system' || tab === 'custom') {
+    if (tab === 'system') {
+      if (statusFilter === 'purchased' || statusFilter === 'on_sale') {
+        setStatusFilter('all');
+      }
+      setPriceFilter('all');
+      setOnlyActive(false);
+      setOnlyWithBacktest(false);
+      setSelectedTicker(null);
+    } else if (tab === 'custom') {
       setOnlyActive(false);
     }
     setActiveFilter(tab);
+  };
+
+  const handleResetAllFilters = () => {
+    setSearchQuery('');
+    setSelectedTicker(null);
+    setBotTypeFilter('all');
+    setTradeModeFilter('all');
+    setStatusFilter('all');
+    setPriceFilter('all');
+    setOnlyActive(false);
+    setOnlyWithBacktest(false);
+  };
+
+  const handleSelectTickerFilter = (ticker: string | null, toggleIfSame = false) => {
+    const normalized = normalizeTickerFilter(ticker);
+    setSelectedDetailsItem(null);
+    if (toggleIfSame && normalized && selectedTicker === normalized) {
+      setSelectedTicker(null);
+      return;
+    }
+    setSelectedTicker(normalized);
+    if (normalized && activeFilter === 'system') {
+      setActiveFilter('marketplace');
+    }
   };
 
   const handleToggleFavorite = async (
@@ -407,6 +469,78 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     }
   }, [activeAuthorId]);
 
+  // Synchronize marketplace tab, search, filters, and sort with URL query string (survives reloads & back/forward)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.location.pathname !== '/presets') return;
+
+    const nextUrl = buildMarketplaceUrl(window.location.pathname, window.location.search, {
+      tab: activeFilter,
+      query: searchQuery,
+      ticker: selectedTicker,
+      botType: botTypeFilter,
+      tradeMode: tradeModeFilter,
+      status: statusFilter,
+      price: priceFilter,
+      onlyActive,
+      onlyWithBacktest,
+      sortBy,
+    });
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }, [
+    activeFilter,
+    searchQuery,
+    selectedTicker,
+    botTypeFilter,
+    tradeModeFilter,
+    statusFilter,
+    priceFilter,
+    onlyActive,
+    onlyWithBacktest,
+    sortBy,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      if (window.location.pathname !== '/presets') return;
+      const parsed = parseMarketplaceUrlState(window.location.search);
+      setActiveFilter(parsed.tab);
+      setSearchQuery(parsed.query);
+      setSelectedTicker(parsed.ticker);
+      setBotTypeFilter(parsed.botType);
+      setTradeModeFilter(parsed.tradeMode);
+      setStatusFilter(parsed.status);
+      setPriceFilter(parsed.price);
+      setOnlyActive(parsed.onlyActive);
+      setOnlyWithBacktest(parsed.onlyWithBacktest);
+      setSortBy(parsed.sortBy);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Reset pagination whenever filters, search, tab, sort, or author changes
+  useEffect(() => {
+    setVisibleMarketplaceLimit(MARKETPLACE_PAGE_SIZE);
+    setVisibleCustomLimit(MARKETPLACE_PAGE_SIZE);
+  }, [
+    activeFilter,
+    activeAuthorId,
+    searchQuery,
+    selectedTicker,
+    botTypeFilter,
+    tradeModeFilter,
+    statusFilter,
+    priceFilter,
+    onlyActive,
+    onlyWithBacktest,
+    sortBy,
+  ]);
+
   // Fetch Level-2 public author profile (with memberSince and server-computed stats) whenever activeAuthorId changes
   useEffect(() => {
     if (!activeAuthorId) {
@@ -467,138 +601,185 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     return fallbackAuthorProfile;
   }, [activeAuthorId, authorProfile, authorProfileError, fallbackAuthorProfile]);
 
-  const activeMarketplaceCount = useMemo(() => {
-    const sourceList = activeAuthorId
+  const marketplaceSourceList = useMemo(() => {
+    return activeAuthorId
       ? resolvedAuthorProfile?.presets ||
-        marketplacePresets.filter((item) => item.authorId === activeAuthorId)
+          marketplacePresets.filter((item) => item.authorId === activeAuthorId)
       : marketplacePresets;
-    return sourceList.filter((item) => isMarketplacePresetActive(item)).length;
   }, [marketplacePresets, resolvedAuthorProfile, activeAuthorId]);
 
-  const filteredMarketplace = useMemo(() => {
-    const sourceList = activeAuthorId
-      ? resolvedAuthorProfile?.presets ||
-        marketplacePresets.filter((item) => item.authorId === activeAuthorId)
-      : marketplacePresets;
+  const activeMarketplaceCount = useMemo(
+    () => marketplaceSourceList.filter((item) => isMarketplacePresetActive(item)).length,
+    [marketplaceSourceList]
+  );
 
-    const list = sourceList.filter((item) => {
-      if (onlyActive && !isMarketplacePresetActive(item)) {
-        return false;
-      }
-      if (botTypeFilter !== 'all' && item.botType !== botTypeFilter) {
-        return false;
-      }
-      if (!matchesTradeModeFilter(item.botType, item.tradeMode, tradeModeFilter)) {
-        return false;
-      }
-      if (statusFilter === 'favorites') {
-        return isPresetFavorited(favoritesState, 'marketplace', item.id);
-      }
-      if (statusFilter === 'purchased') {
-        return Boolean(item.isPurchased);
-      }
-      if (statusFilter === 'on_sale') {
-        const isUserPublished =
-          Boolean(item.isAuthor) ||
-          customPresets.some(
-            (cp) =>
-              cp.isMarketplace &&
-              (cp.marketplaceId === item.id || (cp.name === item.name && cp.ticker === item.ticker))
-          );
-        return isUserPublished;
-      }
-      return true;
-    });
-
-    return list.sort((a, b) => {
-      if (sortBy === 'pnl') {
-        return (
-          (b.pnlPct || 0) - (a.pnlPct || 0) ||
-          getSourceBotStatusSortWeight(b.sourceBotStatus) - getSourceBotStatusSortWeight(a.sourceBotStatus)
-        );
-      }
+  const backtestCount = useMemo(() => {
+    if (activeFilter === 'custom') {
+      return customPresets.filter((p) => Boolean(p.verifiedBacktestSummary)).length;
+    }
+    if (activeFilter === 'all') {
       return (
-        getSourceBotStatusSortWeight(b.sourceBotStatus) - getSourceBotStatusSortWeight(a.sourceBotStatus) ||
-        (b.purchasesCount || 0) - (a.purchasesCount || 0) ||
-        (b.pnlPct || 0) - (a.pnlPct || 0)
+        marketplaceSourceList.filter((m) => Boolean(m.verifiedBacktest)).length +
+        customPresets.filter((p) => Boolean(p.verifiedBacktestSummary)).length
       );
+    }
+    return marketplaceSourceList.filter((m) => Boolean(m.verifiedBacktest)).length;
+  }, [activeFilter, marketplaceSourceList, customPresets]);
+
+  const popularTickers = useMemo(() => {
+    if (activeFilter === 'custom') {
+      return extractPopularTickers(customPresets, 8);
+    }
+    if (activeFilter === 'all') {
+      return extractPopularTickers([...marketplaceSourceList, ...customPresets], 8);
+    }
+    return extractPopularTickers(marketplaceSourceList, 8);
+  }, [activeFilter, marketplaceSourceList, customPresets]);
+
+  const searchSuggestions = useMemo(
+    () => buildSearchSuggestions(searchQuery, marketplacePresets),
+    [searchQuery, marketplacePresets]
+  );
+
+  const filteredMarketplace = useMemo(() => {
+    return filterAndSortMarketplacePresets({
+      presets: marketplaceSourceList,
+      filters: {
+        query: searchQuery,
+        ticker: selectedTicker,
+        botType: botTypeFilter,
+        tradeMode: tradeModeFilter,
+        status: statusFilter,
+        price: priceFilter,
+        onlyActive,
+        onlyWithBacktest,
+        sortBy,
+      },
+      isFavorite: (id) => isPresetFavorited(favoritesState, 'marketplace', id),
+      getFavoritesCount: (item) =>
+        getPresetFavoritesCount(favoritesState, 'marketplace', item.id, item.favoritesCount ?? 0),
+      isUserPublished: (item) =>
+        Boolean(item.isAuthor) ||
+        customPresets.some(
+          (cp) =>
+            cp.isMarketplace &&
+            (cp.marketplaceId === item.id || (cp.name === item.name && cp.ticker === item.ticker))
+        ),
     });
   }, [
-    marketplacePresets,
-    resolvedAuthorProfile,
-    activeAuthorId,
+    marketplaceSourceList,
     customPresets,
     favoritesState,
+    searchQuery,
+    selectedTicker,
     botTypeFilter,
     tradeModeFilter,
     statusFilter,
+    priceFilter,
     onlyActive,
-    sortBy
+    onlyWithBacktest,
+    sortBy,
   ]);
 
+  const paginatedMarketplace = useMemo(
+    () => paginateItems(filteredMarketplace, visibleMarketplaceLimit, MARKETPLACE_PAGE_SIZE),
+    [filteredMarketplace, visibleMarketplaceLimit]
+  );
+
   const filteredCustomPresets = useMemo(() => {
-    const list = customPresets.filter((preset) => {
-      const pType = preset.botType === 'futures' ? 'futures' : preset.botType === 'multik' ? 'multik' : 'antigeil';
-      if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
-        return false;
-      }
-      if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
-        return false;
-      }
-      if (statusFilter === 'favorites') {
-        return isPresetFavorited(favoritesState, 'custom', preset.id);
-      }
-      const isPurchasedCopy = Boolean(
-        (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
-          preset.id?.startsWith('purchased-')
-      );
-      const isOnSale = Boolean(preset.isMarketplace && !isPurchasedCopy);
-
-      if (statusFilter === 'purchased') {
-        return isPurchasedCopy;
-      }
-      if (statusFilter === 'on_sale') {
-        return isOnSale;
-      }
-      return true;
+    return filterAndSortCustomPresets({
+      presets: customPresets,
+      filters: {
+        query: searchQuery,
+        ticker: selectedTicker,
+        botType: botTypeFilter,
+        tradeMode: tradeModeFilter,
+        status: statusFilter,
+        price: priceFilter,
+        onlyWithBacktest,
+        sortBy,
+      },
+      currentUserId: currentUser?.id,
+      isFavorite: (id) => isPresetFavorited(favoritesState, 'custom', id),
     });
+  }, [
+    customPresets,
+    favoritesState,
+    searchQuery,
+    selectedTicker,
+    botTypeFilter,
+    tradeModeFilter,
+    statusFilter,
+    priceFilter,
+    onlyWithBacktest,
+    sortBy,
+    currentUser?.id,
+  ]);
 
-    if (sortBy === 'pnl') {
-      return [...list].sort((a, b) => (b.pnlPct ?? -Infinity) - (a.pnlPct ?? -Infinity));
-    }
-    return list;
-  }, [customPresets, favoritesState, botTypeFilter, tradeModeFilter, statusFilter, sortBy, currentUser?.id]);
+  const paginatedCustomPresets = useMemo(
+    () => paginateItems(filteredCustomPresets, visibleCustomLimit, MARKETPLACE_PAGE_SIZE),
+    [filteredCustomPresets, visibleCustomLimit]
+  );
 
   const filteredSystemPresets = useMemo(() => {
-    return DEFAULT_PRESETS.filter((preset) => {
-      const pType = preset.botType === 'futures' ? 'futures' : preset.botType === 'multik' ? 'multik' : 'antigeil';
-      if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
-        return false;
-      }
-      if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
-        return false;
-      }
-      if (statusFilter === 'favorites') {
-        return isPresetFavorited(favoritesState, 'system', preset.id);
-      }
-      return true;
+    return filterSystemPresets({
+      presets: DEFAULT_PRESETS,
+      filters: {
+        query: searchQuery,
+        ticker: selectedTicker,
+        botType: botTypeFilter,
+        tradeMode: tradeModeFilter,
+        status: statusFilter,
+      },
+      isFavorite: (id) => isPresetFavorited(favoritesState, 'system', id),
     });
-  }, [favoritesState, botTypeFilter, tradeModeFilter, statusFilter]);
+  }, [favoritesState, searchQuery, selectedTicker, botTypeFilter, tradeModeFilter, statusFilter]);
 
   const tabFavoritesCount = useMemo(() => {
-    const activeMarketplaceSource = activeAuthorId
-      ? resolvedAuthorProfile?.presets ||
-        marketplacePresets.filter((item) => item.authorId === activeAuthorId)
-      : marketplacePresets;
-
     return countFavoritesForTab({
       state: favoritesState,
       activeTab: activeFilter,
-      marketplaceIds: new Set(activeMarketplaceSource.map((m) => m.id)),
+      marketplaceIds: new Set(marketplaceSourceList.map((m) => m.id)),
       customIds: new Set(customPresets.map((p) => p.id)),
       systemIds: new Set(DEFAULT_PRESETS.map((p) => p.id)),
     });
-  }, [favoritesState, activeFilter, activeAuthorId, resolvedAuthorProfile, marketplacePresets, customPresets]);
+  }, [favoritesState, activeFilter, marketplaceSourceList, customPresets]);
+
+  const activeFiltersCount = useMemo(
+    () =>
+      countActiveFilters({
+        query: searchQuery,
+        ticker: selectedTicker,
+        botType: botTypeFilter,
+        tradeMode: tradeModeFilter,
+        status: statusFilter,
+        price: priceFilter,
+        onlyActive,
+        onlyWithBacktest,
+      }),
+    [
+      searchQuery,
+      selectedTicker,
+      botTypeFilter,
+      tradeModeFilter,
+      statusFilter,
+      priceFilter,
+      onlyActive,
+      onlyWithBacktest,
+    ]
+  );
+
+  const totalMatchedCount = useMemo(() => {
+    if (activeFilter === 'marketplace') return filteredMarketplace.length;
+    if (activeFilter === 'custom') return filteredCustomPresets.length;
+    if (activeFilter === 'system') return filteredSystemPresets.length;
+    return filteredMarketplace.length + filteredCustomPresets.length + filteredSystemPresets.length;
+  }, [
+    activeFilter,
+    filteredMarketplace.length,
+    filteredCustomPresets.length,
+    filteredSystemPresets.length,
+  ]);
 
   const getIcon = (
     iconName: string,
@@ -1011,256 +1192,41 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         </div>
       )}
 
-      {/* MAIN TABS BAR & SUB-FILTERS */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 xl:gap-3 border-b border-gray-200 dark:border-slate-800 pb-3">
-        {/* 1st Level Tabs: Compact Variant A (fits 1 row on mobile without scroll), borderless in dark mode */}
-        <div className="grid grid-cols-4 sm:flex sm:items-center gap-1 sm:gap-1.5 w-full sm:w-auto shrink-0">
-          <button
-            type="button"
-            onClick={() => handleSwitchMainTab('marketplace')}
-            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
-              activeFilter === 'marketplace'
-                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
-            }`}
-          >
-            <span>Витрина ({marketplacePresets.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSwitchMainTab('custom')}
-            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
-              activeFilter === 'custom'
-                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
-            }`}
-          >
-            <span>Мои ({customPresets.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSwitchMainTab('system')}
-            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
-              activeFilter === 'system'
-                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
-            }`}
-          >
-            <span>Базовые ({DEFAULT_PRESETS.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSwitchMainTab('all')}
-            className={`inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
-              activeFilter === 'all'
-                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                : 'bg-gray-100 dark:bg-slate-800/80 text-gray-700 dark:text-slate-300 border-gray-200/80 hover:text-gray-900 dark:hover:text-white'
-            }`}
-          >
-            <span>Все</span>
-          </button>
-        </div>
-
-        {/* SUB-FILTERS & SORTING (VISIBLE ON ALL TABS) */}
-        <div className="flex flex-wrap items-center justify-between sm:justify-start xl:justify-end gap-1.5 xl:gap-1">
-          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0" role="group" aria-label="Фильтр по типу стратегии">
-            <button
-              type="button"
-              onClick={() => {
-                setBotTypeFilter('all');
-                setTradeModeFilter('all');
-                setStatusFilter('all');
-                setOnlyActive(false);
-              }}
-              aria-pressed={botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all' && !onlyActive}
-              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all' && !onlyActive
-                  ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
-                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-              }`}
-            >
-              Все
-            </button>
-            <button
-              type="button"
-              onClick={() => setBotTypeFilter(botTypeFilter === 'multik' ? 'all' : 'multik')}
-              aria-pressed={botTypeFilter === 'multik'}
-              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                botTypeFilter === 'multik'
-                  ? 'bg-purple-600 text-white'
-                  : 'text-purple-600 dark:text-purple-400 hover:text-purple-700'
-              }`}
-            >
-              MULTIK
-            </button>
-            <button
-              type="button"
-              onClick={() => setBotTypeFilter(botTypeFilter === 'futures' ? 'all' : 'futures')}
-              aria-pressed={botTypeFilter === 'futures'}
-              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                botTypeFilter === 'futures'
-                  ? 'bg-cyan-600 text-white'
-                  : 'text-cyan-700 dark:text-cyan-400 hover:text-cyan-800'
-              }`}
-            >
-              FUTURES
-            </button>
-            <button
-              type="button"
-              onClick={() => setBotTypeFilter(botTypeFilter === 'antigeil' ? 'all' : 'antigeil')}
-              aria-pressed={botTypeFilter === 'antigeil'}
-              className={`px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                botTypeFilter === 'antigeil'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-blue-600 dark:text-blue-400 hover:text-blue-700'
-              }`}
-            >
-              ANTIGEIL
-            </button>
-          </div>
-
-          <span className="hidden sm:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80 shrink-0" aria-hidden="true" />
-
-          <div
-            className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0"
-            role="group"
-            aria-label="Фильтр по направлению торговли"
-          >
-            {TRADE_DIRECTION_OPTIONS.map((dir) => {
-              const meta = TRADE_DIRECTION_BADGE_META[dir];
-              const isActive = tradeModeFilter === dir;
-              return (
-                <button
-                  key={dir}
-                  type="button"
-                  title={meta.tooltip}
-                  aria-pressed={isActive}
-                  onClick={() => setTradeModeFilter(isActive ? 'all' : dir)}
-                  className={`px-1.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                    isActive ? meta.filterActiveClassName : meta.filterIdleClassName
-                  }`}
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <span className="hidden xl:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80 shrink-0" aria-hidden="true" />
-
-          <div className="flex items-center gap-0.5 text-[11px] font-bold flex-wrap min-w-0 max-w-full" role="group" aria-label="Фильтр по статусу">
-            {(activeFilter === 'marketplace' || activeFilter === 'all') && (
-              <button
-                type="button"
-                data-testid="filter-active-btn"
-                aria-pressed={onlyActive}
-                title="Показать только настройки, у которых исходный робот автора сейчас запущен"
-                onClick={() => setOnlyActive((prev) => !prev)}
-                className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
-                  onlyActive
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              >
-                <Activity
-                  className={`w-3 h-3 shrink-0 ${
-                    onlyActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-emerald-500'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span>
-                  Активные{activeMarketplaceCount > 0 ? ` (${activeMarketplaceCount})` : ''}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              data-testid="filter-favorites-btn"
-              aria-pressed={statusFilter === 'favorites'}
-              onClick={() => setStatusFilter(statusFilter === 'favorites' ? 'all' : 'favorites')}
-              className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                statusFilter === 'favorites'
-                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
-                  : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-              }`}
-            >
-              <Heart
-                className={`w-3 h-3 shrink-0 ${
-                  statusFilter === 'favorites' ? 'fill-rose-500 text-rose-500' : 'text-rose-500'
-                }`}
-                aria-hidden="true"
-              />
-              <span>
-                Избранное{tabFavoritesCount > 0 ? ` (${tabFavoritesCount})` : ''}
-              </span>
-            </button>
-
-            {activeFilter !== 'system' && (
-              <>
-                <button
-                  type="button"
-                  aria-pressed={statusFilter === 'purchased'}
-                  onClick={() => setStatusFilter(statusFilter === 'purchased' ? 'all' : 'purchased')}
-                  className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                    statusFilter === 'purchased'
-                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                  }`}
-                >
-                  <CheckCircle2 className="w-3 h-3 shrink-0 text-amber-500" />
-                  <span>Куплено</span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={statusFilter === 'on_sale'}
-                  onClick={() => setStatusFilter(statusFilter === 'on_sale' ? 'all' : 'on_sale')}
-                  className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                    statusFilter === 'on_sale'
-                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                      : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Sparkles className="w-3 h-3 shrink-0 text-amber-500" />
-                  <span>На продаже</span>
-                </button>
-              </>
-            )}
-          </div>
-
-          {activeFilter !== 'system' && (
-            <div className="inline-flex items-center gap-0.5 text-[11px] font-bold shrink-0">
-              <button
-                type="button"
-                onClick={() => setSortBy('popular')}
-                className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  sortBy === 'popular'
-                    ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              >
-                <Users className="w-3 h-3 shrink-0" />
-                <span>Популярные</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSortBy('pnl')}
-                className={`inline-flex items-center gap-1 px-2 xl:px-1.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  sortBy === 'pnl'
-                    ? 'bg-gray-200/70 dark:bg-slate-800 text-emerald-600 dark:text-emerald-400'
-                    : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              >
-                <TrendingUp className="w-3 h-3 shrink-0" />
-                <span>По PNL%</span>
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
+      {/* MAIN TABS BAR, SMART SEARCH & GROUPED FILTERS */}
+      <MarketplaceToolbar
+        activeTab={activeFilter}
+        onSwitchTab={handleSwitchMainTab}
+        marketplaceCount={marketplacePresets.length}
+        customCount={customPresets.length}
+        systemCount={DEFAULT_PRESETS.length}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        selectedTicker={selectedTicker}
+        onSelectTicker={(ticker) => handleSelectTickerFilter(ticker, false)}
+        onSelectAuthor={handleOpenAuthorShowcase}
+        suggestions={searchSuggestions}
+        popularTickers={popularTickers}
+        botTypeFilter={botTypeFilter}
+        onBotTypeChange={setBotTypeFilter}
+        tradeModeFilter={tradeModeFilter}
+        onTradeModeChange={setTradeModeFilter}
+        statusFilter={statusFilter}
+        onStatusFilterChange={setStatusFilter}
+        priceFilter={priceFilter}
+        onPriceFilterChange={setPriceFilter}
+        onlyActive={onlyActive}
+        onToggleOnlyActive={() => setOnlyActive((prev) => !prev)}
+        onlyWithBacktest={onlyWithBacktest}
+        onToggleOnlyWithBacktest={() => setOnlyWithBacktest((prev) => !prev)}
+        sortBy={sortBy}
+        onSortByChange={setSortBy}
+        activeMarketplaceCount={activeMarketplaceCount}
+        backtestCount={backtestCount}
+        tabFavoritesCount={tabFavoritesCount}
+        activeFiltersCount={activeFiltersCount}
+        totalMatchedCount={totalMatchedCount}
+        onResetAllFilters={handleResetAllFilters}
+      />
 
       {/* 0. SECTION: MARKETPLACE SHOWCASE (OR DEDICATED AUTHOR SHOWCASE) */}
       {(activeFilter === 'marketplace' || activeFilter === 'all') && (
@@ -1342,114 +1308,164 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               ) : filteredMarketplace.length === 0 ? (
                 <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
                   <p className="text-sm font-bold text-gray-900 dark:text-white">
-                    {onlyActive
-                      ? 'Сейчас нет активных (торгующих) стратегий по выбранному фильтру'
-                      : statusFilter === 'favorites'
-                        ? 'В избранном на витрине пока нет настроек'
-                        : resolvedAuthorProfile
-                          ? `У автора ${resolvedAuthorProfile.authorName} нет настроек по выбранному фильтру`
-                          : 'В этой категории пока нет шаблонов'}
+                    {searchQuery.trim()
+                      ? `По запросу «${searchQuery.trim()}» на витрине ничего не найдено`
+                      : selectedTicker
+                        ? `На витрине нет настроек для тикера ${selectedTicker} по выбранным фильтрам`
+                        : onlyWithBacktest
+                          ? 'По выбранным условиям нет настроек с прикреплённым бэктестом'
+                          : onlyActive
+                            ? 'Сейчас нет активных (торгующих) стратегий по выбранному фильтру'
+                            : statusFilter === 'favorites'
+                              ? 'В избранном на витрине пока нет настроек'
+                              : resolvedAuthorProfile
+                                ? `У автора ${resolvedAuthorProfile.authorName} нет настроек по выбранному фильтру`
+                                : 'В этой категории пока нет шаблонов'}
                   </p>
                   <p className="text-xs text-gray-500 dark:text-slate-400">
-                    {onlyActive
-                      ? 'Отключите фильтр «Активные», чтобы также увидеть стратегии на паузе и в архиве.'
-                      : statusFilter === 'favorites'
-                        ? 'Нажмите на иконку сердца на понравившейся карточке витрины, чтобы быстро возвращаться к ней позже.'
-                        : resolvedAuthorProfile
-                          ? 'Сбросьте фильтр стратегии, направления или статуса, чтобы увидеть все опубликованные сетапы автора.'
-                          : 'Попробуйте изменить фильтр стратегии или направления, либо станьте первым, кто выставит свой сетап на продажу за бонусы!'}
+                    {searchQuery.trim() || selectedTicker
+                      ? 'Попробуйте изменить поисковый запрос, выбрать другой тикер или сбросить часть фильтров.'
+                      : onlyWithBacktest
+                        ? 'Отключите фильтр «С бэктестом», чтобы увидеть все опубликованные стратегии.'
+                        : onlyActive
+                          ? 'Отключите фильтр «Активные», чтобы также увидеть стратегии на паузе и в архиве.'
+                          : statusFilter === 'favorites'
+                            ? 'Нажмите на иконку сердца на понравившейся карточке витрины, чтобы быстро возвращаться к ней позже.'
+                            : resolvedAuthorProfile
+                              ? 'Сбросьте фильтры, чтобы увидеть все опубликованные сетапы автора.'
+                              : 'Попробуйте изменить фильтры, либо станьте первым, кто выставит свой сетап на продажу за бонусы!'}
                   </p>
-                  {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all' || onlyActive) && (
+                  {activeFiltersCount > 0 && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setBotTypeFilter('all');
-                        setTradeModeFilter('all');
-                        setStatusFilter('all');
-                        setOnlyActive(false);
-                      }}
+                      onClick={handleResetAllFilters}
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
                     >
                       Сбросить фильтры
                     </button>
                   )}
                 </div>
-              ) : viewMode === 'list' ? (
-                <div
-                  data-testid="marketplace-list-container"
-                  className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-[#152036]"
-                >
-                  <div className="hidden lg:grid lg:grid-cols-[minmax(220px,2fr)_minmax(145px,1.1fr)_minmax(155px,1.1fr)_minmax(220px,1.5fr)_minmax(185px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-[#0B1324] text-[11px] font-semibold text-gray-500 dark:text-slate-400">
-                    <div>Стратегия и автор</div>
-                    <div>Тип · Тикер · Режим</div>
-                    <div>Доходность</div>
-                    <div>Метрики</div>
-                    <div className="text-right">Действие</div>
-                  </div>
-                  {filteredMarketplace.map((item) => {
-                    const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
-                    const itemFavCount = getPresetFavoritesCount(
-                      favoritesState,
-                      'marketplace',
-                      item.id,
-                      item.favoritesCount ?? 0
-                    );
-                    return (
-                      <MarketplacePresetListRow
-                        key={item.id}
-                        item={item}
-                        onCopyOrBuy={handleCardCopyOrBuy}
-                        onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
-                        onSelectAuthor={handleOpenAuthorShowcase}
-                        authorPresetsCount={authorPresetCounts[item.authorId] || 1}
-                        isAuthorFiltered={Boolean(activeAuthorId)}
-                        onViewBacktest={(clickedItem) =>
-                          setInspectBacktestTarget({ marketplaceId: clickedItem.id })
-                        }
-                        onUnpublish={handleUnpublishFromMarketplace}
-                        isFavorite={isItemFav}
-                        favoritesCount={itemFavCount}
-                        onToggleFavorite={(target) =>
-                          handleToggleFavorite('marketplace', target.id, itemFavCount)
-                        }
-                        isBuying={buyingId === item.id}
-                      />
-                    );
-                  })}
-                </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {filteredMarketplace.map((item) => {
-                    const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
-                    const itemFavCount = getPresetFavoritesCount(
-                      favoritesState,
-                      'marketplace',
-                      item.id,
-                      item.favoritesCount ?? 0
-                    );
-                    return (
-                      <MarketplacePresetCard
-                        key={item.id}
-                        item={item}
-                        onCopyOrBuy={handleCardCopyOrBuy}
-                        onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
-                        onSelectAuthor={handleOpenAuthorShowcase}
-                        authorPresetsCount={authorPresetCounts[item.authorId] || 1}
-                        isAuthorFiltered={Boolean(activeAuthorId)}
-                        onViewBacktest={(clickedItem) =>
-                          setInspectBacktestTarget({ marketplaceId: clickedItem.id })
-                        }
-                        onUnpublish={handleUnpublishFromMarketplace}
-                        isFavorite={isItemFav}
-                        favoritesCount={itemFavCount}
-                        onToggleFavorite={(target) =>
-                          handleToggleFavorite('marketplace', target.id, itemFavCount)
-                        }
-                        isBuying={buyingId === item.id}
-                      />
-                    );
-                  })}
-                </div>
+                <>
+                  {viewMode === 'list' ? (
+                    <div
+                      data-testid="marketplace-list-container"
+                      className="bg-white dark:bg-[#080D1A] border border-gray-200/90 dark:border-[#162038] rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-[#152036]"
+                    >
+                      <div className="hidden lg:grid lg:grid-cols-[minmax(220px,2fr)_minmax(145px,1.1fr)_minmax(155px,1.1fr)_minmax(220px,1.5fr)_minmax(185px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-[#0B1324] text-[11px] font-semibold text-gray-500 dark:text-slate-400">
+                        <div>Стратегия и автор</div>
+                        <div>Тип · Тикер · Режим</div>
+                        <div>Доходность</div>
+                        <div>Метрики</div>
+                        <div className="text-right">Действие</div>
+                      </div>
+                      {paginatedMarketplace.visibleItems.map((item) => {
+                        const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
+                        const itemFavCount = getPresetFavoritesCount(
+                          favoritesState,
+                          'marketplace',
+                          item.id,
+                          item.favoritesCount ?? 0
+                        );
+                        return (
+                          <MarketplacePresetListRow
+                            key={item.id}
+                            item={item}
+                            onCopyOrBuy={handleCardCopyOrBuy}
+                            onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                            onSelectAuthor={handleOpenAuthorShowcase}
+                            onSelectTicker={(ticker) => handleSelectTickerFilter(ticker, true)}
+                            activeTicker={selectedTicker}
+                            authorPresetsCount={authorPresetCounts[item.authorId] || 1}
+                            isAuthorFiltered={Boolean(activeAuthorId)}
+                            onViewBacktest={(clickedItem) =>
+                              setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                            }
+                            onUnpublish={handleUnpublishFromMarketplace}
+                            isFavorite={isItemFav}
+                            favoritesCount={itemFavCount}
+                            onToggleFavorite={(target) =>
+                              handleToggleFavorite('marketplace', target.id, itemFavCount)
+                            }
+                            isBuying={buyingId === item.id}
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                      {paginatedMarketplace.visibleItems.map((item) => {
+                        const isItemFav = isPresetFavorited(favoritesState, 'marketplace', item.id);
+                        const itemFavCount = getPresetFavoritesCount(
+                          favoritesState,
+                          'marketplace',
+                          item.id,
+                          item.favoritesCount ?? 0
+                        );
+                        return (
+                          <MarketplacePresetCard
+                            key={item.id}
+                            item={item}
+                            onCopyOrBuy={handleCardCopyOrBuy}
+                            onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                            onSelectAuthor={handleOpenAuthorShowcase}
+                            onSelectTicker={(ticker) => handleSelectTickerFilter(ticker, true)}
+                            activeTicker={selectedTicker}
+                            authorPresetsCount={authorPresetCounts[item.authorId] || 1}
+                            isAuthorFiltered={Boolean(activeAuthorId)}
+                            onViewBacktest={(clickedItem) =>
+                              setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                            }
+                            onUnpublish={handleUnpublishFromMarketplace}
+                            isFavorite={isItemFav}
+                            favoritesCount={itemFavCount}
+                            onToggleFavorite={(target) =>
+                              handleToggleFavorite('marketplace', target.id, itemFavCount)
+                            }
+                            isBuying={buyingId === item.id}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {paginatedMarketplace.hasMore && (
+                    <div
+                      data-testid="marketplace-pagination"
+                      className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-gray-100 dark:border-slate-800/80"
+                    >
+                      <span className="text-xs text-gray-500 dark:text-slate-400 tabular-nums">
+                        Показано <strong className="text-gray-800 dark:text-slate-200">{paginatedMarketplace.shownCount}</strong> из{' '}
+                        <strong className="text-gray-800 dark:text-slate-200">{paginatedMarketplace.totalCount}</strong>{' '}
+                        {formatRuPlural(paginatedMarketplace.totalCount, 'настройки', 'настроек', 'настроек').replace(/^\d+\s+/, '')}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="marketplace-load-more-btn"
+                          onClick={() =>
+                            setVisibleMarketplaceLimit((prev) => prev + MARKETPLACE_PAGE_SIZE)
+                          }
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-gray-200 dark:border-slate-700 hover:border-indigo-300 dark:hover:border-indigo-700 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                        >
+                          <span>Показать ещё {paginatedMarketplace.nextBatchCount}</span>
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        </button>
+                        {paginatedMarketplace.remainingCount > MARKETPLACE_PAGE_SIZE && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVisibleMarketplaceLimit(paginatedMarketplace.totalCount)
+                            }
+                            className="px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            Показать все ({paginatedMarketplace.totalCount})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}
@@ -1496,23 +1512,23 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           ) : filteredCustomPresets.length === 0 ? (
             <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
               <p className="text-sm font-bold text-gray-900 dark:text-white">
-                {statusFilter === 'favorites'
-                  ? 'В избранном среди ваших шаблонов пока ничего нет'
-                  : 'По выбранному фильтру шаблонов не найдено'}
+                {searchQuery.trim()
+                  ? `Среди ваших шаблонов по запросу «${searchQuery.trim()}» ничего не найдено`
+                  : selectedTicker
+                    ? `Среди ваших шаблонов нет настроек по тикеру ${selectedTicker}`
+                    : statusFilter === 'favorites'
+                      ? 'В избранном среди ваших шаблонов пока ничего нет'
+                      : 'По выбранному фильтру шаблонов не найдено'}
               </p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
                 {statusFilter === 'favorites'
                   ? 'Отметьте сердечком нужные шаблоны в разделе «Мои», чтобы закрепить их в избранном.'
-                  : 'Попробуйте переключить фильтр типа стратегии, направления или статуса («Избранное» / «Куплено» / «На продаже»).'}
+                  : 'Попробуйте изменить поисковый запрос или сбросить активные фильтры.'}
               </p>
-              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
+              {activeFiltersCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setBotTypeFilter('all');
-                    setTradeModeFilter('all');
-                    setStatusFilter('all');
-                  }}
+                  onClick={handleResetAllFilters}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
                 >
                   Сбросить фильтры
@@ -1520,60 +1536,81 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               )}
             </div>
           ) : viewMode === 'list' ? (
-            <div
-              data-testid="custom-presets-list-container"
-              className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-slate-800/70"
-            >
-              <div className="hidden lg:grid lg:grid-cols-[minmax(230px,2.1fr)_minmax(150px,1.15fr)_minmax(240px,1.9fr)_minmax(195px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-slate-800/50 text-[11px] font-semibold text-gray-500 dark:text-slate-400">
-                <div>Шаблон</div>
-                <div>Тип · Тикер · Режим</div>
-                <div>Параметры и публикация</div>
-                <div className="text-right">Действия</div>
-              </div>
-              {filteredCustomPresets.map((preset) => {
-                const isPurchasedCopy = Boolean(
-                  (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
-                    preset.id?.startsWith('purchased-')
-                );
-                const isCustomFav = isPresetFavorited(favoritesState, 'custom', preset.id);
-                return (
-                  <CustomPresetListRow
-                    key={preset.id}
-                    preset={preset}
-                    iconNode={getIcon(preset.icon, true, preset)}
-                    isPurchasedCopy={isPurchasedCopy}
-                    authorPresetsCount={preset.authorId ? authorPresetCounts[preset.authorId] || 0 : 0}
-                    publishPrice={publishPriceMap[preset.id] ?? 25}
-                    isPublishing={publishingPresetId === preset.id}
-                    onPublishPriceChange={(price) =>
-                      setPublishPriceMap((prev) => ({
-                        ...prev,
-                        [preset.id]: price
-                      }))
-                    }
-                    onPublish={handlePublishExistingCustomPreset}
-                    onOpenAuthor={handleOpenAuthorShowcase}
-                    onInspectBacktest={(targetPreset, purchased) => {
-                      if (purchased && targetPreset.purchasedFromId) {
-                        setInspectBacktestTarget({ marketplaceId: targetPreset.purchasedFromId });
-                      } else if (targetPreset.isMarketplace && targetPreset.marketplaceId) {
-                        setInspectBacktestTarget({ marketplaceId: targetPreset.marketplaceId });
-                      } else if (targetPreset.verifiedBacktestId) {
-                        setInspectBacktestTarget({ savedBacktestId: targetPreset.verifiedBacktestId });
+            <>
+              <div
+                data-testid="custom-presets-list-container"
+                className="bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs divide-y divide-gray-100 dark:divide-slate-800/70"
+              >
+                <div className="hidden lg:grid lg:grid-cols-[minmax(230px,2.1fr)_minmax(150px,1.15fr)_minmax(240px,1.9fr)_minmax(195px,auto)] gap-4 px-4 py-2.5 bg-gray-50/80 dark:bg-slate-800/50 text-[11px] font-semibold text-gray-500 dark:text-slate-400">
+                  <div>Шаблон</div>
+                  <div>Тип · Тикер · Режим</div>
+                  <div>Параметры и публикация</div>
+                  <div className="text-right">Действия</div>
+                </div>
+                {paginatedCustomPresets.visibleItems.map((preset) => {
+                  const isPurchasedCopy = Boolean(
+                    (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
+                      preset.id?.startsWith('purchased-')
+                  );
+                  const isCustomFav = isPresetFavorited(favoritesState, 'custom', preset.id);
+                  return (
+                    <CustomPresetListRow
+                      key={preset.id}
+                      preset={preset}
+                      iconNode={getIcon(preset.icon, true, preset)}
+                      isPurchasedCopy={isPurchasedCopy}
+                      authorPresetsCount={preset.authorId ? authorPresetCounts[preset.authorId] || 0 : 0}
+                      publishPrice={publishPriceMap[preset.id] ?? 25}
+                      isPublishing={publishingPresetId === preset.id}
+                      onPublishPriceChange={(price) =>
+                        setPublishPriceMap((prev) => ({
+                          ...prev,
+                          [preset.id]: price
+                        }))
                       }
-                    }}
-                    onEdit={handleOpenEditCustomPreset}
-                    onDelete={onDeleteCustomPreset}
-                    isFavorite={isCustomFav}
-                    onToggleFavorite={(target) => handleToggleFavorite('custom', target.id)}
-                    onApply={onApplyPreset}
-                  />
-                );
-              })}
-            </div>
+                      onPublish={handlePublishExistingCustomPreset}
+                      onOpenAuthor={handleOpenAuthorShowcase}
+                      onSelectTicker={(ticker) => handleSelectTickerFilter(ticker, true)}
+                      activeTicker={selectedTicker}
+                      onInspectBacktest={(targetPreset, purchased) => {
+                        if (purchased && targetPreset.purchasedFromId) {
+                          setInspectBacktestTarget({ marketplaceId: targetPreset.purchasedFromId });
+                        } else if (targetPreset.isMarketplace && targetPreset.marketplaceId) {
+                          setInspectBacktestTarget({ marketplaceId: targetPreset.marketplaceId });
+                        } else if (targetPreset.verifiedBacktestId) {
+                          setInspectBacktestTarget({ savedBacktestId: targetPreset.verifiedBacktestId });
+                        }
+                      }}
+                      onEdit={handleOpenEditCustomPreset}
+                      onDelete={onDeleteCustomPreset}
+                      isFavorite={isCustomFav}
+                      onToggleFavorite={(target) => handleToggleFavorite('custom', target.id)}
+                      onApply={onApplyPreset}
+                    />
+                  );
+                })}
+              </div>
+              {paginatedCustomPresets.hasMore && (
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-gray-100 dark:border-slate-800/80">
+                  <span className="text-xs text-gray-500 dark:text-slate-400 tabular-nums">
+                    Показано <strong className="text-gray-800 dark:text-slate-200">{paginatedCustomPresets.shownCount}</strong> из{' '}
+                    <strong className="text-gray-800 dark:text-slate-200">{paginatedCustomPresets.totalCount}</strong> шаблонов
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCustomLimit((prev) => prev + MARKETPLACE_PAGE_SIZE)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-gray-200 dark:border-slate-700 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                  >
+                    <span>Показать ещё {paginatedCustomPresets.nextBatchCount}</span>
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </>
           ) : (
+            <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredCustomPresets.map((preset) => {
+              {paginatedCustomPresets.visibleItems.map((preset) => {
                 const isMultik = preset.botType === 'multik';
                 const isFutures = preset.botType === 'futures';
                 const isTrendBot = isMultik || isFutures;
@@ -1707,6 +1744,21 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30">
                             ANTIGEIL
                           </span>
+                        )}
+                        {preset.ticker && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectTickerFilter(preset.ticker!, true)}
+                            title={`Показать все настройки по тикеру ${preset.ticker}`}
+                            aria-label={`Фильтр по тикеру ${preset.ticker}`}
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold font-mono uppercase tracking-wider border transition-colors cursor-pointer ${
+                              selectedTicker === preset.ticker.toUpperCase()
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-gray-100 hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-950/70 text-gray-800 hover:text-indigo-700 dark:text-slate-200 dark:hover:text-indigo-300 border-gray-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {preset.ticker}
+                          </button>
                         )}
                         <span
                           title={directionMeta.tooltip}
@@ -1908,6 +1960,23 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 );
               })}
             </div>
+            {paginatedCustomPresets.hasMore && (
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-gray-100 dark:border-slate-800/80">
+                <span className="text-xs text-gray-500 dark:text-slate-400 tabular-nums">
+                  Показано <strong className="text-gray-800 dark:text-slate-200">{paginatedCustomPresets.shownCount}</strong> из{' '}
+                  <strong className="text-gray-800 dark:text-slate-200">{paginatedCustomPresets.totalCount}</strong> шаблонов
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setVisibleCustomLimit((prev) => prev + MARKETPLACE_PAGE_SIZE)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-gray-200 dark:border-slate-700 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                >
+                  <span>Показать ещё {paginatedCustomPresets.nextBatchCount}</span>
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -1926,23 +1995,23 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           {filteredSystemPresets.length === 0 ? (
             <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
               <p className="text-sm font-bold text-gray-900 dark:text-white">
-                {statusFilter === 'favorites'
-                  ? 'В избранном среди базовых шаблонов пока ничего нет'
-                  : 'В базовых шаблонах нет стратегий по выбранному фильтру'}
+                {searchQuery.trim()
+                  ? `Среди базовых шаблонов по запросу «${searchQuery.trim()}» ничего не найдено`
+                  : selectedTicker
+                    ? 'Базовые шаблоны универсальны и не привязаны к конкретному тикеру'
+                    : statusFilter === 'favorites'
+                      ? 'В избранном среди базовых шаблонов пока ничего нет'
+                      : 'В базовых шаблонах нет стратегий по выбранному фильтру'}
               </p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
                 {statusFilter === 'favorites'
                   ? 'Нажмите на сердце в карточке базового шаблона, чтобы сохранить его в «Избранное».'
                   : 'Базовые шаблоны работают в режиме ANTIGEIL (LONG). Сбросьте фильтры или загляните на «Витрину».'}
               </p>
-              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
+              {activeFiltersCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setBotTypeFilter('all');
-                    setTradeModeFilter('all');
-                    setStatusFilter('all');
-                  }}
+                  onClick={handleResetAllFilters}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
                 >
                   Сбросить фильтры
@@ -2141,7 +2210,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                       </strong>
                     </button>
                     <span>•</span>
-                    <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{selectedDetailsItem.ticker}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectTickerFilter(selectedDetailsItem.ticker, false)}
+                      title={`Показать все настройки по тикеру ${selectedDetailsItem.ticker}`}
+                      className="font-mono font-bold text-indigo-600 dark:text-indigo-400 hover:underline decoration-dotted underline-offset-2 cursor-pointer"
+                    >
+                      {selectedDetailsItem.ticker}
+                    </button>
                     {(() => {
                       const detailsDir = getTradeDirectionBadgeMeta(
                         selectedDetailsItem.botType,

@@ -76,6 +76,8 @@ export interface MarketplacePresetListRowProps {
   onCopyOrBuy: (item: PublicMarketplacePreset) => void;
   onSelectCard?: (item: PublicMarketplacePreset) => void;
   onSelectAuthor?: (authorId: string) => void;
+  onSelectTicker?: (ticker: string) => void;
+  activeTicker?: string | null;
   authorPresetsCount?: number;
   isAuthorFiltered?: boolean;
   onViewBacktest?: (item: PublicMarketplacePreset) => void;
@@ -91,6 +93,8 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
   onCopyOrBuy,
   onSelectCard,
   onSelectAuthor,
+  onSelectTicker,
+  activeTicker,
   authorPresetsCount = 1,
   isAuthorFiltered = false,
   onViewBacktest,
@@ -288,9 +292,28 @@ export const MarketplacePresetListRow: React.FC<MarketplacePresetListRowProps> =
         <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
           ·
         </span>
-        <span className="font-mono font-bold text-gray-800 dark:text-slate-200 whitespace-nowrap">
-          {item.ticker}
-        </span>
+        {onSelectTicker ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectTicker(item.ticker);
+            }}
+            title={`Показать все настройки по тикеру ${item.ticker}`}
+            aria-label={`Фильтр по тикеру ${item.ticker}`}
+            className={`font-mono font-bold whitespace-nowrap transition-colors cursor-pointer underline decoration-dotted underline-offset-2 ${
+              activeTicker === item.ticker.toUpperCase()
+                ? 'text-indigo-600 dark:text-indigo-400 decoration-indigo-500'
+                : 'text-gray-800 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 decoration-gray-300 dark:decoration-slate-600'
+            }`}
+          >
+            {item.ticker}
+          </button>
+        ) : (
+          <span className="font-mono font-bold text-gray-800 dark:text-slate-200 whitespace-nowrap">
+            {item.ticker}
+          </span>
+        )}
         <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
           ·
         </span>
@@ -541,6 +564,8 @@ export interface CustomPresetListRowProps {
   onPublishPriceChange: (price: number) => void;
   onPublish: (preset: PresetConfig) => void;
   onOpenAuthor: (authorId: string) => void;
+  onSelectTicker?: (ticker: string) => void;
+  activeTicker?: string | null;
   onInspectBacktest: (preset: PresetConfig, isPurchasedCopy: boolean) => void;
   onEdit: (preset: PresetConfig) => void;
   onDelete?: (presetId: string) => void;
@@ -559,6 +584,8 @@ export const CustomPresetListRow: React.FC<CustomPresetListRowProps> = ({
   onPublishPriceChange,
   onPublish,
   onOpenAuthor,
+  onSelectTicker,
+  activeTicker,
   onInspectBacktest,
   onEdit,
   onDelete,
@@ -656,9 +683,25 @@ export const CustomPresetListRow: React.FC<CustomPresetListRowProps> = ({
               <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
                 ·
               </span>
-              <span className="font-mono font-bold text-gray-800 dark:text-slate-200 whitespace-nowrap">
-                {preset.ticker}
-              </span>
+              {onSelectTicker ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectTicker(preset.ticker!)}
+                  title={`Показать все настройки по тикеру ${preset.ticker}`}
+                  aria-label={`Фильтр по тикеру ${preset.ticker}`}
+                  className={`font-mono font-bold whitespace-nowrap transition-colors cursor-pointer underline decoration-dotted underline-offset-2 ${
+                    activeTicker === preset.ticker.toUpperCase()
+                      ? 'text-indigo-600 dark:text-indigo-400 decoration-indigo-500'
+                      : 'text-gray-800 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 decoration-gray-300 dark:decoration-slate-600'
+                  }`}
+                >
+                  {preset.ticker}
+                </button>
+              ) : (
+                <span className="font-mono font-bold text-gray-800 dark:text-slate-200 whitespace-nowrap">
+                  {preset.ticker}
+                </span>
+              )}
             </>
           )}
           <span aria-hidden="true" className="text-gray-300 dark:text-slate-600">
