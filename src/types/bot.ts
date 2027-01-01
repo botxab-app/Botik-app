@@ -412,6 +412,24 @@ export interface PublicMarketplacePreset {
   fullPreset?: PresetConfig;
 }
 
+export interface MarketplaceAuthorStats {
+  totalPresets: number;
+  totalPurchases: number;
+  bestPnlPct: number;
+  avgPnlPct: number;
+  botTypes: Array<'antigeil' | 'multik' | 'futures'>;
+}
+
+export interface MarketplaceAuthorProfile {
+  authorId: string;
+  authorName: string;
+  authorAvatar?: string;
+  memberSince?: string;
+  isCurrentUser: boolean;
+  stats: MarketplaceAuthorStats;
+  presets: PublicMarketplacePreset[];
+}
+
 export interface GridProjectionStep {
   step: number;
   label: string;

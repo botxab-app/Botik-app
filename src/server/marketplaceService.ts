@@ -7,7 +7,12 @@ import { botProcessManager } from './botProcessManager';
 import { notificationDispatcher } from './notifications/notificationDispatcher';
 import { backtestStore } from './backtestStore';
 import { SavedBacktestMeta, SavedBacktestRecord } from '../types/backtest';
-import { PresetConfig, PublicMarketplacePreset, VerifiedBacktestSummary } from '../types/bot';
+import {
+  MarketplaceAuthorProfile,
+  PresetConfig,
+  PublicMarketplacePreset,
+  VerifiedBacktestSummary
+} from '../types/bot';
 
 function buildVerifiedBacktestSummary(
   rec: Pick<
@@ -677,12 +682,23 @@ class MarketplaceService {
   }
 
   /**
-   * Returns all marketplace presets with sensitive parameters stripped for unpurchased items
+   * Returns public marketplace presets with sensitive parameters stripped for unpurchased items.
+   * Optionally filtered by exact authorId.
    */
-  public getPublicPresets(callerUserId?: string): PublicMarketplacePreset[] {
+  public getPublicPresets(callerUserId?: string, authorId?: string): PublicMarketplacePreset[] {
     this.syncUserMarketplacePresets();
 
-    const list = Array.from(this.cache.values()).sort(
+    const normalizedAuthorId =
+      typeof authorId === 'string' && authorId.trim().length > 0 && authorId.trim().length <= 128
+        ? authorId.trim()
+        : undefined;
+
+    const rawList = Array.from(this.cache.values());
+    const filteredList = normalizedAuthorId
+      ? rawList.filter((rec) => rec.authorId === normalizedAuthorId)
+      : rawList;
+
+    const list = filteredList.sort(
       (a, b) => b.purchasesCount - a.purchasesCount || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
 
@@ -733,6 +749,69 @@ class MarketplaceService {
 
       return pub;
     });
+  }
+
+  /**
+   * Returns a strictly public Marketplace showcase profile for a specific author.
+   * To prevent account enumeration and private data leakage, returns 404 when the author
+   * has no currently published marketplace presets (regardless of whether the user account exists).
+   */
+  public getPublicAuthorProfile(
+    authorId: string,
+    callerUserId?: string
+  ): {
+    success: boolean;
+    data?: MarketplaceAuthorProfile;
+    error?: string;
+    status?: number;
+  } {
+    const cleanAuthorId = typeof authorId === 'string' ? authorId.trim() : '';
+    if (!cleanAuthorId || cleanAuthorId.length > 128) {
+      return { success: false, status: 400, error: 'Некорректный идентификатор автора' };
+    }
+
+    const presets = this.getPublicPresets(callerUserId, cleanAuthorId);
+    if (presets.length === 0) {
+      return {
+        success: false,
+        status: 404,
+        error: 'Автор не найден на витрине Маркетплейса'
+      };
+    }
+
+    const authorUser = userStore.findById(cleanAuthorId);
+    const primary = presets[0];
+
+    const totalPurchases = presets.reduce((sum, p) => sum + (Number(p.purchasesCount) || 0), 0);
+    const pnlValues = presets.map((p) => Number(p.pnlPct) || 0);
+    const bestPnlPct = Number(Math.max(...pnlValues).toFixed(2));
+    const avgPnlPct = Number((pnlValues.reduce((s, v) => s + v, 0) / pnlValues.length).toFixed(2));
+
+    const botTypeSet = new Set<'antigeil' | 'multik' | 'futures'>();
+    for (const p of presets) {
+      botTypeSet.add(p.botType);
+    }
+    const botTypesOrder: Array<'multik' | 'futures' | 'antigeil'> = ['multik', 'futures', 'antigeil'];
+    const botTypes = botTypesOrder.filter((t) => botTypeSet.has(t));
+
+    // Only expose safe public profile fields (never email, role, bonusBalance, bots, or unpublished presets)
+    const profile: MarketplaceAuthorProfile = {
+      authorId: cleanAuthorId,
+      authorName: authorUser?.name || primary.authorName || 'Трейдер',
+      authorAvatar: authorUser?.avatar || primary.authorAvatar,
+      memberSince: authorUser?.createdAt || primary.createdAt,
+      isCurrentUser: Boolean(callerUserId && callerUserId === cleanAuthorId),
+      stats: {
+        totalPresets: presets.length,
+        totalPurchases,
+        bestPnlPct,
+        avgPnlPct,
+        botTypes,
+      },
+      presets,
+    };
+
+    return { success: true, data: profile };
   }
 
   /**

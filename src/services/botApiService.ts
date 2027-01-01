@@ -1,4 +1,4 @@
-import { BotConfig, BrokerApiKeyProfile, BrokerType, PresetConfig, PublicMarketplacePreset } from '../types/bot';
+import { BotConfig, BrokerApiKeyProfile, BrokerType, MarketplaceAuthorProfile, PresetConfig, PublicMarketplacePreset } from '../types/bot';
 import { isMaskedOrEmptyToken, stripRawSecretsFromBotConfig } from '../utils/tokenSecurity';
 import { fetchWithPow } from './powClient';
 import {
@@ -617,10 +617,14 @@ export const botApiService = {
     }
   },
 
-  // 16. Get public marketplace presets (secret strategy parameters omitted unless purchased/owned)
-  async getMarketplacePresets(userId?: string): Promise<PublicMarketplacePreset[]> {
+  // 16. Get public marketplace presets (optionally filtered by authorId; secret strategy parameters omitted unless purchased/owned)
+  async getMarketplacePresets(userId?: string, authorId?: string): Promise<PublicMarketplacePreset[]> {
     try {
-      const res = await fetch('/api/marketplace/presets', {
+      const cleanAuthorId = typeof authorId === 'string' ? authorId.trim() : '';
+      const url = cleanAuthorId
+        ? `/api/marketplace/presets?authorId=${encodeURIComponent(cleanAuthorId)}`
+        : '/api/marketplace/presets';
+      const res = await fetch(url, {
         headers: getClientAuthHeaders(userId),
         credentials: 'include'
       });
@@ -630,6 +634,34 @@ export const botApiService = {
     } catch (e) {
       console.warn('API /api/marketplace/presets error:', e);
       return [];
+    }
+  },
+
+  // 16b. Get public showcase profile and published marketplace presets for a specific author
+  async getMarketplaceAuthorProfile(
+    authorId: string,
+    userId?: string
+  ): Promise<{ success: boolean; data?: MarketplaceAuthorProfile; error?: string; status?: number }> {
+    const cleanAuthorId = typeof authorId === 'string' ? authorId.trim() : '';
+    if (!cleanAuthorId) {
+      return { success: false, status: 400, error: 'Некорректный идентификатор автора' };
+    }
+    try {
+      const res = await fetch(`/api/marketplace/authors/${encodeURIComponent(cleanAuthorId)}`, {
+        headers: getClientAuthHeaders(userId),
+        credentials: 'include'
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return {
+          success: false,
+          status: res.status,
+          error: json?.error || `Автор не найден (${res.status})`
+        };
+      }
+      return { success: true, data: json.data as MarketplaceAuthorProfile };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Ошибка сети при загрузке витрины автора' };
     }
   },
 

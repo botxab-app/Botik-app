@@ -5099,14 +5099,35 @@ apiRouter.get('/statistics', (req: Request, res: Response) => {
 
 // --- Marketplace Presets API Endpoints ---
 
-// 1. Get all public marketplace presets (secret parameters stripped unless caller owns/purchased)
+// 1. Get all public marketplace presets (optionally filtered by ?authorId=...; secret parameters stripped unless caller owns/purchased)
 apiRouter.get('/marketplace/presets', (req: Request, res: Response) => {
   try {
     const caller = resolveCallerUser(req);
-    const items = marketplaceService.getPublicPresets(caller.user?.id);
+    const rawAuthorId = typeof req.query.authorId === 'string' ? req.query.authorId.trim() : undefined;
+    if (rawAuthorId && rawAuthorId.length > 128) {
+      return res.status(400).json({ success: false, error: 'Некорректный идентификатор автора' });
+    }
+    const items = marketplaceService.getPublicPresets(caller.user?.id, rawAuthorId || undefined);
     res.json({ success: true, data: items });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки витрины Маркетплейса' });
+  }
+});
+
+// 1b. Get public showcase profile and all published marketplace presets of a specific author
+apiRouter.get('/marketplace/authors/:authorId', (req: Request, res: Response) => {
+  try {
+    const caller = resolveCallerUser(req);
+    const result = marketplaceService.getPublicAuthorProfile(req.params.authorId, caller.user?.id);
+    if (!result.success || !result.data) {
+      return res.status(result.status || 404).json({
+        success: false,
+        error: result.error || 'Автор не найден на витрине Маркетплейса'
+      });
+    }
+    res.json({ success: true, data: result.data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки витрины автора' });
   }
 });
 

@@ -20,17 +20,30 @@ import {
   FileText,
   Pencil,
   Check,
-  FlaskConical
+  FlaskConical,
+  UserRound,
+  ArrowLeft
 } from 'lucide-react';
 import { DEFAULT_PRESETS } from '../../services/botStorage';
-import { PresetConfig, PublicMarketplacePreset, VerifiedBacktestSummary } from '../../types/bot';
+import {
+  MarketplaceAuthorProfile,
+  PresetConfig,
+  PublicMarketplacePreset,
+  VerifiedBacktestSummary
+} from '../../types/bot';
 import { SavedBacktestMeta } from '../../types/backtest';
 import { User } from '../../types/auth';
 import { botApiService } from '../../services/botApiService';
 import { MarketplacePresetCard } from './MarketplacePresetCard';
+import { AuthorShowcaseHeader } from './AuthorShowcaseHeader';
 import { PromoBannerCarousel } from '../Banners/PromoBannerCarousel';
 import { BannerInternalTarget } from '../../types/banner';
 import { SharedBacktestModal } from '../Modals/SharedBacktestModal';
+import {
+  buildAuthorPresetCounts,
+  buildFallbackAuthorProfile,
+  normalizeAuthorId
+} from '../../utils/marketplaceAuthor';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -44,6 +57,8 @@ interface PresetsViewProps {
   onOpenBonusWallet?: () => void;
   marketplaceRefreshKey?: number;
   onBannerNavigate?: (target: BannerInternalTarget) => void;
+  selectedAuthorId?: string | null;
+  onSelectAuthor?: (authorId: string | null) => void;
 }
 
 export const PresetsView: React.FC<PresetsViewProps> = ({ 
@@ -57,14 +72,24 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
   onCustomPresetsUpdate,
   onOpenBonusWallet,
   marketplaceRefreshKey = 0,
-  onBannerNavigate
+  onBannerNavigate,
+  selectedAuthorId,
+  onSelectAuthor
 }) => {
+  const [internalAuthorId, setInternalAuthorId] = useState<string | null>(null);
+  const activeAuthorId = normalizeAuthorId(
+    selectedAuthorId !== undefined ? selectedAuthorId : internalAuthorId
+  );
+
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'futures' | 'antigeil'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'purchased' | 'on_sale'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
   const [marketplacePresets, setMarketplacePresets] = useState<PublicMarketplacePreset[]>([]);
   const [isLoadingMarketplace, setIsLoadingMarketplace] = useState<boolean>(true);
+  const [authorProfile, setAuthorProfile] = useState<MarketplaceAuthorProfile | null>(null);
+  const [isLoadingAuthorProfile, setIsLoadingAuthorProfile] = useState<boolean>(false);
+  const [authorProfileError, setAuthorProfileError] = useState<string | null>(null);
   const [buyingId, setBuyingId] = useState<string | null>(null);
   const [publishingPresetId, setPublishingPresetId] = useState<string | null>(null);
   const [publishPriceMap, setPublishPriceMap] = useState<Record<string, number>>({});
@@ -174,8 +199,115 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     };
   }, [currentUser?.id, customPresets.length, marketplaceRefreshKey]);
 
+  const setAuthorFilter = (authorId: string | null) => {
+    const clean = normalizeAuthorId(authorId);
+    if (onSelectAuthor) {
+      onSelectAuthor(clean);
+    } else {
+      setInternalAuthorId(clean);
+    }
+  };
+
+  const handleOpenAuthorShowcase = (authorId: string) => {
+    const clean = normalizeAuthorId(authorId);
+    if (!clean) return;
+    setSelectedDetailsItem(null);
+    setActiveFilter('marketplace');
+    setBotTypeFilter('all');
+    setStatusFilter('all');
+    setAuthorFilter(clean);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleClearAuthorShowcase = () => {
+    setAuthorProfileError(null);
+    setAuthorFilter(null);
+  };
+
+  const handleSwitchMainTab = (tab: 'marketplace' | 'custom' | 'system' | 'all') => {
+    if (activeAuthorId) {
+      setAuthorFilter(null);
+      setAuthorProfileError(null);
+    }
+    setActiveFilter(tab);
+  };
+
+  // Keep activeFilter on 'marketplace' when deep-linked directly to /presets?author=<id>
+  useEffect(() => {
+    if (activeAuthorId && activeFilter !== 'marketplace') {
+      setActiveFilter('marketplace');
+    }
+  }, [activeAuthorId]);
+
+  // Fetch Level-2 public author profile (with memberSince and server-computed stats) whenever activeAuthorId changes
+  useEffect(() => {
+    if (!activeAuthorId) {
+      setAuthorProfile(null);
+      setAuthorProfileError(null);
+      setIsLoadingAuthorProfile(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingAuthorProfile(true);
+    setAuthorProfileError(null);
+
+    botApiService
+      .getMarketplaceAuthorProfile(activeAuthorId, currentUser?.id)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.success && res.data) {
+          setAuthorProfile(res.data);
+          setAuthorProfileError(null);
+        } else {
+          setAuthorProfile(null);
+          setAuthorProfileError(res.error || 'Автор не найден на витрине Маркетплейса');
+        }
+        setIsLoadingAuthorProfile(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setIsLoadingAuthorProfile(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAuthorId, currentUser?.id, marketplaceRefreshKey, marketplacePresets.length]);
+
+  const authorPresetCounts = useMemo(
+    () => buildAuthorPresetCounts(marketplacePresets),
+    [marketplacePresets]
+  );
+
+  const fallbackAuthorProfile = useMemo(
+    () =>
+      activeAuthorId
+        ? buildFallbackAuthorProfile(activeAuthorId, marketplacePresets, currentUser?.id)
+        : null,
+    [activeAuthorId, marketplacePresets, currentUser?.id]
+  );
+
+  const resolvedAuthorProfile: MarketplaceAuthorProfile | null = useMemo(() => {
+    if (!activeAuthorId) return null;
+    if (authorProfile && authorProfile.authorId === activeAuthorId) {
+      return authorProfile;
+    }
+    if (authorProfileError) {
+      return null;
+    }
+    return fallbackAuthorProfile;
+  }, [activeAuthorId, authorProfile, authorProfileError, fallbackAuthorProfile]);
+
   const filteredMarketplace = useMemo(() => {
-    const list = marketplacePresets.filter((item) => {
+    const sourceList = activeAuthorId
+      ? resolvedAuthorProfile?.presets ||
+        marketplacePresets.filter((item) => item.authorId === activeAuthorId)
+      : marketplacePresets;
+
+    const list = sourceList.filter((item) => {
       if (botTypeFilter !== 'all' && item.botType !== botTypeFilter) {
         return false;
       }
@@ -201,7 +333,15 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       }
       return (b.purchasesCount || 0) - (a.purchasesCount || 0);
     });
-  }, [marketplacePresets, customPresets, botTypeFilter, statusFilter, sortBy]);
+  }, [
+    marketplacePresets,
+    resolvedAuthorProfile,
+    activeAuthorId,
+    customPresets,
+    botTypeFilter,
+    statusFilter,
+    sortBy
+  ]);
 
   const filteredCustomPresets = useMemo(() => {
     const list = customPresets.filter((preset) => {
@@ -340,6 +480,14 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     } else {
       loadMarketplace();
     }
+    if (activeAuthorId) {
+      botApiService.getMarketplaceAuthorProfile(activeAuthorId, currentUser?.id).then((profRes) => {
+        if (profRes.success && profRes.data) {
+          setAuthorProfile(profRes.data);
+          setAuthorProfileError(null);
+        }
+      });
+    }
 
     setStatusBanner({
       type: 'success',
@@ -362,6 +510,17 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         setMarketplacePresets(res.marketplacePresets);
       } else {
         loadMarketplace();
+      }
+      if (activeAuthorId) {
+        botApiService.getMarketplaceAuthorProfile(activeAuthorId, currentUser?.id).then((profRes) => {
+          if (profRes.success && profRes.data) {
+            setAuthorProfile(profRes.data);
+            setAuthorProfileError(null);
+          } else {
+            setAuthorProfile(null);
+            setAuthorProfileError(profRes.error || 'У автора больше нет опубликованных настроек на витрине');
+          }
+        });
       }
       setStatusBanner({
         type: 'success',
@@ -557,11 +716,13 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         )}
       </div>
 
-      {/* PROMO BANNER CAROUSEL */}
-      <PromoBannerCarousel
-        placement="presets"
-        onInternalNavigate={onBannerNavigate}
-      />
+      {/* PROMO BANNER CAROUSEL (hidden in dedicated Author Showcase mode so author header is above the fold) */}
+      {!activeAuthorId && (
+        <PromoBannerCarousel
+          placement="presets"
+          onInternalNavigate={onBannerNavigate}
+        />
+      )}
 
       {/* STATUS FEEDBACK BANNER */}
       {statusBanner && (
@@ -598,7 +759,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 w-full sm:w-auto">
           <button
             type="button"
-            onClick={() => setActiveFilter('marketplace')}
+            onClick={() => handleSwitchMainTab('marketplace')}
             className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'marketplace'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -610,7 +771,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setActiveFilter('custom')}
+            onClick={() => handleSwitchMainTab('custom')}
             className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'custom'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -622,7 +783,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setActiveFilter('system')}
+            onClick={() => handleSwitchMainTab('system')}
             className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'system'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -634,7 +795,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setActiveFilter('all')}
+            onClick={() => handleSwitchMainTab('all')}
             className={`inline-flex items-center justify-center gap-1 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-bold border dark:border-0 transition-all cursor-pointer whitespace-nowrap ${
               activeFilter === 'all'
                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -757,55 +918,118 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
         </div>
       </div>
 
-      {/* 0. SECTION: MARKETPLACE SHOWCASE */}
+      {/* 0. SECTION: MARKETPLACE SHOWCASE (OR DEDICATED AUTHOR SHOWCASE) */}
       {(activeFilter === 'marketplace' || activeFilter === 'all') && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-              <Store className="w-4 h-4 text-amber-500" />
-              <span>Витрина стратегий участников</span>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-semibold">
-                {filteredMarketplace.length}
-              </span>
-            </h2>
-            <span className="text-xs text-gray-500 dark:text-slate-400 hidden sm:inline-flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-amber-500" />
-              <span>Настройки индикаторов и шагов сетки открываются после покупки</span>
-            </span>
-          </div>
+          {activeAuthorId && (
+            resolvedAuthorProfile ? (
+              <AuthorShowcaseHeader
+                profile={resolvedAuthorProfile}
+                isLoading={isLoadingAuthorProfile}
+                onBackToAll={handleClearAuthorShowcase}
+              />
+            ) : isLoadingAuthorProfile ? (
+              <div className="h-[156px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5" />
+            ) : (
+              <div className="p-8 bg-white dark:bg-[#080D1A] border border-dashed border-gray-300 dark:border-slate-800 rounded-[24px] text-center space-y-3">
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                  <UserRound className="w-6 h-6" />
+                </div>
+                <div className="space-y-1 max-w-md mx-auto">
+                  <h2 className="text-base font-bold text-gray-900 dark:text-white">
+                    {authorProfileError || 'Автор не найден на витрине Маркетплейса'}
+                  </h2>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    Возможно, автор снял свои настройки с публикации или ссылка устарела.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearAuthorShowcase}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Вернуться на общую витрину</span>
+                </button>
+              </div>
+            )
+          )}
 
-          {isLoadingMarketplace ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {[1, 2, 3].map((n) => (
-                <div
-                  key={n}
-                  className="h-[270px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5"
-                />
-              ))}
-            </div>
-          ) : filteredMarketplace.length === 0 ? (
-            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
-              <p className="text-sm font-bold text-gray-900 dark:text-white">В этой категории пока нет шаблонов</p>
-              <p className="text-xs text-gray-500 dark:text-slate-400">
-                Попробуйте изменить фильтр или станьте первым, кто выставит свой сетап на продажу за бонусы!
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredMarketplace.map((item) => (
-                <MarketplacePresetCard
-                  key={item.id}
-                  item={item}
-                  onCopyOrBuy={handleCardCopyOrBuy}
-                  onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
-                  onViewBacktest={(clickedItem) =>
-                    setInspectBacktestTarget({ marketplaceId: clickedItem.id })
-                  }
-                  onUnpublish={handleUnpublishFromMarketplace}
-                  isBuying={buyingId === item.id}
-                />
-              ))}
-            </div>
+          {(!activeAuthorId || resolvedAuthorProfile) && (
+            <>
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                  <Store className="w-4 h-4 text-amber-500" />
+                  <span>
+                    {resolvedAuthorProfile
+                      ? `Настройки автора ${resolvedAuthorProfile.authorName}`
+                      : 'Витрина стратегий участников'}
+                  </span>
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-semibold">
+                    {filteredMarketplace.length}
+                  </span>
+                </h2>
+                <span className="text-xs text-gray-500 dark:text-slate-400 hidden sm:inline-flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Настройки индикаторов и шагов сетки открываются после покупки</span>
+                </span>
+              </div>
+
+              {isLoadingMarketplace && !resolvedAuthorProfile ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  {[1, 2, 3].map((n) => (
+                    <div
+                      key={n}
+                      className="h-[270px] rounded-[24px] bg-gray-100 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 animate-pulse p-5"
+                    />
+                  ))}
+                </div>
+              ) : filteredMarketplace.length === 0 ? (
+                <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
+                  <p className="text-sm font-bold text-gray-900 dark:text-white">
+                    {resolvedAuthorProfile
+                      ? `У автора ${resolvedAuthorProfile.authorName} нет настроек по выбранному фильтру`
+                      : 'В этой категории пока нет шаблонов'}
+                  </p>
+                  <p className="text-xs text-gray-500 dark:text-slate-400">
+                    {resolvedAuthorProfile
+                      ? 'Сбросьте фильтр типа стратегии или статуса, чтобы увидеть все опубликованные сетапы автора.'
+                      : 'Попробуйте изменить фильтр или станьте первым, кто выставит свой сетап на продажу за бонусы!'}
+                  </p>
+                  {resolvedAuthorProfile && (botTypeFilter !== 'all' || statusFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBotTypeFilter('all');
+                        setStatusFilter('all');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
+                    >
+                      Сбросить фильтры
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  {filteredMarketplace.map((item) => (
+                    <MarketplacePresetCard
+                      key={item.id}
+                      item={item}
+                      onCopyOrBuy={handleCardCopyOrBuy}
+                      onSelectCard={(clickedItem) => setSelectedDetailsItem(clickedItem)}
+                      onSelectAuthor={handleOpenAuthorShowcase}
+                      authorPresetsCount={authorPresetCounts[item.authorId] || 1}
+                      isAuthorFiltered={Boolean(activeAuthorId)}
+                      onViewBacktest={(clickedItem) =>
+                        setInspectBacktestTarget({ marketplaceId: clickedItem.id })
+                      }
+                      onUnpublish={handleUnpublishFromMarketplace}
+                      isBuying={buyingId === item.id}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -928,6 +1152,19 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
                             Куплено в Маркетплейсе
                           </span>
+                        )}
+                        {isPurchasedCopy && preset.authorId && (authorPresetCounts[preset.authorId] || 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAuthorShowcase(preset.authorId!)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/70 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70 transition-colors cursor-pointer"
+                            title={`Посмотреть все опубликованные настройки автора ${preset.authorName || 'Трейдер'}`}
+                          >
+                            <UserRound className="w-2.5 h-2.5 shrink-0" />
+                            <span>
+                              Все настройки {preset.authorName || 'автора'} ({authorPresetCounts[preset.authorId]})
+                            </span>
+                          </button>
                         )}
                         {preset.isMarketplace && !isPurchasedCopy && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 inline-flex items-center gap-0.5">
@@ -1277,7 +1514,17 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     {selectedDetailsItem.name}
                   </h3>
                   <div className="flex items-center gap-2 text-xs text-gray-500 dark:text-slate-400 mt-0.5 flex-wrap">
-                    <span>Автор: <strong className="text-gray-700 dark:text-slate-200">{selectedDetailsItem.authorName}</strong></span>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAuthorShowcase(selectedDetailsItem.authorId)}
+                      title={`Показать все настройки автора ${selectedDetailsItem.authorName}`}
+                      className="inline-flex items-center gap-1 text-left hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                    >
+                      <span>Автор:</span>
+                      <strong className="text-gray-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 underline decoration-dotted underline-offset-2">
+                        {selectedDetailsItem.authorName}
+                      </strong>
+                    </button>
                     <span>•</span>
                     <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{selectedDetailsItem.ticker}</span>
                     {selectedDetailsItem.badge && (
@@ -1397,6 +1644,26 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   <span>Открыть графики и журнал сделок бэктеста</span>
                 </button>
               </div>
+            )}
+
+            {/* ALL SETUPS BY THIS AUTHOR CTA */}
+            {(!activeAuthorId || activeAuthorId !== selectedDetailsItem.authorId) && (
+              <button
+                type="button"
+                onClick={() => handleOpenAuthorShowcase(selectedDetailsItem.authorId)}
+                className="w-full py-2.5 px-3.5 rounded-2xl bg-gray-50 hover:bg-indigo-50/80 dark:bg-[#0F172A] dark:hover:bg-indigo-950/40 border border-gray-200/80 dark:border-[#1E293B] hover:border-indigo-200 dark:hover:border-indigo-800/70 flex items-center justify-between gap-2 text-xs font-semibold text-gray-700 dark:text-slate-200 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2 truncate">
+                  <UserRound className="w-4 h-4 text-indigo-500 shrink-0" />
+                  <span className="truncate">
+                    Все настройки автора {selectedDetailsItem.authorName}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1 shrink-0 font-bold text-indigo-600 dark:text-indigo-400">
+                  <span>{authorPresetCounts[selectedDetailsItem.authorId] || 1}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </span>
+              </button>
             )}
 
             {/* FOOTER ACTIONS */}

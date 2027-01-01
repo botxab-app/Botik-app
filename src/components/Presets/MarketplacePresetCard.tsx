@@ -19,6 +19,9 @@ interface MarketplacePresetCardProps {
   item: PublicMarketplacePreset;
   onCopyOrBuy: (item: PublicMarketplacePreset) => void;
   onSelectCard?: (item: PublicMarketplacePreset) => void;
+  onSelectAuthor?: (authorId: string) => void;
+  authorPresetsCount?: number;
+  isAuthorFiltered?: boolean;
   onViewBacktest?: (item: PublicMarketplacePreset) => void;
   onUnpublish?: (marketplaceId: string) => void;
   isBuying?: boolean;
@@ -28,6 +31,9 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   item,
   onCopyOrBuy,
   onSelectCard,
+  onSelectAuthor,
+  authorPresetsCount = 1,
+  isAuthorFiltered = false,
   onViewBacktest,
   onUnpublish,
   isBuying = false
@@ -158,9 +164,24 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
         {/* ROW 1: ICON + NAME + INFO / UNPUBLISH */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 shadow-inner overflow-hidden">
-              {renderIcon()}
-            </div>
+            {onSelectAuthor && !isAuthorFiltered ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectAuthor(item.authorId);
+                }}
+                title={`Все настройки автора ${item.authorName}`}
+                aria-label={`Профиль автора ${item.authorName}`}
+                className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] hover:border-indigo-400 dark:hover:border-indigo-500 hover:ring-2 hover:ring-indigo-500/20 flex items-center justify-center shrink-0 shadow-inner overflow-hidden transition-all cursor-pointer"
+              >
+                {renderIcon()}
+              </button>
+            ) : (
+              <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-[#131836] border border-amber-200/80 dark:border-[#232B59] flex items-center justify-center shrink-0 shadow-inner overflow-hidden">
+                {renderIcon()}
+              </div>
+            )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <h3 className="text-[17px] font-bold text-gray-900 dark:text-white tracking-tight truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
@@ -171,10 +192,31 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
                   title="Нажмите на карточку, чтобы прочитать описание сетапа"
                 />
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400 truncate">
-                <span>Автор: {item.authorName}</span>
+              <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400 min-w-0">
+                {onSelectAuthor && !isAuthorFiltered ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectAuthor(item.authorId);
+                    }}
+                    title={`Показать все настройки автора ${item.authorName}`}
+                    className="inline-flex items-center gap-1 text-left text-gray-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer truncate max-w-full"
+                  >
+                    <span className="truncate underline decoration-dotted decoration-gray-300 dark:decoration-slate-600 hover:decoration-indigo-500 underline-offset-2">
+                      Автор: {item.authorName}
+                    </span>
+                    {authorPresetsCount > 1 && (
+                      <span className="px-1.5 py-0 rounded-md text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/70 shrink-0">
+                        {authorPresetsCount}
+                      </span>
+                    )}
+                  </button>
+                ) : (
+                  <span className="truncate">Автор: {item.authorName}</span>
+                )}
                 {!isUnlocked && (
-                  <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400/90 font-medium">
+                  <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400/90 font-medium shrink-0">
                     • <Lock className="w-2.5 h-2.5 inline" /> Параметры скрыты
                   </span>
                 )}

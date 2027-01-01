@@ -399,6 +399,7 @@ export async function initPostgresSchema(): Promise<boolean> {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_bonus_tx_idempotency ON bonus_transactions (idempotency_key) WHERE idempotency_key IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bonus_activities_user ON user_bonus_activities(user_id);
       CREATE INDEX IF NOT EXISTS idx_marketplace_presets_created ON marketplace_presets(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_marketplace_presets_author_id ON marketplace_presets(author_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_user_id ON bot_trades(user_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_bot_id ON bot_trades(bot_id);
       CREATE INDEX IF NOT EXISTS idx_bot_trades_created_at ON bot_trades(created_at DESC);

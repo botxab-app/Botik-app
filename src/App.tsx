@@ -69,6 +69,7 @@ import { AdminControlPanel } from './components/Admin/AdminControlPanel';
 import { StatisticsView } from './components/Statistics/StatisticsView';
 import { SharedBacktestModal } from './components/Modals/SharedBacktestModal';
 import { BannerInternalTarget } from './types/banner';
+import { buildPresetsUrlWithAuthor, parseAuthorIdFromSearch } from './utils/marketplaceAuthor';
 
 type AppTab = 'dashboard' | 'statistics' | 'wizard' | 'backtest' | 'presets' | 'knowledge' | 'token' | 'profile' | 'cp';
 
@@ -108,6 +109,9 @@ function resolveInitialAppTab(): AppTab {
   }
   if (pathSeg && VALID_APP_TABS.has(pathSeg as AppTab)) {
     return pathSeg as AppTab;
+  }
+  if (parseAuthorIdFromSearch(window.location.search)) {
+    return 'presets';
   }
   try {
     const savedTab = sessionStorage.getItem('botik_active_tab');
@@ -263,6 +267,21 @@ export default function App() {
   const [savePresetModalBot, setSavePresetModalBot] = useState<BotConfig | null>(null);
   const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
   const [marketplaceRefreshKey, setMarketplaceRefreshKey] = useState<number>(0);
+  const [marketplaceAuthorId, setMarketplaceAuthorId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return parseAuthorIdFromSearch(window.location.search);
+  });
+
+  const handleSelectMarketplaceAuthor = (authorId: string | null) => {
+    setMarketplaceAuthorId(authorId);
+    if (typeof window !== 'undefined') {
+      const nextUrl = buildPresetsUrlWithAuthor('/presets', window.location.search, authorId);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (currentUrl !== nextUrl) {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  };
 
   // Stage 3: Public shared backtest URL parameter (?backtest=<shareToken>)
   const [sharedBacktestToken, setSharedBacktestToken] = useState<string | null>(() => {
@@ -378,9 +397,25 @@ export default function App() {
     } catch (_) {}
 
     const targetPath = activeTab === 'dashboard' ? '/' : `/${activeTab}`;
-    if (window.location.pathname !== targetPath) {
-      const preservedSearch = sharedBacktestToken ? window.location.search : '';
-      window.history.pushState(null, '', `${targetPath}${preservedSearch}`);
+    const nextSearchParams = new URLSearchParams();
+    if (sharedBacktestToken) {
+      nextSearchParams.set('backtest', sharedBacktestToken);
+    }
+    if (activeTab === 'presets' && marketplaceAuthorId) {
+      nextSearchParams.set('author', marketplaceAuthorId);
+    }
+    const nextSearch = nextSearchParams.toString();
+    const targetUrl = `${targetPath}${nextSearch ? `?${nextSearch}` : ''}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+
+    if (activeTab !== 'presets' && marketplaceAuthorId) {
+      setMarketplaceAuthorId(null);
+    }
+
+    if (window.location.pathname !== targetPath || (activeTab !== 'presets' && new URLSearchParams(window.location.search).has('author'))) {
+      if (currentUrl !== targetUrl) {
+        window.history.pushState(null, '', targetUrl);
+      }
     }
 
     const handlePopState = () => {
@@ -396,11 +431,12 @@ export default function App() {
       const sp = new URLSearchParams(window.location.search);
       const bt = sp.get('backtest');
       setSharedBacktestToken(bt && bt.trim() ? bt.trim() : null);
+      setMarketplaceAuthorId(parseAuthorIdFromSearch(window.location.search));
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [activeTab, sharedBacktestToken]);
+  }, [activeTab, sharedBacktestToken, marketplaceAuthorId]);
 
   // Non-blocking visitor analytics beacon on tab or page change
   useEffect(() => {
@@ -1686,6 +1722,8 @@ export default function App() {
                 onOpenBonusWallet={handleOpenBonusWallet}
                 marketplaceRefreshKey={marketplaceRefreshKey}
                 onBannerNavigate={handleBannerInternalNavigate}
+                selectedAuthorId={marketplaceAuthorId}
+                onSelectAuthor={handleSelectMarketplaceAuthor}
               />
             )}
 
