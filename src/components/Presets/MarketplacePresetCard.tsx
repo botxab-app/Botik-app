@@ -14,6 +14,7 @@ import {
   FlaskConical
 } from 'lucide-react';
 import { PublicMarketplacePreset } from '../../types/bot';
+import { getTradeDirectionBadgeMeta } from '../../utils/presetTradeMode';
 
 interface MarketplacePresetCardProps {
   item: PublicMarketplacePreset;
@@ -41,6 +42,7 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
   const isMultik = item.botType === 'multik';
   const isFutures = item.botType === 'futures';
   const isTrendBot = isMultik || isFutures;
+  const directionMeta = getTradeDirectionBadgeMeta(item.botType, item.tradeMode);
   const isUnlocked = Boolean(item.isPurchased || item.isAuthor);
   const numericPnl = Number(item.pnlPct || 0);
   const isNegative = numericPnl < 0;
@@ -239,9 +241,9 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
           )}
         </div>
 
-        {/* ROW 2: BADGES (FUTURES / MULTIK / ANTIGEIL + TICKER) AND PURCHASES COUNTER */}
+        {/* ROW 2: BADGES (FUTURES / MULTIK / ANTIGEIL + TICKER + DIRECTION) AND PURCHASES COUNTER */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center flex-wrap gap-1.5 min-w-0">
             {isFutures ? (
               <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-cyan-50 dark:bg-[#0B2330] text-cyan-700 dark:text-[#22D3EE] border border-cyan-200 dark:border-[#155E75]">
                 FUTURES
@@ -258,10 +260,16 @@ export const MarketplacePresetCard: React.FC<MarketplacePresetCardProps> = ({
             <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider bg-gray-100 dark:bg-[#0F1D2E] text-gray-800 dark:text-slate-200 border border-gray-200 dark:border-[#1E344E]">
               {item.ticker}
             </span>
+            <span
+              title={directionMeta.tooltip}
+              className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase tracking-wider ${directionMeta.cardClassName}`}
+            >
+              {directionMeta.label}
+            </span>
           </div>
 
           <div
-            className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm"
+            className="flex items-center gap-1.5 text-gray-600 dark:text-slate-300 font-semibold text-sm shrink-0"
             title="Количество покупок и копирований участниками"
           >
             <Users className="w-4 h-4 text-gray-400 dark:text-slate-400 stroke-[1.8]" />

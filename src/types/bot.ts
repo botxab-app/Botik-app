@@ -390,6 +390,7 @@ export interface PublicMarketplacePreset {
   name: string;
   icon: string;
   botType: 'antigeil' | 'multik' | 'futures';
+  tradeMode: 'long' | 'short' | 'both';
   ticker: string;
   badge: string;
   description: string;

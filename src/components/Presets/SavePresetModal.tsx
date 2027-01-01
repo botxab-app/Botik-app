@@ -311,7 +311,7 @@ export const SavePresetModal: React.FC<SavePresetModalProps> = ({
       ticker: effectiveBot.ticker,
       sourceBotId: effectiveBot.id,
       botType: effectiveBot.botType || 'antigeil',
-      ...(!isBotTrend ? { riskMode: effectiveBot.riskMode === 'high' ? 'high' : 'low' } : {}),
+      ...(!isBotTrend ? { tradeMode: 'long' as const, riskMode: effectiveBot.riskMode === 'high' ? 'high' : 'low' } : {}),
       createdAt: new Date().toISOString(),
       isMarketplace: effectivePublish,
       priceBonus: effectivePublish ? priceBonus : 0,

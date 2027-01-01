@@ -44,6 +44,13 @@ import {
   buildFallbackAuthorProfile,
   normalizeAuthorId
 } from '../../utils/marketplaceAuthor';
+import {
+  getTradeDirectionBadgeMeta,
+  matchesTradeModeFilter,
+  TRADE_DIRECTION_BADGE_META,
+  TRADE_DIRECTION_OPTIONS,
+  TradeDirectionFilter
+} from '../../utils/presetTradeMode';
 
 interface PresetsViewProps {
   onApplyPreset: (preset: PresetConfig) => void;
@@ -83,6 +90,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
   const [activeFilter, setActiveFilter] = useState<'marketplace' | 'custom' | 'system' | 'all'>('marketplace');
   const [botTypeFilter, setBotTypeFilter] = useState<'all' | 'multik' | 'futures' | 'antigeil'>('all');
+  const [tradeModeFilter, setTradeModeFilter] = useState<TradeDirectionFilter>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'purchased' | 'on_sale'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'pnl'>('popular');
   const [marketplacePresets, setMarketplacePresets] = useState<PublicMarketplacePreset[]>([]);
@@ -214,6 +222,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     setSelectedDetailsItem(null);
     setActiveFilter('marketplace');
     setBotTypeFilter('all');
+    setTradeModeFilter('all');
     setStatusFilter('all');
     setAuthorFilter(clean);
     if (typeof window !== 'undefined') {
@@ -311,6 +320,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       if (botTypeFilter !== 'all' && item.botType !== botTypeFilter) {
         return false;
       }
+      if (!matchesTradeModeFilter(item.botType, item.tradeMode, tradeModeFilter)) {
+        return false;
+      }
       if (statusFilter === 'purchased') {
         return Boolean(item.isPurchased);
       }
@@ -339,6 +351,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     activeAuthorId,
     customPresets,
     botTypeFilter,
+    tradeModeFilter,
     statusFilter,
     sortBy
   ]);
@@ -347,6 +360,9 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
     const list = customPresets.filter((preset) => {
       const pType = preset.botType === 'futures' ? 'futures' : preset.botType === 'multik' ? 'multik' : 'antigeil';
       if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
+        return false;
+      }
+      if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
         return false;
       }
       const isPurchasedCopy = Boolean(
@@ -368,7 +384,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       return [...list].sort((a, b) => (b.pnlPct ?? -Infinity) - (a.pnlPct ?? -Infinity));
     }
     return list;
-  }, [customPresets, botTypeFilter, statusFilter, sortBy, currentUser?.id]);
+  }, [customPresets, botTypeFilter, tradeModeFilter, statusFilter, sortBy, currentUser?.id]);
 
   const filteredSystemPresets = useMemo(() => {
     return DEFAULT_PRESETS.filter((preset) => {
@@ -376,9 +392,12 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
       if (botTypeFilter !== 'all' && pType !== botTypeFilter) {
         return false;
       }
+      if (!matchesTradeModeFilter(pType, preset.tradeMode, tradeModeFilter)) {
+        return false;
+      }
       return true;
     });
-  }, [botTypeFilter]);
+  }, [botTypeFilter, tradeModeFilter]);
 
   const getIcon = (
     iconName: string,
@@ -808,15 +827,17 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
 
         {/* SUB-FILTERS & SORTING (VISIBLE ON ALL TABS) */}
         <div className="flex flex-wrap items-center justify-between sm:justify-start lg:justify-end gap-1.5 sm:gap-2">
-          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold">
+          <div className="inline-flex items-center gap-0.5 text-[11px] font-bold" role="group" aria-label="Фильтр по типу стратегии">
             <button
               type="button"
               onClick={() => {
                 setBotTypeFilter('all');
+                setTradeModeFilter('all');
                 setStatusFilter('all');
               }}
+              aria-pressed={botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all'}
               className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
-                botTypeFilter === 'all' && statusFilter === 'all'
+                botTypeFilter === 'all' && tradeModeFilter === 'all' && statusFilter === 'all'
                   ? 'bg-gray-200/70 dark:bg-slate-800 text-gray-900 dark:text-white'
                   : 'text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white'
               }`}
@@ -826,6 +847,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <button
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'multik' ? 'all' : 'multik')}
+              aria-pressed={botTypeFilter === 'multik'}
               className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'multik'
                   ? 'bg-purple-600 text-white'
@@ -837,6 +859,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <button
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'futures' ? 'all' : 'futures')}
+              aria-pressed={botTypeFilter === 'futures'}
               className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'futures'
                   ? 'bg-cyan-600 text-white'
@@ -848,6 +871,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             <button
               type="button"
               onClick={() => setBotTypeFilter(botTypeFilter === 'antigeil' ? 'all' : 'antigeil')}
+              aria-pressed={botTypeFilter === 'antigeil'}
               className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
                 botTypeFilter === 'antigeil'
                   ? 'bg-blue-600 text-white'
@@ -856,6 +880,33 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
             >
               ANTIGEIL
             </button>
+          </div>
+
+          <span className="hidden sm:inline-block w-px h-4 bg-gray-200 dark:bg-slate-700/80" aria-hidden="true" />
+
+          <div
+            className="inline-flex items-center gap-0.5 text-[11px] font-bold"
+            role="group"
+            aria-label="Фильтр по направлению торговли"
+          >
+            {TRADE_DIRECTION_OPTIONS.map((dir) => {
+              const meta = TRADE_DIRECTION_BADGE_META[dir];
+              const isActive = tradeModeFilter === dir;
+              return (
+                <button
+                  key={dir}
+                  type="button"
+                  title={meta.tooltip}
+                  aria-pressed={isActive}
+                  onClick={() => setTradeModeFilter(isActive ? 'all' : dir)}
+                  className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                    isActive ? meta.filterActiveClassName : meta.filterIdleClassName
+                  }`}
+                >
+                  {meta.label}
+                </button>
+              );
+            })}
           </div>
 
           {activeFilter !== 'system' && (
@@ -993,14 +1044,15 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                   </p>
                   <p className="text-xs text-gray-500 dark:text-slate-400">
                     {resolvedAuthorProfile
-                      ? 'Сбросьте фильтр типа стратегии или статуса, чтобы увидеть все опубликованные сетапы автора.'
-                      : 'Попробуйте изменить фильтр или станьте первым, кто выставит свой сетап на продажу за бонусы!'}
+                      ? 'Сбросьте фильтр стратегии, направления или статуса, чтобы увидеть все опубликованные сетапы автора.'
+                      : 'Попробуйте изменить фильтр стратегии или направления, либо станьте первым, кто выставит свой сетап на продажу за бонусы!'}
                   </p>
-                  {resolvedAuthorProfile && (botTypeFilter !== 'all' || statusFilter !== 'all') && (
+                  {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
                     <button
                       type="button"
                       onClick={() => {
                         setBotTypeFilter('all');
+                        setTradeModeFilter('all');
                         setStatusFilter('all');
                       }}
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
@@ -1072,11 +1124,24 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
               )}
             </div>
           ) : filteredCustomPresets.length === 0 ? (
-            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
+            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
               <p className="text-sm font-bold text-gray-900 dark:text-white">По выбранному фильтру шаблонов не найдено</p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Попробуйте переключить фильтр типа стратегии или статуса («Куплено» / «На продаже»).
+                Попробуйте переключить фильтр типа стратегии, направления или статуса («Куплено» / «На продаже»).
               </p>
+              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all' || statusFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBotTypeFilter('all');
+                    setTradeModeFilter('all');
+                    setStatusFilter('all');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
+                >
+                  Сбросить фильтры
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1084,6 +1149,7 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                 const isMultik = preset.botType === 'multik';
                 const isFutures = preset.botType === 'futures';
                 const isTrendBot = isMultik || isFutures;
+                const directionMeta = getTradeDirectionBadgeMeta(preset.botType, preset.tradeMode);
                 const isPurchasedCopy = Boolean(
                   (preset.purchasedFromId && preset.authorId && preset.authorId !== currentUser?.id) ||
                     preset.id?.startsWith('purchased-')
@@ -1186,6 +1252,12 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                             ANTIGEIL
                           </span>
                         )}
+                        <span
+                          title={directionMeta.tooltip}
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${directionMeta.pillClassName}`}
+                        >
+                          {directionMeta.label}
+                        </span>
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
                           isFutures
                             ? 'bg-cyan-50 dark:bg-cyan-950/80 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-transparent'
@@ -1396,15 +1468,29 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
           </h2>
 
           {filteredSystemPresets.length === 0 ? (
-            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2">
-              <p className="text-sm font-bold text-gray-900 dark:text-white">В базовых шаблонах нет стратегий выбранного типа</p>
+            <div className="p-8 bg-white dark:bg-slate-900 border border-dashed border-gray-300 dark:border-slate-800 rounded-2xl text-center space-y-2.5">
+              <p className="text-sm font-bold text-gray-900 dark:text-white">В базовых шаблонах нет стратегий по выбранному фильтру</p>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Переключите фильтр типа стратегии на «Все» или «ANTIGEIL», либо загляните на «Витрину».
+                Базовые шаблоны работают в режиме ANTIGEIL (LONG). Сбросьте фильтры или загляните на «Витрину».
               </p>
+              {(botTypeFilter !== 'all' || tradeModeFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBotTypeFilter('all');
+                    setTradeModeFilter('all');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950 transition-colors cursor-pointer"
+                >
+                  Сбросить фильтры
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredSystemPresets.map((preset) => (
+              {filteredSystemPresets.map((preset) => {
+                const directionMeta = getTradeDirectionBadgeMeta(preset.botType, preset.tradeMode);
+                return (
                 <div
                   key={preset.id}
                   className="p-5 bg-white dark:bg-slate-900 border border-gray-200/90 dark:border-transparent rounded-3xl space-y-3.5 shadow-xs hover:shadow-md hover:border-gray-300 dark:hover:border-transparent transition-all flex flex-col justify-between"
@@ -1428,6 +1514,12 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30">
                         ANTIGEIL
+                      </span>
+                      <span
+                        title={directionMeta.tooltip}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${directionMeta.pillClassName}`}
+                      >
+                        {directionMeta.label}
                       </span>
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-transparent">
                         {preset.badge}
@@ -1487,7 +1579,8 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1527,6 +1620,20 @@ export const PresetsView: React.FC<PresetsViewProps> = ({
                     </button>
                     <span>•</span>
                     <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{selectedDetailsItem.ticker}</span>
+                    {(() => {
+                      const detailsDir = getTradeDirectionBadgeMeta(
+                        selectedDetailsItem.botType,
+                        selectedDetailsItem.tradeMode
+                      );
+                      return (
+                        <span
+                          title={detailsDir.tooltip}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${detailsDir.cardClassName}`}
+                        >
+                          {detailsDir.label}
+                        </span>
+                      );
+                    })()}
                     {selectedDetailsItem.badge && (
                       <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300">
                         {selectedDetailsItem.badge}

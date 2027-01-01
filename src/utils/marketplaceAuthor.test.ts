@@ -18,6 +18,7 @@ function makePreset(overrides: Partial<PublicMarketplacePreset> = {}): PublicMar
     name: overrides.name ?? 'Setup A',
     icon: overrides.icon ?? 'UserAvatar',
     botType: overrides.botType ?? 'antigeil',
+    tradeMode: overrides.tradeMode ?? 'long',
     ticker: overrides.ticker ?? 'SBER',
     badge: overrides.badge ?? 'ANTIGEIL',
     description: overrides.description ?? '',

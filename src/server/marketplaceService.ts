@@ -13,6 +13,7 @@ import {
   PublicMarketplacePreset,
   VerifiedBacktestSummary
 } from '../types/bot';
+import { resolvePresetTradeMode } from '../utils/presetTradeMode';
 
 function buildVerifiedBacktestSummary(
   rec: Pick<
@@ -709,13 +710,17 @@ class MarketplaceService {
       const authorUser = userStore.findById(rec.authorId);
       const resolvedAvatar = authorUser?.avatar || cfg.authorAvatar;
 
+      const resolvedBotType =
+        cfg.botType === 'futures' ? 'futures' : cfg.botType === 'multik' ? 'multik' : 'antigeil';
+
       const pub: PublicMarketplacePreset = {
         id: rec.id,
         name: cfg.name || 'Торговый сетап',
-        icon: cfg.icon || (cfg.botType === 'futures' ? 'Activity' : cfg.botType === 'multik' ? 'Zap' : 'UserAvatar'),
-        botType: cfg.botType === 'futures' ? 'futures' : cfg.botType === 'multik' ? 'multik' : 'antigeil',
+        icon: cfg.icon || (resolvedBotType === 'futures' ? 'Activity' : resolvedBotType === 'multik' ? 'Zap' : 'UserAvatar'),
+        botType: resolvedBotType,
+        tradeMode: resolvePresetTradeMode(resolvedBotType, cfg.tradeMode),
         ticker: cfg.ticker || 'SBER',
-        badge: cfg.badge || (cfg.botType === 'futures' ? 'FUTURES' : cfg.botType === 'multik' ? 'MULTIK' : 'ANTIGEIL'),
+        badge: cfg.badge || (resolvedBotType === 'futures' ? 'FUTURES' : resolvedBotType === 'multik' ? 'MULTIK' : 'ANTIGEIL'),
         description: cfg.description || '',
         authorId: rec.authorId,
         authorName: authorUser?.name || rec.authorName,
